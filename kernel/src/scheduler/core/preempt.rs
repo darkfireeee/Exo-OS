@@ -41,8 +41,6 @@ struct PreemptCounter(AtomicI32, [u8; 60]); // cache line padding
 static PREEMPT_COUNT: [PreemptCounter; MAX_CPUS] =
     [const { PreemptCounter(AtomicI32::new(0), [0u8; 60]) }; MAX_CPUS];
 
-/// Global preemption disable counter (instrumentation).
-static PREEMPT_DISABLE_TOTAL: AtomicI32 = AtomicI32::new(0);
 
 /// Returns current CPU ID.
 /// In a real x86_64 kernel, GS:percpu_cpu_id would be read.
@@ -84,7 +82,6 @@ fn preempt_disable_raw() {
     let cpu = current_cpu_id();
     let prev = PREEMPT_COUNT[cpu].0.fetch_add(1, Ordering::Acquire);
     publish_preempt_shadow(prev.saturating_add(1));
-    PREEMPT_DISABLE_TOTAL.fetch_add(1, Ordering::Relaxed);
     // Positive overflow detection > 64 -> sign of a nesting bug.
     debug_assert!(
         prev < 64,

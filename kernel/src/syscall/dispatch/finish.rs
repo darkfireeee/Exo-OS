@@ -43,7 +43,7 @@ pub(super) fn finish(frame: &mut SyscallFrame, effective_nr: u64, call: &Audited
     if is_expected {
         kernel_lock_enter();
         finish_audited_syscall(effective_nr, call, result);
-        post_dispatch(frame, tsc_start);
+        post_dispatch_inner(frame, tsc_start, true, Some(effective_nr));
     } else {
         // Interrupts are off until the program goes on: what comes now interrupts it as soon as it does.
         kernel_lock_leave();
@@ -58,22 +58,22 @@ pub(super) fn finish(frame: &mut SyscallFrame, effective_nr: u64, call: &Audited
 /// Actions performed after each dispatch.
 #[inline]
 pub fn post_dispatch(frame: &mut SyscallFrame, tsc_start: u64) {
-    post_dispatch_inner(frame, tsc_start, true);
+    post_dispatch_inner(frame, tsc_start, true, None);
 }
 
 #[inline]
 pub fn post_dispatch_defer_resched(frame: &mut SyscallFrame, tsc_start: u64) {
-    post_dispatch_inner(frame, tsc_start, false);
+    post_dispatch_inner(frame, tsc_start, false, None);
 }
 
 #[inline]
-fn post_dispatch_inner(frame: &mut SyscallFrame, tsc_start: u64, allow_resched: bool) {
+fn post_dispatch_inner(frame: &mut SyscallFrame, tsc_start: u64, allow_resched: bool, call: Option<u64>) {
     if (frame.rax as i64) < 0 {
         crate::arch::x86_64::syscall::record_syscall_error();
     }
 
     // ── Pending signal delivery (RULE SIGNAL-01) ─────────────────────────
-    check_and_deliver_signals(frame);
+    check_and_deliver_signals(frame, call);
 
     // ── Preemption requested upon syscall return ──────────────────────────
     if allow_resched {

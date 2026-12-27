@@ -139,8 +139,9 @@ pub fn exception_return_to_user_after_recovered_fault(frame: &mut ExceptionFrame
     exception_return_to_user_inner(frame, false);
 }
 
+/// `address`: what the instruction wanted, or where it is.
 #[inline]
-pub fn queue_signal_for_current(sig: crate::process::signal::Signal) {
+pub fn queue_signal_for_current(sig: crate::process::signal::Signal, address: u64) {
     let tcb_raw = current_tcb_raw_checked();
     // DIAG-V14-SIGTRACE (bisect #GP1 livelock, run 13/14): bit-for-bit identical #GP1
     // from one run to another, without ever a single <SG pid=... k=...>
@@ -152,7 +153,7 @@ pub fn queue_signal_for_current(sig: crate::process::signal::Signal) {
     // by scheduler for this CPU, alive during handler.
     let tcb = unsafe { &*(tcb_raw as *const crate::scheduler::core::task::ThreadControlBlock) };
     let pid = crate::process::core::pid::Pid(tcb.pid.0);
-    crate::process::signal::delivery::force_signal(pid, tcb.tid, sig);
+    crate::process::signal::delivery::force_signal(pid, tcb.tid, sig, address);
 }
 
 /// Reports the fault of a program: who, where, the 8 bytes there, the registers and the top of the stack.

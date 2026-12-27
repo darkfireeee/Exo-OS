@@ -44,7 +44,7 @@ fn a_working_directory_lives_and_dies_with_its_process() {
     let start = |pid: u32| {
         let _ = PROCESS_REGISTRY.remove(Pid(pid));
         let thread = crate::scheduler::core::task::ThreadId(pid.into());
-        PROCESS_REGISTRY.insert(ProcessControlBlock::new(Pid(pid), Pid::INIT, Pid(pid), thread, Credentials::ROOT, 32, 0, 0)).unwrap();
+        PROCESS_REGISTRY.insert(ProcessControlBlock::new(Pid(pid), Pid::INIT, thread, Credentials::ROOT, 32, 0, 0)).unwrap();
     };
     fs_mkdir(b"/work", 0o755, 17).unwrap();
     fs_mkdir(b"/work/here", 0o755, 17).unwrap();

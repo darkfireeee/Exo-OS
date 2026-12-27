@@ -21,7 +21,7 @@ use core::sync::atomic::Ordering;
 // Types
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Options for waitpid (WNOHANG, WUNTRACED, WCONTINUED).
+/// What a call waits for. The numbers are those of Linux.
 #[derive(Copy, Clone, Default, Debug)]
 pub struct WaitOptions(pub u32);
 
@@ -30,8 +30,12 @@ impl WaitOptions {
     pub const WNOHANG: u32 = 1 << 0;
     /// Reported when a child is stopped (SIGSTOP).
     pub const WUNTRACED: u32 = 1 << 1;
+    /// Reported when a child has ended. `wait4` always asks for it, `waitid` only if the program does.
+    pub const WEXITED: u32 = 1 << 2;
     /// Reported when a child resumes (SIGCONT).
     pub const WCONTINUED: u32 = 1 << 3;
+    /// Only to look: the child can still be waited for.
+    pub const WNOWAIT: u32 = 1 << 24;
 
     pub fn has(self, flag: u32) -> bool {
         self.0 & flag != 0
@@ -70,8 +74,6 @@ pub enum WaitError {
     WouldBlock,
     /// Wait interrupted by signal (EINTR).
     Interrupted,
-    /// Invalid requested PID.
-    InvalidPid,
 }
 
 impl WaitResult {
@@ -120,7 +122,8 @@ pub fn do_waitpid(
     opts: WaitOptions,
     caller_tcb: &crate::scheduler::core::task::ThreadControlBlock,
 ) -> Result<WaitResult, WaitError> {
-    let news = || reap_zombie_child(caller_pid, wait_pid).or_else(|| stopped_child(caller_pid, wait_pid, opts));
+    let ended = || opts.has(WaitOptions::WEXITED).then(|| ended_child(caller_pid, wait_pid, opts.has(WaitOptions::WNOWAIT))).flatten();
+    let news = || ended().or_else(|| stopped_child(caller_pid, wait_pid, opts));
     if let Some(r) = news() {
         return Ok(r);
     }
@@ -136,10 +139,8 @@ pub fn do_waitpid(
         if caller_tcb.has_signal_pending() {
             return Err(WaitError::Interrupted);
         }
-        // SAFETY: the TCB of the caller, that is not used elsewhere while it sleeps.
-        unsafe {
-            WAIT_TABLE.wait_interruptible(caller_tcb as *const _ as *mut _);
-        }
+        // SAFETY: the thread that calls. Nothing else is in the kernel since `news`: whoever ends will find it here.
+        unsafe { WAIT_TABLE.wait(core::ptr::NonNull::from(caller_tcb), || false) };
         // Another child may have woken it up.
         if let Some(r) = news() {
             return Ok(r);
@@ -147,10 +148,9 @@ pub fn do_waitpid(
     }
 }
 
-/// Wakes up all waiting parents (called by SIGCHLD delivery).
-pub fn wake_waiting_parents(child_pid: Pid, parent_pid: Pid) {
-    let _ = (child_pid, parent_pid);
-    WAIT_TABLE.notify_all();
+/// Wakes the threads of `parent` that wait for a child.
+pub fn wake_waiting_parent(parent: Pid) {
+    WAIT_TABLE.notify(|waiter| waiter.pid.0 == parent.0);
 }
 
 #[derive(Clone, Copy)]
@@ -175,14 +175,14 @@ fn stopped_child(parent_pid: Pid, wait_pid: i32, opts: WaitOptions) -> Option<Wa
             CONTINUED => (WaitOptions::WCONTINUED, CONTINUED, WaitReason::Continued),
             signal => (WaitOptions::WUNTRACED, signal << 8 | 0x7F, WaitReason::Stopped),
         };
-        let is_told = opts.has(wanted) && pcb.stop_news.compare_exchange(news, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok();
+        let is_told = opts.has(wanted) && (opts.has(WaitOptions::WNOWAIT) || pcb.stop_news.compare_exchange(news, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok());
         is_told.then_some(WaitResult { pid: pcb.pid, wstatus, reason })
     })
 }
 
-fn reap_zombie_child(parent_pid: Pid, wait_pid: i32) -> Option<WaitResult> {
+fn ended_child(parent_pid: Pid, wait_pid: i32, stays: bool) -> Option<WaitResult> {
     let candidate = scan_zombie_children(parent_pid, wait_pid)?;
-    if !collect(candidate.pid, parent_pid) {
+    if !stays && !collect(candidate.pid, parent_pid) {
         return None;
     }
 
@@ -207,6 +207,9 @@ pub(super) fn collect(pid: Pid, parent: Pid) -> bool {
     let addr_space_ptr = pcb.address_space.load(Ordering::Acquire);
     if alloc::sync::Arc::strong_count(&pcb.files) == 1 {
         crate::process::core::pcb::close_all_files(&pcb.files);
+    }
+    if let Some(parent) = PROCESS_REGISTRY.find_by_pid(parent) {
+        parent.children_ns.fetch_add(pcb.time_used_ns() + pcb.children_ns.load(Ordering::Acquire), Ordering::AcqRel);
     }
     pcb.set_state(ProcessState::Dead);
     drop(pcb);

@@ -24,8 +24,6 @@ pub(super) struct CfsRunQueue {
     /// Array of TCB pointers sorted by ascending vruntime.
     /// Never grows past the capacity it got at boot.
     pub(super) tasks: Vec<NonNull<ThreadControlBlock>>,
-    /// Weight sum for timeslice calculation.
-    pub(super) weight_sum: u64,
     /// Current minimum vruntime (CFS base value).
     pub(super) min_vruntime: AtomicU64,
     /// Of those that have woken since the last choice, the one that has had the least. It may have left the queue
@@ -37,7 +35,6 @@ impl CfsRunQueue {
     pub(super) fn new(capacity: usize) -> Self {
         Self {
             tasks: Vec::with_capacity(capacity),
-            weight_sum: 0,
             min_vruntime: AtomicU64::new(0),
             woken: None,
         }
@@ -52,7 +49,6 @@ impl CfsRunQueue {
 
         // SAFETY: tcb is a valid NonNull — same invariant as enqueue().
         let tcb_ref = unsafe { tcb.as_ref() };
-        let weight = tcb_ref.priority.cfs_weight();
         crate::scheduler::policies::cfs::normalize_vruntime_on_enqueue(tcb_ref, self.min_vruntime.load(Ordering::Relaxed));
         let vr = tcb_ref.vruntime.load(Ordering::Acquire);
 
@@ -61,7 +57,6 @@ impl CfsRunQueue {
             unsafe { task.as_ref() }.vruntime.load(Ordering::Acquire) <= vr
         });
         self.tasks.insert(pos, tcb);
-        self.weight_sum = self.weight_sum.saturating_add(weight as u64);
         true
     }
 
@@ -75,9 +70,6 @@ impl CfsRunQueue {
         let tcb = self.tasks.remove(at);
 
         // SAFETY: tcb is a valid NonNull — same invariant as enqueue().
-        let weight = unsafe { tcb.as_ref() }.priority.cfs_weight() as u64;
-        self.weight_sum = self.weight_sum.saturating_sub(weight);
-        // SAFETY: as above.
         unsafe { tcb.as_ref() }.clear_queued();
 
         // The clock of this processor is that of the thread that has run the least. Also when nobody else
@@ -94,9 +86,6 @@ impl CfsRunQueue {
         };
         self.tasks.remove(i);
         self.woken = self.woken.filter(|&woken| woken != target);
-        // SAFETY: target is a valid NonNull — same invariant as enqueue().
-        let weight = unsafe { target.as_ref() }.priority.cfs_weight() as u64;
-        self.weight_sum = self.weight_sum.saturating_sub(weight);
         true
     }
 }

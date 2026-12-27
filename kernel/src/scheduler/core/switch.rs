@@ -28,12 +28,12 @@ pub use choose::{
 };
 pub use current::{
     CURRENT_THREAD_PER_CPU, ContextSwitchOutHook, account_running_vruntime, current_thread_raw,
-    install_context_switch_out_hook, notify_cpu_reschedule, start_thread,
+    install_context_switch_out_hook, notify_cpu_reschedule, start_thread, time_used_ns,
 };
 pub use wait::{block_current_thread, finish_preblock_wake, schedule_block};
 
 use super::preempt::MAX_CPUS;
-use super::task::{CpuId, SchedPolicy, TaskState, ThreadControlBlock};
+use super::task::{CpuId, TaskState, ThreadControlBlock};
 use crate::arch::x86_64::{
     cpu::{
         features::cpu_features_or_none,
@@ -232,10 +232,7 @@ pub unsafe fn context_switch(prev: &mut ThreadControlBlock, next: &mut ThreadCon
         let last = cpu_data.last_switch_tsc;
         if last != 0 {
             let delta_ns = tsc::tsc_cycles_to_ns(now_tsc.wrapping_sub(last));
-            prev.run_time_acc = prev.run_time_acc.saturating_add(delta_ns);
-            if prev.policy == SchedPolicy::Deadline {
-                crate::scheduler::policies::deadline::consume_budget(prev, delta_ns);
-            }
+            prev.run_time_acc.fetch_add(delta_ns, Ordering::Relaxed);
         }
         account_running_vruntime(cpu_idx, prev);
     }

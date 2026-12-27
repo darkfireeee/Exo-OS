@@ -268,8 +268,6 @@ pub unsafe fn arch_boot_init(mb2_magic: u32, mb2_info: u64, rsdp_phys: u64) -> B
         boot_info.framebuffer_size_bytes = mb2.framebuffer_size_bytes;
 
         // ── Physical memory subsystem init (E820) ─────────────────────────────────────
-        // Rule MEM-02 DOC2: EmergencyPool FIRST before any allocator
-        crate::memory::physical::frame::emergency_pool::init();
         // Phases 1→4: bitmap | free_regions | slab | NUMA (from E820 map)
         super::memory_map::init_memory_subsystem_multiboot2(&mb2);
 
@@ -288,9 +286,6 @@ pub unsafe fn arch_boot_init(mb2_magic: u32, mb2_info: u64, rsdp_phys: u64) -> B
         // `mb2_info` = physical address of exo-boot BootInfo (identity-mapped).
         // `mb2_magic` = EXOBOOT_MAGIC_U32 (0x4F4F_5845 "EXOO").
         //
-        // RULE MEM-02: EmergencyPool FIRST.
-        crate::memory::physical::frame::emergency_pool::init();
-
         // Init memory subsystem from exo-boot memory map
         super::memory_map::init_memory_subsystem_exoboot(mb2_info);
 

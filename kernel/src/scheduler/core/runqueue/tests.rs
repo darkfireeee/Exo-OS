@@ -42,7 +42,7 @@ fn no_thread_is_lost_when_all_of_them_are_ready() {
                 _ => queue.dequeue_highest_rt().unwrap(),
             }));
         }
-        assert!(queue.cfs.tasks.is_empty() && queue.rt.count == 0 && queue.cfs.weight_sum == 0);
+        assert!(queue.cfs.tasks.is_empty() && queue.rt.count == 0);
         assert!(!threads.iter().any(queued));
     }
 }
@@ -127,7 +127,7 @@ fn one_that_wakes_runs_next_unless_it_has_had_more() {
     let gone = thread_that_has_run(0);
     assert!(queue.enqueue(endless[0].into()) && queue.enqueue_woken(gone.into()) && queue.remove(gone.into()));
     assert_eq!((queue.cfs.woken, queue.cfs.dequeue_min()), (None, Some(endless[0].into())));
-    assert_eq!((queue.cfs.weight_sum, queue.cfs.dequeue_min()), (0, None));
+    assert_eq!(queue.cfs.dequeue_min(), None);
 }
 
 /// Whoever wakes first must not get more than the others: they would wait behind it for nothing.
@@ -180,4 +180,45 @@ fn only_a_program_that_waits_and_may_move_is_taken() {
     assert_eq!(queue.take_for(CpuId(2)), Some(programs[0].into()));
     assert_eq!((queue.take_for(CpuId(2)), queue.nr_running_usize()), (None, 2));
     assert!(!programs[1].is_queued() && programs[2].is_queued());
+}
+
+fn give(thread: &ThreadControlBlock, policy: SchedPolicy) {
+    // SAFETY: a thread of the test, that nobody else uses.
+    unsafe { (*core::ptr::from_ref(thread).cast_mut()).policy = policy };
+}
+
+/// `SCHED_IDLE` is for what nobody waits for: it comes last, but it comes. It was refused, and never ran again.
+#[test]
+fn a_thread_that_wants_what_is_left_still_has_its_turn() {
+    let mut queue = PerCpuRunQueue::new(CpuId(1));
+    let last = thread_that_has_run(MS);
+    give(last, SchedPolicy::Idle);
+    assert!(queue.enqueue(last.into()));
+    assert_eq!((queue.pick_next(), queue.nr_running_usize()), (Some(last.into()), 0));
+    // Beside one that never stops, for two seconds.
+    let busy = thread_that_has_run(MS);
+    assert!(queue.enqueue_woken(last.into()) && queue.enqueue(busy.into()));
+    let mut had = 0;
+    for _ in 0..2000 {
+        let Some(next) = queue.pick_next() else { panic!("nobody") };
+        // SAFETY: leaked above.
+        let next = unsafe { next.as_ref() };
+        next.advance_vruntime(MS, next.weight());
+        had += u64::from(core::ptr::eq(next, last));
+        assert!(queue.enqueue(next.into()));
+    }
+    assert!((1..=20).contains(&had), "{had} ms of 2000");
+    // It does not pass before the others when it wakes, however little it has had.
+    assert!(queue.remove(last.into()) && queue.enqueue_woken(last.into()));
+    assert_eq!(queue.cfs.woken, None);
+}
+
+/// The one of a processor is found by it, and is in no queue.
+#[test]
+fn the_idle_thread_never_waits_with_the_others() {
+    let mut queue = PerCpuRunQueue::new(CpuId(1));
+    let idle = thread_that_has_run(0);
+    queue.set_idle_thread(idle.into());
+    assert!(!queue.enqueue(idle.into()));
+    assert_eq!((queue.nr_running_usize(), queue.pick_next()), (0, Some(idle.into())));
 }

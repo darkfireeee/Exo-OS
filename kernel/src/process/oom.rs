@@ -63,15 +63,36 @@ pub fn page_for_system_call() -> bool {
 /// True if `parent` may create a process or a thread. Programs leave some room, so that a dead
 /// service can always be started again. When there are many threads, they stop well before the
 /// memory is full: against thousands of small processes, killing the biggest one is useless.
-pub fn may_create_thread(parent: Pid) -> bool {
+///
+/// A user who already has many of them stops first, and leaves the rest to those who have few.
+pub fn may_create_thread(parent: &ProcessControlBlock) -> bool {
     const FOR_SERVICES: u32 = 128;
-    const MANY: u32 = 256;
-    if service_class_of(parent) != ServiceClass::Unknown {
+    const FOR_THE_OTHERS: u32 = 512;
+    if service_class_of(parent.pid) != ServiceClass::Unknown {
         return true;
     }
-    let few = TID_ALLOCATOR.current_count() < MANY;
-    let enough_memory = if few { user_page_available() } else { stats::free_pages() > stats::total_pages() / 8 };
-    TID_ALLOCATOR.has_room(FOR_SERVICES) && enough_memory
+    // Usually nobody has many: nothing to count.
+    let has_many = TID_ALLOCATOR.current_count() >= MANY && threads_of_user(parent.get_creds().uid) >= MANY;
+    if has_many {
+        TID_ALLOCATOR.has_room(FOR_SERVICES + FOR_THE_OTHERS) && stats::free_pages() > stats::total_pages() / 4
+    } else {
+        TID_ALLOCATOR.has_room(FOR_SERVICES) && user_page_available()
+    }
+}
+
+/// From there on, a user has many threads.
+const MANY: u32 = 256;
+
+/// Threads of the programs of a user, up to [`MANY`]. Services count for nobody.
+fn threads_of_user(uid: u32) -> u32 {
+    let mut count = 0;
+    PROCESS_REGISTRY.find(|pcb| {
+        if pcb.get_creds().uid == uid && service_class_of(pcb.pid) == ServiceClass::Unknown {
+            count += pcb.thread_count.load(Ordering::Relaxed).max(1);
+        }
+        (count >= MANY).then_some(())
+    });
+    count
 }
 
 pub fn relieve(caller: Pid) -> Relief {

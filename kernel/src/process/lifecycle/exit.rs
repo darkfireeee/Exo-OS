@@ -11,7 +11,6 @@ use crate::process::core::pcb::{process_flags, ProcessControlBlock, ProcessState
 use crate::process::core::pid::{Pid, Tid};
 use crate::process::core::tcb::ProcessThread;
 use crate::process::signal::default::Signal;
-use crate::process::signal::delivery::send_signal_to_pid;
 use crate::scheduler::core::switch::schedule_block;
 use crate::scheduler::core::task::TaskState;
 use core::sync::atomic::Ordering;
@@ -47,24 +46,51 @@ fn release_memory(pcb: &ProcessControlBlock) {
     }
 }
 
-/// Nobody waits for the children of a dead process: the reaper collects those that are dead, or will be.
+/// Nobody waits for the children of a dead process: the reaper collects those that are dead, or will be. Those that have
+/// asked for it (`PR_SET_PDEATHSIG`) are told.
 fn disown_children(parent: Pid) {
     PROCESS_REGISTRY.for_each(|child| {
         if child.ppid() == parent {
             child.ppid.store(Pid::NOBODY.0, Ordering::Release);
             if child.state() == ProcessState::Zombie {
                 crate::process::lifecycle::reap::REAPER_QUEUE.enqueue(child.pid, Tid::INVALID);
+            } else if let Ok(signal @ 1..) = u8::try_from(child.pdeathsig()) {
+                // It is alive, and the number was checked: only a full queue of real-time signals can refuse.
+                let _is_told = crate::process::signal::delivery::send_signal_number_to_pid(child.pid, signal).is_ok();
             }
         }
     });
 }
 
-fn mark_exit(
-    thread: &mut ProcessThread,
-    pcb: &ProcessControlBlock,
-    exit_status: u32,
-    join_result: u64,
-) {
+/// Tells the parent how its child has ended. A parent that has asked not to know (`SIGCHLD` ignored, or `SA_NOCLDWAIT`)
+/// has nobody to wait for: the child goes at once.
+fn tell_parent_of_the_end(child: &ProcessControlBlock) {
+    use crate::process::signal::{default::{SigAction, SigActionKind}, delivery::send_to_process, queue::SigInfo};
+    const CLD_EXITED: i32 = 1;
+    const CLD_KILLED: i32 = 2;
+    const CLD_DUMPED: i32 = 3;
+    const IGNORED: u64 = 1;
+    let parent = child.ppid();
+    if parent == Pid::IDLE || parent == Pid::NOBODY {
+        return;
+    }
+    let Some(pcb) = PROCESS_REGISTRY.find_by_pid(parent) else { return };
+    let code = child.exit_code.load(Ordering::Acquire);
+    let (code, status) = match code & 0x8000_0000 {
+        0 => (CLD_EXITED, (code & 0xFF) as i32),
+        _ if code & 0x80 != 0 => (CLD_DUMPED, (code & 0x7F) as i32),
+        _ => (CLD_KILLED, (code & 0x7F) as i32),
+    };
+    let signal = Signal::SIGCHLD.number();
+    // It may be ending too.
+    let _is_told = send_to_process(parent, SigInfo { status, ..SigInfo::from_program(signal, code, child.pid.0, child.get_creds().uid) }).is_ok();
+    let action = pcb.sig_handlers.lock().get(signal);
+    if action.kind == SigActionKind::Ignore && action.handler == IGNORED || action.flags & SigAction::SA_NOCLDWAIT != 0 {
+        child.ppid.store(Pid::NOBODY.0, Ordering::Release);
+    }
+}
+
+fn mark_exit(thread: &mut ProcessThread, pcb: &ProcessControlBlock, exit_status: u32) {
     let ctid = thread.clear_child_tid.swap(0, Ordering::AcqRel);
     if ctid != 0 && ctid < crate::syscall::validation::USER_ADDR_MAX {
         let phys_ctid = crate::syscall::validation::resolve_user_read_u32_and_phys(ctid)
@@ -76,11 +102,6 @@ fn mark_exit(
             crate::memory::utils::futex_table::wake_clear_child_tid(pcb.pid.0, ctid, phys_ctid);
         }
     }
-
-    thread.join_result.store(join_result, Ordering::Release);
-    thread.join_done.store(true, Ordering::Release);
-    // FIX-PROC-JOIN-01: wake up threads blocked in pthread_join.
-    crate::process::thread::join::wake_joiners();
 
     // T6-003 FIX: Distinguish thread-exit and process-exit.
     // Only destroy global resources (files, VFS, drivers, VFORK) if this was the last thread.
@@ -127,11 +148,9 @@ fn mark_exit(
         release_memory(pcb);
         disown_children(pcb.pid);
         let ppid = pcb.ppid();
-        if ppid != Pid::IDLE && ppid != Pid::NOBODY {
-            let _ = send_signal_to_pid(ppid, Signal::SIGCHLD);
-        }
+        tell_parent_of_the_end(pcb);
         pcb.set_state(ProcessState::Zombie);
-        crate::process::lifecycle::wait::wake_waiting_parents(pcb.pid, ppid);
+        crate::process::lifecycle::wait::wake_waiting_parent(ppid);
         crate::process::lifecycle::fork::notify_vfork_completion(pcb.pid);
     }
 
@@ -157,6 +176,6 @@ pub fn do_exit(
     pcb: &crate::process::core::ProcessControlBlock,
     exit_status: u32,
 ) {
-    mark_exit(thread, pcb, exit_status, exit_status as u64);
+    mark_exit(thread, pcb, exit_status);
     deschedule_exited_thread(thread);
 }

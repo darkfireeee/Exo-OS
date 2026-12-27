@@ -11,9 +11,10 @@
 use crate::process::core::pcb::ProcessControlBlock;
 use crate::process::core::pid::Pid;
 use crate::process::core::registry::PROCESS_REGISTRY;
-use crate::process::signal::default::{SigAction, SigActionKind};
+use crate::process::signal::default::{default_action, SigAction, SigActionKind};
+use crate::process::signal::queue::SigInfo;
 use crate::scheduler::core::task::ThreadControlBlock;
-use crate::syscall::errno::{EFAULT, EINVAL, ENOSYS, EPERM, ESRCH};
+use crate::syscall::errno::{EAGAIN, EFAULT, EINVAL, ENOSYS, EPERM, ESRCH};
 use crate::syscall::validation::{
     read_user_typed, validate_signal, write_user_typed, USER_ADDR_MAX,
 };
@@ -114,7 +115,7 @@ pub fn sys_rt_sigaction(
             if let Some(entry) = stcb.atomic_get_action(sig as u8) {
                 old_action = SigAction {
                     kind: if entry.is_dfl() {
-                        SigActionKind::Term
+                        default_action(sig as u8).kind
                     } else if entry.is_ign() {
                         SigActionKind::Ignore
                     } else {
@@ -129,13 +130,8 @@ pub fn sys_rt_sigaction(
         }
         // Construct LinuxSigaction from SigAction (for userspace ABI).
         let linux_old = LinuxSigaction {
-            sa_handler: if old_action.kind == SigActionKind::Ignore {
-                1
-            } else if old_action.kind == SigActionKind::User {
-                old_action.handler
-            } else {
-                0
-            },
+            // 0: the default, which may be to ignore it. 1: ignored because the program wants it.
+            sa_handler: old_action.handler,
             sa_flags: old_action.flags as u64,
             sa_restorer: old_action.restorer,
             sa_mask: old_action.mask,
@@ -152,12 +148,10 @@ pub fn sys_rt_sigaction(
             Err(_) => return EFAULT,
         };
 
-        let kind = if linux_act.sa_handler == 0 {
-            SigActionKind::Term // SIG_DFL — actual action depends on signal, Term by default
-        } else if linux_act.sa_handler == 1 {
-            SigActionKind::Ignore // SIG_IGN
-        } else {
-            SigActionKind::User
+        let kind = match linux_act.sa_handler {
+            0 => default_action(sig as u8).kind,
+            1 => SigActionKind::Ignore,
+            _ => SigActionKind::User,
         };
 
         let new_action = SigAction {
@@ -171,6 +165,13 @@ pub fn sys_rt_sigaction(
         {
             let mut handlers = pcb.sig_handlers.lock();
             handlers.set(sig as u8, new_action);
+        }
+        if kind == SigActionKind::Ignore {
+            // POSIX: one that waits already is forgotten, blocked or not.
+            pcb.for_each_thread_ptr(|thread| {
+                // SAFETY: a thread of the list of the process that calls.
+                unsafe { &*thread }.sig_queue.forget(1 << (sig - 1));
+            });
         }
         if let Some(stcb) = sig_tcb_opt {
             let entry = crate::process::signal::tcb::SigactionEntry {
@@ -279,9 +280,9 @@ pub fn sys_rt_sigprocmask(
 /// FIX-07 / VAR-08: Enforces Zero-Trust / Pledge confinement on cross-PID signals.
 /// Processes pledged without `PROC` (`NO_FORK | NO_PROCESS_CREATE`) or quarantined
 /// (`SANDBOX_FULL`) cannot signal other PIDs, and `NO_RING1_CRITICAL_IPC` processes
-/// cannot signal init (PID 1) or registered Ring 1 services.
-#[inline]
-fn cross_pid_signal_allowed_by_zero_trust(caller_pid: u32, target_pid: u32) -> bool {
+/// cannot signal init (PID 1) or registered Ring 1 services. A program that did not come with the system only acts on
+/// those of its own command. The same for a priority or a processor: see `sched.rs`.
+pub(super) fn may_act_on(caller_pid: u32, target_pid: u32) -> bool {
     use crate::security::zero_trust::restriction_flags;
     let restrictions = crate::security::zero_trust::process_restrictions(caller_pid);
     if (restrictions
@@ -311,7 +312,7 @@ fn may_signal(caller: &ProcessControlBlock, target: &ProcessControlBlock, signal
     if caller.pid == target.pid {
         return true;
     }
-    if !cross_pid_signal_allowed_by_zero_trust(caller.pid.0, target.pid.0) {
+    if !may_act_on(caller.pid.0, target.pid.0) {
         return false;
     }
     let (from, to) = (caller.get_creds(), target.get_creds());
@@ -332,9 +333,14 @@ fn may_signal(caller: &ProcessControlBlock, target: &ProcessControlBlock, signal
     }
 }
 
+/// A signal of this program.
+fn from(caller: &ProcessControlBlock, signal: u64, by: i32) -> SigInfo {
+    SigInfo::from_program(signal as u8, by, caller.pid.0, caller.get_creds().uid)
+}
+
 /// `kill` for a group of processes, or for all of them: those that the caller may signal. `init` is left alone.
 fn signal_group(caller: &ProcessControlBlock, group: Option<u32>, signal: u64) -> i64 {
-    use crate::process::signal::delivery::send_signal_number_to_pid;
+    use crate::process::signal::delivery::send_to_process;
     let (mut seen, mut sent) = (false, false);
     PROCESS_REGISTRY.for_each(|target| {
         let is_meant = match group {
@@ -346,7 +352,7 @@ fn signal_group(caller: &ProcessControlBlock, group: Option<u32>, signal: u64) -
         }
         seen = true;
         if may_signal(caller, target, signal) {
-            sent |= signal == 0 || send_signal_number_to_pid(target.pid, signal as u8).is_ok();
+            sent |= signal == 0 || send_to_process(target.pid, from(caller, signal, SigInfo::SI_USER)).is_ok();
         }
     });
     match (seen, sent) {
@@ -358,7 +364,7 @@ fn signal_group(caller: &ProcessControlBlock, group: Option<u32>, signal: u64) -
 
 /// `kill(pid, sig)` -> 0 or errno.
 pub fn sys_kill(pid: u64, signum: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
-    use crate::process::signal::delivery::{send_signal_number_to_pid, SendError};
+    use crate::process::signal::delivery::{send_to_process, SendError};
 
     let caller_pid = crate::syscall::fast_path::syscall_current_pid();
     let Some(caller) = PROCESS_REGISTRY.find_by_pid(Pid(caller_pid)) else { return EPERM };
@@ -382,14 +388,9 @@ pub fn sys_kill(pid: u64, signum: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -
         return 0;
     }
 
-    let sig = match validate_signal(signum) {
-        Ok(s) => s,
-        Err(e) => return e.to_errno(),
-    };
-
-    match send_signal_number_to_pid(Pid(real_pid), sig as u8) {
+    match send_to_process(target.pid, from(caller, signum, SigInfo::SI_USER)) {
         Ok(()) => 0,
-        Err(SendError::PermissionDenied) => EPERM,
+        Err(SendError::Full) => EAGAIN,
         Err(_) => ESRCH,
     }
 }
@@ -397,10 +398,8 @@ pub fn sys_kill(pid: u64, signum: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -
 /// `tgkill(tgid, tid, sig)` -> 0 or errno.
 ///
 /// Sends a signal to a specific thread (tid) in the group (tgid).
-/// Phase 3: targets the main thread of the process.
 pub fn sys_tgkill(tgid: u64, tid: u64, signum: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
-    use crate::process::signal::delivery::send_signal_to_tcb;
-    use crate::process::signal::queue::SigInfo;
+    use crate::process::signal::delivery::send_to_thread;
 
     if tgid == 0 || tgid >= 4_194_304 {
         return ESRCH;
@@ -450,9 +449,7 @@ pub fn sys_tgkill(tgid: u64, tid: u64, signum: u64, _a4: u64, _a5: u64, _a6: u64
 
     // SAFETY: thread_ptr retained by PCB.
     let thread = unsafe { &*thread_ptr };
-    let info = SigInfo::from_kill(sig as u8, sender_pid, 0);
-    send_signal_to_tcb(thread, sig as u8, info);
-    0
+    if send_to_thread(pcb, thread, from(caller, u64::from(sig), SigInfo::SI_TKILL)) { 0 } else { EAGAIN }
 }
 
 /// `sigaltstack(ss, oss)` -> 0 or errno.

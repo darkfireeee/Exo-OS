@@ -24,7 +24,7 @@ Welcome to the English technical documentation for **Exo-OS** (`v0.2.0 "Strata"`
 
 ### Kernel (`kernel/src/`)
 - [Architecture (`arch/x86_64`)](kernel/arch.md) — BSP/AP boot, GDT/IDT, APIC/IOAPIC, TSS, TSC/HPET, and SMP initialization.
-- [Memory (`memory/`)](kernel/memory.md) — Physical frame allocation, `EmergencyPool`, SLUB/hybrid heap, CoW, VMA, and KPTI.
+- [Memory (`memory/`)](kernel/memory.md) — Physical frame allocation, SLUB/hybrid heap, CoW, VMA, and KPTI.
 - [Scheduler (`scheduler/`)](kernel/scheduler.md) — TCB layout, context switching, lazy FPU, CFS/RT/EDF policies, and SMP load balancing.
 - [Process (`process/`)](kernel/process.md) — PCB lifecycle, `fork`/`exec`/`exit`, signals, `SignalTcb`, and ELF loading.
 - [IPC (`ipc/`)](kernel/ipc.md) — `SpscRing`, endpoints, capabilities, zero-copy SHM, and mailboxes.

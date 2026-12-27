@@ -100,7 +100,6 @@ impl From<PidAllocError> for CreateError {
     fn from(e: PidAllocError) -> Self {
         match e {
             PidAllocError::Exhausted => CreateError::PidExhausted,
-            PidAllocError::AlreadyUsed => CreateError::PidExhausted,
         }
     }
 }
@@ -113,14 +112,7 @@ impl From<PidAllocError> for CreateError {
 pub struct ProcessHandle {
     /// Created process PID.
     pub pid: Pid,
-    /// Main thread TID.
-    pub tid: Tid,
-    /// Raw pointer to ProcessThread (managed by lifecycle).
-    pub thread: *mut ProcessThread,
 }
-
-// SAFETY: ProcessHandle transferred between threads only during creation.
-unsafe impl Send for ProcessHandle {}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // create_process — full creation of a user process
@@ -160,13 +152,6 @@ pub fn create_init_process_from_elf(elf: ElfLoadResult) -> Result<ProcessHandle,
 
     let thread_ptr = Box::into_raw(thread);
 
-    const PAGE_SIZE_U64: u64 = crate::memory::core::PAGE_SIZE as u64;
-    const USER_STACK_SIZE: u64 =
-        crate::memory::core::layout::USER_STACK_DEFAULT_SIZE as u64 - PAGE_SIZE_U64;
-    let stack_top = elf.initial_stack_top;
-    let stack_base = stack_top.saturating_sub(USER_STACK_SIZE) & !(PAGE_SIZE_U64 - 1);
-    let stack_size = stack_top.saturating_sub(stack_base);
-
     unsafe {
         let thread = &mut *thread_ptr;
         thread.sched_tcb.cr3_phys = elf.cr3;
@@ -175,18 +160,14 @@ pub fn create_init_process_from_elf(elf: ElfLoadResult) -> Result<ProcessHandle,
         thread.sched_tcb.signal_mask.store(0, Ordering::Release);
         thread.sched_tcb.set_state(TaskState::Runnable);
         thread.addresses = ThreadAddress {
-            stack_base,
-            stack_size,
             entry_point: elf.entry_point,
             initial_rsp: elf.initial_stack_top,
             tls_base: elf.tls_base,
             entry_arg0: elf.entry_arg0,
-            pthread_ptr: 0,
             sigaltstack_base: 0,
             sigaltstack_size: 0,
         };
         thread.tls_gs_base.store(elf.tls_base, Ordering::Release);
-        thread.tls_size = elf.tls_size;
 
         let kstack_top = thread.kernel_stack.top_addr();
         let kernel_rsp = kstack_top - 96;
@@ -209,7 +190,6 @@ pub fn create_init_process_from_elf(elf: ElfLoadResult) -> Result<ProcessHandle,
     let pcb = ProcessControlBlock::try_new(
         pid,
         Pid::IDLE,
-        pid,
         ThreadId(tid_raw as u64),
         Credentials::ROOT,
         1024,
@@ -279,11 +259,7 @@ pub fn create_init_process_from_elf(elf: ElfLoadResult) -> Result<ProcessHandle,
         }
     }
 
-    Ok(ProcessHandle {
-        pid,
-        tid,
-        thread: thread_ptr,
-    })
+    Ok(ProcessHandle { pid })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -292,8 +268,6 @@ pub fn create_init_process_from_elf(elf: ElfLoadResult) -> Result<ProcessHandle,
 
 /// Parameters for a kthread.
 pub struct KthreadParams {
-    /// Name of the kthread (for debugging).
-    pub name: &'static str,
     /// Entry function of the kthread.
     pub entry: fn(usize) -> !,
     /// Argument passed to `entry`.

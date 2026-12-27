@@ -119,28 +119,8 @@ pub fn sys_exit_group(status: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: 
 
         let self_thread_ptr = pcb.find_thread_by_tid(tid);
 
-        // Terminate sibling threads safely on their own CPUs via SIGKILL + wakeup/IPI
-        // rather than freeing live kernel stacks from underneath running cores.
-        pcb.for_each_thread_ptr(|thread_ptr| {
-            if thread_ptr == self_thread_ptr {
-                return;
-            }
-            let thread = &mut *thread_ptr;
-            thread
-                .join_result
-                .store(exit_code as u64, core::sync::atomic::Ordering::Release);
-            thread
-                .join_done
-                .store(true, core::sync::atomic::Ordering::Release);
-            crate::scheduler::timer::sleep::cancel_sleep_timer_for_tcb(&thread.sched_tcb);
-            let sigkill = crate::process::signal::default::Signal::SIGKILL.number();
-            crate::process::signal::delivery::send_signal_to_tcb(
-                thread,
-                sigkill,
-                crate::process::signal::queue::SigInfo::kernel(sigkill),
-            );
-        });
-        crate::process::thread::join::wake_joiners();
+        // The others end on their own processors: nobody frees a stack that somebody uses.
+        crate::process::signal::delivery::end_the_other_threads(pcb, self_thread_ptr);
 
         if self_thread_ptr.is_null() {
             return ESRCH;

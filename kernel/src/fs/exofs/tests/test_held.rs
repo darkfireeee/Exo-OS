@@ -46,7 +46,7 @@ fn with_an_attack<T>(act: impl FnOnce() -> T) -> T {
     unsafe { PROCESS_REGISTRY.init(4096) };
     let _was_there = PROCESS_REGISTRY.remove(Pid(BAD)).is_ok();
     let thread = crate::scheduler::core::task::ThreadId(BAD.into());
-    PROCESS_REGISTRY.insert(ProcessControlBlock::new(Pid(BAD), Pid::INIT, Pid(BAD), thread, Credentials::ROOT, 32, 0, 0)).unwrap();
+    PROCESS_REGISTRY.insert(ProcessControlBlock::new(Pid(BAD), Pid::INIT, thread, Credentials::ROOT, 32, 0, 0)).unwrap();
     activity::begin(PROCESS_REGISTRY.find_by_pid(Pid(BAD)).unwrap());
     let result = act();
     PROCESS_REGISTRY.remove(Pid(BAD)).unwrap();

@@ -24,7 +24,6 @@
 //   • LAYER 0: no scheduler/process/ipc/fs dependencies.
 //   • Lock ordering: Memory → Scheduler → Security → IPC → FS.
 //   • RULE IA-KERNEL-01: static .rodata tables only.
-//   • RULE EMERGENCY-01: EmergencyPool initialized FIRST.
 //   • DmaWakeupHandler trait: defined here, implemented by process/.
 //   • FutexTable: UNIQUE SINGLETON in this module.
 //

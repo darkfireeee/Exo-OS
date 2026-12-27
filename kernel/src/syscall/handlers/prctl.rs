@@ -206,7 +206,7 @@ pub fn sys_prctl(opt: u64, arg2: u64, a3: u64, a4: u64, a5: u64, _a6: u64) -> i6
             None => 1,
         },
         PR_SET_PDEATHSIG => {
-            if arg2 > 64 {
+            if arg2 > crate::process::signal::delivery::MAX_SIGNAL_NUMBER.into() {
                 return EINVAL;
             }
             if let Some((_, _, pcb)) = current_pcb_for_prctl() {
@@ -301,8 +301,8 @@ pub fn sys_prctl(opt: u64, arg2: u64, a3: u64, a4: u64, a5: u64, _a6: u64) -> i6
 #[cfg(test)]
 mod fix25_prctl_and_personality_tests {
     use super::is_reserved_service_name;
-    use crate::syscall::compat::posix::validate_personality_request;
-    use crate::syscall::errno::EPERM;
+    use crate::syscall::compat::posix::sys_personality;
+    use crate::syscall::errno::{EINVAL, EPERM};
 
     #[test]
     fn var17_pr_set_name_blocks_ring1_service_impersonation() {
@@ -315,31 +315,10 @@ mod fix25_prctl_and_personality_tests {
     }
 
     #[test]
-    fn var17_personality_blocks_read_implies_exec_and_unpriv_no_aslr() {
-        const PER_QUERY: u64 = 0xFFFF_FFFF;
-        const ADDR_NO_RANDOMIZE: u64 = 0x0004_0000;
-        const READ_IMPLIES_EXEC: u64 = 0x0040_0000;
-
-        assert_eq!(validate_personality_request(PER_QUERY, false, false), Ok(None));
-        assert_eq!(
-            validate_personality_request(READ_IMPLIES_EXEC, true, false),
-            Err(EPERM)
-        );
-        assert_eq!(
-            validate_personality_request(READ_IMPLIES_EXEC, false, false),
-            Err(EPERM)
-        );
-        assert_eq!(
-            validate_personality_request(ADDR_NO_RANDOMIZE, false, false),
-            Err(EPERM)
-        );
-        assert_eq!(
-            validate_personality_request(ADDR_NO_RANDOMIZE, true, true),
-            Err(EPERM)
-        );
-        assert_eq!(
-            validate_personality_request(ADDR_NO_RANDOMIZE, true, false),
-            Ok(Some(ADDR_NO_RANDOMIZE as u32))
-        );
+    fn var17_nobody_has_another_personality() {
+        let ask = |persona| sys_personality(persona, 0, 0, 0, 0, 0);
+        assert_eq!((ask(0xFFFF_FFFF), ask(0)), (0, 0));
+        assert_eq!((ask(0x0040_0000), ask(0x0004_0000), ask(0x0044_0000)), (EPERM, EPERM, EPERM));
+        assert_eq!((ask(6), ask(u64::MAX - 0x44_0000), ask(0xFFFF_FFFF)), (EINVAL, EINVAL, 0));
     }
 }

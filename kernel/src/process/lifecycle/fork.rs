@@ -98,7 +98,7 @@ pub fn wait_for_vfork_completion(
 ) -> Result<(), ()> {
     while !vfork_completion_reached(child_pid) {
         // SAFETY: the TCB of the caller, which runs.
-        let woken = unsafe { VFORK_WAIT_QUEUE.wait_interruptible(caller_tcb as *mut _) };
+        let woken = unsafe { VFORK_WAIT_QUEUE.wait(core::ptr::NonNull::from(&mut *caller_tcb), || vfork_completion_reached(child_pid)) };
         if !woken {
             // A signal is pending: it has to wait, since the child still uses this memory. The
             // queue does not block with a pending signal, a timer does: without it, the child
@@ -380,8 +380,6 @@ pub struct ForkContext<'a> {
 pub struct ForkResult {
     /// Created child PID.
     pub child_pid: Pid,
-    /// Child main thread TID.
-    pub child_tid: Tid,
 }
 
 /// Performs a POSIX fork(): duplicates current process.
@@ -403,7 +401,7 @@ pub fn do_fork(ctx: &ForkContext<'_>) -> Result<ForkResult, ForkError> {
         return Err(ForkError::UnsupportedFlag);
     }
 
-    if !crate::process::oom::may_create_thread(parent_pcb.pid) {
+    if !crate::process::oom::may_create_thread(parent_pcb) {
         return Err(ForkError::PidExhausted);
     }
 
@@ -527,10 +525,6 @@ pub fn do_fork(ctx: &ForkContext<'_>) -> Result<ForkResult, ForkError> {
         child.sched_tcb.user_gs_base = parent.sched_tcb.user_gs_base;
         child.addresses.tls_base = tls_base;
         child.tls_gs_base.store(tls_base, Ordering::Release);
-        child
-            .tls_block
-            .store(parent.tls_block.load(Ordering::Acquire), Ordering::Release);
-        child.tls_size = parent.tls_size;
         if ctx.clear_child_tid != 0 {
             child
                 .clear_child_tid
@@ -582,8 +576,7 @@ pub fn do_fork(ctx: &ForkContext<'_>) -> Result<ForkResult, ForkError> {
 
     let mut child_pcb = ProcessControlBlock::try_new(
         child_pid,
-        parent_pcb.pid, // ppid = parent pid
-        child_pid,      // tgid = child pid (new process group leader thread)
+        parent_pcb.pid,
         ThreadId(child_tid_raw as u64),
         parent_creds,
         fd_limit,
@@ -646,10 +639,9 @@ pub fn do_fork(ctx: &ForkContext<'_>) -> Result<ForkResult, ForkError> {
     // via fork (RULE ZT-03 / SAND-03). No-op if parent is not restricted.
     crate::security::zero_trust::inherit_restrictions(parent_pcb.pid.0, child_pid.0);
 
-    // FIX-25: Inherit NO_NEW_PRIVS, NO_DUMP, and personality across fork (pdeathsig stays 0).
+    // FIX-25: Inherit NO_NEW_PRIVS and NO_DUMP across fork (pdeathsig stays 0).
     let inherited_sec_flags = parent_pcb.flags.load(Ordering::Acquire)
         & (process_flags::NO_NEW_PRIVS | process_flags::NO_DUMP);
-    child_pcb.set_personality(parent_pcb.personality());
 
     // Mark FORKED + inherited security flags.
     child_pcb.flags.fetch_or(
@@ -746,10 +738,7 @@ pub fn do_fork(ctx: &ForkContext<'_>) -> Result<ForkResult, ForkError> {
     #[cfg(all(target_arch = "x86_64", debug_assertions, exo_kernel_trace))]
     fork_debug_parent(b"fork_dbg: before_return", parent, parent_pcb);
 
-    Ok(ForkResult {
-        child_pid,
-        child_tid,
-    })
+    Ok(ForkResult { child_pid })
 }
 
 #[cfg(test)]
@@ -775,7 +764,6 @@ mod tests {
         let pcb = ProcessControlBlock::new(
             pid,
             Pid::INIT,
-            pid,
             ThreadId(pid.0 as u64),
             Credentials::ROOT,
             32,

@@ -183,7 +183,7 @@ fn make_room_or_die() {
     // SAFETY: the thread that runs on this CPU, alive during the handler.
     let tcb = unsafe { &*(tcb_raw as *const crate::scheduler::core::task::ThreadControlBlock) };
     if relieve(Pid(tcb.pid.0)) == Relief::KillCaller {
-        queue_signal_for_current(crate::process::signal::Signal::SIGKILL);
+        queue_signal_for_current(crate::process::signal::Signal::SIGKILL, 0);
     }
     tcb.request_preemption();
 }
@@ -442,7 +442,7 @@ unsafe fn page_fault_alone(frame: &mut ExceptionFrame, fault_addr_raw: u64) {
                     const CRASH: u32 = 0xDE;
                     push_event(seg_pid, event_type::MEMORY, severity::LOW, CRASH, fault_addr_raw, parent_of(seg_pid));
                 }
-                queue_signal_for_current(crate::process::signal::Signal::SIGSEGV);
+                queue_signal_for_current(crate::process::signal::Signal::SIGSEGV, fault_addr_raw);
                 exception_return_to_user(frame);
             } else {
                 kernel_fault_exception("#PF kernel : accès invalide", frame);

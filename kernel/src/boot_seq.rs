@@ -10,7 +10,7 @@ use crate::arch::x86_64::{disable_interrupts, halt_cpu, read_rip};
 ///
 /// Follows DOC2 + DOC3 order:
 /// 1. `arch`       (already done prior to this call)
-/// 2. `memory/`    — EmergencyPool FIRST (RULE EMERGENCY-01)
+/// 2. `memory/`    — the heap
 /// 3. `scheduler/` — after memory
 /// 4. `process/`   — after scheduler
 /// 5. `security/`  — after process bootstrap (RULE SEC-BOOT-GAP: before IPC)
@@ -20,10 +20,6 @@ use crate::arch::x86_64::{disable_interrupts, halt_cpu, read_rip};
 /// # Safety
 /// Must be called exactly once, from the BSP, after `arch_boot_init`.
 pub unsafe fn kernel_init(cpu_count: usize) {
-    // ── Phase 2a: EmergencyPool — ABSOLUTELY FIRST (RULE EMERGENCY-01) ─────────
-    crate::memory::physical::frame::emergency_pool::init();
-    debug_e9_byte(b'2');
-
     // ── Phase 2b: Heap allocator (SLUB + large) ────────────────────────────
     crate::memory::heap::allocator::hybrid::init();
     let has_controllers = crate::arch::x86_64::apic::local_apic::init_lapic_fixmap_post_memory()
@@ -53,20 +49,13 @@ pub unsafe fn kernel_init(cpu_count: usize) {
     debug_e9_byte(b'C');
     crate::arch::x86_64::boot_display::stage_ok("EXOSEAL0");
 
-    // ── Phase 2f: cgroup root before runqueues (CORR-77) ─────────────
-    crate::process::resource::cgroup::init();
-    debug_e9_byte(b'c');
-
     // ── Phase 3: Scheduler ───────────────────────────────────────────
     let total_cpus = if crate::arch::x86_64::smp::init::smp_boot_complete() {
         cpu_count.max(1)
     } else {
         1
     };
-    crate::scheduler::init(&crate::scheduler::SchedInitParams {
-        nr_cpus: total_cpus,
-        nr_nodes: 1,
-    });
+    crate::scheduler::init(total_cpus);
     debug_e9_byte(b'5');
 
     // ── Phase 3b: Bootstrap idle thread (BSP + APs already online) ─────────

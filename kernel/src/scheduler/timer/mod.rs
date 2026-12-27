@@ -1,7 +1,6 @@
 // kernel/src/scheduler/timer/mod.rs
 
 pub mod clock;
-pub mod deadline_timer;
 pub mod hrtimer;
 pub mod sleep;
 pub mod tick;

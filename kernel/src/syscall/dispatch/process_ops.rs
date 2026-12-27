@@ -256,7 +256,6 @@ pub fn handle_clone_inplace(frame: &SyscallFrame) -> i64 {
                 r9: frame.r9,
             },
             tls_base: effective_tls,
-            detached: (flags & CLONE_DETACHED) != 0,
             // SAFETY: same as for `fork`.
             target_cpu: unsafe {
                 use crate::security::{service_class_of, ServiceClass};
@@ -270,7 +269,7 @@ pub fn handle_clone_inplace(frame: &SyscallFrame) -> i64 {
         };
 
         return match create_cloned_thread(&params) {
-            Ok(handle) => handle.tid.0 as i64,
+            Ok(tid) => tid.0 as i64,
             Err(ThreadCreateError::OutOfMemory) => ENOMEM,
             Err(ThreadCreateError::TidExhausted | ThreadCreateError::TooManyThreads) => EAGAIN,
             Err(ThreadCreateError::ProcessExiting) => EAGAIN,

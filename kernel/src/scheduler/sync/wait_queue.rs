@@ -1,303 +1,164 @@
-// kernel/src/scheduler/sync/wait_queue.rs
-//
-// ═══════════════════════════════════════════════════════════════════════════════
-// Wait Queue — thread wait queue (Exo-OS · Layer 1)
-// ═══════════════════════════════════════════════════════════════════════════════
-//
-// RULE WAITQ-01: WaitNodes are allocated EXCLUSIVELY from EmergencyPool
-//   (never from heap allocator — risk of deadlock during reclamation).
-//
-// Operation:
-//   • A thread needing to wait calls `wait_queue_wait()` with a WaitNode
-//     pre-allocated from EmergencyPool.
-//   • It is inserted into WaitQueue list, its state transitions to BLOCKED.
-//   • `wait_queue_wake_one()` / `wait_queue_wake_all()` wake threads up.
-//   • The WaitNode is freed back to EmergencyPool AFTER wakeup.
-// ═══════════════════════════════════════════════════════════════════════════════
+//! Threads that wait in the kernel until something has happened.
+//!
+//! The place of each one is on its own kernel stack, and the thread takes it away itself, whatever has woken it: what it
+//! waits for, a signal, or the order to end. So no table can be full, and nothing is left of a thread that is gone.
 
 use super::spinlock::SpinLock;
-use crate::scheduler::core::runqueue::run_queue;
-use crate::scheduler::core::task::CpuId;
-use crate::scheduler::core::task::{TaskState, ThreadControlBlock};
-use core::ptr::NonNull;
-use core::sync::atomic::{AtomicU64, Ordering};
+use crate::scheduler::core::task::{CpuId, TaskState, ThreadControlBlock};
+use core::ptr::{null_mut, NonNull};
+use core::sync::atomic::Ordering;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// EmergencyPool FFI (Layer 0 — memory/)
-// ─────────────────────────────────────────────────────────────────────────────
-
-extern "C" {
-    /// Allocates a WaitNode from EmergencyPool. Returns null if exhausted.
-    fn emergency_pool_alloc_wait_node() -> *mut WaitNode;
-    /// Frees a WaitNode back to EmergencyPool.
-    fn emergency_pool_free_wait_node(node: *mut WaitNode);
-    /// Publishes/reinitializes scheduler block pool during boot.
-    fn emergency_pool_init_wait_node_pool();
+struct Place {
+    thread: NonNull<ThreadControlBlock>,
+    next: *mut Place,
+    previous: *mut Place,
+    is_in_line: bool,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// WaitNode — node of an intrusive linked list
-// ─────────────────────────────────────────────────────────────────────────────
-
-#[repr(C)]
-pub struct WaitNode {
-    pub tcb: *mut ThreadControlBlock,
-    pub next: *mut WaitNode,
-    pub prev: *mut WaitNode,
-    /// Flags: bit 0 = EXCLUSIVE (wake single thread).
-    pub flags: u32,
-    _pad: u32,
+struct Line {
+    first: *mut Place,
+    last: *mut Place,
 }
 
-const _: () = assert!(
-    core::mem::size_of::<WaitNode>() <= 64,
-    "scheduler::WaitNode doit tenir dans un bloc SchedNodePool de 64 bytes"
-);
-const _: () = assert!(
-    core::mem::align_of::<WaitNode>() <= 64,
-    "scheduler::WaitNode requiert un alignement incompatible avec SchedNodePool"
-);
+// SAFETY: the places are only reached with the lock of the queue.
+unsafe impl Send for Line {}
 
-impl WaitNode {
-
-    /// Allocates a node from EmergencyPool.
-    ///
+impl Line {
     /// # Safety
-    /// RULE WAITQ-01: MANDATORY call through this function — never `Box::new`.
-    pub unsafe fn alloc(tcb: *mut ThreadControlBlock, flags: u32) -> Option<NonNull<WaitNode>> {
-        let ptr = emergency_pool_alloc_wait_node();
-        let node = NonNull::new(ptr)?;
-        let n = &mut *node.as_ptr();
-        n.tcb = tcb;
-        n.next = core::ptr::null_mut();
-        n.prev = core::ptr::null_mut();
-        n.flags = flags;
-        Some(node)
+    /// `place` stays where it is until it has left the line.
+    unsafe fn join(&mut self, place: *mut Place) {
+        // SAFETY: contract of this function; those of the line are alive.
+        unsafe {
+            (*place).previous = self.last;
+            (*place).is_in_line = true;
+            match self.last.as_mut() {
+                Some(last) => last.next = place,
+                None => self.first = place,
+            }
+        }
+        self.last = place;
     }
 
-    /// Frees node back to EmergencyPool.
-    ///
     /// # Safety
-    /// Node must no longer be in any list.
-    pub unsafe fn free(node: NonNull<WaitNode>) {
-        emergency_pool_free_wait_node(node.as_ptr());
+    /// `place` is alive, in this line or in none.
+    unsafe fn leave(&mut self, place: *mut Place) {
+        // SAFETY: contract of this function; those of the line are alive.
+        unsafe {
+            if !core::mem::take(&mut (*place).is_in_line) {
+                return;
+            }
+            let (next, previous) = ((*place).next, (*place).previous);
+            match previous.as_mut() {
+                Some(previous) => previous.next = next,
+                None => self.first = next,
+            }
+            match next.as_mut() {
+                Some(next) => next.previous = previous,
+                None => self.last = previous,
+            }
+        }
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// WaitQueue — wait list protected by spinlock
-// ─────────────────────────────────────────────────────────────────────────────
-
-use core::cell::UnsafeCell;
-
-/// Mutable data of wait queue (always accessed under `lock`).
-struct WaitQueueData {
-    head: *mut WaitNode,
-    count: usize,
-}
-
-pub struct WaitQueue {
-    data: UnsafeCell<WaitQueueData>,
-    lock: SpinLock<()>,
-}
-
-// SAFETY: WaitQueue is protected by a SpinLock. Mutations occur via
-// UnsafeCell::get() under lock protection. Safe Sync/Send.
-unsafe impl Send for WaitQueue {}
-unsafe impl Sync for WaitQueue {}
-
-impl Default for WaitQueue {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+pub struct WaitQueue(SpinLock<Line>);
 
 impl WaitQueue {
     pub const fn new() -> Self {
-        Self {
-            data: UnsafeCell::new(WaitQueueData {
-                head: core::ptr::null_mut(),
-                count: 0,
-            }),
-            lock: SpinLock::new(()),
-        }
+        Self(SpinLock::new(Line { first: null_mut(), last: null_mut() }))
     }
 
-    /// Inserts a node at end of list (FIFO).
-    ///
-    /// # Safety
-    /// `node` must be valid and not currently in any list.
-    pub unsafe fn insert(&self, node: NonNull<WaitNode>) {
-        let _g = self.lock.lock();
-        let d = &mut *self.data.get();
-        let n = node.as_ptr();
-        (*n).next = core::ptr::null_mut();
-        (*n).prev = core::ptr::null_mut();
-
-        if d.head.is_null() {
-            d.head = n;
-        } else {
-            let mut cur = d.head;
-            while !(*cur).next.is_null() {
-                cur = (*cur).next;
-            }
-            (*cur).next = n;
-            (*n).prev = cur;
-        }
-        d.count += 1;
-    }
-
-    /// Removes a node from list.
-    ///
-    /// # Safety
-    /// `node` must be in this list.
-    pub unsafe fn remove(&self, node: NonNull<WaitNode>) {
-        let _g = self.lock.lock();
-        let d = &mut *self.data.get();
-        let n = node.as_ptr();
-        if !(*n).prev.is_null() {
-            (*(*n).prev).next = (*n).next;
-        } else {
-            d.head = (*n).next;
-        }
-        if !(*n).next.is_null() {
-            (*(*n).next).prev = (*n).prev;
-        }
-        (*n).next = core::ptr::null_mut();
-        (*n).prev = core::ptr::null_mut();
-        if d.count > 0 {
-            d.count -= 1;
-        }
-    }
-
-    /// Wakes up first waiting thread.
-    /// Thread-safe — acquires internal lock.
-    pub fn notify_one(&self) -> bool {
-        let _g = self.lock.lock();
-        // SAFETY: under lock, exclusive access to data.
-        unsafe {
-            let d = &mut *self.data.get();
-            if d.head.is_null() {
-                return false;
-            }
-            let node = d.head;
-            d.head = (*node).next;
-            if !d.head.is_null() {
-                (*d.head).prev = core::ptr::null_mut();
-            }
-            if d.count > 0 {
-                d.count -= 1;
-            }
-
-            let tcb = (*node).tcb;
-            if !tcb.is_null() {
-                // BUG-FIX K: verify CAS transition succeeds.
-                // If thread is not in Sleeping state (e.g. already Runnable
-                // due to concurrent timeout or signal), DO NOT enqueue
-                // into run queue: it might already be there → double-scheduling.
-                let transitioned = (*tcb).try_transition(TaskState::Sleeping, TaskState::Runnable);
-                if transitioned {
-                    // BUG-FIX L: validate cpu_id bounds before run_queue().
-                    let cpu_raw = (*tcb).cpu_id.load(Ordering::Relaxed) as usize;
-                    if cpu_raw < crate::scheduler::core::preempt::MAX_CPUS {
-                        let cpu_id = CpuId(cpu_raw as u32);
-                        run_queue(cpu_id).enqueue(NonNull::new_unchecked(tcb));
-                        crate::scheduler::core::switch::notify_cpu_reschedule(cpu_raw);
-                    }
+    /// Wakes those that `is_told` chooses, in the order in which they came. How many there were.
+    pub fn notify(&self, is_told: impl Fn(&ThreadControlBlock) -> bool) -> usize {
+        let mut line = self.0.lock();
+        let (mut place, mut woken) = (line.first, 0);
+        // SAFETY: a thread cannot leave `wait` without this lock: those of the line, their places and their stacks are
+        // alive. No run queue is locked here.
+        while let Some(this) = unsafe { place.as_ref() } {
+            let (here, thread) = (place, this.thread);
+            place = this.next;
+            // SAFETY: as above.
+            unsafe {
+                if is_told(thread.as_ref()) {
+                    line.leave(here);
+                    crate::scheduler::timer::sleep::wake_thread(thread);
+                    woken += 1;
                 }
             }
-            emergency_pool_free_wait_node(node);
-            WAITQ_WAKEUPS.fetch_add(1, Ordering::Relaxed);
-            true
-        }
-    }
-
-    /// Wakes up ALL waiting threads.
-    /// Thread-safe — acquires internal lock.
-    pub fn notify_all(&self) -> usize {
-        let mut woken = 0usize;
-        while self.notify_one() {
-            woken += 1;
         }
         woken
     }
 
-    // ─────────────────────────────────────────────────────────────────────
-    // Upstream compatibility — &mut self wrappers delegating to &self
-    // ─────────────────────────────────────────────────────────────────────
-
-    /// Alias of `notify_one` for compatibility.
-    ///
-    /// # Safety
-    /// Called in valid context with thread-safe access.
-    #[inline]
-    pub unsafe fn wake_one(&self) -> bool {
-        self.notify_one()
+    pub fn notify_all(&self) -> usize {
+        self.notify(|_| true)
     }
 
-    // ─────────────────────────────────────────────────────────────────────
-    // Interruptible blocking
-    // ─────────────────────────────────────────────────────────────────────
-
-    /// Blocks current thread until next `notify_one`/`notify_all`.
-    /// Returns `true` if woken, `false` if interrupted by signal (-EINTR).
-    ///
-    /// RULE WAITQ-01: WaitNode allocated from EmergencyPool.
+    /// Sleeps until `notify` or a signal, unless `is_over` already: it is asked once the thread can be woken, so what
+    /// happens after the answer is not missed. `false` if a signal is there.
     ///
     /// # Safety
-    /// `tcb` must point to TCB of current thread.
-    /// Called with thread in a consistent state (Running).
-    pub unsafe fn wait_interruptible(&self, tcb: *mut ThreadControlBlock) -> bool {
-        // 1. Allocate a WaitNode from EmergencyPool.
-        let node = match WaitNode::alloc(tcb, 0) {
-            Some(n) => n,
-            None => return false, // EmergencyPool exhausted
-        };
-
-        // 2. Set state to Sleeping BEFORE inserting (avoids missed wakeup).
-        (*tcb).set_state(TaskState::Sleeping);
-
-        // 3. Insert into wait queue.
-        self.insert(node);
-
-        // 4. Signal check (AFTER insertion — missed wakeup window avoided).
-        if (*tcb).has_signal_pending() {
-            self.remove(node);
-            WaitNode::free(node);
-            (*tcb).set_state(TaskState::Runnable);
-            return false; // -EINTR
-        }
-
-        // 5. Block — schedule_block only returns when thread is woken.
-        // V-38 / PREEMPT-BLOCK: FORBIDDEN to block under active PreemptGuard.
+    /// `thread` is the calling thread, which may sleep: it has no lock that somebody else could need.
+    pub unsafe fn wait(&self, thread: NonNull<ThreadControlBlock>, is_over: impl FnOnce() -> bool) -> bool {
         crate::scheduler::core::preempt::assert_preempt_enabled();
-        let cpu_id = CpuId((*tcb).cpu_id.load(Ordering::Relaxed) as u32);
-        crate::scheduler::core::switch::schedule_block(cpu_id, &mut *tcb);
-
-        // 6. After wakeup: node already freed by waker.
-        !(*tcb).has_signal_pending()
+        let mut place = Place { thread, next: null_mut(), previous: null_mut(), is_in_line: false };
+        let place = &raw mut place;
+        // SAFETY: the thread that calls is alive.
+        let tcb = unsafe { &mut *thread.as_ptr() };
+        let cpu = CpuId(tcb.cpu_id.load(Ordering::Relaxed) as u32);
+        tcb.set_state(TaskState::Sleeping);
+        // SAFETY: the place leaves the line before this function ends.
+        unsafe { self.0.lock().join(place) };
+        if is_over() || tcb.has_signal_pending() {
+            // SAFETY: it runs here. Whoever has woken it meanwhile has put it in a run queue: this takes it out.
+            unsafe { crate::scheduler::core::switch::finish_preblock_wake(cpu, tcb) };
+        } else {
+            // SAFETY: contract of this function.
+            unsafe { crate::scheduler::core::switch::schedule_block(cpu, tcb) };
+        }
+        // SAFETY: still alive, in this line or in none.
+        unsafe { self.0.lock().leave(place) };
+        !tcb.has_signal_pending()
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Metrics
-// ─────────────────────────────────────────────────────────────────────────────
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scheduler::core::task::test_thread;
 
-pub static WAITQ_WAKEUPS: AtomicU64 = AtomicU64::new(0);
-
-/// Initializes wait_queue subsystem.
-///
-/// Verifies that EmergencyPool is already initialized.
-///
-/// # Safety
-/// Called from `scheduler::init()`, after `memory::init()`.
-pub unsafe fn init() {
-    emergency_pool_init_wait_node_pool();
-    // Verification: attempt test alloc/free from EmergencyPool.
-    let test = emergency_pool_alloc_wait_node();
-    if test.is_null() {
-        crate::arch::x86_64::terminal::debug_write(b"WaitQueue: EmergencyPool non initialise\n");
-        crate::arch::x86_64::halt_cpu();
+    fn names(line: &Line) -> std::vec::Vec<u64> {
+        let (mut names, mut place) = (std::vec::Vec::new(), line.first);
+        // SAFETY: the places of the test are alive.
+        while let Some(this) = unsafe { place.as_ref() } {
+            // SAFETY: as above.
+            names.push(unsafe { this.thread.as_ref() }.tid);
+            place = this.next;
+        }
+        names
     }
-    emergency_pool_free_wait_node(test);
+
+    #[test]
+    fn places_leave_from_anywhere_and_only_once() {
+        let mut threads: std::vec::Vec<_> = (0..5).map(|_| std::boxed::Box::new(test_thread())).collect();
+        threads.iter_mut().zip(1..).for_each(|(thread, tid)| thread.tid = tid);
+        let mut places: std::vec::Vec<_> = threads
+            .iter_mut()
+            .map(|thread| Place { thread: NonNull::from(&mut **thread), next: null_mut(), previous: null_mut(), is_in_line: false })
+            .collect();
+        let places = places.as_mut_ptr();
+        let mut line = Line { first: null_mut(), last: null_mut() };
+        // SAFETY: the places outlive the line.
+        unsafe {
+            (0..5).for_each(|i| line.join(places.add(i)));
+            assert_eq!(names(&line), [1, 2, 3, 4, 5]);
+            for (i, left) in [(2, &[1u64, 2, 4, 5][..]), (2, &[1, 2, 4, 5]), (0, &[2, 4, 5]), (4, &[2, 4])] {
+                line.leave(places.add(i));
+                assert_eq!(names(&line), left);
+            }
+            (*places).next = null_mut();
+            line.join(places);
+            assert_eq!(names(&line), [2, 4, 1]);
+            [1, 3, 0].into_iter().for_each(|i| line.leave(places.add(i)));
+        }
+        assert!(names(&line).is_empty() && line.last.is_null());
+    }
 }

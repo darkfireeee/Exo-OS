@@ -38,7 +38,6 @@ pub struct ProcessControlBlock {
     /// All zero before the first `execve`. Network policy subject.
     pub image_id: SpinLock<[u8; 32]>,
     pub ppid: AtomicU32,
-    pub tgid: Pid,
     pub sid: AtomicU32,
     pub pgid: AtomicU32,
 
@@ -53,8 +52,6 @@ pub struct ProcessControlBlock {
     pub working_directory: SpinLock<Option<Arc<Vec<u8>>>>,
     /// FIX-25: PR_SET_PDEATHSIG signal number (cleared on fork).
     pub pdeathsig: AtomicU32,
-    /// FIX-25: Process execution domain personality (Linux personality(2)).
-    pub personality: AtomicU32,
 
     // ── Threads ───────────────────────────────────────────────────────────────
     pub thread_count: AtomicU32,
@@ -74,13 +71,11 @@ pub struct ProcessControlBlock {
     pub brk_current: AtomicU64,
     pub brk_start: AtomicU64,
 
-    // ── Performance counters ──────────────────────────────────────────────────
-    pub utime_ns: AtomicU64,
-    pub stime_ns: AtomicU64,
-    pub major_faults: AtomicU64,
-    pub minor_faults: AtomicU64,
-    pub io_read_bytes: AtomicU64,
-    pub io_write_bytes: AtomicU64,
+    // ── Time on the processors ────────────────────────────────────────────────
+    /// That of the threads that have ended.
+    pub past_ns: AtomicU64,
+    /// That of the children that it has waited for, with theirs.
+    pub children_ns: AtomicU64,
 
     // ── Signals ───────────────────────────────────────────────────────────────
     pub sig_handlers: SpinLock<SigHandlerTable>,

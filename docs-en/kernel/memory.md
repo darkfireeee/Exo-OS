@@ -12,7 +12,6 @@
 |---|---|
 | **Layer 0** | `memory/` never imports `scheduler/`, `process/`, `ipc/`, or `fs/`. Upward notifications use injected traits (e.g., `DmaWakeupHandler`) or function pointers (e.g., OOM candidate provider/killer). |
 | **Lock order** | **Memory (1) → Scheduler (2) → Security (3) → IPC (4) → FS (5)**. Never acquire a lower-numbered lock while holding a higher-numbered one. |
-| **EMERGENCY-01** | `EmergencyPool` (`EMERGENCY_POOL_SIZE = 256` pre-allocated frames/WaitNodes) is initialized **first**, before any allocator. |
 | **FUTEX-01** | `FUTEX_TABLE` is a single global singleton indexed by physical address (`FUTEX_HASH_BUCKETS = 4096`, SipHash-keyed per rule `MEM-FUTEX`). |
 | **MEM-04** | `free_pages()` must never be called before a full TLB shootdown completes. |
 | **NO-ALLOC ISR** | No heap allocation (`Box`/`Vec`) inside ISRs or critical fault handlers. |
@@ -26,7 +25,7 @@
 |---|---|---|
 | `mod.rs` | `memory` | Public façade, top-level re-exports, and `unsafe fn init(phys_start, phys_end, regions)` |
 | `core/` | `core` | `address.rs`, `constants.rs`, `layout.rs`, `types.rs` (zero external dependencies) |
-| `physical/` | `physical` | Buddy allocator (`allocator/buddy/`), bitmap, SLAB and SLUB allocators, frames (`descriptor`, `emergency_pool`, `pool`, `reclaim`), `stats.rs` |
+| `physical/` | `physical` | Buddy allocator (`allocator/buddy/`), bitmap, SLAB and SLUB allocators, frames (`descriptor`, `pool`, `reclaim`), `stats.rs` |
 | `virtual/` | `virt` | `address_space/` (`kernel`, `user`, `tlb`, `fork_impl`), `page_table/` (`builder`, `walker`, `x86_64`, `kpti_split`), `vma/` (`descriptor`, `tree`, `operations`, `cow`), `fault/` (`handler`, `demand_paging`, `cow`, `swap_in`), `mmap/` (`anon_shared`, `ipc_shm`, `mprotect`, `mremap_brk`, `munmap_shootdown`, `helpers`, `tests`) |
 | `heap/` | `heap` | Global allocator (`#[global_allocator]`): `allocator/` (`global`, `hybrid`, `size_classes`), `large/` (`page`, `vmalloc`), `thread_local/` (`cache`) |
 | `dma/` | `dma` | `core/` (`mapping`, `types`, `wakeup_iface`), `iommu/` (`amd_iommu`, `intel_vtd`, `domain`, `page_table`) |
@@ -74,7 +73,6 @@ All boundaries are verified at compile time with `const _: () = assert!(...)`.
 | `BUDDY_MAX_ORDER` / `BUDDY_ORDER_COUNT` | `12` / `13` | Max block: `4096` pages = `16 MiB` |
 | `SLAB_NR_SIZE_CLASSES` | `16` | Object sizes `8 B` .. `2048 B` |
 | `PER_CPU_POOL_SIZE` | `128` frames | Free pages that a CPU keeps at hand; taken and given back by blocks of `32` |
-| `EMERGENCY_POOL_SIZE` | `256` | Pre-allocated WaitNodes/frames (asserted `>= 256`) |
 | `MAX_CPUS` / `MAX_NUMA_NODES` | `256` / `8` | — |
 | `ZONE_DMA_END` / `ZONE_DMA32_END` | `16 MiB` / `4 GiB` | `ZONE_NORMAL_START == ZONE_DMA32_END` |
 | `DMA_RING_SIZE` / `DMA_MAX_TRANSFER_SIZE` | `512` / `4 MiB` | Power-of-two asserted |

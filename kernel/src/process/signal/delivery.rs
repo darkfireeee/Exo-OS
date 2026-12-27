@@ -22,10 +22,6 @@ use core::sync::atomic::Ordering;
 /// 1..31 and real-time signals 32..63 inclusive. A hypothetical signal 64
 /// cannot be represented without widening the mask.
 pub const MAX_SIGNAL_NUMBER: u8 = 63;
-pub const RT_SIGNAL_MIN: u8 = 32;
-#[cfg(test)]
-pub const RT_SIGNAL_MAX: u8 = MAX_SIGNAL_NUMBER;
-const RT_SIGNAL_MASK_SHIFT: u8 = RT_SIGNAL_MIN - 1;
 pub const NON_BLOCKABLE: u64 =
     (1u64 << (Signal::SIGKILL as u8 - 1)) | (1u64 << (Signal::SIGSTOP as u8 - 1));
 
@@ -68,16 +64,13 @@ fn has_handler_in_its_page(pcb: &ProcessControlBlock, sig_n: u8) -> bool {
     actions.atomic_get_action(sig_n).is_some_and(|action| action.is_user())
 }
 
-/// Recomputes `signal_pending` from queued standard + RT signals against `mask`.
+/// Recomputes `signal_pending` from what waits, against `mask`.
 pub fn sync_pending_after_unblock(
     thread: &crate::process::core::tcb::ProcessThread,
     signal_mask: u64,
 ) {
-    let eff_mask = signal_mask & !NON_BLOCKABLE;
-    let remaining_std = thread.sig_queue.pending.load(Ordering::Acquire) & !eff_mask;
-    let remaining_rt = (thread.rt_sig_queue.pending_mask.load(Ordering::Acquire) as u32)
-        & !rt_mask_from_signal_mask(eff_mask);
-    if remaining_std != 0 || remaining_rt != 0 {
+    let free = !(signal_mask & !NON_BLOCKABLE);
+    if thread.sig_queue.pending() & free != 0 || thread.has_to_end.load(Ordering::Acquire) {
         thread.raise_signal_pending();
     } else {
         clear_signal_pending(thread);
@@ -94,8 +87,8 @@ pub enum SendError {
     NoSuchProcess,
     /// Invalid signal number.
     InvalidSignal,
-    /// Permission denied (EPERM).
-    PermissionDenied,
+    /// Too many real-time signals wait already.
+    Full,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -148,27 +141,21 @@ fn wake_thread_for_signal(sched: &ThreadControlBlock) {
     }
 }
 
-/// Sends a signal to a target process by PID.
-/// Called by do_exit() (SIGCHLD), kill(2), etc.
-///
-/// Algorithm:
-/// 1. Look up PCB in PROCESS_REGISTRY.
-/// 2. For standard signal: set bit in pending_signals of TCB
-///    of "main" thread (thread 0) of process.
-/// 3. For RT signal: push into thread's RTSigQueue.
-/// 4. Request preemption via raise_signal_pending().
+/// Sends a signal of the kernel to a process.
 pub fn send_signal_to_pid(pid: Pid, sig: Signal) -> Result<(), SendError> {
     send_signal_number_to_pid(pid, sig.number())
 }
 
-/// Sends a numerical signal to a target process by PID.
-///
-/// Unlike [`send_signal_to_pid`], this path also accepts real-time signals
-/// 32..63, which do not have a variant in the standard POSIX signal enum.
 pub fn send_signal_number_to_pid(pid: Pid, sig_n: u8) -> Result<(), SendError> {
-    if sig_n == 0 || sig_n > MAX_SIGNAL_NUMBER {
-        return Err(SendError::InvalidSignal);
-    }
+    send_to_process(pid, SigInfo::kernel(sig_n))
+}
+
+/// Sends a signal to a process: to one of its threads that does not block it, if there is one.
+pub fn send_to_process(pid: Pid, info: SigInfo) -> Result<(), SendError> {
+    let sig_n = match u8::try_from(info.signo) {
+        Ok(sig_n @ 1..=MAX_SIGNAL_NUMBER) => sig_n,
+        _ => return Err(SendError::InvalidSignal),
+    };
     let pcb = PROCESS_REGISTRY
         .find_by_pid(pid)
         .ok_or(SendError::NoSuchProcess)?;
@@ -183,8 +170,15 @@ pub fn send_signal_number_to_pid(pid: Pid, sig_n: u8) -> Result<(), SendError> {
         go_on(pcb);
     }
 
-    // Retrieve an alive thread from the target process.
-    let thread_ptr = pcb.find_alive_thread();
+    let mut thread_ptr = pcb.find_alive_thread();
+    pcb.for_each_thread_ptr(|other| {
+        // SAFETY: threads of the list of a live process.
+        unsafe {
+            if !signal_is_unmasked(&*thread_ptr, sig_n) && !(*other).sched_tcb.is_exiting() && signal_is_unmasked(&*other, sig_n) {
+                thread_ptr = other;
+            }
+        }
+    });
     if thread_ptr.is_null() {
         return Err(SendError::NoSuchProcess);
     }
@@ -196,12 +190,8 @@ pub fn send_signal_number_to_pid(pid: Pid, sig_n: u8) -> Result<(), SendError> {
         return Ok(());
     }
 
-    // Enqueue signal.
-    if sig_n < RT_SIGNAL_MIN {
-        thread.sig_queue.enqueue(sig_n);
-    } else {
-        let info = SigInfo::kernel(sig_n);
-        thread.rt_sig_queue.enqueue(sig_n, info);
+    if !thread.sig_queue.enqueue(info) {
+        return Err(SendError::Full);
     }
 
     // Notify scheduler only if the signal is not currently masked on the target thread.
@@ -215,8 +205,9 @@ pub fn send_signal_number_to_pid(pid: Pid, sig_n: u8) -> Result<(), SendError> {
 }
 
 /// Sends a signal caused by an instruction to the thread that ran it: no other one can do anything
-/// about it. Blocked or ignored, it kills: going back to the instruction would never end.
-pub fn force_signal(pid: Pid, tid: u64, sig: Signal) {
+/// about it. Blocked or ignored, it kills: going back to the instruction would never end. `address` is the one that the
+/// instruction wanted, or its own.
+pub fn force_signal(pid: Pid, tid: u64, sig: Signal, address: u64) {
     let Some(pcb) = PROCESS_REGISTRY.find_by_pid(pid) else { return };
     let thread_ptr = pcb.find_thread_by_tid(Tid(tid as u32));
     if thread_ptr.is_null() {
@@ -227,30 +218,51 @@ pub fn force_signal(pid: Pid, tid: u64, sig: Signal) {
     let sig_n = sig.number();
     let is_ignored = pcb.sig_handlers.lock().get(sig_n).kind == SigActionKind::Ignore;
     let is_useless = !signal_is_unmasked(thread, sig_n) || is_ignored && !has_handler_in_its_page(pcb, sig_n);
-    let sent = if is_useless { Signal::SIGKILL.number() } else { sig_n };
-    send_signal_to_tcb(thread, sent, SigInfo::kernel(sig_n));
+    let info = if is_useless {
+        // Its parent is told the true reason: see `deliver_one`.
+        SigInfo { status: sig_n.into(), ..SigInfo::kernel(Signal::SIGKILL.number()) }
+    } else {
+        SigInfo { address, ..SigInfo::kernel(sig_n) }
+    };
+    send_signal_to_tcb(thread, info);
 }
 
 /// Sends a signal directly to a known scheduler TCB.
 /// Used when we already have the TCB pointer (e.g. exception delivery).
-pub fn send_signal_to_tcb(
-    thread: &crate::process::core::tcb::ProcessThread,
-    sig: u8,
-    info: SigInfo,
-) {
-    if sig == 0 || sig > MAX_SIGNAL_NUMBER {
-        return;
-    }
-    if sig < RT_SIGNAL_MIN {
-        thread.sig_queue.enqueue(sig);
-    } else {
-        thread.rt_sig_queue.enqueue(sig, info);
-    }
-    if signal_is_unmasked(thread, sig) {
+///
+/// `false` if too many real-time signals wait already.
+pub fn send_signal_to_tcb(thread: &crate::process::core::tcb::ProcessThread, info: SigInfo) -> bool {
+    let is_kept = thread.sig_queue.enqueue(info);
+    if is_kept && signal_is_unmasked(thread, info.signo as u8) {
         thread.raise_signal_pending();
-        // FIX-SIGWAKE: wake up sleeping target (cf. send_signal_number_to_pid).
+        // FIX-SIGWAKE: wake up sleeping target (cf. send_to_process).
         wake_thread_for_signal(&thread.sched_tcb);
     }
+    is_kept
+}
+
+/// The same for one thread that another program has chosen: `false` as above.
+pub fn send_to_thread(pcb: &ProcessControlBlock, thread: &crate::process::core::tcb::ProcessThread, info: SigInfo) -> bool {
+    let sig_n = info.signo as u8;
+    if sig_n == Signal::SIGCONT.number() {
+        go_on(pcb);
+    }
+    is_discarded(pcb, thread, sig_n) || send_signal_to_tcb(thread, info)
+}
+
+/// Every thread of the process but `this` ends as soon as it leaves what it does.
+pub fn end_the_other_threads(pcb: &ProcessControlBlock, this: *const crate::process::core::tcb::ProcessThread) {
+    pcb.for_each_thread_ptr(|other| {
+        if core::ptr::eq(other, this) {
+            return;
+        }
+        // SAFETY: a thread of the list of a live process.
+        let other = unsafe { &*other };
+        other.has_to_end.store(true, Ordering::Release);
+        crate::scheduler::timer::sleep::cancel_sleep_timer_for_tcb(&other.sched_tcb);
+        other.raise_signal_pending();
+        wake_thread_for_signal(&other.sched_tcb);
+    });
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -294,10 +306,20 @@ pub struct SyscallFrame {
 /// 2. Read SigAction in PCB table.
 /// 3. Dispatch according to kind: User | Ignore | Term | Core | Stop | Cont.
 /// 4. SA_RESETHAND: reset handler after delivery.
+///
+/// `cut` is the call that a signal has cut, if it may begin again: it does so at once if no handler runs, or when one that
+/// has asked for it (`SA_RESTART`) comes back.
 pub fn handle_pending_signals(
     thread: &mut crate::process::core::tcb::ProcessThread,
     frame: &mut SyscallFrame,
+    mut cut: Option<u64>,
 ) {
+    let begin_again = |frame: &mut SyscallFrame, call: u64| {
+        /// Length of the instruction `syscall`.
+        const SYSCALL: u64 = 2;
+        frame.user_rip -= SYSCALL;
+        frame.user_rax = call;
+    };
     use crate::process::core::pid::Pid;
 
     // No signal_pending? Fast exit.
@@ -319,6 +341,10 @@ pub fn handle_pending_signals(
         }
     };
 
+    if thread.has_to_end.load(Ordering::Acquire) {
+        // Alone, for an `execve`, or with the whole process, whose status is known by then.
+        crate::process::lifecycle::exit::do_exit(thread, pcb, 0);
+    }
     // Another thread has received the signal that stops them all.
     stay_stopped(thread, pcb);
 
@@ -337,7 +363,7 @@ pub fn handle_pending_signals(
     let mask = thread.sched_tcb.signal_mask.load(Ordering::Acquire) & !NON_BLOCKABLE;
     if pcb_threads <= 1 {
         if let Some(stcb) = sig_tcb_opt {
-            let q_pending = thread.sig_queue.pending.load(Ordering::Acquire);
+            let q_pending = thread.sig_queue.pending();
             if q_pending != 0 {
                 stcb.pending.fetch_or(q_pending, Ordering::AcqRel);
             }
@@ -346,19 +372,8 @@ pub fn handle_pending_signals(
 
     // Delivery loop: process until nothing remains.
     loop {
-        // Dequeue from standard queue.
-        let maybe = thread.sig_queue.dequeue(mask);
-        let (sig_n, info) = if let Some(pair) = maybe {
-            pair
-        } else {
-            // Try RT queue.
-            let rt_mask = rt_mask_from_signal_mask(mask);
-            if let Some(pair) = thread.rt_sig_queue.dequeue(rt_mask) {
-                pair
-            } else {
-                break; // Nothing else.
-            }
-        };
+        let Some(info) = thread.sig_queue.dequeue(mask) else { break };
+        let sig_n = info.signo as u8;
 
         if pcb_threads <= 1 {
             if let Some(stcb) = sig_tcb_opt {
@@ -386,6 +401,11 @@ pub fn handle_pending_signals(
             }
         }
 
+        if action.kind == SigActionKind::User {
+            if let Some(call) = cut.take().filter(|_| action.flags & SigAction::SA_RESTART != 0) {
+                begin_again(frame, call);
+            }
+        }
         deliver_one(thread, frame, sig_n, info, action, pcb);
 
         // SA_RESETHAND: handler → SIG_DFL after first delivery.
@@ -405,6 +425,10 @@ pub fn handle_pending_signals(
         }
     }
 
+    if let Some(call) = cut {
+        begin_again(frame, call);
+    }
+
     // A call changed the mask for its duration, and no handler will give the former one back.
     let mask = match super::wait::take_saved_mask(thread) {
         Some(saved) => {
@@ -416,30 +440,6 @@ pub fn handle_pending_signals(
 
     // Clear flag if nothing deliverable remains.
     sync_pending_after_unblock(thread, mask);
-}
-
-#[inline]
-pub(super) fn rt_mask_from_signal_mask(mask: u64) -> u32 {
-    (mask >> RT_SIGNAL_MASK_SHIFT) as u32
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{rt_mask_from_signal_mask, RT_SIGNAL_MAX, RT_SIGNAL_MIN};
-
-    #[test]
-    fn rt_mask_maps_signal_32_to_first_rt_slot() {
-        let signal_32_mask = 1u64 << (RT_SIGNAL_MIN - 1);
-
-        assert_eq!(rt_mask_from_signal_mask(signal_32_mask), 1);
-    }
-
-    #[test]
-    fn rt_mask_maps_signal_63_to_last_rt_slot() {
-        let signal_63_mask = 1u64 << (RT_SIGNAL_MAX - 1);
-
-        assert_eq!(rt_mask_from_signal_mask(signal_63_mask), 1u32 << 31);
-    }
 }
 
 /// Delivers a single signal.
@@ -471,8 +471,11 @@ fn deliver_one(
         // `go_on` has done it when the signal was sent.
         SigActionKind::Cont => {}
         SigActionKind::Term | SigActionKind::Core => {
-            let is_core = matches!(action.kind, SigActionKind::Core);
-            terminate_by_signal(thread, pcb, sig_n, is_core);
+            match u8::try_from(info.status) {
+                // An instruction that nothing can repair, see `force_signal`.
+                Ok(reason @ 1..) if sig_n == Signal::SIGKILL.number() => terminate_by_signal(thread, pcb, reason, true),
+                _ => terminate_by_signal(thread, pcb, sig_n, matches!(action.kind, SigActionKind::Core)),
+            }
         }
     }
 }
@@ -518,7 +521,7 @@ pub fn is_ending(pcb: &ProcessControlBlock) -> bool {
     let mut is_killed = pcb.flags.load(Ordering::Acquire) & GROUP_EXITING != 0;
     pcb.for_each_thread_ptr(|thread| {
         // SAFETY: a thread of the list of a live process.
-        is_killed |= unsafe { &*thread }.sig_queue.pending.load(Ordering::Acquire) & KILL != 0;
+        is_killed |= unsafe { &*thread }.sig_queue.pending() & KILL != 0;
     });
     is_killed
 }
@@ -528,7 +531,7 @@ fn tell_parent(pcb: &ProcessControlBlock) {
     if parent.0 != 0 {
         // It may have ended.
         let _was_there = send_signal_to_pid(parent, Signal::SIGCHLD).is_ok();
-        crate::process::lifecycle::wait::wake_waiting_parents(pcb.pid, parent);
+        crate::process::lifecycle::wait::wake_waiting_parent(parent);
     }
 }
 
@@ -541,7 +544,9 @@ fn stay_stopped(thread: &crate::process::core::tcb::ProcessThread, pcb: &Process
     loop {
         // Other signals wait too. The caller looks again at what there is.
         thread.sched_tcb.clear_signal_pending();
-        let is_ending = thread.sig_queue.pending.load(Ordering::Acquire) & KILL != 0 || pcb.flags.load(Ordering::Acquire) & GROUP_EXITING != 0;
+        let is_ending = thread.sig_queue.pending() & KILL != 0
+            || thread.has_to_end.load(Ordering::Acquire)
+            || pcb.flags.load(Ordering::Acquire) & GROUP_EXITING != 0;
         if pcb.state() != ProcessState::Stopped || is_ending {
             return;
         }
@@ -578,7 +583,6 @@ pub(crate) fn terminate_by_signal(
     is_core: bool,
 ) {
     let exit_status: u32 = 0x8000_0000 | ((sig_n as u32) & 0x7F) | if is_core { 0x80 } else { 0 };
-    let self_ptr = thread as *const crate::process::core::tcb::ProcessThread as *mut _;
     let prev_flags = pcb.flags.fetch_or(
         crate::process::core::pcb::process_flags::GROUP_EXITING,
         Ordering::AcqRel,
@@ -586,20 +590,7 @@ pub(crate) fn terminate_by_signal(
     if (prev_flags & crate::process::core::pcb::process_flags::GROUP_EXITING) == 0 {
         pcb.set_exiting();
         pcb.exit_code.store(exit_status, Ordering::Release);
-        if pcb.thread_count.load(Ordering::Acquire) > 1 {
-            let sigkill = Signal::SIGKILL.number();
-            pcb.for_each_thread_ptr(|tptr| {
-                if tptr == self_ptr {
-                    return;
-                }
-                let sib = unsafe { &mut *tptr };
-                sib.join_result.store(exit_status as u64, Ordering::Release);
-                sib.join_done.store(true, Ordering::Release);
-                crate::scheduler::timer::sleep::cancel_sleep_timer_for_tcb(&sib.sched_tcb);
-                send_signal_to_tcb(sib, sigkill, SigInfo::kernel(sigkill));
-            });
-            crate::process::thread::join::wake_joiners();
-        }
+        end_the_other_threads(pcb, thread);
     }
     crate::process::lifecycle::exit::do_exit(thread, pcb, exit_status);
 }
@@ -728,7 +719,7 @@ pub unsafe extern "C" fn proc_signal_on_exception_return(tcb_ptr: *mut u8, excfr
     };
 
     // Effective delivery — modifies frame if a user handler is installed.
-    handle_pending_signals(thread, &mut frame);
+    handle_pending_signals(thread, &mut frame, None);
 
     // Reflect potentially modified registers (e.g. RIP redirected to
     // signal handler, RSP to sigaltstack) in actual frame.

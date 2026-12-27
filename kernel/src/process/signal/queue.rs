@@ -1,333 +1,191 @@
-// kernel/src/process/signal/queue.rs
-//
-// ═══════════════════════════════════════════════════════════════════════════════
-// POSIX.1b signal queue (RT signals 32-63) — Exo-OS Layer 1.5
-// ═══════════════════════════════════════════════════════════════════════════════
-//
-// POSIX.1b guarantees that at least one occurrence of each RT signal can be
-// queued. A fixed array per signal is used (max SIGQUEUE_DEPTH = 32
-// entries) + atomic counter, without dynamic allocation.
+//! Signals that wait for a thread, with what is known of each.
 
-use core::sync::atomic::{AtomicU64, Ordering};
 use crate::scheduler::sync::spinlock::SpinLock;
+use core::sync::atomic::{AtomicU64, Ordering};
 
-/// Maximum queue depth per RT signal.
-pub const SIGQUEUE_DEPTH: usize = 32;
-/// Number of RT signals.
-const RT_NSIG: usize = 32; // 32..63
+/// Number of signals that only wait once each: 1 to 31. The others (32 to 63) wait as many times as they were sent.
+const STANDARD: usize = 31;
+/// Real-time signals that wait for one thread, all of them together. POSIX asks for 32.
+const REAL_TIME: usize = 64;
 
-/// Global overflow counter (statistics).
-pub static SIGQUEUE_OVERFLOW: AtomicU64 = AtomicU64::new(0);
-
-// ─────────────────────────────────────────────────────────────────────────────
-// SigInfo — information attached to a signal (siginfo_t)
-// ──────────────────────────────────────────────────═──────────────────────────
-
-/// Information associated with a signal (siginfo_t equivalent).
-#[derive(Copy, Clone, Debug, Default)]
+/// Who has sent a signal, and why.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct SigInfo {
     /// Signal number (1..63).
     pub signo: u32,
-    /// Signal code (SI_USER, SI_KERNEL, SI_QUEUE...).
+    /// `SI_USER`, `SI_KERNEL`…, or what an instruction or a child has done.
     pub code: i32,
-    /// Sender PID (0 if kernel).
+    /// Sender PID (0 if kernel), or the child that the signal is about.
     pub sender_pid: u32,
-    /// Sender UID.
     pub sender_uid: u32,
-    /// Value if POSIX.1b sigqueue() (integer).
-    pub value_int: i32,
-    /// Value if POSIX.1b sigqueue() (pointer, represented as u64).
-    pub value_ptr: u64,
-    // If code=SIGFPE/SIGSEGV: faulting address
-    pub fault_addr: u64,
+    /// Status of the child that the signal is about.
+    pub status: i32,
+    /// Address that an instruction has not been allowed to use, or where it is.
+    pub address: u64,
 }
 
 impl SigInfo {
     pub const SI_USER: i32 = 0;
     pub const SI_KERNEL: i32 = 0x80;
+    pub const SI_TKILL: i32 = -6;
 
-    /// Creates a SigInfo for kill(2).
-    #[inline]
-    pub fn from_kill(sig: u8, sender_pid: u32, sender_uid: u32) -> Self {
-        Self {
-            signo: sig as u32,
-            code: Self::SI_USER,
-            sender_pid,
-            sender_uid,
-            ..Default::default()
-        }
+    const NONE: Self = Self { signo: 0, code: 0, sender_pid: 0, sender_uid: 0, status: 0, address: 0 };
+
+    /// From a program. `code` says by which call.
+    pub fn from_program(sig: u8, code: i32, sender_pid: u32, sender_uid: u32) -> Self {
+        Self { signo: sig.into(), code, sender_pid, sender_uid, ..Self::NONE }
     }
 
-    /// Creates a SigInfo for internal kernel kill.
-    #[inline]
+    /// From the kernel itself.
     pub fn kernel(sig: u8) -> Self {
-        Self {
-            signo: sig as u32,
-            code: Self::SI_KERNEL,
-            ..Default::default()
-        }
+        Self { signo: sig.into(), code: Self::SI_KERNEL, ..Self::NONE }
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// SigQueue — standard signal queue (one bit per signal)
-// ─────────────────────────────────────────────────────────────────────────────
+struct Waiting {
+    standard: [SigInfo; STANDARD],
+    /// In the order in which they came.
+    real_time: [SigInfo; REAL_TIME],
+    count: usize,
+}
 
-/// Standard signal queue (signals 1..31).
-/// One bit per signal; multiple deliveries of the same signal = 1 delivery.
-#[repr(C)]
 pub struct SigQueue {
-    /// Bitmap of pending signals (bit i = signal i+1 is pending).
-    pub pending: AtomicU64,
-}
-
-impl Default for SigQueue {
-    fn default() -> Self {
-        Self::new()
-    }
+    /// Bit `n - 1`: the signal `n` waits. Read without the lock.
+    pending: AtomicU64,
+    waiting: SpinLock<Waiting>,
 }
 
 impl SigQueue {
     pub const fn new() -> Self {
-        Self {
-            pending: AtomicU64::new(0),
-        }
+        const EMPTY: Waiting = Waiting { standard: [SigInfo::NONE; STANDARD], real_time: [SigInfo::NONE; REAL_TIME], count: 0 };
+        Self { pending: AtomicU64::new(0), waiting: SpinLock::new(EMPTY) }
     }
 
-    /// Initializes a standard queue directly in its final location.
-    ///
-    /// Used by thread allocations to avoid materializing large signal
-    /// structures on the kernel stack.
-    ///
-    /// # Safety
-    /// `dst` must point to valid, uninitialized memory for `SigQueue`.
-    pub unsafe fn init_at(dst: *mut Self) {
-        core::ptr::addr_of_mut!((*dst).pending).write(AtomicU64::new(0));
-    }
-
-    /// Enqueues a signal.
+    /// The signals that wait, as a mask.
     #[inline(always)]
-    pub fn enqueue(&self, sig: u8) {
-        if sig == 0 || sig > 63 {
-            return;
-        }
-        self.pending.fetch_or(1u64 << (sig - 1), Ordering::AcqRel);
+    pub fn pending(&self) -> u64 {
+        self.pending.load(Ordering::Acquire)
     }
 
-    /// Dequeues the first unblocked signal.
-    /// Returns (signo, SigInfo) or None.
-    pub fn dequeue(&self, mask: u64) -> Option<(u8, SigInfo)> {
-        loop {
-            let pending = self.pending.load(Ordering::Acquire);
-            let unblocked = pending & !mask;
-            if unblocked == 0 {
-                return None;
-            }
-            let bit = unblocked.trailing_zeros() as u8;
-            let old = self.pending.fetch_and(!(1u64 << bit), Ordering::AcqRel);
-            if old & (1u64 << bit) != 0 {
-                return Some((bit + 1, SigInfo::kernel(bit + 1)));
-            }
-            // The bit was cleared by another CPU in between: retry.
-        }
-    }
-
-    #[inline(always)]
-    pub fn clear(&self) {
-        self.pending.store(0, Ordering::Release);
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// RTSigQueue — real-time signal queue (POSIX.1b, signals 32..63)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// An entry in the RT queue.
-#[derive(Copy, Clone, Debug, Default)]
-struct RTEntry {
-    info: SigInfo,
-    valid: bool,
-}
-
-struct RTRingInner {
-    entries: [RTEntry; SIGQUEUE_DEPTH],
-    head: usize,
-    tail: usize,
-    count: u32,
-}
-
-impl RTRingInner {
-    const fn new() -> Self {
-        Self {
-            entries: [RTEntry {
-                info: SigInfo {
-                    signo: 0,
-                    code: 0,
-                    sender_pid: 0,
-                    sender_uid: 0,
-                    value_int: 0,
-                    value_ptr: 0,
-                    fault_addr: 0,
-                },
-                valid: false,
-            }; SIGQUEUE_DEPTH],
-            head: 0,
-            tail: 0,
-            count: 0,
-        }
-    }
-}
-
-/// Circular ring buffer per RT signal — SIGQUEUE_DEPTH entries, synchronized by SpinLock.
-struct RTRing {
-    inner: SpinLock<RTRingInner>,
-}
-
-// SAFETY: Internal state is serialized by `SpinLock`.
-unsafe impl Send for RTRing {}
-unsafe impl Sync for RTRing {}
-
-impl RTRing {
-    const fn new() -> Self {
-        Self {
-            inner: SpinLock::new(RTRingInner::new()),
-        }
-    }
-
-    unsafe fn init_at(dst: *mut Self) {
-        core::ptr::addr_of_mut!((*dst).inner).write(SpinLock::new(RTRingInner::new()));
-    }
-
-    /// Enqueues a SigInfo.
-    fn push(&self, info: SigInfo) -> bool {
-        let mut guard = self.inner.lock();
-        if guard.count as usize >= SIGQUEUE_DEPTH {
-            SIGQUEUE_OVERFLOW.fetch_add(1, Ordering::Relaxed);
+    /// `false` if too many real-time signals wait already. A standard one that waits already stays as it came.
+    pub fn enqueue(&self, info: SigInfo) -> bool {
+        let sig = info.signo as usize;
+        if !(1..=63).contains(&sig) {
             return false;
         }
-        let idx = guard.tail % SIGQUEUE_DEPTH;
-        guard.entries[idx] = RTEntry { info, valid: true };
-        guard.tail = guard.tail.wrapping_add(1);
-        guard.count += 1;
+        let bit = 1u64 << (sig - 1);
+        let mut waiting = self.waiting.lock();
+        if sig <= STANDARD {
+            if self.pending.load(Ordering::Relaxed) & bit == 0 {
+                waiting.standard[sig - 1] = info;
+            }
+        } else {
+            let count = waiting.count;
+            let Some(place) = waiting.real_time.get_mut(count) else { return false };
+            *place = info;
+            waiting.count += 1;
+        }
+        self.pending.fetch_or(bit, Ordering::AcqRel);
         true
     }
 
-    /// Dequeues the next valid element.
-    fn pop(&self) -> Option<SigInfo> {
-        let mut guard = self.inner.lock();
-        if guard.count == 0 {
+    /// Takes the first signal that `mask` does not block. The orders to end and to stop come before all the others: a
+    /// program that sends itself signals without end would never see them. Then the lowest number, as POSIX wants it.
+    pub fn dequeue(&self, mask: u64) -> Option<SigInfo> {
+        use super::default::Signal;
+        let free = self.pending() & !mask;
+        if free == 0 {
             return None;
         }
-        let idx = guard.head % SIGQUEUE_DEPTH;
-        let entry = &mut guard.entries[idx];
-        if !entry.valid {
-            return None;
+        let mut waiting = self.waiting.lock();
+        let free = self.pending() & !mask;
+        let first = [Signal::SIGKILL, Signal::SIGSTOP].map(Signal::number).into_iter().find(|sig| free & 1 << (sig - 1) != 0);
+        let sig = match first {
+            Some(sig) => sig,
+            None if free != 0 => free.trailing_zeros() as u8 + 1,
+            None => return None,
+        };
+        let bit = 1u64 << (sig - 1);
+        if usize::from(sig) <= STANDARD {
+            self.pending.fetch_and(!bit, Ordering::AcqRel);
+            return Some(waiting.standard[usize::from(sig) - 1]);
         }
-        let info = entry.info;
-        entry.valid = false;
-        guard.head = guard.head.wrapping_add(1);
-        guard.count -= 1;
+        let count = waiting.count;
+        let is_this_one = |info: &SigInfo| info.signo == u32::from(sig);
+        let at = waiting.real_time[..count].iter().position(is_this_one)?;
+        let info = waiting.real_time[at];
+        waiting.real_time.copy_within(at + 1..count, at);
+        waiting.count -= 1;
+        if !waiting.real_time[at..count - 1].iter().any(is_this_one) {
+            self.pending.fetch_and(!bit, Ordering::AcqRel);
+        }
         Some(info)
     }
 
-    fn is_empty(&self) -> bool {
-        self.inner.lock().count == 0
-    }
-
-    fn clear(&self) {
-        let mut guard = self.inner.lock();
-        for entry in guard.entries.iter_mut() {
-            entry.valid = false;
-        }
-        guard.head = 0;
-        guard.tail = 0;
-        guard.count = 0;
+    /// Forgets those of `mask`.
+    pub fn forget(&self, mask: u64) {
+        while self.dequeue(!mask).is_some() {}
     }
 }
 
-/// Real-time signal queue for the 32 RT signals (SIGRTMIN..SIGRTMAX).
-/// Each signal has its own circular ring buffer.
-pub struct RTSigQueue {
-    /// One queue per RT signal (index 0 = SIGRTMIN = signal 32).
-    rings: [RTRing; RT_NSIG],
-    /// Bitmap indicating which slots have pending elements.
-    pub pending_mask: AtomicU64,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-// SAFETY: same rationale as RTRing.
-unsafe impl Send for RTSigQueue {}
-unsafe impl Sync for RTSigQueue {}
-
-impl Default for RTSigQueue {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl RTSigQueue {
-    pub const fn new() -> Self {
-        Self {
-            rings: [const { RTRing::new() }; RT_NSIG],
-            pending_mask: AtomicU64::new(0),
-        }
+    fn numbers(queue: &SigQueue, mask: u64) -> std::vec::Vec<u32> {
+        core::iter::from_fn(|| queue.dequeue(mask)).map(|info| info.signo).collect()
     }
 
-    /// Initializes the RT queue directly in its final location.
-    ///
-    /// `RTSigQueue` contains `RT_NSIG * SIGQUEUE_DEPTH` fixed entries;
-    /// constructing it as a temporary on a kstack can overflow the guard
-    /// page during fork/exec. This primitive preserves the invariant without
-    /// stack pressure.
-    ///
-    /// # Safety
-    /// `dst` must point to valid, uninitialized memory for `RTSigQueue`.
-    pub unsafe fn init_at(dst: *mut Self) {
-        let rings = core::ptr::addr_of_mut!((*dst).rings) as *mut RTRing;
-        for idx in 0..RT_NSIG {
-            RTRing::init_at(rings.add(idx));
+    #[test]
+    fn an_order_to_end_comes_before_a_signal_sent_without_end() {
+        let queue = SigQueue::new();
+        for sig in [1, 2, 9, 19, 40] {
+            assert!(queue.enqueue(SigInfo::kernel(sig)));
         }
-        core::ptr::addr_of_mut!((*dst).pending_mask).write(AtomicU64::new(0));
+        assert_eq!(queue.dequeue(0).map(|info| info.signo), Some(9));
+        // It calls itself again from its handler.
+        assert!(queue.enqueue(SigInfo::kernel(1)));
+        assert_eq!(numbers(&queue, 0), [19, 1, 2, 40]);
+        assert_eq!(queue.pending(), 0);
     }
 
-    /// Enqueues a real-time signal.
-    /// `sig` must be in [32..63].
-    pub fn enqueue(&self, sig: u8, info: SigInfo) -> bool {
-        let idx = sig.wrapping_sub(32) as usize;
-        if idx >= RT_NSIG {
-            return false;
-        }
-        let ok = self.rings[idx].push(info);
-        if ok {
-            self.pending_mask.fetch_or(1u64 << idx, Ordering::AcqRel);
-        }
-        ok
+    #[test]
+    fn each_signal_keeps_who_has_sent_it() {
+        let queue = SigQueue::new();
+        let first = SigInfo::from_program(10, SigInfo::SI_USER, 77, 1000);
+        assert!(queue.enqueue(first) && queue.enqueue(SigInfo::from_program(10, SigInfo::SI_USER, 78, 1001)));
+        assert_eq!((queue.dequeue(0), queue.dequeue(0)), (Some(first), None));
     }
 
-    /// Dequeues the first unblocked RT signal (mask = signal_mask >> 31).
-    pub fn dequeue(&self, rt_mask: u32) -> Option<(u8, SigInfo)> {
-        let pending = self.pending_mask.load(Ordering::Acquire) as u32;
-        let unblocked = pending & !rt_mask;
-        if unblocked == 0 {
-            return None;
+    #[test]
+    fn real_time_signals_wait_in_their_order_and_have_a_limit() {
+        let queue = SigQueue::new();
+        let of = |sig, from| SigInfo::from_program(sig, SigInfo::SI_USER, from, 0);
+        for from in 0..REAL_TIME as u32 / 2 {
+            assert!(queue.enqueue(of(50, from)) && queue.enqueue(of(34, from)));
         }
-        let idx = unblocked.trailing_zeros() as usize;
-        let ring = &self.rings[idx];
-        if let Some(info) = ring.pop() {
-            if ring.is_empty() {
-                self.pending_mask
-                    .fetch_and(!(1u64 << idx), Ordering::AcqRel);
-            }
-            Some((idx as u8 + 32, info))
-        } else {
-            None
+        assert!(!queue.enqueue(of(34, 99)) && queue.enqueue(of(3, 5)), "one kind of signal fills the place of another");
+        assert_eq!(queue.dequeue(0), Some(of(3, 5)));
+        // 34 is blocked: those of 50 come in their order.
+        for from in 0..REAL_TIME as u32 / 2 {
+            assert_eq!(queue.dequeue(1 << 33), Some(of(50, from)));
         }
+        assert_eq!((queue.dequeue(1 << 33), queue.pending()), (None, 1 << 33));
+        for from in 0..REAL_TIME as u32 / 2 {
+            assert_eq!(queue.dequeue(0), Some(of(34, from)));
+        }
+        assert_eq!((queue.dequeue(0), queue.pending()), (None, 0));
+        assert!(!queue.enqueue(of(0, 0)) && !queue.enqueue(of(64, 0)));
     }
 
-    pub fn clear(&self) {
-        for ring in &self.rings {
-            ring.clear();
+    #[test]
+    fn some_can_be_forgotten_and_not_the_others() {
+        let queue = SigQueue::new();
+        for sig in [5, 17, 35, 35, 36] {
+            assert!(queue.enqueue(SigInfo::kernel(sig)));
         }
-        self.pending_mask.store(0, Ordering::Release);
+        queue.forget(1 << 16 | 1 << 34);
+        assert_eq!(numbers(&queue, 0), [5, 36]);
     }
 }

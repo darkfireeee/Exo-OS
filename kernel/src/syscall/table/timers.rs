@@ -167,7 +167,7 @@ pub fn sys_timer_create(clock: u64, event: u64, out: u64, _a4: u64, _a5: u64, _a
     stat_inc(SYS_TIMER_CREATE);
     const SIGEV_SIGNAL: u32 = 0;
     const SIGEV_NONE: u32 = 1;
-    const SIGALRM: u32 = 14;
+    const SIGALRM: u32 = crate::process::signal::default::Signal::SIGALRM as u32;
     answer((|| {
         check_clock(clock)?;
         // `struct sigevent`: the value, then the signal, then who is told.
@@ -309,14 +309,14 @@ pub fn sys_rt_sigtimedwait(set: u64, info: u64, timeout: u64, size: u64, _a5: u6
             0 => None,
             _ => Some(monotonic_ns().saturating_add(nanoseconds(read(timeout)?)?)),
         };
-        let (signal, about) = wait::wait_for(process()?, wanted, deadline).map_err(|end| match end {
+        let about = wait::wait_for(process()?, wanted, deadline).map_err(|end| match end {
             wait::WaitEnd::TimedOut => EAGAIN,
             wait::WaitEnd::Interrupted => EINTR,
         })?;
         if info != 0 {
             write_user_typed(info, crate::process::signal::handler::SigInfoC::from_queue(&about)).map_err(|e| e.to_errno())?;
         }
-        Ok(signal.into())
+        Ok(about.signo.into())
     })())
 }
 

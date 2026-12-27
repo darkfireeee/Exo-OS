@@ -19,13 +19,13 @@
 
 use super::stack_ranges;
 use super::pid::{Pid, Tid};
-use crate::process::signal::queue::{RTSigQueue, SigQueue};
+use crate::process::signal::queue::SigQueue;
 use crate::scheduler::core::task::{
     Priority, ProcessId, SchedPolicy, TaskState, ThreadControlBlock, ThreadId,
 };
 use alloc::alloc::{alloc, dealloc, Layout};
 use alloc::boxed::Box;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize};
+use core::sync::atomic::{AtomicBool, AtomicU64};
 
 fn try_box_new<T>(value: T) -> Option<Box<T>> {
     let layout = Layout::new::<T>();
@@ -86,18 +86,12 @@ fn try_process_thread_box(
         core::ptr::addr_of_mut!((*raw).tid).write(tid);
         core::ptr::addr_of_mut!((*raw).addresses).write(ThreadAddress::default());
         core::ptr::addr_of_mut!((*raw).tls_gs_base).write(AtomicU64::new(0));
-        core::ptr::addr_of_mut!((*raw).tls_block).write(AtomicUsize::new(0));
-        core::ptr::addr_of_mut!((*raw).tls_size).write(0);
-        core::ptr::addr_of_mut!((*raw).detached).write(AtomicBool::new(false));
-        core::ptr::addr_of_mut!((*raw).join_done).write(AtomicBool::new(false));
-        core::ptr::addr_of_mut!((*raw).join_result).write(AtomicU64::new(0));
         core::ptr::addr_of_mut!((*raw).clear_child_tid).write(AtomicU64::new(0));
-        core::ptr::addr_of_mut!((*raw).in_handler).write(AtomicU32::new(0));
         core::ptr::addr_of_mut!((*raw).saved_mask).write(AtomicU64::new(crate::process::signal::wait::NO_SAVED_MASK));
         core::ptr::addr_of_mut!((*raw).name)
             .write(crate::scheduler::sync::spinlock::SpinLock::new([0u8; 16]));
-        SigQueue::init_at(core::ptr::addr_of_mut!((*raw).sig_queue));
-        RTSigQueue::init_at(core::ptr::addr_of_mut!((*raw).rt_sig_queue));
+        core::ptr::addr_of_mut!((*raw).has_to_end).write(AtomicBool::new(false));
+        core::ptr::addr_of_mut!((*raw).sig_queue).write(SigQueue::new());
         Some(Box::from_raw(raw))
     }
 }
@@ -145,10 +139,6 @@ enum KernelStackBacking {
 #[derive(Copy, Clone, Debug, Default)]
 #[repr(C)]
 pub struct ThreadAddress {
-    /// Base of allocated user stack (lowest address).
-    pub stack_base: u64,
-    /// User stack size (bytes).
-    pub stack_size: u64,
     /// Return instruction register (initial RIP at startup).
     pub entry_point: u64,
     /// Initial user frame pointer (RSP at startup).
@@ -157,8 +147,6 @@ pub struct ThreadAddress {
     pub tls_base: u64,
     /// First argument injected into RDI at initial entry point.
     pub entry_arg0: u64,
-    /// Pointer to userspace `pthread_t` structure.
-    pub pthread_ptr: u64,
     /// `sigaltstack` area (alternative stack for signals).
     pub sigaltstack_base: u64,
     pub sigaltstack_size: u64,
@@ -347,7 +335,13 @@ fn free_user_shadow(shadow: u64) {
 }
 
 impl Drop for ProcessThread {
+    /// One that has ended has already given back most of it: both calls find nothing then.
     fn drop(&mut self) {
+        // SAFETY: nobody runs this thread any more, or it has never run.
+        unsafe {
+            crate::scheduler::fpu::free_fpu_state(&mut self.sched_tcb);
+            crate::security::exocage::disable_cet_for_thread(&mut self.sched_tcb);
+        }
         free_user_shadow(self.sched_tcb.kpti_user_cr3());
     }
 }
@@ -420,32 +414,20 @@ pub struct ProcessThread {
     // ── TLS (Thread Local Storage) ─────────────────────────────────────────────
     /// FS base of the TLS segment. Historic name preserves existing internal ABI.
     pub tls_gs_base: AtomicU64,
-    /// Static TLS block (.tdata/.tbss segment of binary).
-    pub tls_block: AtomicUsize, // opaque *mut u8
-    /// TLS block size.
-    pub tls_size: usize,
 
-    // ── Join state ─────────────────────────────────────────────────────────────
-    /// true = detached thread (joiner will not wait).
-    pub detached: AtomicBool,
-    /// true = join completed (result available in join_result).
-    pub join_done: AtomicBool,
-    /// Return value of thread (ptr to userspace data).
-    pub join_result: AtomicU64,
+    // ── Its end ────────────────────────────────────────────────────────────────
+    /// It ends as soon as it leaves what it does, whatever its signals are: for an `execve`, or with all the others.
+    pub has_to_end: AtomicBool,
     /// Userspace address cleared and woken via futex upon thread exit (`CLONE_CHILD_CLEARTID` / `set_tid_address`).
     pub clear_child_tid: AtomicU64,
-    /// Per-thread signal handler nesting flag (0 = outside handler, 1 = inside handler).
-    pub in_handler: AtomicU32,
     /// Mask to give back after the next handler, see `signal::wait::TemporaryMask`.
     pub saved_mask: AtomicU64,
     /// Per-thread name (16 bytes max, set via `prctl(PR_SET_NAME)`).
     pub name: crate::scheduler::sync::spinlock::SpinLock<[u8; 16]>,
 
     // ── Signal queues ──────────────────────────────────────────────────────────
-    /// Standard signal queue (signals 1..31).
+    /// Those that wait for this thread.
     pub sig_queue: SigQueue,
-    /// Real-time signal queue (signals 32..63).
-    pub rt_sig_queue: RTSigQueue,
 }
 
 impl ProcessThread {
@@ -473,7 +455,7 @@ impl ProcessThread {
         sync_thread_kernel_half(cr3);
         tcb_trace(b"thread_new: sync\n");
 
-        let mut sched_tcb = try_box_new(ThreadControlBlock::new(
+        let sched_tcb = try_box_new(ThreadControlBlock::new(
             ThreadId(tid.0 as u64),
             ProcessId(pid.0),
             policy,
@@ -483,25 +465,18 @@ impl ProcessThread {
         ))?;
         tcb_trace(b"thread_new: tcb\n");
 
-        if unsafe { !crate::scheduler::fpu::save_restore::alloc_fpu_state(&mut sched_tcb) } {
-            return None;
-        }
-        tcb_trace(b"thread_new: fpu\n");
-
-        if crate::security::is_cet_global_enabled() {
-            unsafe {
-                crate::security::enable_cet_for_thread(&mut sched_tcb).ok()?;
+        // From here on, whatever it has goes with it: see its `Drop`.
+        let mut thread = try_process_thread_box(sched_tcb, kstack, pid, tid)?;
+        // SAFETY: a thread that nobody else knows.
+        unsafe {
+            if !crate::scheduler::fpu::save_restore::alloc_fpu_state(&mut thread.sched_tcb) {
+                return None;
+            }
+            if crate::security::is_cet_global_enabled() {
+                crate::security::enable_cet_for_thread(&mut thread.sched_tcb).ok()?;
             }
         }
-        tcb_trace(b"thread_new: cet\n");
-
-        let shadow = new_user_shadow(stack_top)?;
-        sched_tcb.set_kpti_user_cr3(shadow);
-        // From here on, the thread owns this table.
-        let Some(thread) = try_process_thread_box(sched_tcb, kstack, pid, tid) else {
-            free_user_shadow(shadow);
-            return None;
-        };
+        thread.sched_tcb.set_kpti_user_cr3(new_user_shadow(stack_top)?);
         sync_thread_kernel_half(cr3);
         tcb_trace(b"thread_new: final sync\n");
 

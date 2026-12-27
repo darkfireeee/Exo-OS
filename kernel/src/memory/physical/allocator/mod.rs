@@ -34,7 +34,6 @@ use crate::memory::core::{Frame, PhysAddr, PAGE_SIZE};
 
 /// Initialization order of allocators (called from memory::init()).
 ///
-/// 1. EmergencyPool (already initialized before anything else — EMERGENCY-01 RULE)
 /// 2. BitmapAllocator (early boot)
 /// 3. BuddyAllocator  (after physmap init)
 /// 4. SlabAllocator   (after buddy)

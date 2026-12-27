@@ -203,26 +203,10 @@ impl Drop for ExecFlagGuard<'_> {
 fn terminate_other_threads_for_exec(pcb: &ProcessControlBlock, survivor: &ProcessThread) {
     let survivor_ptr = survivor as *const ProcessThread as *mut ProcessThread;
     if pcb.thread_count.load(Ordering::Acquire) > 1 {
-        let sigkill = crate::process::signal::default::Signal::SIGKILL.number();
-        pcb.for_each_thread_ptr(|thread_ptr| {
-            if thread_ptr == survivor_ptr {
-                return;
-            }
-            // SAFETY: `thread_ptr` stays valid until reaped from `REAPER_QUEUE`.
-            let t = unsafe { &mut *thread_ptr };
-            t.join_result.store(0, Ordering::Release);
-            t.join_done.store(true, Ordering::Release);
-            crate::scheduler::timer::sleep::cancel_sleep_timer_for_tcb(&t.sched_tcb);
-            crate::process::signal::delivery::send_signal_to_tcb(
-                t,
-                sigkill,
-                crate::process::signal::queue::SigInfo::kernel(sigkill),
-            );
-        });
-        crate::process::thread::join::wake_joiners();
+        crate::process::signal::delivery::end_the_other_threads(pcb, survivor);
 
         // They must all be gone: the address space that they use, maybe on another processor, is
-        // about to go. A thread dies when it next enters the kernel, which its signal makes it do.
+        // about to go. A thread dies when it next enters the kernel, which this makes it do.
         while pcb.thread_count.load(Ordering::Acquire) > 1 {
             // SAFETY: a system call that holds no lock.
             if !unsafe { crate::scheduler::core::switch::cooperative_reschedule() } {
@@ -328,8 +312,7 @@ pub fn do_execve(
     // Step 3 (LAC-08 / PROC-03): block ALL signals except SIGKILL/SIGSTOP
     // BEFORE ELF loading. Prevents a signal delivered between load_elf() and
     // reset_signals_on_exec() from invoking the old handler in a
-    // partially replaced address space. The calling mask is restored after purging
-    // pending signals of the old image.
+    // partially replaced address space. The calling mask comes back after that.
     block_all_except_kill(&thread.sched_tcb);
 
     // Load new binary into address space.
@@ -396,10 +379,8 @@ pub fn do_execve(
     }
     // An address of the program before: at the end, the kernel would write there in this one.
     thread.clear_child_tid.store(0, Ordering::Release);
-    // Reset signals and purge signals from old image.
+    // The handlers go with the program. The signals that wait stay, as POSIX wants it: one of them may be the order to end.
     reset_signals_on_exec(&thread.sched_tcb);
-    thread.sig_queue.clear();
-    thread.rt_sig_queue.clear();
     thread
         .sched_tcb
         .signal_mask
@@ -411,30 +392,17 @@ pub fn do_execve(
     thread.sched_tcb.user_gs_base = 0;
 
     // Update thread addresses.
-    // FIX P2-03: compute and propagate stack_base and stack_size instead of 0
-    const PAGE_SIZE_U64: u64 = crate::memory::core::PAGE_SIZE as u64;
-    const DEFAULT_STACK_SIZE: u64 =
-        crate::memory::core::layout::USER_STACK_DEFAULT_SIZE as u64 - PAGE_SIZE_U64;
-
-    let stack_top = elf_result.initial_stack_top;
-    let stack_base = (stack_top.saturating_sub(DEFAULT_STACK_SIZE)) & !(PAGE_SIZE_U64 - 1);
-    let stack_size = stack_top.saturating_sub(stack_base);
-
     thread.addresses = ThreadAddress {
-        stack_base, // FIX P2-03
-        stack_size, // FIX P2-03
         entry_point: elf_result.entry_point,
         initial_rsp: elf_result.initial_stack_top,
         tls_base: elf_result.tls_base,
         entry_arg0: elf_result.entry_arg0,
-        pthread_ptr: 0,
         sigaltstack_base: 0,
         sigaltstack_size: 0,
     };
     thread
         .tls_gs_base
         .store(elf_result.tls_base, Ordering::Release);
-    thread.tls_size = elf_result.tls_size;
 
     // P1-05 / PROC-01: execve() does not replace the kernel stack of current thread,
     // but we explicitly republish this kstack in local arch slots to keep

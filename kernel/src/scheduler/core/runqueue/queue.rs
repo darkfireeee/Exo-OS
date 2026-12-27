@@ -2,22 +2,20 @@
 
 use super::super::task::{CpuId, SchedPolicy, TaskState, ThreadControlBlock};
 use core::ptr::NonNull;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU32, Ordering};
 use super::access::max_threads;
 use super::fair::{CfsRunQueue, NEW_THREAD_DEBIT_NS};
 use super::real_time::{RT_LEVELS, RT_QUEUE_NONE, RtRunQueue};
-use super::stats::RunQueueStats;
 
 /// Complete run queue for one logical CPU.
 ///
 /// FIX-RQ-ALIGN-01: #[repr(C, align(64))] guarantees that two adjacent
 /// PerCpuRunQueue entries in PER_CPU_RQ[MAX_CPUS] do not share cache lines on
-/// their hot fields (stats, cpu, current) -> no SMP false sharing.
-/// `stats` MUST stay at offset 0 so `yield_fast_path` in `fast_path.s` reads `stats.nr_running`.
+/// their hot fields (nr_running, cpu, current) -> no SMP false sharing.
 #[repr(C, align(64))]
 pub struct PerCpuRunQueue {
-    /// Statistics (offset 0 — hardcoded in `fast_path.s`).
-    pub stats: RunQueueStats,
+    /// Threads that wait here, without the idle one.
+    nr_running: AtomicU32,
     /// Owning CPU ID.
     pub cpu: CpuId,
     /// Real-time queue.
@@ -28,40 +26,29 @@ pub struct PerCpuRunQueue {
     pub idle_thread: Option<NonNull<ThreadControlBlock>>,
     /// Current thread (currently running).
     pub current: Option<NonNull<ThreadControlBlock>>,
-    /// Clock vruntime — monotonic time used for CFS lag.
-    pub clock_task_ns: u64,
 }
 
-// FIX-RQ-ALIGN-01 + fast_path.s yield_fast_path offset assertions.
 const _: () = assert!(
     core::mem::align_of::<PerCpuRunQueue>() >= 64,
     "FIX-RQ-ALIGN-01: PerCpuRunQueue doit être aligné sur 64 octets minimum"
-);
-const _: () = assert!(
-    core::mem::offset_of!(PerCpuRunQueue, stats)
-        + core::mem::offset_of!(RunQueueStats, nr_running)
-        == 40,
-    "yield_fast_path (fast_path.s) expects stats.nr_running at offset 40"
 );
 
 impl PerCpuRunQueue {
     /// Creates a run queue for CPU `cpu`.
     pub fn new(cpu: CpuId) -> Self {
         Self {
-            stats: RunQueueStats::new(),
+            nr_running: AtomicU32::new(0),
             cpu,
             rt: RtRunQueue::new(max_threads()),
             cfs: CfsRunQueue::new(max_threads()),
             idle_thread: None,
             current: None,
-            clock_task_ns: 0,
         }
     }
 
     #[inline(always)]
     fn dec_nr_running(&self) {
-        let prev = self.stats.nr_running.fetch_sub(1, Ordering::Relaxed);
-        self.update_load_avg(prev.saturating_sub(1) as u64);
+        self.nr_running.fetch_sub(1, Ordering::Relaxed);
     }
 
     /// Registers this CPU's idle thread (called once at boot).
@@ -90,7 +77,7 @@ impl PerCpuRunQueue {
     /// Follows the thread that runs: it is not in the queue. The clock never goes back, and never
     /// passes the first of those who wait.
     pub fn follow_running(&self, running: &ThreadControlBlock) {
-        if !matches!(running.policy, SchedPolicy::Normal | SchedPolicy::Batch) || running.is_idle() {
+        if !running.policy.is_fair() || running.is_idle() {
             return;
         }
         // SAFETY: a queued thread is alive.
@@ -100,7 +87,8 @@ impl PerCpuRunQueue {
 
     /// For a thread that has slept. It runs next if it is not more than [`CFS_WAKEUP_PREEMPT_NS`] ahead of the others:
     /// somebody has just answered it, or asks it something. Otherwise a few microseconds would send it behind a
-    /// program that never stops. If several wake at once, the one that has had the least comes first.
+    /// program that never stops. If several wake at once, the one that has had the least comes first. Those of
+    /// `SCHED_IDLE` wait for their turn.
     pub fn enqueue_woken(&mut self, tcb: NonNull<ThreadControlBlock>) -> bool {
         let is_queued = self.enqueue(tcb);
         // SAFETY: tcb is a valid NonNull, preemption disabled (invariant).
@@ -119,34 +107,22 @@ impl PerCpuRunQueue {
         if tcb_ref.state() != TaskState::Runnable {
             return false;
         }
-        if !tcb_ref.try_mark_queued() {
+        // That of a processor is known by it, and never waits with the others.
+        if tcb_ref.is_idle() || !tcb_ref.try_mark_queued() {
             return false;
         }
 
         let policy = tcb_ref.policy;
         let enqueued = match policy {
             SchedPolicy::Fifo | SchedPolicy::RoundRobin => self.rt.enqueue(tcb),
-            SchedPolicy::Normal | SchedPolicy::Batch => self.cfs.enqueue(tcb),
-            SchedPolicy::Deadline => {
-                // SCHED_DEADLINE -> dedicated EDF queue (earliest deadline first).
-                // SAFETY: preemption disabled (INVARIANT), cpu.0 < MAX_CPUS guaranteed.
-                unsafe {
-                    crate::scheduler::timer::deadline_timer::dl_enqueue(self.cpu.0 as usize, tcb)
-                }
-            }
-            SchedPolicy::Idle => false, /* handled by idle_thread */
+            SchedPolicy::Normal | SchedPolicy::Batch | SchedPolicy::Idle => self.cfs.enqueue(tcb),
         };
         if !enqueued {
             tcb_ref.clear_queued();
-            debug_assert!(
-                policy == SchedPolicy::Idle,
-                "RunQueue::enqueue: file pleine ou échec d'enfilage pour {:?}",
-                policy
-            );
+            debug_assert!(false, "RunQueue::enqueue: file pleine ou échec d'enfilage pour {policy:?}");
             return false;
         }
-        let prev = self.stats.nr_running.fetch_add(1, Ordering::Relaxed);
-        self.update_load_avg(prev as u64 + 1);
+        self.nr_running.fetch_add(1, Ordering::Relaxed);
         true
     }
 
@@ -190,13 +166,6 @@ impl PerCpuRunQueue {
                     }
                 }
             }
-            SchedPolicy::Deadline => {
-                // SCHED_DEADLINE -> remove from dedicated EDF queue.
-                // SAFETY: DL_QUEUES initialized, preemption disabled.
-                unsafe {
-                    crate::scheduler::timer::deadline_timer::dl_remove(self.cpu.0 as usize, tcb)
-                }
-            }
             _ => self.cfs.remove(tcb),
         };
         if removed {
@@ -211,42 +180,20 @@ impl PerCpuRunQueue {
     /// GUARANTEE: 100-150 cycles in non-contended mode (DOC3 target).
     /// INVARIANT: called with preemption disabled.
     pub fn pick_next(&mut self) -> Option<NonNull<ThreadControlBlock>> {
-        self.stats.picks_total.fetch_add(1, Ordering::Relaxed);
-
         // 1. Absolute priority: RT queue.
         if self.rt.count > 0 {
-            self.stats.picks_rt.fetch_add(1, Ordering::Relaxed);
             return self.dequeue_highest_rt();
         }
 
-        // 2. DEADLINE queue (EDF — earliest deadline first).
-        // SAFETY: DL_QUEUES initialized by scheduler::init() step 8.
-        let dl_candidate =
-            unsafe { crate::scheduler::timer::deadline_timer::dl_pick_next(self.cpu.0 as usize) };
-        if let Some(tcb) = dl_candidate {
-            self.stats.picks_dl.fetch_add(1, Ordering::Relaxed);
-            self.dec_nr_running();
-            return Some(tcb);
-        }
-
-        // 3. CFS queue (normal / batch).
+        // 2. The fair share.
         if !self.cfs.tasks.is_empty() {
-            self.stats.picks_cfs.fetch_add(1, Ordering::Relaxed);
             let tcb = self.cfs.dequeue_min()?;
             self.dec_nr_running();
             return Some(tcb);
         }
 
-        // 4. Idle thread (always present — not counted in nr_running).
-        self.stats.picks_idle.fetch_add(1, Ordering::Relaxed);
+        // 3. Idle thread (always present — not counted in nr_running).
         self.idle_thread
-    }
-
-    /// Updates exponential load average (EMA, α = 1/8, unit * 1024).
-    fn update_load_avg(&self, nr: u64) {
-        let old = self.stats.load_avg.load(Ordering::Relaxed);
-        let new_avg = (old * 7 + nr * 1024) >> 3;
-        self.stats.load_avg.store(new_avg, Ordering::Relaxed);
     }
 
     /// The time that its threads have had: a new one starts from there.
@@ -257,13 +204,13 @@ impl PerCpuRunQueue {
     /// Returns number of active threads (RT + CFS) as `usize`.
     #[inline(always)]
     pub fn nr_running_usize(&self) -> usize {
-        self.stats.nr_running.load(Ordering::Acquire) as usize
+        self.nr_running.load(Ordering::Acquire) as usize
     }
 
     /// Sum of CFS weights of all threads in CFS queue (for timeslice).
     pub fn total_cfs_weight(&self) -> u64 {
         // SAFETY: a queued thread is alive.
-        self.cfs.tasks.iter().map(|t| u64::from(unsafe { t.as_ref() }.priority.cfs_weight())).sum()
+        self.cfs.tasks.iter().map(|t| u64::from(unsafe { t.as_ref() }.weight())).sum()
     }
 
     /// Takes out a program that waits here and may run on `cpu`: the one that would have waited the longest.

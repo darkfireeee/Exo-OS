@@ -16,8 +16,8 @@
 // ═══════════════════════════════════════════════════════════════════════════════
 
 use crate::scheduler::core::runqueue::{CFS_MIN_GRANULARITY_US, CFS_TARGET_LATENCY_MS};
-use crate::scheduler::core::task::{SchedPolicy, ThreadControlBlock};
-use core::sync::atomic::{AtomicU64, Ordering};
+use crate::scheduler::core::task::ThreadControlBlock;
+use core::sync::atomic::Ordering;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // CFS constants
@@ -40,9 +40,6 @@ const _: () = assert!(
     "CFS wakeup preemption threshold must fit inside the target period"
 );
 
-/// Global CFS preemption counter (instrumentation).
-pub static CFS_PREEMPTIONS: AtomicU64 = AtomicU64::new(0);
-
 // ─────────────────────────────────────────────────────────────────────────────
 // CFS logic
 // ─────────────────────────────────────────────────────────────────────────────
@@ -59,7 +56,7 @@ pub fn timeslice_for(tcb: &ThreadControlBlock, nr_tasks: usize, total_weight: u6
         return CFS_TARGET_PERIOD_NS;
     }
     let nr = nr_tasks.max(1);
-    let weight = tcb.priority.cfs_weight() as u64;
+    let weight = u64::from(tcb.weight());
     let raw_slice = CFS_TARGET_PERIOD_NS
         .saturating_mul(weight)
         .checked_div(total_weight)
@@ -85,16 +82,6 @@ pub fn tick_check_preempt(
     slice_ns: u64,
     nr_tasks: usize,
 ) -> bool {
-    if tcb.policy != SchedPolicy::Normal && tcb.policy != SchedPolicy::Batch {
-        return false;
-    }
-    if nr_tasks <= 1 {
-        // Sole thread → no preemption necessary.
-        return false;
-    }
-    if elapsed_ns >= slice_ns {
-        CFS_PREEMPTIONS.fetch_add(1, Ordering::Relaxed);
-        return true;
-    }
-    false
+    // A sole thread goes on.
+    tcb.policy.is_fair() && nr_tasks > 1 && elapsed_ns >= slice_ns
 }

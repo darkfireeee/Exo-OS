@@ -73,18 +73,16 @@ To prevent deadlocks and priority inversion during blocking IPC:
 
 After `arch_boot_init()` completes early `x86_64` setup, `kernel_init(cpu_count)` executes these phases on the BSP:
 
-1. **Phase 2a — `EmergencyPool`**: `memory::physical::frame::emergency_pool::init()` (always first, `EMERGENCY-01`).
-2. **Phase 2b — Heap & CoW**: `hybrid::init()`, `cow::init()`, and post-memory LAPIC fixmap initialization (`MEMORY`).
-3. **Phase 2c — Time**: `arch::x86_64::time::time_init()` (HPET, TSC calibration, ktime seqlock) (`TIME`).
-4. **Phase 2d — GI-03 Drivers**: `drivers::init()` (IOMMU fault queue, `BOOT_TSC_KHZ` for DMA, `device_server_ipc`) (`DRIVERS`).
-5. **Phase 2e — Pre-scheduler Security**: `exoseal_boot_phase0()` (`EXOSEAL0`).
-6. **Phase 2f — Resource Root**: `process::resource::cgroup::init()`.
-7. **Phase 3 — Scheduler**: `scheduler::init()`, optional per-CPU runqueues, bootstrap idle threads, and address-space cloner registration (`SCHEDULER`).
-8. **Phase 4 — Process**: `process::init()` under an IRQ-saved guard (`PROCESS`).
-9. **Phase 5 — Security**: `security_init()`, SipHash futex seed, and `start_integrity_monitor()` (`SECURITY`).
-10. **Phase 5b — ExoPhoenix Stage0**: `exophoenix::stage0::stage0_init_all_steps(true)` (`STAGE0`).
-11. **Phase 6 — IPC**: `init_spsc_rings()`, 1 MiB zeroed SHM pool (`order = 8`), `ipc_init()`, scheduler blocking hooks, and VMM SHM map/unmap hooks (`IPC`).
-12. **Phase 7 — FS & Bridges**: `exofs_init()`, optional Kernel A blob seeding, ELF loader & `FileFaultProvider` registration, `fs_bridge_init()`, and `net_bridge_preinit()` (`FS`).
+1. **Phase 2b — Heap & CoW**: `hybrid::init()`, `cow::init()`, and post-memory LAPIC fixmap initialization (`MEMORY`).
+2. **Phase 2c — Time**: `arch::x86_64::time::time_init()` (HPET, TSC calibration, ktime seqlock) (`TIME`).
+3. **Phase 2d — GI-03 Drivers**: `drivers::init()` (IOMMU fault queue, `BOOT_TSC_KHZ` for DMA, `device_server_ipc`) (`DRIVERS`).
+4. **Phase 2e — Pre-scheduler Security**: `exoseal_boot_phase0()` (`EXOSEAL0`).
+5. **Phase 3 — Scheduler**: `scheduler::init()`, optional per-CPU runqueues, bootstrap idle threads, and address-space cloner registration (`SCHEDULER`).
+6. **Phase 4 — Process**: `process::init()` under an IRQ-saved guard (`PROCESS`).
+7. **Phase 5 — Security**: `security_init()`, SipHash futex seed, and `start_integrity_monitor()` (`SECURITY`).
+8. **Phase 5b — ExoPhoenix Stage0**: `exophoenix::stage0::stage0_init_all_steps(true)` (`STAGE0`).
+9. **Phase 6 — IPC**: `init_spsc_rings()`, 1 MiB zeroed SHM pool (`order = 8`), `ipc_init()`, scheduler blocking hooks, and VMM SHM map/unmap hooks (`IPC`).
+10. **Phase 7 — FS & Bridges**: `exofs_init()`, optional Kernel A blob seeding, ELF loader & `FileFaultProvider` registration, `fs_bridge_init()`, and `net_bridge_preinit()` (`FS`).
 
 ---
 
@@ -128,7 +126,6 @@ In addition, `Makefile` packages `exo-fat-server`, `exo-ext-server`, `exo-e1000-
 | **IPC-04** | Inline IPC payload is capped at **192 bytes** (`IpcMessage` = **200 bytes**). Larger transfers use shared memory handles. |
 | **CAP-01** | Logical Stratum 1 servers verify their `CapToken` via `verify_cap_token()` (`subtle::ConstantTimeEq`) at startup. |
 | **PHX-02** | Ring 0 and logical Stratum 1 binaries are `#![no_std]` with `panic = "abort"`. |
-| **EMERGENCY-01** | `EmergencyPool` must be initialized before the hybrid heap allocator, scheduler, or IPC. |
 
 > [!IMPORTANT]
 > **Doc-vs-code correction vs. early `VISION-STRATA.md`:** The May 2026 founding doc `docs/archive/Vision v0.2.0/VISION-STRATA.md` marked Wayland, a compositor, and GUI apps as out of scope for `v0.2.0`. The actual codebase ships `servers/exo_compositor`, `libs/exo-ui`, `libs/wayland-rs/`, and `library/std/` (`target_os = "exo"`).

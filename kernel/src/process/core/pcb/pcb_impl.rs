@@ -24,7 +24,6 @@ impl ProcessControlBlock {
     pub fn new(
         pid: Pid,
         ppid: Pid,
-        tgid: Pid,
         main_thread: ThreadId,
         creds: Credentials,
         fd_limit: usize,
@@ -34,7 +33,6 @@ impl ProcessControlBlock {
         Self::try_new(
             pid,
             ppid,
-            tgid,
             main_thread,
             creds,
             fd_limit,
@@ -49,7 +47,6 @@ impl ProcessControlBlock {
     pub fn try_new(
         pid: Pid,
         ppid: Pid,
-        tgid: Pid,
         main_thread: ThreadId,
         creds: Credentials,
         fd_limit: usize,
@@ -66,7 +63,6 @@ impl ProcessControlBlock {
             name: SpinLock::new([0u8; PROCESS_NAME_LEN]),
             image_id: SpinLock::new([0u8; 32]),
             ppid: AtomicU32::new(ppid.0),
-            tgid,
             sid: AtomicU32::new(0),
             pgid: AtomicU32::new(pid.0),
             state: AtomicU32::new(ProcessState::Creating as u32),
@@ -76,7 +72,6 @@ impl ProcessControlBlock {
             umask: AtomicU32::new(DEFAULT_UMASK),
             working_directory: SpinLock::new(None),
             pdeathsig: AtomicU32::new(0),
-            personality: AtomicU32::new(0),
             thread_count: AtomicU32::new(1),
             max_threads: AtomicU32::new(types::DEFAULT_MAX_THREADS_PER_PROCESS),
             main_thread,
@@ -89,12 +84,8 @@ impl ProcessControlBlock {
             cr3: AtomicU64::new(cr3),
             brk_current: AtomicU64::new(0),
             brk_start: AtomicU64::new(0),
-            utime_ns: AtomicU64::new(0),
-            stime_ns: AtomicU64::new(0),
-            major_faults: AtomicU64::new(0),
-            minor_faults: AtomicU64::new(0),
-            io_read_bytes: AtomicU64::new(0),
-            io_write_bytes: AtomicU64::new(0),
+            past_ns: AtomicU64::new(0),
+            children_ns: AtomicU64::new(0),
             sig_handlers: SpinLock::new(SigHandlerTable::new()),
             signal_tcb_vaddr: AtomicU64::new(0),
             main_thread_rawptr: AtomicPtr::new(core::ptr::null_mut()),
@@ -259,14 +250,15 @@ impl ProcessControlBlock {
         self.pdeathsig.store(sig, Ordering::Release);
     }
 
-    #[inline(always)]
-    pub fn personality(&self) -> u32 {
-        self.personality.load(Ordering::Acquire)
-    }
-
-    #[inline(always)]
-    pub fn set_personality(&self, persona: u32) -> u32 {
-        self.personality.swap(persona, Ordering::AcqRel)
+    /// Time that the process has had on the processors.
+    pub fn time_used_ns(&self) -> u64 {
+        // The list stays locked: nobody frees a thread meanwhile.
+        let threads = self.threads.lock();
+        let time_of = |&thread: &*mut crate::process::core::tcb::ProcessThread| {
+            // SAFETY: a thread leaves the list before it is freed.
+            unsafe { thread.as_ref() }.map_or(0, |thread| crate::scheduler::core::switch::time_used_ns(&thread.sched_tcb))
+        };
+        self.past_ns.load(Ordering::Acquire) + threads.iter().map(time_of).sum::<u64>()
     }
 
     #[inline(always)]

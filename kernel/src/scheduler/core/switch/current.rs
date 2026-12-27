@@ -1,7 +1,7 @@
 //! Which thread each processor runs, and how long it has.
 
 use super::super::preempt::MAX_CPUS;
-use super::super::task::{CpuId, SchedPolicy, ThreadControlBlock};
+use super::super::task::{CpuId, ThreadControlBlock};
 use crate::arch::x86_64::{cpu::tsc, smp::percpu};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -29,13 +29,20 @@ pub fn account_running_vruntime(cpu_idx: usize, tcb: &ThreadControlBlock) {
     let idx = cpu_idx.min(MAX_CPUS - 1);
     let now_tsc = tsc::read_tsc();
     let prev_tsc = LAST_VRUNTIME_TSC[idx].swap(now_tsc, Ordering::AcqRel);
-    if prev_tsc != 0
-        && !tcb.is_idle()
-        && matches!(tcb.policy, SchedPolicy::Normal | SchedPolicy::Batch)
-    {
+    if prev_tsc != 0 && !tcb.is_idle() && tcb.policy.is_fair() {
         let delta_ns = tsc::tsc_cycles_to_ns(now_tsc.wrapping_sub(prev_tsc));
-        tcb.advance_vruntime(delta_ns, tcb.priority.cfs_weight());
+        tcb.advance_vruntime(delta_ns, tcb.weight());
     }
+}
+
+/// Time that a thread has had on processors, that of now included.
+pub fn time_used_ns(thread: &ThreadControlBlock) -> u64 {
+    let before = thread.run_time_acc.load(Ordering::Relaxed);
+    let cpu = thread.current_cpu().0 as usize;
+    let runs_now = CURRENT_THREAD_PER_CPU.get(cpu).is_some_and(|current| current.load(Ordering::Acquire) == core::ptr::from_ref(thread) as usize);
+    // One that switches meanwhile makes this a little wrong.
+    let since = if runs_now { percpu::per_cpu(cpu).last_switch_tsc } else { 0 };
+    if since == 0 { before } else { before + tsc::tsc_cycles_to_ns(tsc::read_tsc().saturating_sub(since)) }
 }
 
 /// Optional hook called on the outgoing thread before state transition.

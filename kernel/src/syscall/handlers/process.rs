@@ -36,7 +36,12 @@ pub fn sys_wait4(pid: u64, status_ptr: u64, options: u64, _rusage: u64, _a5: u64
     let tcb = unsafe { &*(tcb_ptr as *const ThreadControlBlock) };
     let caller_pid = Pid(tcb.pid.0);
     let wait_pid = pid as i32;
-    let opts = WaitOptions(options as u32);
+    const KNOWN: u32 = WaitOptions::WNOHANG | WaitOptions::WUNTRACED | WaitOptions::WCONTINUED;
+    // `__WNOTHREAD`, `__WALL` and `__WCLONE` say nothing here.
+    if options as u32 & !(KNOWN | 0xE000_0000) != 0 {
+        return EINVAL;
+    }
+    let opts = WaitOptions(options as u32 & KNOWN | WaitOptions::WEXITED);
 
     match do_waitpid(caller_pid, wait_pid, opts, tcb) {
         Ok(result) => {
@@ -52,7 +57,6 @@ pub fn sys_wait4(pid: u64, status_ptr: u64, options: u64, _rusage: u64, _a5: u64
         Err(WaitError::WouldBlock) => 0,
         Err(WaitError::NoChild) => ECHILD,
         Err(WaitError::Interrupted) => EINTR,
-        Err(WaitError::InvalidPid) => EINVAL,
     }
 }
 
@@ -86,31 +90,18 @@ pub fn sys_waitid(idtype: u64, id: u64, infop: u64, options: u64, _rusage: u64, 
         _ => return EINVAL,
     };
 
-    // Conversion of waitid flags -> WaitOptions.
-    // WNOHANG=1, WSTOPPED=2, WEXITED=4, WCONTINUED=8
-    let mut wo = WaitOptions(0);
-    if options & 0x1 != 0 {
-        wo.0 |= WaitOptions::WNOHANG;
-    } // WNOHANG
-    if options & 0x2 != 0 {
-        wo.0 |= WaitOptions::WUNTRACED;
-    } // WSTOPPED
-    if options & 0x8 != 0 {
-        wo.0 |= WaitOptions::WCONTINUED;
-    } // WCONTINUED
-      // WEXITED=4 is equivalent to normal mode (no additional flag).
+    const KNOWN: u32 = WaitOptions::WNOHANG | WAIT_FOR | WaitOptions::WNOWAIT;
+    const WAIT_FOR: u32 = WaitOptions::WEXITED | WaitOptions::WUNTRACED | WaitOptions::WCONTINUED;
+    if options > u64::from(u32::MAX) || options as u32 & !(KNOWN | 0xE000_0000) != 0 || options as u32 & WAIT_FOR == 0 {
+        return EINVAL;
+    }
+    let wo = WaitOptions(options as u32 & KNOWN);
 
     match do_waitpid(caller_pid, wait_pid, wo, tcb) {
         Ok(result) => {
             if infop != 0 {
-                // Fill siginfo_t (x86_64 musl/Linux layout):
-                // [0]  si_signo (int32) = SIGCHLD = 17
-                // [4]  si_errno (int32) = 0
-                // [8]  si_code  (int32) = CLD_EXITED=1 or CLD_KILLED=2
-                // [12] si_pid   (int32) = child PID
-                // [16] si_uid   (uint32) = 0
-                // [20] si_status(int32) = raw status code (unshifted)
-                // [24..128] = zeroes
+                // siginfo_t of x86_64: si_signo, si_errno, si_code, then the union, aligned on 8 bytes: si_pid (16),
+                // si_uid (20), si_status (24).
                 const SIGCHLD: i32 = 17;
                 const CLD_EXITED: i32 = 1;
                 const CLD_KILLED: i32 = 2;
@@ -128,9 +119,8 @@ pub fn sys_waitid(idtype: u64, id: u64, infop: u64, options: u64, _rusage: u64, 
                 siginfo[0..4].copy_from_slice(&SIGCHLD.to_ne_bytes());
                 siginfo[4..8].copy_from_slice(&0i32.to_ne_bytes());
                 siginfo[8..12].copy_from_slice(&si_code.to_ne_bytes());
-                siginfo[12..16].copy_from_slice(&(result.pid.0 as i32).to_ne_bytes());
-                siginfo[16..20].copy_from_slice(&0u32.to_ne_bytes());
-                siginfo[20..24].copy_from_slice(&si_status.to_ne_bytes());
+                siginfo[16..20].copy_from_slice(&(result.pid.0 as i32).to_ne_bytes());
+                siginfo[24..28].copy_from_slice(&si_status.to_ne_bytes());
                 if copy_to_user(infop as *mut u8, siginfo.as_ptr(), siginfo.len()).is_err() {
                     return EFAULT;
                 }
@@ -149,6 +139,5 @@ pub fn sys_waitid(idtype: u64, id: u64, infop: u64, options: u64, _rusage: u64, 
         }
         Err(WaitError::NoChild) => ECHILD,
         Err(WaitError::Interrupted) => EINTR,
-        Err(WaitError::InvalidPid) => EINVAL,
     }
 }

@@ -60,7 +60,6 @@ pub fn start_integrity_monitor() {
     use crate::process::lifecycle::create::{create_kthread, KthreadParams};
     use crate::scheduler::core::task::Priority;
     let _ = create_kthread(&KthreadParams {
-        name: "integrity-mon",
         entry: integrity_monitor_loop,
         arg: 0,
         target_cpu: 0,

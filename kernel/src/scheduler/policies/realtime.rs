@@ -18,7 +18,6 @@
 // ═══════════════════════════════════════════════════════════════════════════════
 
 use crate::scheduler::core::task::{SchedPolicy, ThreadControlBlock};
-use core::sync::atomic::{AtomicU64, Ordering};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Constants
@@ -37,9 +36,6 @@ const _: () = assert!(
     "RT runqueue does not cover POSIX RT priorities"
 );
 
-/// RR quantum expirations.
-pub static RR_QUANTUM_EXPIRATIONS: AtomicU64 = AtomicU64::new(0);
-
 // ─────────────────────────────────────────────────────────────────────────────
 // SCHED_RR logic
 // ─────────────────────────────────────────────────────────────────────────────
@@ -49,12 +45,5 @@ pub static RR_QUANTUM_EXPIRATIONS: AtomicU64 = AtomicU64::new(0);
 /// Returns `true` if quantum expired (thread must be re-enqueued at
 /// the end of its priority queue).
 pub fn rr_tick(tcb: &ThreadControlBlock, elapsed_since_schedule_ns: u64) -> bool {
-    if tcb.policy != SchedPolicy::RoundRobin {
-        return false;
-    }
-    if elapsed_since_schedule_ns >= RR_TIMESLICE_NS {
-        RR_QUANTUM_EXPIRATIONS.fetch_add(1, Ordering::Relaxed);
-        return true;
-    }
-    false
+    tcb.policy == SchedPolicy::RoundRobin && elapsed_since_schedule_ns >= RR_TIMESLICE_NS
 }

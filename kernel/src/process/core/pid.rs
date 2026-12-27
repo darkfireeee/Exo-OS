@@ -230,8 +230,6 @@ unsafe impl Send for PidAllocator {}
 pub enum PidAllocError {
     /// No more IDs available.
     Exhausted,
-    /// Requested ID is already in use (explicit reservation only).
-    AlreadyUsed,
 }
 
 impl PidAllocator {

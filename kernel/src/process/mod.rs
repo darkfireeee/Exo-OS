@@ -13,18 +13,16 @@
 // SUBMODULES:
 //   core/       — pid.rs, pcb.rs, tcb.rs (process extensions), registry.rs
 //   lifecycle/  — create, fork, exec, exit, wait, reap
-//   thread/     — creation, join, detach, TLS, pthread_compat
+//   thread/     — creation
 //   signal/     — delivery, handler, mask, queue, default  ← moved from scheduler/
 //   state/      — state machine, wakeup (DmaWakeupHandler impl)
 //   oom.rs      — who dies when user memory runs out
-//   resource/   — rlimit, usage, cgroup
 //
 // INIT SEQUENCE (global step 20):
 //   1. core::pid::init()
 //   2. core::registry::init()
 //   3. lifecycle::reap::init_reaper()
 //   4. state::wakeup::register_with_dma()
-//   5. resource::cgroup::init() (idempotent; root already prepared before runqueues)
 //
 // ABSOLUTE RULES:
 //   • PROC-01: exec() via abstract ElfLoader trait
@@ -44,7 +42,6 @@ pub mod auxv;
 pub mod core;
 pub mod lifecycle;
 pub mod oom;
-pub mod resource;
 pub mod signal;
 pub mod state;
 pub mod thread;
@@ -65,8 +62,6 @@ pub struct ProcessInitParams {
     pub max_pids: usize,
     /// Maximum number of concurrent threads.
     pub max_tids: usize,
-    /// Kernel stack per thread (bytes, multiple of PAGE_SIZE).
-    pub kstack_size: usize,
 }
 
 impl Default for ProcessInitParams {
@@ -74,7 +69,6 @@ impl Default for ProcessInitParams {
         Self {
             max_pids: 32768,
             max_tids: crate::scheduler::core::max_threads(),
-            kstack_size: self::core::tcb::KSTACK_SIZE,
         }
     }
 }
@@ -90,7 +84,6 @@ pub unsafe fn init(params: &ProcessInitParams) {
     self::core::registry::init(params.max_pids);
     self::lifecycle::reap::init_reaper();
     self::state::wakeup::register_with_dma();
-    self::resource::cgroup::init();
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

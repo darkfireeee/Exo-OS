@@ -34,9 +34,9 @@ On `x86_64`, hardware privilege levels 1 and 2 are **not** used. System servers 
 
 Enforced by architecture and audited across `kernel/src/lib.rs`:
 
-1. **Layer 0 — `memory/`**: `EmergencyPool` (initialized first), physical buddy/frame allocator, SLUB/hybrid heap, CoW, VMA, KPTI, and IOMMU hardware tables (`memory/dma/iommu/`).
+1. **Layer 0 — `memory/`**: physical buddy/frame allocator, SLUB/hybrid heap, CoW, VMA, KPTI, and IOMMU hardware tables (`memory/dma/iommu/`).
 2. **Layer 1 — `scheduler/`**: per-CPU runqueues, TCB, context switch, lazy FPU, SMP load balancing.
-3. **Layer 1.5 — `process/`**: PCB registry, `fork`/`execve`/`exit`, POSIX signals, 0-syscall `SignalTcb` (`AT_SIGNAL_TCB = 51`), cgroups.
+3. **Layer 1.5 — `process/`**: PCB registry, `fork`/`execve`/`exit`, POSIX signals, 0-syscall `SignalTcb` (`AT_SIGNAL_TCB = 51`).
 4. **Layer 2a — `security/`**: `ExoSeal`, `ExoVeil`, `ExoCage`, `ExoKairos`, `ExoLedger`, `ExoArgos`, `ExoNmi`, capabilities, Zero-Trust `pledge()`, 101-route `ipc_policy.rs`, kernel CSPRNG & crypto.
 5. **Layer 2b — `ipc/`**: 200-byte fixed `IpcMessage` (`192 B` inline payload, unforgeable kernel `sender_pid`), `SpscRing`, SHM handles, raw mailboxes.
 6. **Layer 3 — `fs/`**: ExoFS object filesystem, `exofs_hal/`, and ELF64 loader (`PT_TLS`, `auxv`).

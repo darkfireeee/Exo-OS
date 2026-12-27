@@ -11,7 +11,7 @@ pub unsafe extern "C" fn do_divide_error(frame: *mut ExceptionFrame) {
     EXC_COUNTERS[0].fetch_add(1, Ordering::Relaxed);
 
     if frame.from_userspace() {
-        queue_signal_for_current(crate::process::signal::Signal::SIGFPE);
+        queue_signal_for_current(crate::process::signal::Signal::SIGFPE, frame.rip);
         exception_return_to_user(frame);
     } else {
         kernel_fault_exception("Division par zéro kernel", frame);
@@ -26,7 +26,8 @@ pub unsafe extern "C" fn do_debug(frame: *mut ExceptionFrame) {
     EXC_COUNTERS[1].fetch_add(1, Ordering::Relaxed);
 
     if frame.from_userspace() {
-        // SIGTRAP → ptrace/GDB
+        // It runs itself step by step (the flag TF), or asked for it: nobody else can.
+        queue_signal_for_current(crate::process::signal::Signal::SIGTRAP, frame.rip);
         exception_return_to_user(frame);
     } else {
         kernel_panic_exception("#DB kernel", frame);
@@ -63,7 +64,7 @@ pub unsafe extern "C" fn do_breakpoint(frame: *mut ExceptionFrame) {
     EXC_COUNTERS[3].fetch_add(1, Ordering::Relaxed);
 
     if frame.from_userspace() {
-        // SIGTRAP
+        queue_signal_for_current(crate::process::signal::Signal::SIGTRAP, frame.rip);
         exception_return_to_user(frame);
     }
     // Kernel: kprobe or kernel debug
@@ -76,7 +77,7 @@ pub unsafe extern "C" fn do_overflow(frame: *mut ExceptionFrame) {
     let frame = unsafe { &mut *frame };
     EXC_COUNTERS[4].fetch_add(1, Ordering::Relaxed);
     if frame.from_userspace() {
-        queue_signal_for_current(crate::process::signal::Signal::SIGFPE);
+        queue_signal_for_current(crate::process::signal::Signal::SIGFPE, frame.rip);
         exception_return_to_user(frame);
     } else {
         kernel_fault_exception("Overflow kernel", frame);
@@ -90,7 +91,7 @@ pub unsafe extern "C" fn do_bound_range(frame: *mut ExceptionFrame) {
     let frame = unsafe { &mut *frame };
     EXC_COUNTERS[5].fetch_add(1, Ordering::Relaxed);
     if frame.from_userspace() {
-        queue_signal_for_current(crate::process::signal::Signal::SIGSEGV);
+        queue_signal_for_current(crate::process::signal::Signal::SIGSEGV, frame.rip);
         exception_return_to_user(frame);
     } else {
         kernel_fault_exception("Bound Range kernel", frame);
@@ -115,7 +116,7 @@ pub unsafe extern "C" fn do_invalid_opcode(frame: *mut ExceptionFrame) {
         // (do_invalid_opcode loop → iretq → same opcode) freezing the entire system.
         // Like #PF/#GP, we queue SIGILL then return to Ring 3: the
         // signal is delivered (handler or termination) instead of looping.
-        queue_signal_for_current(crate::process::signal::Signal::SIGILL);
+        queue_signal_for_current(crate::process::signal::Signal::SIGILL, frame.rip);
         exception_return_to_user(frame);
     } else {
         kernel_fault_exception("Invalid Opcode kernel", frame);
@@ -220,7 +221,7 @@ pub unsafe extern "C" fn do_segment_not_present(frame: *mut ExceptionFrame) {
     let frame = unsafe { &mut *frame };
     EXC_COUNTERS[11].fetch_add(1, Ordering::Relaxed);
     if frame.from_userspace() {
-        queue_signal_for_current(crate::process::signal::Signal::SIGBUS);
+        queue_signal_for_current(crate::process::signal::Signal::SIGBUS, frame.rip);
         exception_return_to_user(frame);
     } else {
         kernel_fault_exception("Segment Not Present kernel", frame);
@@ -234,7 +235,7 @@ pub unsafe extern "C" fn do_stack_fault(frame: *mut ExceptionFrame) {
     let frame = unsafe { &mut *frame };
     EXC_COUNTERS[12].fetch_add(1, Ordering::Relaxed);
     if frame.from_userspace() {
-        queue_signal_for_current(crate::process::signal::Signal::SIGSEGV);
+        queue_signal_for_current(crate::process::signal::Signal::SIGSEGV, frame.rip);
         exception_return_to_user(frame);
     } else {
         kernel_fault_exception("Stack Fault kernel", frame);
@@ -255,7 +256,7 @@ pub unsafe extern "C" fn do_general_protection(frame: *mut ExceptionFrame) {
         // FIX-GP-SIGSEGV: Ring 3 #GP must deliver SIGSEGV. The old code set
         // NO signal and returned to same instruction → #GP in a
         // loop (silent livelock). Same handling as #PF/#UD.
-        queue_signal_for_current(crate::process::signal::Signal::SIGSEGV);
+        queue_signal_for_current(crate::process::signal::Signal::SIGSEGV, frame.rip);
         exception_return_to_user(frame);
     } else {
         kernel_fault_exception("#GP kernel", frame);
@@ -268,7 +269,7 @@ pub unsafe extern "C" fn do_x87_fp(frame: *mut ExceptionFrame) {
     let frame = unsafe { &mut *frame };
     EXC_COUNTERS[16].fetch_add(1, Ordering::Relaxed);
     if frame.from_userspace() {
-        queue_signal_for_current(crate::process::signal::Signal::SIGFPE);
+        queue_signal_for_current(crate::process::signal::Signal::SIGFPE, frame.rip);
         exception_return_to_user(frame);
     } else {
         kernel_fault_exception("#MF x87 kernel", frame);
@@ -282,7 +283,7 @@ pub unsafe extern "C" fn do_alignment_check(frame: *mut ExceptionFrame) {
     let frame = unsafe { &mut *frame };
     EXC_COUNTERS[17].fetch_add(1, Ordering::Relaxed);
     if frame.from_userspace() {
-        queue_signal_for_current(crate::process::signal::Signal::SIGBUS);
+        queue_signal_for_current(crate::process::signal::Signal::SIGBUS, frame.rip);
         exception_return_to_user(frame);
     } else {
         kernel_fault_exception("#AC kernel", frame);
@@ -308,7 +309,7 @@ pub unsafe extern "C" fn do_simd_fp(frame: *mut ExceptionFrame) {
     let frame = unsafe { &mut *frame };
     EXC_COUNTERS[19].fetch_add(1, Ordering::Relaxed);
     if frame.from_userspace() {
-        queue_signal_for_current(crate::process::signal::Signal::SIGFPE);
+        queue_signal_for_current(crate::process::signal::Signal::SIGFPE, frame.rip);
         exception_return_to_user(frame);
     } else {
         kernel_fault_exception("#XM SIMD FP kernel", frame);
@@ -322,7 +323,7 @@ pub unsafe extern "C" fn do_virtualization(frame: *mut ExceptionFrame) {
     let frame = unsafe { &mut *frame };
     EXC_COUNTERS[20].fetch_add(1, Ordering::Relaxed);
     if frame.from_userspace() {
-        queue_signal_for_current(crate::process::signal::Signal::SIGSEGV);
+        queue_signal_for_current(crate::process::signal::Signal::SIGSEGV, frame.rip);
         exception_return_to_user(frame);
     } else {
         kernel_panic_exception("#VE virtualization kernel", frame);

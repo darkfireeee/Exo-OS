@@ -338,10 +338,13 @@ fn read_clock(clkid: u64) -> Result<Timespec, i64> {
             monotonic_ns().saturating_add(crate::scheduler::timer::clock::realtime_offset_ns())
         }
         // CLOCK_PROCESS_CPUTIME_ID / CLOCK_THREAD_CPUTIME_ID
-        CLOCK_PROCESS_CPUTIME | CLOCK_THREAD_CPUTIME => {
-            // TaskStats is separate from TCB (TCB = 128B fixed, no stats field).
-            // Returns 0 pending TaskStats pointer in extended TCB.
-            0u64
+        CLOCK_PROCESS_CPUTIME => crate::process::core::registry::PROCESS_REGISTRY
+            .find_by_pid(crate::process::core::pid::Pid(syscall_current_pid()))
+            .map_or(0, |pcb| pcb.time_used_ns()),
+        CLOCK_THREAD_CPUTIME => {
+            let thread = crate::scheduler::core::switch::current_thread_raw();
+            // SAFETY: the thread that calls, if there is one.
+            unsafe { thread.as_ref() }.map_or(0, crate::scheduler::core::switch::time_used_ns)
         }
         _ => return Err(super::numbers::EINVAL),
     };
@@ -399,7 +402,7 @@ pub fn sys_sched_yield() -> i64 {
         if tcb_ptr != 0 {
             let tcb = &mut *(tcb_ptr as *mut crate::scheduler::ThreadControlBlock);
             let cpu_id = tcb.current_cpu();
-            crate::scheduler::schedule_yield(cpu_id, tcb);
+            crate::scheduler::schedule_yield(cpu_id, tcb, true);
         }
     }
     0

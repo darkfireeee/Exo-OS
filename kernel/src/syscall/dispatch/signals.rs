@@ -5,6 +5,11 @@
 //! - Check and deliver pending signals before SYSRETQ (RULE SIGNAL-01)
 
 use crate::arch::x86_64::syscall::SyscallFrame;
+use crate::syscall::errno::EINTR;
+use crate::syscall::numbers::{
+    SYS_ACCEPT, SYS_CONNECT, SYS_FCNTL, SYS_FLOCK, SYS_FUTEX, SYS_IOCTL, SYS_READ, SYS_READV, SYS_RECVFROM,
+    SYS_RECVMSG, SYS_SENDMSG, SYS_SENDTO, SYS_WAIT4, SYS_WAITID, SYS_WRITE, SYS_WRITEV,
+};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Special processing for rt_sigreturn (SIG-13 / SIG-14)
@@ -122,7 +127,6 @@ pub fn handle_sigreturn_inplace(frame: &mut SyscallFrame) {
                 if crate::memory::core::address::is_user_canonical(regs.fs_base) {
                     thread.tls_gs_base.store(regs.fs_base, Ordering::Release);
                 }
-                thread.in_handler.store(0, Ordering::Release);
                 crate::process::signal::delivery::sync_pending_after_unblock(thread, safe_mask);
             }
             if pcb.thread_count.load(Ordering::Acquire) <= 1 {
@@ -142,6 +146,18 @@ pub fn handle_sigreturn_inplace(frame: &mut SyscallFrame) {
     }
 }
 
+/// Calls that have done nothing yet when a signal cuts them, and that do the same if they begin again. The others have a
+/// time that would begin again too (`poll`, `nanosleep`…), or wait for the signal itself.
+fn may_begin_again(call: u64, frame: &crate::process::signal::delivery::SyscallFrame) -> bool {
+    match call {
+        SYS_READ | SYS_WRITE | SYS_READV | SYS_WRITEV | SYS_IOCTL | SYS_FLOCK | SYS_FCNTL | SYS_WAIT4 | SYS_WAITID => true,
+        SYS_ACCEPT | SYS_CONNECT | SYS_SENDTO | SYS_RECVFROM | SYS_SENDMSG | SYS_RECVMSG => true,
+        // Without a limit of time.
+        SYS_FUTEX => frame.user_r10 == 0,
+        _ => false,
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Pending signal verification and delivery
 // ─────────────────────────────────────────────────────────────────────────────
@@ -157,8 +173,10 @@ pub fn handle_sigreturn_inplace(frame: &mut SyscallFrame) {
 /// Reads `gs:[0x20]` → TCB pointer → `signal_pending` field.
 /// If set → calls `process::signal::delivery::handle_pending_signals()`.
 /// Delivery modifies the frame if it installs a userspace handler.
+///
+/// `call` is the one that ends, if it was an ordinary one.
 #[inline]
-pub fn check_and_deliver_signals(frame: &mut SyscallFrame) {
+pub fn check_and_deliver_signals(frame: &mut SyscallFrame, call: Option<u64>) {
     // SAFETY: Active kernel GS in this context (SWAPGS in ASM stub).
     // gs:[0x20] contains TCB pointer, potentially null if not yet
     // initialized (kernel case before first fork → no signal possible).
@@ -229,7 +247,8 @@ pub fn check_and_deliver_signals(frame: &mut SyscallFrame) {
         user_ss: 0x23, // Ring3 SS
     };
 
-    handle_pending_signals(thread, &mut d_frame);
+    let cut = call.filter(|&call| d_frame.user_rax as i64 == EINTR && may_begin_again(call, &d_frame));
+    handle_pending_signals(thread, &mut d_frame, cut);
 
     // Propagate potential modifications (e.g. redirected RIP, RSP to sigaltstack).
     frame.rcx = d_frame.user_rip;

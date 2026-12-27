@@ -95,7 +95,6 @@ pub fn exofs_init() -> Result<(), ExofsError> {
 
     // Phase 4: Background GC/writeback threads
     let gc_params = KthreadParams {
-        name: "exofs-gc",
         entry: exofs_gc_kthread,
         arg: 0,
         target_cpu: 0,
@@ -105,7 +104,6 @@ pub fn exofs_init() -> Result<(), ExofsError> {
     fsdbg(b'5');
 
     let writeback_params = KthreadParams {
-        name: "exofs-writeback",
         entry: exofs_writeback_kthread,
         arg: 0,
         target_cpu: 0,

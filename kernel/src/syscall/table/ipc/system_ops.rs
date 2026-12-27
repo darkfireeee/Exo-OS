@@ -143,8 +143,9 @@ pub fn sys_exo_process_list(
             state: pcb.state.load(Ordering::Acquire),
             threads: pcb.thread_count.load(Ordering::Acquire),
             name: pcb.name_snapshot(),
-            utime_ns: pcb.utime_ns.load(Ordering::Acquire),
-            stime_ns: pcb.stime_ns.load(Ordering::Acquire),
+            utime_ns: pcb.time_used_ns(),
+            // That of the kernel for this process is not counted apart.
+            stime_ns: 0,
         };
         let dst = (buf_ptr as *mut u8).wrapping_add(written * expected);
         let src = &entry as *const ExoProcessInfo as *const u8;

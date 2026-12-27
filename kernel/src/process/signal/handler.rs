@@ -128,12 +128,12 @@ pub struct SigInfoC {
     pub si_errno: i32,
     pub si_code: i32,
     pub _pad1: i32,
-    pub si_pid: u32,
-    pub si_uid: u32,
-    pub si_value_int: i32,
+    /// `si_pid` and `si_uid`, or `si_addr` for an instruction.
+    pub about: [u32; 2],
+    /// `si_status` of a child.
+    pub si_status: i32,
     pub _pad2: i32,
-    pub si_value_ptr: u64,
-    pub _rest: [u8; 88],
+    pub _rest: [u8; 96],
 }
 
 impl Default for SigInfoC {
@@ -145,15 +145,8 @@ impl Default for SigInfoC {
 
 impl SigInfoC {
     pub fn from_queue(info: &SigInfo) -> Self {
-        Self {
-            si_signo: info.signo as i32,
-            si_code: info.code,
-            si_pid: info.sender_pid,
-            si_uid: info.sender_uid,
-            si_value_int: info.value_int,
-            si_value_ptr: info.value_ptr,
-            ..Default::default()
-        }
+        let about = if info.address != 0 { [info.address as u32, (info.address >> 32) as u32] } else { [info.sender_pid, info.sender_uid] };
+        Self { si_signo: info.signo as i32, si_code: info.code, about, si_status: info.status, ..Default::default() }
     }
 }
 
@@ -447,7 +440,6 @@ pub fn setup_signal_frame(
         .sched_tcb
         .signal_mask
         .store(safe_new_mask, Ordering::Release);
-    thread.in_handler.store(1, Ordering::Release);
     if is_single_threaded {
         if let Some(stcb) = sig_tcb_opt {
             stcb.set_mask(safe_new_mask);

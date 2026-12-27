@@ -2,7 +2,6 @@
 
 use super::super::preempt::MAX_CPUS;
 use super::super::task::{CpuId, TaskState, ThreadControlBlock};
-use core::sync::atomic::Ordering;
 use super::{context_switch, idle_sched_trace};
 use super::current::{account_running_vruntime, current_thread_raw};
 
@@ -15,13 +14,17 @@ use super::current::{account_running_vruntime, current_thread_raw};
 ///
 /// Called from: sys_sched_yield(), mutex_lock() (contention), condvar_wait().
 ///
+/// `is_asked` says that the thread itself wants somebody else to run: otherwise, one with a fixed priority that is still
+/// the first goes on.
+///
 /// # Safety
 /// `rq` and `current` must be valid, executed in context of current thread.
 pub unsafe fn schedule_yield(
     cpu_id: CpuId,
     current: &mut ThreadControlBlock,
+    is_asked: bool,
 ) -> bool {
-    use crate::scheduler::core::pick_next::{pick_next_task, PickResult};
+    use crate::scheduler::core::pick_next::pick_next_task;
     use crate::scheduler::core::preempt::IrqGuard;
     use core::ptr::NonNull;
 
@@ -53,16 +56,13 @@ pub unsafe fn schedule_yield(
             return false;
         }
 
-        let next_pick = match pick_next_task(&mut rq, None) {
-            PickResult::Switch(next) if next != ptr => Some(next),
-            PickResult::Switch(_) => {
+        let next_pick = match pick_next_task(&mut rq) {
+            Some(next) if next != ptr => Some(next),
+            Some(_) => {
                 // Current was chosen and dequeued. If another thread is ready,
                 // pick it and re-enqueue current behind it; otherwise yield is a no-op.
-                let replacement = if rq.nr_running_usize() > 0 {
-                    match pick_next_task(&mut rq, None) {
-                        PickResult::Switch(next) if next != ptr => Some(next),
-                        _ => None,
-                    }
+                let replacement = if rq.nr_running_usize() > 0 && (is_asked || current.policy.is_fair()) {
+                    pick_next_task(&mut rq).filter(|&next| next != ptr)
                 } else {
                     None
                 };
@@ -82,7 +82,7 @@ pub unsafe fn schedule_yield(
                     None
                 }
             }
-            PickResult::KeepRunning | PickResult::GoIdle => {
+            None => {
                 let _ = rq.remove(ptr);
                 current.set_state(TaskState::Running);
                 rq.current = Some(ptr);
@@ -146,7 +146,7 @@ unsafe fn schedule_current(force: bool) -> bool {
         crate::scheduler::smp::placement::leave_forbidden_processor(current);
         return true;
     }
-    schedule_yield(cpu_id, current)
+    schedule_yield(cpu_id, current, force)
 }
 
 /// Honors `NEED_RESCHED` set by tick timer or IPI before returning
@@ -214,7 +214,7 @@ pub fn let_interrupts_in(harmless_locks: u32) {
     #[cfg(all(target_arch = "x86_64", not(test)))]
     {
         use crate::scheduler::sync::held;
-        use core::sync::atomic::AtomicU64;
+        use core::sync::atomic::{AtomicU64, Ordering};
         // The heartbeat moves every 20 ticks, and each window lets one tick in.
         const PERIOD_NS: u64 = 50_000_000;
         static LAST_NS: AtomicU64 = AtomicU64::new(0);
@@ -260,7 +260,7 @@ pub fn let_interrupts_in(harmless_locks: u32) {
 /// Scheduler and CPU run queue must be initialized, and current TCB
 /// must be the published idle TCB for this CPU or a valid kernel TCB.
 pub unsafe fn schedule_idle_cpu_once(cpu_id: CpuId) -> bool {
-    use crate::scheduler::core::pick_next::{pick_next_task, PickResult};
+    use crate::scheduler::core::pick_next::pick_next_task;
     use crate::scheduler::core::preempt::IrqGuard;
     use crate::scheduler::core::runqueue::run_queue;
     use core::ptr::NonNull;
@@ -285,14 +285,14 @@ pub unsafe fn schedule_idle_cpu_once(cpu_id: CpuId) -> bool {
             None
         } else {
             let _ = current.take_need_resched();
-            match pick_next_task(&mut rq, Some(current_nn)) {
-                PickResult::Switch(next) if next != current_nn => {
+            match pick_next_task(&mut rq) {
+                Some(next) if next != current_nn => {
                     idle_sched_trace(b"idle_sched: picked\n");
                     rq.current = Some(next);
                     let flags = rq.unlock_keep_irqs();
                     Some((next, flags))
                 }
-                PickResult::Switch(_) | PickResult::KeepRunning | PickResult::GoIdle => {
+                _ => {
                     idle_sched_trace(b"idle_sched: no next\n");
                     None
                 }

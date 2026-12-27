@@ -74,15 +74,6 @@ pub const PER_CPU_POOL_BATCH_ORDER: usize = 5;
 pub const PER_CPU_POOL_BATCH: usize = 1 << PER_CPU_POOL_BATCH_ORDER;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// EMERGENCY POOL
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Number of WaitNodes pre-allocated at boot in EmergencyPool
-/// MUST be initialized BEFORE any other kernel module (RULE EMERGENCY-01)
-/// RULE SCHED-POOL (V-12): >= 256 — otherwise trivial exhaustion DoS.
-pub const EMERGENCY_POOL_SIZE: usize = 256;
-
-// ─────────────────────────────────────────────────────────────────────────────
 // TLB SHOOTDOWN
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -155,10 +146,6 @@ const _: () = assert!(
 );
 const _: () = assert!(PAGE_SHIFT == 12, "PAGE_SHIFT doit être 12 pour x86_64");
 const _: () = assert!(HUGE_PAGE_SHIFT == 21, "HUGE_PAGE_SHIFT doit être 21 (2MiB)");
-const _: () = assert!(
-    EMERGENCY_POOL_SIZE >= 256,
-    "EmergencyPool trop petit (< 256) — risque DoS par épuisement (SCHED-POOL)"
-);
 const _: () = assert!(BUDDY_MAX_ORDER <= 20, "BUDDY_MAX_ORDER excessif");
 const _: () = assert!(
     SLAB_LARGE_THRESHOLD <= SLAB_MAX_OBJ_SIZE,

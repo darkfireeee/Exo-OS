@@ -123,8 +123,8 @@ kernel/src/
 ├── exophoenix/         # Dual-kernel Stage0, SSR, forge
 ├── fs/                 # ExoFS, block cache, ELF64 loader, VFS compat
 ├── ipc/                # SpscRing, endpoints, SHM, mailboxes
-├── memory/             # EmergencyPool, physical, virtual, heap (SLUB/hybrid), CoW, DMA/IOMMU tables
-├── process/            # PCB, lifecycle (fork/exec/exit), signals, cgroup
+├── memory/             # physical, virtual, heap (SLUB/hybrid), CoW, DMA/IOMMU tables
+├── process/            # PCB, lifecycle (fork/exec/exit), signals
 ├── scheduler/          # TCB, context switch, runqueues, policies, SMP
 ├── security/           # ExoSeal, ExoCage, Zero-Trust, CapTokens, crypto/RNG, integrity monitor
 └── syscall/            # Dispatch table (0..=551), fs_bridge, net_bridge, ipc_bridge

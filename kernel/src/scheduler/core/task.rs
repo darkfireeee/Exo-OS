@@ -113,12 +113,12 @@ pub enum SchedPolicy {
     Batch = 1,
     Fifo = 2,
     RoundRobin = 3,
-    Deadline = 4,
+    /// What nobody else wants to do: see [`ThreadControlBlock::weight`].
     Idle = 5,
 }
 
 impl SchedPolicy {
-    /// Converts POSIX `SCHED_*` constant (`0=OTHER, 1=FIFO, 2=RR, 3=BATCH, 5=IDLE, 6=DEADLINE`)
+    /// Converts POSIX `SCHED_*` constant (`0=OTHER, 1=FIFO, 2=RR, 3=BATCH, 5=IDLE`)
     /// into internal `SchedPolicy`.
     #[inline(always)]
     pub const fn from_posix(policy: u32) -> Option<Self> {
@@ -128,7 +128,6 @@ impl SchedPolicy {
             2 => Some(Self::RoundRobin),
             3 => Some(Self::Batch),
             5 => Some(Self::Idle),
-            6 => Some(Self::Deadline),
             _ => None,
         }
     }
@@ -142,8 +141,13 @@ impl SchedPolicy {
             Self::RoundRobin => 2,
             Self::Batch => 3,
             Self::Idle => 5,
-            Self::Deadline => 6,
         }
+    }
+
+    /// Threads that share a processor by their weight. The others have a fixed priority.
+    #[inline(always)]
+    pub const fn is_fair(self) -> bool {
+        matches!(self, Self::Normal | Self::Batch | Self::Idle)
     }
 }
 
@@ -220,7 +224,7 @@ pub const SCHED_SERVER_BIT: u64 = 1 << 16;
 //   [18] _pad0:        [u8; 6]
 //   [24] sched_state:  AtomicU64  flags|signal|state (direct PID at [92])
 //   [32] vruntime:     AtomicU64  CFS vruntime (ns)
-//   [40] deadline_abs: u64        absolute EDF deadline (ns since boot)
+//   [40] _free40:      u64
 //   [48] cpu_affinity: AtomicU64  CPU affinity bitmask
 //   [56] cr3_phys:     u64        address space CR3  <- switch_asm.s HARDCODED OFFSET
 //
@@ -231,12 +235,10 @@ pub const SCHED_SERVER_BIT: u64 = 1 << 16;
 //   [88]  pkrs:        u32        PKRS
 //   [92]  pid:         ProcessId  direct PID (compat process/signal)
 //   [96]  signal_mask: AtomicU64  blocked signals bitmask
-//   [104] dl_runtime:  u64        EDF budget (ns/period)
-//   [112] dl_period:   u64        EDF period (ns)
-//   [120] _pad2:       [u8; 8]
+//   [104] _free104:    [u64; 3]
 //
 // Cache-lines 3-4 [128..256] — cold
-//   [128] run_time_acc:  u64
+//   [128] run_time_acc:  AtomicU64  time on a processor (ns), until its last switch
 //   [136] switch_count:  u64
 //   [144] _cold_reserve: [u8; 88]  (144+88=232)
 //     ExoShield v1.0 extensions within _cold_reserve:
@@ -266,7 +268,7 @@ pub struct ThreadControlBlock {
     _pad0: [u8; 6],              // [18]
     pub sched_state: AtomicU64,  // [24]
     pub vruntime: AtomicU64,     // [32]
-    pub deadline_abs: AtomicU64, // [40]  absolute EDF deadline (ns since boot)
+    _free40: u64,                // [40]
     pub cpu_affinity: AtomicU64, // [48]
     pub cr3_phys: u64,           // [56]  switch_asm.s HARDCODED
     // ═══ Cache-line 2 [64..128] ══════════════════════════════════════════════
@@ -276,11 +278,9 @@ pub struct ThreadControlBlock {
     pub pkrs: u32,              // [88]
     pub pid: ProcessId,         // [92]  direct field (compat)
     pub signal_mask: AtomicU64, // [96]
-    pub dl_runtime: u64,        // [104]
-    pub dl_period: u64,         // [112]
-    pub dl_remaining: AtomicU64,// [120] remaining EDF runtime budget (ns)
+    _free104: [u64; 3],         // [104]
     // ═══ Cache-lines 3-4 [128..256] ══════════════════════════════════════════
-    pub run_time_acc: u64,              // [128]
+    pub run_time_acc: AtomicU64,        // [128]
     pub switch_count: u64,              // [136]
     pub(crate) _cold_reserve: [u8; 88], // [144]  (144+88=232)
     pub fpu_state_ptr: u64,             // [232]  ExoPhoenix HARDCODED
@@ -437,7 +437,7 @@ impl ThreadControlBlock {
             _pad0: [0u8; 6],
             sched_state: AtomicU64::new(TaskState::Runnable as u64),
             vruntime: AtomicU64::new(0),
-            deadline_abs: AtomicU64::new(0),
+            _free40: 0,
             cpu_affinity: AtomicU64::new(!0u64),
             cr3_phys,
             cpu_id: AtomicU64::new(0),
@@ -446,10 +446,8 @@ impl ThreadControlBlock {
             pkrs: 0,
             pid,
             signal_mask: AtomicU64::new(0),
-            dl_runtime: 0,
-            dl_period: 0,
-            dl_remaining: AtomicU64::new(0),
-            run_time_acc: 0,
+            _free104: [0; 3],
+            run_time_acc: AtomicU64::new(0),
             switch_count: 0,
             _cold_reserve: cold_reserve,
             fpu_state_ptr: 0,
@@ -814,7 +812,15 @@ impl ThreadControlBlock {
         self.set_cpu_affinity_mask(crate::scheduler::smp::affinity::CpuSet::single(cpu));
     }
 
-    /// Advances CFS vruntime (delta_ns, weight = priority.cfs_weight()).
+    /// Its share among those that have no fixed priority. One that only wants what the others leave has five times
+    /// less than the largest `nice`, and keeps its own `nice` for later.
+    #[inline(always)]
+    pub fn weight(&self) -> u32 {
+        const LAST: u32 = 3;
+        if self.policy == SchedPolicy::Idle { LAST } else { self.priority.cfs_weight() }
+    }
+
+    /// Advances CFS vruntime (delta_ns, weight = [`Self::weight`]).
     #[inline(always)]
     pub fn advance_vruntime(&self, delta_ns: u64, weight: u32) {
         const NICE_0_LOAD: u64 = 1024;

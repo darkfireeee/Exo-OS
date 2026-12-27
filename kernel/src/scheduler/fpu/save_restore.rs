@@ -169,7 +169,7 @@ pub unsafe fn alloc_fpu_state(tcb: &mut ThreadControlBlock) -> bool {
 
     // BUG-FIX F: forbid allocations from an IN_RECLAIM context.
     // Calling heap allocator from IN_RECLAIM can cause deadlock if
-    // the allocator itself waits on EmergencyPool (RULE FPU-03).
+    // the allocator itself may be waiting for memory (RULE FPU-03).
     if tcb.sched_state.load(Ordering::Acquire) & crate::scheduler::core::task::SCHED_IN_RECLAIM_BIT
         != 0
     {

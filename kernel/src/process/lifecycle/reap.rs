@@ -18,9 +18,9 @@ use crate::process::core::pcb::ProcessState;
 use crate::process::core::pid::{Pid, Tid};
 use crate::process::core::registry::PROCESS_REGISTRY;
 use crate::process::lifecycle::create::{create_kthread, KthreadParams};
-use crate::scheduler::core::switch::{cooperative_reschedule, current_thread_raw, schedule_block};
-use crate::scheduler::core::task::{CpuId, Priority, TaskState};
-use crate::scheduler::sync::wait_queue::{WaitNode, WaitQueue};
+use crate::scheduler::core::switch::{cooperative_reschedule, current_thread_raw};
+use crate::scheduler::core::task::Priority;
+use crate::scheduler::sync::wait_queue::WaitQueue;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
@@ -88,7 +88,6 @@ impl OverflowQueue {
 }
 
 static REAPER_OVERFLOW: Mutex<OverflowQueue> = Mutex::new(OverflowQueue::new());
-static REAPER_SLEEP_LOCK: Mutex<()> = Mutex::new(());
 static REAPER_WAIT_QUEUE: WaitQueue = WaitQueue::new();
 
 /// Bounded MPSC queue for the reaper.
@@ -158,11 +157,7 @@ impl ReaperQueue {
 
         if enqueued {
             self.total_enqueued.fetch_add(1, Ordering::Relaxed);
-            let _sleep_guard = REAPER_SLEEP_LOCK.lock();
-            // SAFETY: opportunistic wake; no effect if reaper is not asleep.
-            unsafe {
-                REAPER_WAIT_QUEUE.wake_one();
-            }
+            REAPER_WAIT_QUEUE.notify_all();
         } else {
             self.lost.fetch_add(1, Ordering::Relaxed);
         }
@@ -205,51 +200,14 @@ impl ReaperQueue {
 // Reaper kthread
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Number of processes/threads reaped since boot.
-static REAPED_COUNT: AtomicU64 = AtomicU64::new(0);
 
 fn sleep_until_work() {
-    let tcb = current_thread_raw();
-    if tcb.is_null() {
+    let Some(thread) = core::ptr::NonNull::new(current_thread_raw()) else {
         core::hint::spin_loop();
-        unsafe {
-            cooperative_reschedule();
-        }
-        return;
-    }
-
-    // SAFETY: reaper is a valid scheduler kthread; WaitNode lives until wakeup.
-    let Some(node) = (unsafe { WaitNode::alloc(tcb, 0) }) else {
-        core::hint::spin_loop();
-        unsafe {
-            cooperative_reschedule();
-        }
         return;
     };
-
-    let sleep_guard = REAPER_SLEEP_LOCK.lock();
-    if REAPER_QUEUE.has_pending() {
-        // SAFETY: node was never inserted into queue.
-        unsafe {
-            WaitNode::free(node);
-        }
-        return;
-    }
-
-    // SAFETY: `tcb` points to current thread; it is safe to put it to sleep
-    // then insert it into wait queue under the rendezvous lock.
-    unsafe {
-        (*tcb).set_state(TaskState::Sleeping);
-        REAPER_WAIT_QUEUE.insert(node);
-    }
-    drop(sleep_guard);
-
-    let cpu_id = CpuId(unsafe { (*tcb).cpu_id.load(Ordering::Relaxed) as u32 });
-    // SAFETY: thread is now visible in wait queue, so wakeup
-    // will not be lost. `schedule_block` resumes only after wake_one().
-    unsafe {
-        schedule_block(cpu_id, &mut *tcb);
-    }
+    // SAFETY: the reaper itself, that holds nothing.
+    unsafe { REAPER_WAIT_QUEUE.wait(thread, || REAPER_QUEUE.has_pending()) };
 }
 
 /// Main loop of reaper kthread.
@@ -281,23 +239,22 @@ fn reaper_loop(_arg: usize) -> ! {
 /// Frees a thread that has ended, or a whole process that nobody waits for.
 fn reap_entry(entry: ReaperEntry) {
     let (pid, tid) = (Pid(entry.pid), Tid(entry.tid));
-    REAPED_COUNT.fetch_add(1, Ordering::Relaxed);
     let Some(pcb) = PROCESS_REGISTRY.find_by_pid(pid) else { return };
-    if pcb.thread_count.load(Ordering::Relaxed) == 0 && pcb.state() == ProcessState::Zombie {
-        // Otherwise its parent asks for its status with `wait4`, which collects it.
-        if pcb.ppid() == Pid::NOBODY {
-            pcb.for_each_thread_ptr(wait_until_off_cpu);
-            crate::process::lifecycle::wait::collect(pid, Pid::NOBODY);
-        }
-        return;
-    }
-    // The other threads go on, even if this one was the first.
+    // The other threads go on, even if this one was the first. The last one leaves a process that only has a number and
+    // a status for its parent: a parent that never asks must not keep the stacks of the dead.
     let thread = pcb.take_thread_by_tid(tid);
     if !thread.is_null() {
         wait_until_off_cpu(thread);
         // SAFETY: allocated by `Box::into_raw`, dead, and off all CPUs.
-        drop(unsafe { alloc::boxed::Box::from_raw(thread) });
+        let thread = unsafe { alloc::boxed::Box::from_raw(thread) };
+        pcb.past_ns.fetch_add(thread.sched_tcb.run_time_acc.load(Ordering::Relaxed), Ordering::AcqRel);
+        drop(thread);
         crate::process::core::pid::TID_ALLOCATOR.free(tid.0);
+    }
+    let is_over = pcb.thread_count.load(Ordering::Relaxed) == 0 && pcb.state() == ProcessState::Zombie;
+    if is_over && pcb.ppid() == Pid::NOBODY {
+        pcb.for_each_thread_ptr(wait_until_off_cpu);
+        crate::process::lifecycle::wait::collect(pid, Pid::NOBODY);
     }
 }
 
@@ -324,7 +281,6 @@ fn wait_until_off_cpu(thread: *mut crate::process::core::tcb::ProcessThread) {
 pub fn init_reaper() {
     crate::arch::x86_64::debug_e9_byte(b'R');
     let reaper = create_kthread(&KthreadParams {
-        name: "reaper",
         entry: reaper_loop,
         arg: 0,
         target_cpu: 0,

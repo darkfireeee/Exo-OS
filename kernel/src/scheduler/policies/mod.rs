@@ -1,7 +1,6 @@
 // kernel/src/scheduler/policies/mod.rs
 
 pub mod cfs;
-pub mod deadline;
 pub mod idle;
 pub mod realtime;
 

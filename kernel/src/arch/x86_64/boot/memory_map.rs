@@ -9,7 +9,7 @@
 //
 // ## Initialization Sequence (Rule MEM-02, DOC2)
 //
-//   1. EmergencyPool::init()           — FIRST, before any allocator
+//   1. The bitmap of free pages, before any allocator
 //   2. init_memory_subsystem_multiboot2() or init_memory_subsystem_uefi()
 //      a. init_phase1_bitmap(total_phys_start, total_phys_end)
 //      b. For each `Usable` region in E820:
@@ -280,7 +280,7 @@ pub static mut MEMORY_REGION_COUNT: usize = 0;
 /// # Safety
 /// - Must be called EXACTLY ONCE from BSP, before SMP.
 /// - `info.mmap_ptr` must point to a valid array of `info.mmap_count` MmapEntry.
-/// - EmergencyPool must have been initialized before this call (RULE MEM-02).
+/// - Called once, before any allocation.
 pub unsafe fn init_memory_subsystem_multiboot2(info: &Multiboot2Info) {
     debug_assert!(info.mmap_count > 0, "Multiboot2 : mmap vide");
     debug_assert!(info.mmap_ptr != 0, "Multiboot2 : mmap_ptr nul");
@@ -580,7 +580,7 @@ fn exo_kind_to_region_type(kind: u32) -> MemoryRegionType {
 ///
 /// # Safety
 /// - `boot_info_phys` must point to a valid, 4096-aligned exo-boot BootInfo.
-/// - EmergencyPool must have been initialized beforehand (RULE MEM-02).
+/// - Called once, before any allocation.
 /// - Unique call from BSP, before SMP.
 pub unsafe fn init_memory_subsystem_exoboot(boot_info_phys: u64) {
     debug_assert!(boot_info_phys != 0, "exo-boot: adresse BootInfo nulle");

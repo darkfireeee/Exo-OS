@@ -1,6 +1,6 @@
 # `scheduler` — Kernel Scheduler Subsystem
 
-`kernel/src/scheduler/` is **Layer 1** of the Exo-OS kernel. It owns the `ThreadControlBlock` (TCB), per-CPU run queues, context switching (`switch_asm.s`), preemption/IRQ guards, lazy FPU state management, scheduling policies (CFS, RT, Deadline, Idle), SMP load balancing, timers, energy management (C-states/P-states), and blocking synchronization primitives.
+`kernel/src/scheduler/` is **Layer 1** of the Exo-OS kernel. It owns the `ThreadControlBlock` (TCB), per-CPU run queues, context switching (`switch_asm.s`), preemption/IRQ guards, lazy FPU state management, scheduling policies (fair share, real time), SMP load balancing, timers, and blocking synchronization primitives.
 
 ---
 
@@ -10,9 +10,9 @@
 - **Global lock order:** **Memory (1) → Scheduler (2) → Security (3) → IPC (4) → FS (5)**.
   *(Note: older docs listed `scheduler < memory`, which conflicts with the canonical global ordering documented in `memory/mod.rs` and `ipc/mod.rs`.)*
 - **Preemption & IRQ safety:** Use RAII guards `PreemptGuard` and `IrqGuard` (`core/preempt.rs`).
-- **WaitQueue nodes:** Allocated from the `EmergencyPool` (Layer 0, pre-initialized before `scheduler::init()`).
+- **Wait queues (`sync/wait_queue.rs`):** the place of a thread that waits is on its own kernel stack, and the thread takes it away itself, whatever has woken it (the event, a signal, the order to end). No table can be full, and nothing is left of a thread that is gone.
 - **Signal visibility:** `signal_pending` is read-only from `scheduler/`; it is written by `process/signal/` as bit 8 of `TCB.sched_state`.
-- **Clock source (`SCHED-INIT-01`):** `SchedInitParams` no longer accepts `tsc_hz`; `scheduler::timer::clock` delegates to `ktime_get_ns()` (initialized via `time::time_init()` before `scheduler::init()`).
+- **Clock source (`SCHED-INIT-01`):** `scheduler::timer::clock` delegates to `ktime_get_ns()` (initialized via `time::time_init()` before `scheduler::init()`).
 
 ---
 
@@ -20,15 +20,14 @@
 
 | Path | Role |
 |---|---|
-| `mod.rs` | Public façade, `SchedInitParams`, `init()`, `init_ap()`, top-level re-exports |
-| `core/` | `task.rs` (`ThreadControlBlock`, `SchedPolicy`, `Priority`, `CpuId`, `ThreadId`, `ProcessId`, `TaskState`), `switch.rs`, `preempt.rs`, `runqueue.rs`, `pick_next.rs`, `boot_idle.rs` |
-| `asm/` | `switch_asm.s` (low-level register/MXCSR/CR3 context switch), `fast_path.s` (fast IRQ return) |
+| `mod.rs` | Public façade, `init()`, `init_ap()`, top-level re-exports |
+| `core/` | `task.rs` (`ThreadControlBlock`, `SchedPolicy`, `Priority`, `CpuId`, `ThreadId`, `ProcessId`, `TaskState`), `switch.rs` (the switch) with `switch/` (who runs now, who comes next, who waits), `preempt.rs`, `runqueue/`, `pick_next.rs`, `boot_idle.rs` |
+| `asm/` | `switch_asm.s` (low-level register/MXCSR/CR3 context switch) |
 | `fpu/` | `lazy.rs` (`CR0.TS` / `#NM`), `save_restore.rs` (`XSAVE`/`XRSTOR`), `state.rs` (`FpuState`) |
-| `policies/` | `cfs.rs` (Completely Fair Scheduler), `realtime.rs` (`FIFO`/`RR`), `deadline.rs` (EDF), `idle.rs` (idle loop) |
+| `policies/` | `cfs.rs` (Completely Fair Scheduler), `realtime.rs` (`FIFO`/`RR`), `idle.rs` |
 | `smp/` | `placement.rs` (which processor runs a program, and when it changes), `affinity.rs`, `topology.rs` |
 | `sync/` | `wait_queue.rs`, `spinlock.rs`, `held.rs` |
-| `timer/` | `clock.rs`, `tick.rs`, `hrtimer.rs`, `deadline_timer.rs`, `sleep.rs` (futex sleep hooks) |
-| `energy/` | `c_states.rs`, `frequency.rs` |
+| `timer/` | `clock.rs`, `tick.rs`, `hrtimer.rs`, `sleep.rs` (futex sleep hooks) |
 | `stats/` | `per_cpu.rs` |
 
 ---
@@ -69,35 +68,28 @@ Defined in `kernel/src/scheduler/core/task.rs` as `#[repr(C, align(64))]`, **exa
 
 - `Priority(u8)`: `RT_MAX = 0`, `RT_MIN = 99`, `NORMAL_MAX = 100`, `NORMAL_DEFAULT = 120`, `NORMAL_MIN = 139`, `IDLE = 140`.
 - `Priority::from_nice(-20..=+19)` maps to `100..=139` with Linux-compatible `cfs_weight()` table (`prio_to_weight[40]`).
-- `SchedPolicy`: `Normal = 0`, `Batch = 1`, `Fifo = 2`, plus real-time/deadline/idle variants defined in `core/task.rs`.
+- `SchedPolicy`: `Normal`, `Batch` and `Idle` share the processor by their weight (`ThreadControlBlock::weight`); `Fifo` and `RoundRobin` have a fixed priority. `SCHED_IDLE` has the weight 3 whatever its `nice`, which it keeps for later: it runs last, but it runs. `SCHED_DEADLINE` is refused (`EINVAL`): no call could give it a time to keep.
+- **Who may change it.** `setpriority`, `sched_setscheduler`, `sched_setparam` and `sched_setaffinity` follow the rule of `kill` (`handlers/signal.rs::may_act_on`), then ask for the same user. A program that did not come with the system only changes those of its own command. A thread that waits in a queue leaves it before the change and comes back where it now belongs.
+- **Time used.** `run_time_acc` is the time that a thread has had: `CLOCK_PROCESS_CPUTIME_ID`, `CLOCK_THREAD_CPUTIME_ID` and `times()` are made from it.
 
 ---
 
 ## Initialization Sequence (`scheduler::init`)
 
 ```rust
-pub struct SchedInitParams {
-    pub nr_cpus: usize,
-    pub nr_nodes: usize,
-}
-pub unsafe fn init(params: &SchedInitParams)
+pub unsafe fn init(nr_cpus: usize)
 ```
 
-`nr_cpus` is clamped to `1..=core::preempt::MAX_CPUS` (`64`). Must run on the BSP **after** `memory::init()` and `time::time_init()`, and before AP activation:
+`nr_cpus` is clamped to `1..=core::preempt::MAX_CPUS`. Must run on the BSP **after** `memory::init()` and `time::time_init()`, and before AP activation:
 
 1. `core::preempt::init()` — per-CPU preemption counters.
 2. `core::runqueue::init_percpu(nr_cpus)` — per-CPU run queues.
 3. `fpu::save_restore::init()` — detect `XSAVE` state size.
 4. `fpu::lazy::init()` — set `CR0.TS = 1` on BSP (lazy FPU).
 5. `timer::clock::init(0)` — delegates to `ktime_get_ns()`.
-6. `timer::tick::init(nr_cpus)` — scheduler tick state (`HZ = 1000`).
-7. `timer::hrtimer::init(nr_cpus)` — high-resolution timers.
-8. `timer::deadline_timer::init(nr_cpus)` — EDF deadline timers.
-   - **8b:** `arch::x86_64::apic::local_apic::init_scheduler_timer(VEC_IRQ_TIMER)`.
-9. `sync::wait_queue::init()` — verifies `EmergencyPool` readiness.
-   - **9b:** `timer::sleep::init_futex_hooks()` — registers blocking futex hooks in `memory::utils::futex_table`.
-10. `energy::c_states::init(nr_cpus)` — C-state limits.
-11. `smp::topology_init(nr_cpus, nr_nodes)` — CPU/NUMA topology.
+6. `timer::hrtimer::init(nr_cpus)` — high-resolution timers, then `init_scheduler_timer(VEC_IRQ_TIMER)`.
+7. `timer::sleep::init_futex_hooks()` — registers blocking futex hooks in `memory::utils::futex_table`.
+8. `smp::topology_init(nr_cpus)` — how many processors there are.
 
 Each AP then calls `unsafe fn init_ap(cpu_id: u32)`, which enables lazy FPU (`CR0.TS = 1`) and resets tick counters for that CPU.
 

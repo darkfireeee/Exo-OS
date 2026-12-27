@@ -108,7 +108,7 @@ pub unsafe fn schedule_block(
     cpu_id: CpuId,
     current: &mut ThreadControlBlock,
 ) {
-    use crate::scheduler::core::pick_next::{pick_next_task, PickResult};
+    use crate::scheduler::core::pick_next::pick_next_task;
     use crate::scheduler::core::preempt::IrqGuard;
     use core::ptr::NonNull;
 
@@ -170,12 +170,7 @@ pub unsafe fn schedule_block(
             let _ = rq.remove(current_ptr);
             current.clear_queued();
         }
-        let next_candidate = match pick_next_task(&mut rq, Some(current_ptr)) {
-            PickResult::Switch(next) if !core::ptr::eq(current, next.as_ptr()) => Some(next),
-            PickResult::Switch(_) | PickResult::KeepRunning | PickResult::GoIdle => {
-                idle_thread.filter(|idle| !core::ptr::eq(current, idle.as_ptr()))
-            }
-        };
+        let next_candidate = pick_next_task(&mut rq).or(idle_thread).filter(|next| !core::ptr::eq(current, next.as_ptr()));
 
         let Some(next) = next_candidate else {
             current.set_state(TaskState::Running);

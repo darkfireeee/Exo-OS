@@ -25,10 +25,6 @@ use alloc::boxed::Box;
 use core::ptr::NonNull;
 use core::sync::atomic::Ordering;
 
-#[cfg(target_arch = "x86_64")]
-extern "C" {
-}
-
 /// Thread creation error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThreadCreateError {
@@ -40,15 +36,6 @@ pub enum ThreadCreateError {
     StackSetupFailed,
 }
 
-/// Handle to a created thread.
-pub struct ThreadHandle {
-    pub tid: Tid,
-    pub thread: *mut ProcessThread,
-}
-
-// SAFETY: transferred from a single producer thread.
-unsafe impl Send for ThreadHandle {}
-
 /// Parameters for Linux-ABI `clone()` thread creation (`CLONE_THREAD`),
 /// resuming in child at `child_rip` on `child_rsp` with `rax = 0`.
 pub struct CloneThreadParams<'a> {
@@ -59,7 +46,6 @@ pub struct CloneThreadParams<'a> {
     pub parent_rflags: u64,
     pub regs: ForkChildRegs,
     pub tls_base: u64,
-    pub detached: bool,
     pub target_cpu: u32,
     pub ptid_ptr: u64,
     pub ctid_ptr: u64,
@@ -113,7 +99,7 @@ fn validate_and_publish_thread(
 }
 
 /// Creates a new POSIX thread from standard Linux 5-argument `clone()` syscall frame.
-pub fn create_cloned_thread(params: &CloneThreadParams<'_>) -> Result<ThreadHandle, ThreadCreateError> {
+pub fn create_cloned_thread(params: &CloneThreadParams<'_>) -> Result<Tid, ThreadCreateError> {
     let pcb = params.pcb;
     if pcb.is_exiting() || (pcb.flags.load(Ordering::Acquire) & process_flags::EXECING) != 0 {
         return Err(ThreadCreateError::ProcessExiting);
@@ -121,7 +107,11 @@ pub fn create_cloned_thread(params: &CloneThreadParams<'_>) -> Result<ThreadHand
     if params.child_rsp == 0 {
         return Err(ThreadCreateError::StackSetupFailed);
     }
-    if !crate::process::oom::may_create_thread(pcb.pid) {
+    // Before anything is taken: a program at its limit may ask again and again.
+    if pcb.thread_count.load(Ordering::Acquire) >= pcb.max_threads.load(Ordering::Relaxed) {
+        return Err(ThreadCreateError::TooManyThreads);
+    }
+    if !crate::process::oom::may_create_thread(pcb) {
         return Err(ThreadCreateError::TidExhausted);
     }
 
@@ -152,13 +142,10 @@ pub fn create_cloned_thread(params: &CloneThreadParams<'_>) -> Result<ThreadHand
             &params.regs,
         );
         thread.addresses = ThreadAddress {
-            stack_base: params.child_rsp.saturating_sub(8 * 1024 * 1024),
-            stack_size: 8 * 1024 * 1024,
             entry_point: params.child_rip,
             initial_rsp: params.child_rsp,
             tls_base: params.tls_base,
             entry_arg0: 0,
-            pthread_ptr: params.ptid_ptr,
             sigaltstack_base: 0,
             sigaltstack_size: 0,
         };
@@ -166,9 +153,6 @@ pub fn create_cloned_thread(params: &CloneThreadParams<'_>) -> Result<ThreadHand
         thread.sched_tcb.user_gs_base = params.parent.sched_tcb.user_gs_base;
         thread.sched_tcb.set_cpu_affinity_mask(params.parent.sched_tcb.cpu_affinity_mask());
         thread.tls_gs_base.store(params.tls_base, Ordering::Release);
-        if params.detached {
-            thread.detached.store(true, Ordering::Relaxed);
-        }
         if params.clear_child_tid != 0 {
             thread
                 .clear_child_tid
@@ -186,8 +170,5 @@ pub fn create_cloned_thread(params: &CloneThreadParams<'_>) -> Result<ThreadHand
         params.ctid_ptr,
     )?;
 
-    Ok(ThreadHandle {
-        tid,
-        thread: thread_ptr,
-    })
+    Ok(tid)
 }

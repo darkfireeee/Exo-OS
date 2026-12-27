@@ -249,7 +249,7 @@ pub fn sys_getsid(pid: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) ->
         Pid(pid as u32)
     };
     match PROCESS_REGISTRY.find_by_pid(target) {
-        None => EINVAL,
+        None => ESRCH,
         Some(p) => p.session_id() as i64,
     }
 }
@@ -293,7 +293,7 @@ pub fn sys_getpgid(pid: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -
         Pid(pid as u32)
     };
     match PROCESS_REGISTRY.find_by_pid(target) {
-        None => EINVAL,
+        None => ESRCH,
         Some(p) => p.pgroup_id() as i64,
     }
 }
@@ -357,15 +357,21 @@ pub fn sys_times(tbuf_ptr: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64
         cstime: i64,
     }
 
-    let tms = Tms::default();
+    // POSIX CLK_TCK = 100: one tick is 10 ms.
+    const TICK_NS: u64 = 10_000_000;
+    let ticks_of = |ns: u64| (ns / TICK_NS) as i64;
+    // The time of the kernel for the program is not counted apart.
+    let tms = PROCESS_REGISTRY.find_by_pid(Pid(syscall_current_pid())).map_or(Tms::default(), |pcb| Tms {
+        utime: ticks_of(pcb.time_used_ns()),
+        cutime: ticks_of(pcb.children_ns.load(Ordering::Acquire)),
+        ..Tms::default()
+    });
     if tbuf_ptr != 0 {
         if let Err(e) = write_user_typed::<Tms>(tbuf_ptr, tms) {
             return e.to_errno();
         }
     }
-    // POSIX CLK_TCK = 100: one tick is 10 ms.
-    let ticks = crate::scheduler::timer::clock::monotonic_ns() / 10_000_000;
-    ticks as i64
+    ticks_of(crate::scheduler::timer::clock::monotonic_ns())
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -472,54 +478,17 @@ pub fn sys_capset(hdrp: u64, datap: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64)
     }
 }
 
-/// FIX-25: Pure validator for Linux `personality(2)` security hardening (VAR-17).
-/// - `0xFFFF_FFFF` queries current personality.
-/// - `READ_IMPLIES_EXEC` (`0x0040_0000`) is ALWAYS forbidden (`EPERM` — enforces W^X).
-/// - `ADDR_NO_RANDOMIZE` (`0x0004_0000`) is forbidden for non-root or `no_new_privs` callers (`EPERM` — enforces ASLR).
-pub fn validate_personality_request(
-    persona: u64,
-    is_root: bool,
-    no_new_privs: bool,
-) -> Result<Option<u32>, i64> {
-    const PER_QUERY: u64 = 0xFFFF_FFFF;
+/// `personality(persona)`: there is only one, that of Linux (0). What the others change (addresses that can be guessed,
+/// memory that runs because it can be read) is not done here for anybody, and a program is told so.
+pub fn sys_personality(persona: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
+    const ASK: u64 = 0xFFFF_FFFF;
     const ADDR_NO_RANDOMIZE: u64 = 0x0004_0000;
     const READ_IMPLIES_EXEC: u64 = 0x0040_0000;
-
-    if persona == PER_QUERY {
-        return Ok(None);
-    }
-    if (persona & READ_IMPLIES_EXEC) != 0 {
-        return Err(EPERM);
-    }
-    if (persona & ADDR_NO_RANDOMIZE) != 0 && (!is_root || no_new_privs) {
-        return Err(EPERM);
-    }
-    if persona > u32::MAX as u64 {
-        return Err(EINVAL);
-    }
-    Ok(Some(persona as u32))
-}
-
-/// `personality(persona)` — Linux syscall 135 (x86_64 compat, FIX-25).
-pub fn sys_personality(persona: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     inc_posix();
-    let pid = crate::syscall::fast_path::syscall_current_pid();
-    let pcb = crate::process::core::registry::PROCESS_REGISTRY
-        .find_by_pid(crate::process::core::pid::Pid(pid));
-    let (is_root, no_new_privs, cur) = match pcb {
-        Some(p) => (p.is_root(), p.has_no_new_privs(), p.personality()),
-        None => (pid <= 1, false, 0),
-    };
-    match validate_personality_request(persona, is_root, no_new_privs) {
-        Ok(None) => cur as i64,
-        Ok(Some(new_val)) => {
-            if let Some(p) = pcb {
-                p.set_personality(new_val) as i64
-            } else {
-                cur as i64
-            }
-        }
-        Err(errno) => errno,
+    match persona {
+        0 | ASK => 0,
+        _ if persona & (ADDR_NO_RANDOMIZE | READ_IMPLIES_EXEC) != 0 => EPERM,
+        _ => EINVAL,
     }
 }
 
