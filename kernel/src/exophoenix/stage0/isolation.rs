@@ -9,7 +9,7 @@ use crate::arch::x86_64;
 use crate::arch::x86_64::memory_iface::KERNEL_FAULT_ALLOC;
 use crate::memory::core::{phys_to_virt, AllocFlags, PageFlags, PhysAddr, VirtAddr, PAGE_SIZE};
 use crate::memory::dma::iommu::domain::{DomainType, PciBdf, IOMMU_DOMAINS};
-use crate::memory::dma::iommu::{AMD_IOMMU, IDENTITY_DOMAIN_ID, INTEL_VTD};
+use crate::memory::dma::iommu::{IDENTITY_DOMAIN_ID, INTEL_VTD};
 use crate::memory::physical::allocator::buddy;
 use crate::memory::virt::address_space::kernel::KERNEL_AS;
 use crate::memory::virt::address_space::tlb;
@@ -146,7 +146,6 @@ pub trait IommuDriver {
 }
 
 pub struct IntelIommuDriver;
-pub struct AmdIommuDriver;
 
 impl IommuDriver for IntelIommuDriver {
     fn is_available(&self) -> bool {
@@ -161,23 +160,6 @@ impl IommuDriver for IntelIommuDriver {
         // SAFETY: Stage0 kernel ring0; flush is idempotent and bounded to blocked domain.
         unsafe {
             INTEL_VTD.flush_iotlb_domain(blocked_domain_id as u16, 0);
-        }
-    }
-}
-
-impl IommuDriver for AmdIommuDriver {
-    fn is_available(&self) -> bool {
-        AMD_IOMMU.is_initialized() && AMD_IOMMU.unit_count() > 0
-    }
-
-    fn configure_deny_by_default(&self, blocked_domain_id: u32) {
-        stage0_iommu_attach_all_to_blocked_domain(blocked_domain_id);
-    }
-
-    fn flush_iotlb(&self, blocked_domain_id: u32) {
-        // SAFETY: CPL 0, issues AMD-Vi INVAL_IOMMU_PAGES + COMPLETION_WAIT (FIX-19).
-        unsafe {
-            AMD_IOMMU.flush_domain_and_devtab(blocked_domain_id as u16);
         }
     }
 }
@@ -222,14 +204,10 @@ pub fn setup_iommu_stage0(pool_r3_size_bytes: u64) {
     IOMMU_BLOCKED_DOMAIN_ID.store(blocked_domain_id, Ordering::Release);
 
     let intel = IntelIommuDriver;
-    let amd = AmdIommuDriver;
 
     if intel.is_available() {
         intel.configure_deny_by_default(blocked_domain_id);
         intel.flush_iotlb(blocked_domain_id);
-    } else if amd.is_available() {
-        amd.configure_deny_by_default(blocked_domain_id);
-        amd.flush_iotlb(blocked_domain_id);
     } else {
         stage0_iommu_attach_all_to_blocked_domain(blocked_domain_id);
     }
@@ -303,8 +281,6 @@ pub fn init_pool_r3_from_stage0_size(pool_r3_size_bytes: u64) -> bool {
         unsafe {
             INTEL_VTD.flush_iotlb_domain(blocked_domain as u16, 0);
         }
-    } else if AMD_IOMMU.is_initialized() {
-        core::sync::atomic::fence(Ordering::SeqCst);
     }
 
     true

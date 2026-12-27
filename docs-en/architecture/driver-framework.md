@@ -8,7 +8,7 @@ Exo-OS implements the **GI-03 Driver Framework** with a strict split between Rin
 
 | Layer | Location | Responsibility |
 | :--- | :--- | :--- |
-| **Layer 0 (IOMMU HW)** | `kernel/src/memory/dma/iommu/` | VT-d / AMD-Vi hardware registers, root/context tables, I/O page tables, and domain table storage. |
+| **Layer 0 (IOMMU HW)** | `kernel/src/memory/dma/iommu/` | VT-d hardware registers (there is no AMD-Vi driver: on an AMD machine no device is confined), root/context tables, I/O page tables, and domain table storage. |
 | **Ring 0 GI-03** | `kernel/src/drivers/` | PID ↔ `IommuDomainId` ownership leases (`iommu/pid_domain_registry.rs`), lock-free fault queue (`iommu/fault_queue.rs`), `dma`, `device_claims`, in-kernel diagnostic queue `device_server_ipc` (`DEVICE_SERVER_EVENTS`), `pci_cfg`, `pci_link`, `pci_topology`, and MSI lease tracking (`MAX_MSI_HANDLES = 256`). |
 | **Stratum 1 Control Plane** | `servers/device_server/` | GI-03 PCI registry, delegated claim validator (aligned with Ring 0 6-class hardware driver allowlist), multi-device release/reclamation, IOMMU fault ledger, hotplug queue, and power policy table (endpoint `6`; see [device_server](../servers/device-server.md)). |
 | **Ring 0 IRQ Routing** | `kernel/src/arch/x86_64/irq/` | `pic`, `routing`, `types`, and `watchdog` implementing the v10 IRQ state machine. |
