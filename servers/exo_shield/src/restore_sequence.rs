@@ -3,20 +3,20 @@
 //! ExoPhoenix Strate 1 parallel wave restoration (`R0 -> R1 -> R2`) and `t5` SLA capture
 //! (Spec §3.2 & §5.3).
 //!
-//! - **Wave R0 (150 ms)**: `crypto_server`, `memory_server`, `ipc_broker` in parallel.
+//! - **Wave R0 (150 ms)**: `crypto_server`, `memory_server` in parallel.
 //! - **Wave R1 (250 ms)**: `vfs_server`, `device_server`, `fb_server` in parallel.
 //! - **Wave R2 (150 ms)**: `init_server` ready -> capture `t5_strate1_ready` (END OF 1s SLA)
 //!   -> asynchronously trigger Strate 2 relaunch in `init_server`.
 //! - Total wave budget = 150 + 250 + 150 = 550 ms <= 750 ms hard limit.
 
-/// Parallel restore budget for Wave R0 (`crypto_server`, `memory_server`, `ipc_broker`).
+/// Parallel restore budget for Wave R0 (`crypto_server`, `memory_server`).
 pub const WAVE_R0_BUDGET_MS: u64 = 150;
 /// Parallel restore budget for Wave R1 (`vfs_server`, `device_server`, `fb_server`).
 pub const WAVE_R1_BUDGET_MS: u64 = 250;
 /// Restore budget for Wave R2 (`init_server`).
 pub const WAVE_R2_BUDGET_MS: u64 = 150;
 
-pub const WAVE_R0_SERVERS: &[&str] = &["crypto_server", "memory_server", "ipc_broker"];
+pub const WAVE_R0_SERVERS: &[&str] = &["crypto_server", "memory_server"];
 pub const WAVE_R1_SERVERS: &[&str] = &["vfs_server", "device_server", "fb_server"];
 pub const WAVE_R2_SERVERS: &[&str] = &["init_server"];
 

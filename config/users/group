@@ -1,5 +1,4 @@
 root:x:0:
-router:x:10:
 memory:x:11:
 crypto:x:12:
 device:x:13:

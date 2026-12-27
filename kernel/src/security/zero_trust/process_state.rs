@@ -107,9 +107,9 @@ pub fn awaits_a_look(pid: u32) -> bool {
 }
 
 /// Sets or clears an explicit trust override for `pid` (used by exo_shield quarantine).
-/// Protects kernel (`0`), init (`1`), and `ipc_router` (`2`).
+/// The kernel (0) and `init` (1) cannot be distrusted. Any other number may be that of a program one day.
 pub fn set_process_trust(pid: u32, trust: Option<TrustLevel>) -> bool {
-    if pid <= 2 {
+    if pid <= 1 {
         return false;
     }
     let idx = pid as usize;
@@ -133,7 +133,7 @@ pub fn is_distrusted(pid: u32) -> bool {
 
 /// Enforces kernel-side Zero-Trust quarantine for `pid` on behalf of `exo_shield`.
 pub fn quarantine_process(pid: u32) -> bool {
-    if pid <= 2 || (pid as usize) >= MAX_TRACKED_PIDS {
+    if pid <= 1 || (pid as usize) >= MAX_TRACKED_PIDS {
         return false;
     }
     if crate::security::ipc_policy::service_class_of(crate::process::core::pid::Pid(pid))
@@ -159,7 +159,7 @@ pub fn quarantine_process(pid: u32) -> bool {
 /// FIX-07 (RULE PLEDGE-01): Restores `PROCESS_BASE_PLEDGE` rather than clearing to 0,
 /// preserving irreversible `exo_pledge()` restrictions across quarantine release.
 pub fn release_process_quarantine(pid: u32) -> bool {
-    if pid <= 2 || (pid as usize) >= MAX_TRACKED_PIDS {
+    if pid <= 1 || (pid as usize) >= MAX_TRACKED_PIDS {
         return false;
     }
     let idx = pid as usize;

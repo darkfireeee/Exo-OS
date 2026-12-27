@@ -621,14 +621,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "exo-ipc-router"
-version = "0.2.0"
-dependencies = [
- "exo-syscall-abi",
- "spin",
-]
-
-[[package]]
 name = "exo-kernel-signer"
 version = "0.2.0"
 dependencies = [
@@ -790,7 +782,6 @@ dependencies = [
  "exo-fb-server",
  "exo-init-server",
  "exo-input-server",
- "exo-ipc-router",
  "exo-memory-server",
  "exo-network-server",
  "exo-os-drivers",

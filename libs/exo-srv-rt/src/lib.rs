@@ -87,7 +87,6 @@ pub fn recv_ipc_timeout<T>(endpoint_id: u64, out: &mut T, timeout_ms_even: u64) 
 
 /// Kernel-attested `ServiceClass` wire IDs (mirrors `kernel::security::ipc_policy::ServiceClass`).
 pub const SVC_INIT_SERVER: u8 = 0;
-pub const SVC_IPC_BROKER: u8 = 1;
 pub const SVC_MEMORY_SERVER: u8 = 2;
 pub const SVC_VFS_SERVER: u8 = 3;
 pub const SVC_CRYPTO_SERVER: u8 = 4;

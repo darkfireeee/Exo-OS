@@ -35,7 +35,7 @@ The following implemented mechanisms are explicitly in scope for security report
 - **Hardware & logical privilege separation:** Ring 0 kernel (`kernel/src/`), logical Stratum 1 `#![no_std]` servers executing in hardware **DPL 3 / Ring 3** (`GDT_USER_CS64` / `GDT_USER_DS`), and Stratum 2 / Ring 3 applications.
 - **Kernel & Stratum 1 access control:**
   - Dual capability tables (`pcb.cap_table`, `KERNEL_CAP_TABLE`, constant-time `verify_cap_token()`).
-  - Compile-time **102-route** default-deny IPC allowlist (`kernel/src/security/ipc_policy.rs` mirrored by `servers/ipc_router/src/exocordon.rs`, audited by `tools/check_ipc_policy_mirror.py`).
+  - Compile-time **100-route** default-deny IPC allowlist (`kernel/src/security/ipc_policy.rs`).
   - Levels of files and programs (Bell-LaPadula and Biba, `kernel/src/syscall/fs_bridge/rights.rs`), and the tokens that let one command change one part of the system (`kernel/src/security/capability/places.rs`).
   - Zero-Trust monotonic `pledge()` restrictions (`kernel/src/security/zero_trust/`) and Stratum 1 server IPC gates (`crypto_server`, `device_server`, `fb_server`, `input_server`, `init_server`, `memory_server`, `exo_shield`).
 - **ExoPhoenix recovery invariants:** `PHOENIX_WAKE_ENTROPY` restricted to `sender_pid == 0` with `IPC_MANAGE`; immutable `ExoLedger` P0 zone (`kernel/src/security/exoledger.rs`); uncached full BLAKE3 verification of Kernel A `.text`/`.rodata` + 7 Stratum 1 ELFs.
@@ -68,7 +68,6 @@ Run from Linux / WSL2 at the repository root:
 python3 tools/audit_constants.py --fail-on-warn
 python3 tools/check_service_order.py
 python3 tools/check_phoenix_strata.py
-python3 tools/check_ipc_policy_mirror.py
 python3 tools/check_abi_sync.py
 python3 tools/check_crate_dag.py
 python3 tools/check_arch_asm_border.py

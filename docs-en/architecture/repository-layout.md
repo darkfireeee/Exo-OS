@@ -62,7 +62,6 @@ Key root target specs: `x86_64-unknown-none.json`, `x86_64-exo-userspace.json`, 
 - `servers/fb_server`
 - `servers/init_server`
 - `servers/input_server`
-- `servers/ipc_router`
 - `servers/memory_server`
 - `servers/net_policy_server`
 - `servers/network_server`
@@ -138,7 +137,6 @@ kernel/src/
 - `tools/check_abi_sync.py` — Checks ABI synchronization between Ring 0, logical Stratum 1, and Ring 3.
 - `tools/check_arch_asm_border.py` — Enforces architecture/assembly boundaries.
 - `tools/check_crate_dag.py` — Verifies crate dependency DAG.
-- `tools/check_ipc_policy_mirror.py` — Verifies `ServiceClass` mirror consistency (`102` routes).
 - `tools/check_module_hygiene.py` — Checks module size and structure hygiene.
 - `tools/check_phoenix_strata.py` — Validates ExoPhoenix Strata invariants.
 - `tools/check_service_order.py` — Verifies logical Stratum 1 DAG startup order.

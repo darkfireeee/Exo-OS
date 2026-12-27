@@ -10,7 +10,7 @@ Exo-OS natively ports the official Rust standard library (`rust-lang/rust` `libr
 | :--- | :--- | :--- | :--- |
 | **Ring 0 (Kernel & Boot)** | `kernel/`, `loader/` | Strict `#![no_std]` (`core` + `alloc`) | `panic = "abort"` |
 | **ABI & Shared Types** | `libs/exo_types`, `libs/exo-phoenix-ssr`, `servers/syscall_abi` | Strict `#![no_std]` | `panic = "abort"` |
-| **Critical Stratum 1 (DPL 3, Waves 0–2)** | `init_server`, `ipc_router`, `memory_server`, `device_server`, `crypto_server`, hardware drivers | `#![no_std]` (`core` + `alloc`) | `panic = "abort"` |
+| **Critical Stratum 1 (DPL 3, Waves 0–2)** | `init_server`, `memory_server`, `device_server`, `crypto_server`, hardware drivers | `#![no_std]` (`core` + `alloc`) | `panic = "abort"` |
 | **Runtime Foundation Libraries** | `libs/exo-syscall`, `libs/exo-alloc`, `libs/exo-rt`, `libs/exo-libc` | `#![no_std]` | `panic = "abort"` |
 | **Stratum 2 & Userspace (DPL 3)** | `servers/exosh`, `servers/exo_compositor`, `userspace/apps/coreutils` (33 binaries) | **Real Rust `std`** (`-Z build-std=core,alloc,std,panic_abort`) | `panic = "abort"` |
 

@@ -102,7 +102,6 @@ cargo check --manifest-path tests/exo-compliance/Cargo.toml --bins
 
 # CI invariant, safety-contract, and static-analysis gates
 python3 tools/check_phoenix_strata.py
-python3 tools/check_ipc_policy_mirror.py
 python3 tools/check_service_order.py
 python3 tools/check_abi_sync.py
 python3 tools/check_module_hygiene.py

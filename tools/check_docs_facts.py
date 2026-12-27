@@ -40,13 +40,10 @@ def members(manifest: str) -> list[str]:
 
 
 def main() -> int:
-    exocordon = read("servers/ipc_router/src/exocordon.rs")
-    graph = re.search(r"AUTHORIZED_GRAPH[^=]*=\s*&?\[(.*?)\n\s*\];", exocordon, re.S)
-    if not graph:
-        sys.exit("check_docs_facts: AUTHORIZED_GRAPH not found: update this script")
-    routes = len(re.findall(r"ServiceId::\w+\s*,\s*(?:\w+:\s*)?ServiceId::\w+", graph.group(1)))
-    services = max(int(n) for n in re.findall(r"^\s+\w+\s*=\s*(\d+),", re.search(
-        r"enum ServiceId \{(.*?)\n\}", exocordon, re.S).group(1), re.M))
+    policy = re.search(r"static POLICY[^=]*=\s*&?\[(.*?)\n\s*\];", read("kernel/src/security/ipc_policy.rs"), re.S)
+    if not policy:
+        sys.exit("check_docs_facts: POLICY not found: update this script")
+    routes = len(re.findall(r"\(ServiceClass::\w+\s*,\s*ServiceClass::\w+\)", policy.group(1)))
     table = one(r"SYSCALL_TABLE_SIZE: usize = (\d+);", "libs/exo-abi/src/numbers.rs")
     servers = sorted(p.parent.name for p in (REPO / "servers").glob("*/Cargo.toml"))
     coreutils = len(list((REPO / "userspace/apps/coreutils/src/bin").glob("*.rs")))
@@ -57,7 +54,6 @@ def main() -> int:
         ("IPC routes", routes, r"\b(\d+) authorized `\(src_class"),
         ("IPC routes", routes, r"\b(\d+) routes autorisées"),
         ("IPC routes", routes, r"`(\d+)` routes"),
-        ("service identifiers", services, r"`ServiceId` \(`1\.\.=(\d+)`"),
         ("syscall table size", table, r"SYSCALL_TABLE_SIZE = (\d+)"),
         ("last syscall number", table - 1, r"(?i)dispatch(?: table)? \(?`?0\.\.=(\d+)"),
         ("last syscall number", table - 1, r"Syscall numbers \(`0\.\.=(\d+)`"),

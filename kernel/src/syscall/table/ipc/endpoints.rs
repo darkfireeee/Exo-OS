@@ -39,7 +39,6 @@ pub(super) fn service_class_for_endpoint_name(name: &[u8]) -> Option<crate::secu
         b"input_server" => Some(crate::security::ServiceClass::InputServer),
         b"tty_server" | b"tty_input_stream" => Some(crate::security::ServiceClass::TtyServer),
         b"fb_server" | b"fb_server_input" => Some(crate::security::ServiceClass::FbServer),
-        b"ipc_router" => Some(crate::security::ServiceClass::IpcBroker),
         b"exo_shield" => Some(crate::security::ServiceClass::ExoShield),
         b"exosh" | b"exosh_input_reply" => Some(crate::security::ServiceClass::Exosh),
         b"exo_compositor" | b"exo_compositor_input" => {

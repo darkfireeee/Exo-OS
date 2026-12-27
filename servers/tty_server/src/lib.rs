@@ -51,11 +51,11 @@ pub struct TtyStatsSnapshot {
 /// Returns `true` iff `pid` with attested `class` is an unprivileged interactive process
 /// eligible to hold TTY foreground ownership and receive `Ctrl+C` (`SIGINT`).
 ///
-/// Explicitly protects PID `<= 2` (`init_server`, `ipc_router`) and ALL Ring 1 / Stratum 1
+/// Explicitly protects the kernel, `init_server` and ALL Ring 1 / Stratum 1
 /// & Stratum 2 system servers (even after respawn with arbitrary PID `> 19`).
 #[inline]
 pub const fn is_unprivileged_foreground_target(pid: u32, class: u8) -> bool {
-    pid > 2 && matches!(class, syscall::SVC_UNKNOWN | syscall::SVC_EXOSH)
+    pid > 1 && matches!(class, syscall::SVC_UNKNOWN | syscall::SVC_EXOSH)
 }
 
 /// Returns `true` iff `(sender_pid, sender_class)` is authorized to inject raw TTY input

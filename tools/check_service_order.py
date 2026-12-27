@@ -137,7 +137,7 @@ def run_checks(root: pathlib.Path) -> int:
 
     # ── Check 1: mandatory critical services ──────────────────────────────────
     REQUIRED = {
-        "ipc_router", "memory_server", "vfs_server", "device_server",
+        "memory_server", "vfs_server", "device_server",
         "tty_server", "fb_server", "input_server", "ps2_driver",
         "exosh", "exo_shield", "crypto_server",
     }

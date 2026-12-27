@@ -31,7 +31,7 @@ impl MockSchedulerOps {
     fn new() -> Self {
         let mut classes = BTreeMap::new();
         classes.insert(1, syscall::SVC_INIT_SERVER);
-        classes.insert(2, syscall::SVC_IPC_BROKER);
+        classes.insert(2, syscall::SVC_MEMORY_SERVER);
         classes.insert(8, syscall::SVC_SCHEDULER_SERVER);
         classes.insert(10, syscall::SVC_EXO_SHIELD);
         classes.insert(13, syscall::SVC_VIRTIO_DRIVER);

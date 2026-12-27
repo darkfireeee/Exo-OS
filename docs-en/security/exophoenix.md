@@ -118,14 +118,13 @@ Other `PhoenixRecovery` variants available to libraries: `Stateless`, `Transacti
 To avoid synchronous ExoFS disk I/O and decryption on the switch hot path (under `cli`, zero heap allocation), `kernel/src/exophoenix/golden_mirror.rs` maintains a bounded read-only RAM mirror excluded from IOMMU DMA domains:
 
 - **Budget**: `GOLDEN_MIRROR_MAX_BYTES = 8 MiB` (~2.69 MiB used in practice).
-- **Contents**: full RO copy of Kernel A `.text` (~1.43 MiB), full `.rodata` (~106 KiB), and all **7 Stratum 1 `#![no_std]` ELF binaries**:
+- **Contents**: full RO copy of Kernel A `.text` (~1.43 MiB), full `.rodata` (~106 KiB), and all **6 Stratum 1 `#![no_std]` ELF binaries**:
   1. `/sbin/exo-init-server`
-  2. `/sbin/exo-ipc-router`
-  3. `/sbin/exo-memory-server`
-  4. `/sbin/exo-vfs-server`
-  5. `/sbin/exo-crypto-server`
-  6. `/sbin/exo-device-server`
-  7. `/sbin/exo-fb-server`
+  2. `/sbin/exo-memory-server`
+  3. `/sbin/exo-vfs-server`
+  4. `/sbin/exo-crypto-server`
+  5. `/sbin/exo-device-server`
+  6. `/sbin/exo-fb-server`
 - **Sealed at boot**: `kernel_init()` seals the mirror right after the filesystem phase, before the first user process. Sealing at the first switch used to turn any earlier `.text` corruption into the trusted reference. The boot log prints `stage ok PHOENIX MIRROR` only when `.text`, `.rodata` and the 7 binaries are all sealed.
 - **Uncached full BLAKE3 verification (`t1 → t2`)**: on **every** switch, recomputes BLAKE3 over the entire RO mirror **and** the entire live `.text` (`__text_start..__text_end`) and `.rodata` (`__rodata_start..__rodata_end`) sections:
   - Nominal cycle (`HEALED=0`): **`4,300,654` bytes (~4.10 MiB)**.

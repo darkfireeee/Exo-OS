@@ -1,5 +1,4 @@
 //! Host unit & integration test suite importing the **real** Ring 1 server `[lib]` crates:
-//! - `exo_ipc_router::{registry, exocordon, security_gate, router, load_balancer}`
 //! - `exo_init_server::{service, service_table, dependency, supervisor, service_manager}`
 //! - `exo_memory_server::{allocator, ipc_bridge, mmap_service, shm_server}`
 //! - `exo_crypto_server::{keystore, wire}`
@@ -24,15 +23,13 @@ mod tests_init_server;
 #[cfg(test)]
 mod tests_input_server;
 #[cfg(test)]
-mod tests_ipc_router;
-#[cfg(test)]
 mod tests_memory_server;
 #[cfg(test)]
 mod tests_network_server_security;
 #[cfg(test)]
 mod tests_scheduler_server;
 #[cfg(test)]
-mod tests_security_p0_p1;
+mod tests_service_runtime;
 #[cfg(test)]
 mod tests_tty_server;
 #[cfg(test)]

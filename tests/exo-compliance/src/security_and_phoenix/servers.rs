@@ -12,57 +12,30 @@ pub(super) fn lookup_service_ep(name: &[u8]) -> i64 {
     unsafe { syscall2(SYS_EXO_IPC_LOOKUP, name.as_ptr() as u64, name.len() as u64) }
 }
 
-pub(super) fn test_var01_ipc_router_sender_spoof_denied() -> Result<(), String> {
-    let ep = lookup_service_ep(b"ipc_router");
-    if ep <= 0 {
-        return Err(format!("ipc_router lookup failed: {ep}"));
-    }
-    let my_pid = unsafe { syscall0(SYS_GETPID) } as u32;
-    let reply_ep = ((my_pid as u64) << 32) | 0x5601;
-    // Craft a valid 200-byte IPC_MSG_ROUTE (msg_type = 1) envelope attempting to spoof
-    // outer sender_pid = 1 and inner CryptoRequest.sender_pid = 1 toward crypto_server (ep 4).
-    let mut env = [0u8; 200];
-    env[0..4].copy_from_slice(&1u32.to_le_bytes()); // spoofed outer sender_pid = 1 (kernel stamps real PID)
-    env[4..8].copy_from_slice(&1u32.to_le_bytes()); // IPC_MSG_ROUTE = 1
-    env[8..12].copy_from_slice(&4u32.to_le_bytes()); // dest_endpoint = CRYPTO_SERVER_ENDPOINT (4)
-    env[12..16].copy_from_slice(&1u32.to_le_bytes()); // spoofed inner CryptoRequest.sender_pid = 1
-    env[16..20].copy_from_slice(&0u32.to_le_bytes()); // inner CryptoRequest.msg_type = ping/heartbeat
-    env[20..28].copy_from_slice(&reply_ep.to_le_bytes()); // reply_endpoint to detect unauthorized forwarding
-    let rc = unsafe {
-        syscall6(
-            SYS_EXO_IPC_SEND,
-            ep as u64,
-            env.as_ptr() as u64,
-            env.len() as u64,
-            0,
-            0,
-            0,
-        )
-    };
-    if rc < 0 {
-        // Only treat explicit authorization denials (-EPERM = -1, -EACCES = -13) as kernel ExoCordon blocks;
-        // malformed-envelope errors (-EINVAL, -EMSGSIZE) must fail the test rather than false-positive pass.
-        if rc == -1 || rc == -13 {
-            return Ok(());
+/// A program writes to the servers in the name of `init`, in the form that they read. Nobody passes on the messages of others:
+/// there is no way around.
+pub(super) fn test_var01_nobody_writes_in_the_name_of_init() -> Result<(), String> {
+    const INIT: u32 = 1;
+    for server in [b"exo_shield".as_slice(), b"crypto_server", b"memory_server", b"device_server", b"init_server"] {
+        let name = String::from_utf8_lossy(server);
+        let endpoint = lookup_service_ep(server);
+        if endpoint <= 0 {
+            return Err(format!("{name} is not there: {endpoint}"));
         }
-        return Err(format!("unexpected IPC send error to ipc_router: {rc}"));
+        for kind in 1..=12u32 {
+            let mut message = [0u8; 200];
+            message[..4].copy_from_slice(&INIT.to_le_bytes());
+            message[4..8].copy_from_slice(&kind.to_le_bytes());
+            // SAFETY: `message` lives through the call, with its size.
+            let sent = unsafe { syscall6(SYS_EXO_IPC_SEND, endpoint as u64, message.as_ptr() as u64, message.len() as u64, 0, 0, 0) };
+            if sent != EACCES && sent != EPERM {
+                return Err(format!("a message of kind {kind} to {name} in the name of init: {sent}"));
+            }
+        }
     }
-    let mut reply = [0u8; 64];
-    let rcv = unsafe {
-        syscall4(
-            SYS_EXO_IPC_RECV,
-            reply_ep,
-            reply.as_mut_ptr() as u64,
-            reply.len() as u64,
-            IPC_FLAG_TIMEOUT | 200,
-        )
-    };
-    if rcv >= 4 {
-        return Err(format!(
-            "ipc_router forwarded spoofed sender_pid=1 route to crypto_server (reply bytes={rcv})"
-        ));
-    }
-    Ok(())
+    // The server that did it was allowed to write to everybody. Its place is not free for another one.
+    let gone = lookup_service_ep(b"ipc_router");
+    if gone > 0 { Err(format!("somebody passes messages on: {gone}")) } else { Ok(()) }
 }
 
 pub(super) fn test_var02_ephemeral_reply_cap_hijack_denied() -> Result<(), String> {
@@ -118,7 +91,7 @@ pub(super) fn test_var04_ipc_register_endpoint_hijack_denied() -> Result<(), Str
         b"crypto_server".as_slice(),
         b"vfs_server".as_slice(),
         b"init_server".as_slice(),
-        b"ipc_router".as_slice(),
+        b"memory_server".as_slice(),
     ] {
         let rc = unsafe { syscall3(SYS_EXO_IPC_REGISTER, target.as_ptr() as u64, target.len() as u64, 0) };
         if rc >= 0 {

@@ -122,12 +122,14 @@ pub const fn is_supervisor(sender_pid: u32, sender_class: u8) -> bool {
 /// scheduling tampering by non-init peers (including this server's own `self_pid`).
 #[inline]
 pub const fn is_protected_pid(pid: u32, class: u8, self_pid: u32) -> bool {
-    pid <= 2
+    pid <= 1
         || (self_pid != 0 && pid == self_pid)
         || matches!(
             class,
             syscall::SVC_INIT_SERVER
-                | syscall::SVC_IPC_BROKER
+                | syscall::SVC_MEMORY_SERVER
+                | syscall::SVC_VFS_SERVER
+                | syscall::SVC_CRYPTO_SERVER
                 | syscall::SVC_SCHEDULER_SERVER
                 | syscall::SVC_EXO_SHIELD
         )

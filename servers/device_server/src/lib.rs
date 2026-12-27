@@ -125,7 +125,7 @@ fn is_supervisor(sender_pid: u32, sender_class: u8) -> bool {
 }
 
 /// Returns `true` iff `sender_class` has an authorized inbound IPC edge to `DeviceServer`
-/// in `kernel/src/security/ipc_policy.rs` and `servers/ipc_router/src/exocordon.rs`.
+/// in `kernel/src/security/ipc_policy.rs`.
 #[inline]
 fn is_query_allowed_peer(sender_pid: u32, sender_class: u8) -> bool {
     if is_supervisor(sender_pid, sender_class) {
@@ -145,12 +145,14 @@ fn is_query_allowed_peer(sender_pid: u32, sender_class: u8) -> bool {
 
 #[inline]
 fn is_protected_infrastructure_pid<O: DeviceOps>(ops: &O, pid: u32, self_pid: u32) -> bool {
-    pid <= 2
+    pid <= 1
         || (self_pid != 0 && pid == self_pid)
         || matches!(
             ops.peer_class(pid),
             syscall::SVC_INIT_SERVER
-                | syscall::SVC_IPC_BROKER
+                | syscall::SVC_MEMORY_SERVER
+                | syscall::SVC_VFS_SERVER
+                | syscall::SVC_CRYPTO_SERVER
                 | syscall::SVC_DEVICE_SERVER
                 | syscall::SVC_EXO_SHIELD
         )

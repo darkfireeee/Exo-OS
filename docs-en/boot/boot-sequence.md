@@ -118,7 +118,7 @@ After `kernel_init()` completes, `kernel_main()` calls `kernel::userspace_boot::
 - A service is marked ready when `kill(pid, 0) == 0` **and** its IPC endpoint is registered (`SYS_IPC_LOOKUP > 0`).
 - Wave polling runs every `5 ms`, with per-service readiness timeouts and a `5_000 ms` late-ready grace period before `SIGKILL` + `wait4`. Global graph stall timeout is `300_000 ms`.
 - If a non-critical service exits/dies, it satisfies downstream waiters that depend on it.
-- `PHX-03` (`verify_binary_integrity`) validates the ELF64 header and computes/seals a BLAKE3 digest on first observation for Stratum 1 binaries (`ipc_router`, `memory_server`, `vfs_server`, `crypto_server`, `device_server`, `fb_server`, `init_server`, `exo_shield`).
+- `PHX-03` (`verify_binary_integrity`) validates the ELF64 header and computes/seals a BLAKE3 digest on first observation for Stratum 1 binaries (`memory_server`, `vfs_server`, `crypto_server`, `device_server`, `fb_server`, `init_server`, `exo_shield`).
 
 ### Effective Dependency Waves (from `service_table.rs`)
 
@@ -126,26 +126,25 @@ After `kernel_init()` completes, `kernel_main()` calls `kernel::userspace_boot::
 
 | Wave | Service | Binary | Critical | Timeout | Required Dependencies | Optional Dependencies |
 |------|---------|--------|----------|---------|-----------------------|-----------------------|
-| **0** | `ipc_router` | `/sbin/exo-ipc-router` | Yes | 15 s | *(none)* | — |
-| **1** | `memory_server` | `/sbin/exo-memory-server` | Yes | 15 s | `ipc_router` | — |
-| **1** | `loopback_driver` | `/sbin/exo-loopback-driver` | No | 15 s | `ipc_router` | — |
-| **2** | `vfs_server` | `/sbin/exo-vfs-server` | Yes | 30 s | `ipc_router`, `memory_server` | — |
-| **2** | `device_server` | `/sbin/exo-device-server` | Yes | 20 s | `ipc_router`, `memory_server` | — |
-| **2** | `scheduler_server` | `/sbin/exo-scheduler-server` | No | 20 s | `ipc_router`, `memory_server` | — |
-| **3** | `crypto_server` | `/sbin/exo-crypto-server` | Yes | 90 s | `ipc_router`, `vfs_server` | — |
-| **3** | `input_server` | `/sbin/exo-input-server` | Yes | 20 s | `ipc_router`, `device_server` | — |
-| **3** | `fb_server` | `/sbin/exo-fb-server` | Yes | 20 s | `ipc_router`, `device_server` | — |
-| **3** | `virtio_drivers` | `/sbin/exo-virtio-drivers` | No | 20 s | `ipc_router`, `device_server` | — |
-| **3** | `e1000_driver` | `/sbin/exo-e1000-driver` | No | 20 s | `ipc_router`, `device_server` | — |
-| **3** | `virtio_net_driver` | `/sbin/exo-virtio-net-driver` | No | 20 s | `ipc_router`, `device_server` | — |
-| **3** | `audio_server` | `/sbin/exo-audio-server` | No | 20 s | `ipc_router`, `device_server` | — |
-| **3** | `usb_server` | `/sbin/exo-usb-server` | No | 20 s | `ipc_router`, `device_server` | — |
-| **3** | `network_server` | `/sbin/exo-network-server` | No | 60 s | `ipc_router`, `vfs_server`, `device_server` | `e1000_driver`, `virtio_net_driver`, `loopback_driver` |
-| **4** | `tty_server` | `/sbin/exo-tty-server` | Yes | 30 s | `ipc_router`, `input_server`, `fb_server`, `vfs_server` | — |
-| **4** | `exo_compositor` | `/sbin/exo-compositor` | No | 30 s | `ipc_router`, `fb_server`, `vfs_server` | — |
-| **4b** | `ps2_driver` | `/sbin/exo-ps2-input` | Yes | 20 s | `ipc_router`, `device_server`, `input_server`, `tty_server` | — |
-| **5** | `exo_shield` | `/sbin/exo-shield` | Yes | 90 s | `ipc_router`, `memory_server`, `vfs_server`, `crypto_server`, `device_server`, `input_server`, `fb_server`, `tty_server`, `ps2_driver` | `virtio_drivers`, `network_server`, `scheduler_server` |
-| **6** | `exosh` | `/bin/exosh` | No | 30 s | `ipc_router`, `tty_server`, `ps2_driver`, `vfs_server`, `exo_shield` | — |
+| **1** | `memory_server` | `/sbin/exo-memory-server` | Yes | 15 s | *(none)* | — |
+| **1** | `loopback_driver` | `/sbin/exo-loopback-driver` | No | 15 s | *(none)* | — |
+| **2** | `vfs_server` | `/sbin/exo-vfs-server` | Yes | 30 s | `memory_server` | — |
+| **2** | `device_server` | `/sbin/exo-device-server` | Yes | 20 s | `memory_server` | — |
+| **2** | `scheduler_server` | `/sbin/exo-scheduler-server` | No | 20 s | `memory_server` | — |
+| **3** | `crypto_server` | `/sbin/exo-crypto-server` | Yes | 90 s | `vfs_server` | — |
+| **3** | `input_server` | `/sbin/exo-input-server` | Yes | 20 s | `device_server` | — |
+| **3** | `fb_server` | `/sbin/exo-fb-server` | Yes | 20 s | `device_server` | — |
+| **3** | `virtio_drivers` | `/sbin/exo-virtio-drivers` | No | 20 s | `device_server` | — |
+| **3** | `e1000_driver` | `/sbin/exo-e1000-driver` | No | 20 s | `device_server` | — |
+| **3** | `virtio_net_driver` | `/sbin/exo-virtio-net-driver` | No | 20 s | `device_server` | — |
+| **3** | `audio_server` | `/sbin/exo-audio-server` | No | 20 s | `device_server` | — |
+| **3** | `usb_server` | `/sbin/exo-usb-server` | No | 20 s | `device_server` | — |
+| **3** | `network_server` | `/sbin/exo-network-server` | No | 60 s | `vfs_server`, `device_server` | `e1000_driver`, `virtio_net_driver`, `loopback_driver` |
+| **4** | `tty_server` | `/sbin/exo-tty-server` | Yes | 30 s | `input_server`, `fb_server`, `vfs_server` | — |
+| **4** | `exo_compositor` | `/sbin/exo-compositor` | No | 30 s | `fb_server`, `vfs_server` | — |
+| **4b** | `ps2_driver` | `/sbin/exo-ps2-input` | Yes | 20 s | `device_server`, `input_server`, `tty_server` | — |
+| **5** | `exo_shield` | `/sbin/exo-shield` | Yes | 90 s | `memory_server`, `vfs_server`, `crypto_server`, `device_server`, `input_server`, `fb_server`, `tty_server`, `ps2_driver` | `virtio_drivers`, `network_server`, `scheduler_server` |
+| **6** | `exosh` | `/bin/exosh` | No | 30 s | `tty_server`, `ps2_driver`, `vfs_server`, `exo_shield` | — |
 
 *(Console quiet mode is enabled automatically once `tty_server` or `exosh` becomes ready so boot logs do not corrupt the interactive console.)*
 

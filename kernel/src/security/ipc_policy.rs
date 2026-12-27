@@ -11,8 +11,8 @@ pub enum IpcPolicyResult {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ServiceClass {
+    // 1 was the message router: this number does not serve again.
     InitServer = 0,
-    IpcBroker = 1,
     MemoryServer = 2,
     VfsServer = 3,
     CryptoServer = 4,
@@ -81,9 +81,6 @@ static POLICY: &[(ServiceClass, ServiceClass)] = &[
     (ServiceClass::FbServer, ServiceClass::DeviceServer),
     (ServiceClass::TtyServer, ServiceClass::VfsServer),
     (ServiceClass::VfsServer, ServiceClass::TtyServer),
-    (ServiceClass::Exosh, ServiceClass::IpcBroker),
-    // `init` tells the router that a service has died: it forgets its routes. The router answers nothing.
-    (ServiceClass::InitServer, ServiceClass::IpcBroker),
     (ServiceClass::Exosh, ServiceClass::CryptoServer),
     (ServiceClass::CryptoServer, ServiceClass::Exosh),
     (ServiceClass::Exosh, ServiceClass::InputServer),
@@ -159,7 +156,7 @@ static POLICY: &[(ServiceClass, ServiceClass)] = &[
 ];
 
 const _: () = assert!(
-    POLICY.len() == 102,
+    POLICY.len() == 100,
     "IPC policy Ring 1 doit rester synchronisée avec Architecture v7"
 );
 
@@ -168,7 +165,6 @@ pub(crate) fn is_ring1_trusted_class(class: ServiceClass) -> bool {
     matches!(
         class,
         ServiceClass::InitServer
-            | ServiceClass::IpcBroker
             | ServiceClass::MemoryServer
             | ServiceClass::VfsServer
             | ServiceClass::CryptoServer
@@ -203,7 +199,6 @@ impl ServiceClass {
     pub fn from_number(number: u64) -> Option<Self> {
         const ALL: [ServiceClass; 19] = [
             ServiceClass::InitServer,
-            ServiceClass::IpcBroker,
             ServiceClass::MemoryServer,
             ServiceClass::VfsServer,
             ServiceClass::CryptoServer,
@@ -221,8 +216,9 @@ impl ServiceClass {
             ServiceClass::AudioServer,
             ServiceClass::UsbServer,
             ServiceClass::NetPolicyServer,
+            ServiceClass::Unknown,
         ];
-        if number == Self::Unknown as u64 { Some(Self::Unknown) } else { ALL.get(usize::try_from(number).ok()?).copied() }
+        ALL.into_iter().find(|&class| class as u64 == number)
     }
 }
 
@@ -299,10 +295,6 @@ pub fn check_direct_ipc(src: Pid, dst: Pid) -> IpcPolicyResult {
         return IpcPolicyResult::UnknownService;
     }
 
-    if src_class == ServiceClass::IpcBroker {
-        return IpcPolicyResult::Allowed;
-    }
-
     if POLICY
         .iter()
         .any(|&(allowed_src, allowed_dst)| allowed_src == src_class && allowed_dst == dst_class)
@@ -321,18 +313,6 @@ mod tests {
         let pid = Pid(pid);
         let _ = register_service_class(pid, class);
         pid
-    }
-
-    #[test]
-    fn ipc_broker_is_allowed_to_all_registered_services() {
-        let shield = with_service(42, ServiceClass::ExoShield);
-        let broker = with_service(41, ServiceClass::IpcBroker);
-        assert_eq!(
-            check_direct_ipc(broker, shield),
-            IpcPolicyResult::Allowed
-        );
-        let _ = unregister_service(shield);
-        let _ = unregister_service(broker);
     }
 
     #[test]
@@ -385,13 +365,25 @@ mod tests {
     }
 
     #[test]
-    fn init_tells_the_router_that_a_service_has_died() {
-        let broker = with_service(56, ServiceClass::IpcBroker);
-        let network = with_service(57, ServiceClass::NetworkServer);
-        assert_eq!(check_direct_ipc(Pid(INIT_SERVER_PID), broker), IpcPolicyResult::Allowed);
-        assert_eq!(check_direct_ipc(network, broker), IpcPolicyResult::Denied);
-        let _ = unregister_service(broker);
-        let _ = unregister_service(network);
+    fn each_service_keeps_its_number() {
+        for (number, class) in [(0, ServiceClass::InitServer), (2, ServiceClass::MemoryServer), (4, ServiceClass::CryptoServer), (13, ServiceClass::ExoShield), (14, ServiceClass::Exosh), (18, ServiceClass::NetPolicyServer), (255, ServiceClass::Unknown)] {
+            assert_eq!(ServiceClass::from_number(number), Some(class));
+        }
+        // The message router is gone, and so is its right to write to everybody.
+        for number in [1, 19, 254, 256, u64::MAX] {
+            assert_eq!(ServiceClass::from_number(number), None);
+        }
+    }
+
+    #[test]
+    fn nobody_writes_to_everybody() {
+        for (i, &(from, _)) in POLICY.iter().enumerate() {
+            let reached = POLICY.iter().filter(|&&(other, _)| other == from).count();
+            // `init` starts them all, and is the only one that comes close.
+            assert!(reached <= 9 || from == ServiceClass::InitServer || from == ServiceClass::Exosh, "{from:?} (line {i}) writes to {reached} services");
+        }
+        // Twice in the list, a path would stay after somebody has removed it.
+        assert!(POLICY.iter().enumerate().all(|(i, path)| !POLICY[..i].contains(path)));
     }
 
     #[test]
@@ -434,7 +426,7 @@ mod tests {
         for number in 0..=255 {
             assert!(ServiceClass::from_number(number).is_none_or(|class| class as u64 == number));
         }
-        assert_eq!((0..=300).filter(|&number| ServiceClass::from_number(number).is_some()).count(), 20);
+        assert_eq!((0..=300).filter(|&number| ServiceClass::from_number(number).is_some()).count(), 19);
     }
 
     #[test]

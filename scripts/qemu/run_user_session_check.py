@@ -104,7 +104,7 @@ def main() -> int:
                     refused(vm, name, command)
                 allowed(vm, "people see every process", "ps | grep crypto_server", "crypto_server")
                 refused(vm, "a program that looks at the servers", "/bin/ps | grep crypto_server")
-                for server in ("exo_shield", "crypto_server", "ipc_router", "network_server"):
+                for server in ("exo_shield", "crypto_server", "memory_server", "network_server"):
                     text = vm.run(f"kill -9 {server}")
                     check(f"refused: the end of {server}", "errno" in text and "signal sent" not in text, text)
                 # Another program than the shell of the console, with the same user.

@@ -14,7 +14,7 @@ use exo_shield::judge::{self, Alert, Event, Judge, Role, Verdict, Why, NAME};
 use exo_syscall_abi as syscall;
 use exo_syscall_abi::{
     monotonic_ms, Question, ANSWER_ALWAYS, ANSWER_FOLDER, ANSWER_NO, ANSWER_YES, SHIELD_ANSWER, SHIELD_DECISION, SHIELD_END, SHIELD_FORGET, SHIELD_QUESTION, SHIELD_ENDPOINT, SHIELD_LINE, SHIELD_LOOK, SHIELD_RELEASE, SHIELD_RULE, SHIELD_STATUS, SHIELD_STORY, SVC_EXOSH, SVC_EXO_COMPOSITOR, SVC_EXO_SHIELD, SVC_INIT_SERVER,
-    SVC_IPC_BROKER, SVC_UNKNOWN,
+    SVC_UNKNOWN,
 };
 
 /// Between two looks at the list of the kernel, whatever the messages.
@@ -82,7 +82,7 @@ fn find_those_held(judge: &mut Judge) {
 }
 
 fn role_of(pid: u32) -> Role {
-    const KEPT: [u8; 5] = [SVC_INIT_SERVER, SVC_IPC_BROKER, SVC_EXO_SHIELD, SVC_EXOSH, SVC_EXO_COMPOSITOR];
+    const KEPT: [u8; 4] = [SVC_INIT_SERVER, SVC_EXO_SHIELD, SVC_EXOSH, SVC_EXO_COMPOSITOR];
     match syscall::peer_service_class(pid) {
         _ if pid <= 1 => Role::Kept,
         class if KEPT.contains(&class) => Role::Kept,

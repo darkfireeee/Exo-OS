@@ -125,7 +125,6 @@ pub fn is_reserved_service_name(raw: &[u8]) -> bool {
     matches!(
         s,
         b"init_server"
-            | b"ipc_router"
             | b"memory_server"
             | b"vfs_server"
             | b"crypto_server"

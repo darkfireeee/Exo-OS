@@ -30,7 +30,6 @@ pub const UNKNOWN_CLASS: u8 = 255;
 /// Service class names accepted in `class:` subjects (wire IDs of `exo-srv-rt`).
 pub const CLASS_NAMES: &[(&str, u8)] = &[
     ("init_server", 0),
-    ("ipc_router", 1),
     ("memory_server", 2),
     ("vfs_server", 3),
     ("crypto_server", 4),

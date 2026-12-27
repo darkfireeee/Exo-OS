@@ -13,7 +13,7 @@ Ring 0 keeps low-level hardware primitives, scheduling, IPC, security enforcemen
 | Ring / Layer | Runtime | Components | Notes |
 | :--- | :--- | :--- | :--- |
 | **Ring 0** | `#![no_std]`, `panic = "abort"` | `kernel/` (`memory`, `scheduler`, `process`, `security`, `ipc`, `fs`, `drivers`, `exophoenix`, `syscall`, `arch/x86_64`) | Compiles for `x86_64-unknown-none`. `EXO_PROFILE=pure` (no libc/musl; Rust + required hardware assembly) enables `strict_exec_signatures`. |
-| **Logical Stratum 1 (Hardware DPL 3)** | `#![no_std]`, `panic = "abort"` | Core servers (`init_server`, `ipc_router`, `memory_server`, `vfs_server`, `crypto_server`, `device_server`, `scheduler_server`, `input_server`, `fb_server`, `tty_server`, `network_server`, `audio_server`, `usb_server`, `virtio_drivers`, `exo_shield`) and hardware drivers | Linked with `exo-srv-rt` (`_exo_ring1_entry`, `boot_log`, `register_endpoint`, `recv_ipc_timeout`, `send_reply`). Runs in hardware Ring 3 (`GDT_USER_CS64` / `GDT_USER_DS`). |
+| **Logical Stratum 1 (Hardware DPL 3)** | `#![no_std]`, `panic = "abort"` | Core servers (`init_server`, `memory_server`, `vfs_server`, `crypto_server`, `device_server`, `scheduler_server`, `input_server`, `fb_server`, `tty_server`, `network_server`, `audio_server`, `usb_server`, `virtio_drivers`, `exo_shield`) and hardware drivers | Linked with `exo-srv-rt` (`_exo_ring1_entry`, `boot_log`, `register_endpoint`, `recv_ipc_timeout`, `send_reply`). Runs in hardware Ring 3 (`GDT_USER_CS64` / `GDT_USER_DS`). |
 | **Stratum 2 / Ring 3** | Rust `std` (`x86_64-unknown-exo.json`) | `exo_compositor`, `exosh`, `userspace/apps/coreutils` (`exo-coreutils`, 33 binaries) | Built with `-Z build-std=core,alloc,std,panic_abort` against the native `library/std` port (`target_os = "exo"`). `compat` profile is separate and confined. |
 
 ---
@@ -93,7 +93,6 @@ After `arch_boot_init()` completes early `x86_64` setup, `kernel_init(cpu_count)
 | `ServiceClass` Constant | Wire ID | Service / Role |
 | :--- | :---: | :--- |
 | `SVC_INIT_SERVER` | `0` | Root supervisor and service DAG bootstrap (`init_server`) |
-| `SVC_IPC_BROKER` | `1` | IPC message routing and endpoint registry (`ipc_router`) |
 | `SVC_MEMORY_SERVER` | `2` | Logical Stratum 1 shared memory allocation (`memory_server`) |
 | `SVC_VFS_SERVER` | `3` | Virtual File System over ExoFS (`vfs_server`) |
 | `SVC_CRYPTO_SERVER` | `4` | Cryptographic primitives, and the keys that programs do not see (`crypto_server`) |

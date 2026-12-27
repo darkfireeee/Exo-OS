@@ -26,6 +26,7 @@ impl MockTtyOps {
     fn new() -> Self {
         let mut classes = HashMap::new();
         classes.insert(1, syscall::SVC_INIT_SERVER);
+        classes.insert(2, syscall::SVC_MEMORY_SERVER);
         classes.insert(9, syscall::SVC_EXO_SHIELD);
         classes.insert(11, syscall::SVC_INPUT_SERVER);
         classes.insert(12, syscall::SVC_TTY_SERVER);
@@ -264,7 +265,7 @@ fn test_tty_tiocspgrp_protects_respawned_ring1_servers_and_background_jobs() {
     assert!(r_fb.is_none()); // queued as pending read
     assert_eq!(svc.stats_snapshot().foreground_pid, 0);
 
-    // TIOCSPGRP rejects > u32::MAX (EINVAL), PID <= 2, and Ring 1/Stratum 2 classes (EPERM).
+    // TIOCSPGRP rejects > u32::MAX (EINVAL), PID <= 1, and Ring 1/Stratum 2 classes (EPERM).
     assert_eq!(
         svc.dispatch_request_with(
             &mut ops,

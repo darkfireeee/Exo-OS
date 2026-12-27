@@ -58,7 +58,6 @@ This document enforces the **Code = Only Truth** policy for **Exo-OS**. Every te
 | **Confined network appliance (Phase 2)** | — | — | — | ❌ Deferred | Deferred until external demo & bare-metal `F10` |
 | **Signed A/B OTA updates & CVE process** | — | — | — | ❌ Not implemented | Out of scope for research platform (`SECURITY.md`) |
 | **33 `std`-powered coreutils binaries** | — | ✅ Built for `x86_64-unknown-exo` | — | — | `ls userspace/apps/coreutils/src/bin/` |
-| **102-route IPC policy mirror (`ipc_policy` ↔ `exocordon`)** | — | ✅ Host audit (`0` diffs) | — | — | `python3 tools/check_ipc_policy_mirror.py` |
 | **Static audit suite (8 Python gates + Semgrep)** | — | ✅ Host/CI (`0` errors, `0` warnings) | — | — | `.github/workflows/audit.yml` (`audit-constants`, `semgrep`) |
 | **Locked compilation across all 6 Cargo workspaces** | — | ✅ Host/CI (`31/31` locked checks) | — | — | `.github/workflows/audit.yml` (`cargo-check`) |
 | **`cargo-deny` supply-chain gate (`0.22.2`)** | — | ✅ Host/CI (`advisories/bans/licenses/sources ok`) | — | — | `cargo deny --manifest-path ./Cargo.toml --all-features check all` |
@@ -88,7 +87,6 @@ Run inside Linux / **WSL2** from the repository root:
 python3 tools/audit_constants.py --fail-on-warn
 python3 tools/check_service_order.py
 python3 tools/check_phoenix_strata.py
-python3 tools/check_ipc_policy_mirror.py
 python3 tools/check_abi_sync.py
 python3 tools/check_crate_dag.py
 python3 tools/check_arch_asm_border.py

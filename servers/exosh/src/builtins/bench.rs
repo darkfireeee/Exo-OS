@@ -44,86 +44,22 @@ pub fn parse_bench_n(args: &[u8], default: u64) -> u64 {
 
 pub fn bench_ipc(args: &[u8]) {
     let n = parse_bench_n(args, 10_000);
-    let pid = unsafe { syscall::syscall0(syscall::SYS_GETPID) };
-    if pid <= 0 {
-        write_all(b"bench ipc: getpid failed\n");
-        return;
-    }
-
-    let name = b"ipc_router";
-    let endpoint = unsafe {
-        syscall::syscall2(
-            syscall::SYS_IPC_LOOKUP,
-            name.as_ptr() as u64,
-            name.len() as u64,
-        )
-    };
-    if endpoint <= 0 {
-        write_all(b"bench ipc: ipc_router not found\n");
-        return;
-    }
-
-    let reply_endpoint = ((pid as u64) << 32) | 0x4950_4342;
-    let reply_name = b"exosh_ipc_bench";
-    let _ = unsafe {
-        syscall::syscall3(
-            syscall::SYS_IPC_REGISTER,
-            reply_name.as_ptr() as u64,
-            reply_name.len() as u64,
-            reply_endpoint,
-        )
-    };
-
-    let mut msg = syscall::IpcMessage::zeroed();
-    msg.msg_type = 2; // ipc_router heartbeat
-    msg.payload[..8].copy_from_slice(&reply_endpoint.to_le_bytes());
     write_all(b"bench ipc: ");
     write_u64(n);
-    write_all(b" heartbeats... ");
-
+    write_all(b" questions to exo_shield... ");
     let Some(start) = monotonic_ns() else {
         write_all(b"clock unavailable\n");
         return;
     };
-
-    let mut i = 0u64;
-    while i < n {
-        if (i & 0x3F) == 0 && crate::terminal::check_ctrl_c_poll() {
+    for i in 0..n {
+        if i % 64 == 0 && crate::terminal::check_ctrl_c_poll() {
             write_all(b"^C (interrupted)\n");
             return;
         }
-        let send_rc = unsafe {
-            syscall::syscall6(
-                syscall::SYS_IPC_SEND,
-                endpoint as u64,
-                &msg as *const syscall::IpcMessage as u64,
-                core::mem::size_of::<syscall::IpcMessage>() as u64,
-                syscall::IPC_FLAG_INJECT_SRC_PID,
-                0,
-                0,
-            )
-        };
-        if send_rc < 0 {
-            print_errno(b"bench ipc send", send_rc);
+        if let Err(error) = syscall::ask(syscall::SHIELD_ENDPOINT, syscall::SHIELD_STATUS, &[0; 4], 1000) {
+            print_errno(b"bench ipc", error);
             return;
         }
-
-        let mut reply = [0u8; 4];
-        let recv_rc = unsafe {
-            syscall::syscall4(
-                syscall::SYS_IPC_RECV,
-                reply_endpoint,
-                reply.as_mut_ptr() as u64,
-                reply.len() as u64,
-                syscall::IPC_FLAG_TIMEOUT | 100,
-            )
-        };
-        if recv_rc < 0 {
-            print_errno(b"bench ipc recv", recv_rc);
-            return;
-        }
-
-        i = i.wrapping_add(1);
     }
 
     let Some(end) = monotonic_ns() else {

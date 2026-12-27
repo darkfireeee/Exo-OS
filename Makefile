@@ -82,7 +82,6 @@ COMPLIANCE_MANIFEST = tests/exo-compliance/Cargo.toml
 STRIP_TOOL ?= $(shell command -v llvm-strip 2>/dev/null || command -v strip 2>/dev/null || echo :)
 ROOTFS_SERVER_PACKAGES = \
 	-p exo-init-server \
-	-p exo-ipc-router \
 	-p exo-memory-server \
 	-p exo-vfs-server \
 	-p exo-crypto-server \
@@ -107,7 +106,6 @@ ROOTFS_SERVER_FEATURES += -F exo-init-server/root-session
 endif
 ROOTFS_SBIN_BINS = \
 	exo-init-server \
-	exo-ipc-router \
 	exo-memory-server \
 	exo-vfs-server \
 	exo-crypto-server \

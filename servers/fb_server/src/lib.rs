@@ -77,8 +77,7 @@ pub fn is_surface_client_caller(sender_pid: u32, sender_class: u8) -> bool {
         )
 }
 
-/// Exact inbound peers of `FbServer` in `kernel/src/security/ipc_policy.rs` and
-/// `servers/ipc_router/src/exocordon.rs`.
+/// Exact inbound peers of `FbServer` in `kernel/src/security/ipc_policy.rs`.
 #[inline]
 pub fn is_display_info_peer(sender_pid: u32, sender_class: u8) -> bool {
     sender_pid == 1

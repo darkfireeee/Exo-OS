@@ -55,9 +55,7 @@ pub fn restart_delay_ticks(service: &Service) -> u32 {
 pub fn is_strate1_service(name: &str) -> bool {
     matches!(
         name,
-        "ipc_router"
-            | "ipc_broker"
-            | "memory_server"
+        "memory_server"
             | "init_server"
             | "vfs_server"
             | "crypto_server"

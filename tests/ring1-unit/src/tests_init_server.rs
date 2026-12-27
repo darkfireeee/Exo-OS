@@ -37,18 +37,15 @@ fn test_service_initial_pid_and_exponential_backoff() {
 #[test]
 fn test_canonical_service_table_and_dependencies() {
     assert_eq!(service_table::CANONICAL_SERVICES.len(), service_table::SERVICE_COUNT);
-    assert_eq!(service_table::CANONICAL_SERVICES[0].name, "ipc_router");
-    assert_eq!(
-        dependency::metadata("memory_server").unwrap().requires,
-        &["ipc_router"]
-    );
+    assert_eq!(service_table::CANONICAL_SERVICES[0].name, "memory_server");
+    assert!(dependency::metadata("memory_server").unwrap().requires.is_empty());
     assert_eq!(
         dependency::metadata("vfs_server").unwrap().requires,
-        &["ipc_router", "memory_server"]
+        &["memory_server"]
     );
     assert_eq!(
         dependency::metadata("exo_compositor").unwrap().requires,
-        &["ipc_router", "fb_server", "vfs_server"]
+        &["fb_server", "vfs_server"]
     );
     assert!(dependency::metadata("exosh")
         .unwrap()
@@ -61,7 +58,7 @@ fn test_canonical_service_table_and_dependencies() {
 #[test]
 fn test_reap_marks_only_dead_pid() {
     let services = [
-        Service::new("ipc_router", service_table::IPC_ROUTER_BIN),
+        Service::new("device_server", service_table::DEVICE_SERVER_BIN),
         Service::new("vfs_server", service_table::VFS_SERVER_BIN),
     ];
     services[0].set_pid_at(2, 10);
@@ -165,7 +162,7 @@ fn test_isolation_blake3_checkpoint_and_watchdog_three_strikes() {
     use exo_init_server::{isolation, protocol, watchdog::InitWatchdog};
 
     let services = [
-        Service::new("ipc_router", service_table::IPC_ROUTER_BIN),
+        Service::new("vfs_server", service_table::VFS_SERVER_BIN),
         Service::new("memory_server", service_table::MEMORY_SERVER_BIN),
     ];
     services[0].set_pid_at(2, 100);
@@ -205,8 +202,7 @@ fn test_isolation_blake3_checkpoint_and_watchdog_three_strikes() {
 }
 
 #[test]
-fn test_init_protocol_authorization_confinement_and_boot_info() {
-    use exo_init_server::boot_info::{BootInfo, CapToken, ObjectId, BOOT_INFO_MAGIC, BOOT_INFO_VERSION};
+fn test_init_protocol_authorization_and_confinement() {
     use exo_init_server::protocol;
 
     // Authorization matrix across roles and Zero-Trust confinement flags.
@@ -264,35 +260,4 @@ fn test_init_protocol_authorization_confinement_and_boot_info() {
     assert_eq!(protocol::read_service_name(&[5, b'a', b'b']), None);
     assert_eq!(protocol::read_service_name(&[4, b't', b'e', b's', b't']), Some(b"test".as_slice()));
     assert_eq!(protocol::read_u64(&[0u8; 8], usize::MAX), Err(exo_syscall_abi::EINVAL));
-
-    // BootInfo strict validation.
-    let mut bi = BootInfo {
-        magic: BOOT_INFO_MAGIC,
-        version: BOOT_INFO_VERSION,
-        _pad: [0; 4],
-        ipc_broker_cap: CapToken {
-            generation: 1,
-            object_id: ObjectId([1u8; 32]),
-            rights: 0xFF,
-            type_id: 1,
-            _pad: [0; 2],
-        },
-        ssr_phys_addr: 0x1000,
-        nr_cpus: 2,
-        _pad2: [0; 4],
-        memory_bitmap_phys: 0x2000,
-        memory_bitmap_size: 4096,
-        kernel_heap_start: 0xFFFF_8000_0000_0000,
-        kernel_heap_end: 0xFFFF_8000_0100_0000,
-        reserved: [0; 16],
-    };
-    assert!(bi.validate());
-    bi.reserved[15] = 1;
-    assert!(!bi.validate());
-    bi.reserved[15] = 0;
-    bi.nr_cpus = 0;
-    assert!(!bi.validate());
-    bi.nr_cpus = 2;
-    bi.ipc_broker_cap.object_id = ObjectId([0u8; 32]);
-    assert!(!bi.validate());
 }

@@ -1,6 +1,6 @@
 # `input_server` — Stratum 1 Input Event Broker & Seat Focus Guardian (Endpoint `11`)
 
-> **Source of truth:** `servers/input_server/src/{lib,main,protocol,queue,subscribers}.rs`, `libs/exo-wire/src/input.rs`, `kernel/src/security/ipc_policy.rs`, and `servers/ipc_router/src/exocordon.rs`.
+> **Source of truth:** `servers/input_server/src/{lib,main,protocol,queue,subscribers}.rs`, `libs/exo-wire/src/input.rs`, and `kernel/src/security/ipc_policy.rs`.
 
 `input_server` (`exo-input-server`, `#![no_std]`, zero heap allocation) runs in hardware Ring 3 (DPL 3, logical Stratum 1, `critical: true`) on canonical endpoint `11` (`INPUT_SERVER_ENDPOINT = 11`) and brokers keyboard and pointer events between logical Stratum 1 hardware drivers and authorized display/terminal consumers:
 
@@ -30,8 +30,8 @@
 | :--- | :--- |
 | **Producers (`ps2_driver`, `usb_server`, `fb_server`)** | Push `InputRequest { msg_type: INPUT_MSG_PUSH, reply_endpoint: 0, event }` to endpoint `11`. Ring 0 `kernel/src/syscall/table/ipc/channel.rs` stamps the authenticated `sender_pid` onto `[0..4]`. `ps2_driver` and `usb_server` push keyboard + mouse; `fb_server` pushes fallback keyboard paste events only. |
 | **Subscribers (`exo_compositor`, `fb_server`, `tty_server`, `exosh`)** | Register a PID-owned stream endpoint (`(pid << 32) | chan`) and send `INPUT_MSG_ATTACH`. On success (`status == 0`), `input_server` suppresses the control reply (`reply_target = 0`) so no empty `InputReply` pollutes the event stream. `exo_compositor` uses `INPUT_MSG_GRAB_KBD` (`value = 1, reply_endpoint = stream_ep` to grab; `value = 0, reply_endpoint = 0` to release). |
-| **IPC Policy (`ipc_policy.rs` / `exocordon.rs`)** | `InputServer` has 9 bidirectional edges: `InitServer`, `DeviceServer`, `Ps2Driver`, `UsbServer`, `TtyServer`, `FbServer`, `ExoShield`, `Exosh`, and `ExoCompositor`. All other classes are blocked in Ring 0 and rejected with `EPERM` inside `input_server`. |
-| **Supervision (`init_server`, `exo_shield`)** | Declared `critical: true` in `CANONICAL_SERVICES` (`/sbin/exo-input-server`, depends on `ipc_router`, `device_server`). Supervisors may query `INPUT_MSG_STATS`, force-release keyboard focus (`INPUT_MSG_GRAB_KBD` with `value = 0`), or force-detach all slots of a target PID (`INPUT_MSG_DETACH` with `event._pad = target_pid.to_le_bytes()`). |
+| **IPC Policy (`ipc_policy.rs`)** | `InputServer` has 9 bidirectional edges: `InitServer`, `DeviceServer`, `Ps2Driver`, `UsbServer`, `TtyServer`, `FbServer`, `ExoShield`, `Exosh`, and `ExoCompositor`. All other classes are blocked in Ring 0 and rejected with `EPERM` inside `input_server`. |
+| **Supervision (`init_server`, `exo_shield`)** | Declared `critical: true` in `CANONICAL_SERVICES` (`/sbin/exo-input-server`, depends on `device_server`). Supervisors may query `INPUT_MSG_STATS`, force-release keyboard focus (`INPUT_MSG_GRAB_KBD` with `value = 0`), or force-detach all slots of a target PID (`INPUT_MSG_DETACH` with `event._pad = target_pid.to_le_bytes()`). |
 
 ---
 

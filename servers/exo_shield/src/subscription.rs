@@ -2,7 +2,7 @@
 //!
 //! ExoPhoenix 3-Strata O(1) PrepareIsolation subscription table (Spec §2.1 & §3.2).
 //!
-//! - **Closed Strate 1 whitelist**: ONLY the 6 canonical critical servers + `fb_server`
+//! - **Closed Strate 1 whitelist**: ONLY the 5 canonical critical servers + `fb_server`
 //!   participate in synchronous `PrepareIsolation`.
 //! - **Parallel broadcast** with a single global budget (`PREPARE_ISOLATION_GLOBAL_BUDGET_MS = 250`).
 //! - **Zero userspace wait** on crash / `ExoNmi` (jumps straight to hardware IPI `0xF3` freeze).
@@ -16,10 +16,9 @@ pub const FREEZE_TIMEOUT_MS: u64 = 100;
 /// Userspace wait budget (ms) on abrupt crash / `ExoNmi` (3 strikes): strictly 0 ms.
 pub const CRASH_USERSPACE_WAIT_MS: u64 = 0;
 
-/// Permanently closed Strate 1 critical server list (6 core services + `fb_server`).
+/// Permanently closed Strate 1 critical server list (5 core services + `fb_server`).
 /// Adding any module here requires an explicit architecture RFC and whitelist update.
 pub const CRITICAL_SERVERS: &[&str] = &[
-    "ipc_broker",
     "memory_server",
     "init_server",
     "vfs_server",
@@ -33,8 +32,8 @@ const _: () = assert!(
     "PREPARE_ISOLATION_GLOBAL_BUDGET_MS must stay <= 250 ms for O(1) 1s SLA"
 );
 const _: () = assert!(
-    CRITICAL_SERVERS.len() == 7,
-    "Strate 1 CRITICAL_SERVERS list is closed to 6 core services + fb_server"
+    CRITICAL_SERVERS.len() == 6,
+    "Strate 1 CRITICAL_SERVERS list is closed to 5 core services + fb_server"
 );
 
 /// Reason why isolation was initiated.
@@ -56,7 +55,7 @@ pub fn is_strate1_critical(service_name: &str) -> bool {
         }
         i += 1;
     }
-    service_name == "ipc_router"
+    false
 }
 
 /// Summary of a Strate 1 parallel `PrepareIsolation` round.

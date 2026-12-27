@@ -69,7 +69,7 @@ pub(super) fn validate_ipc_envelope_auth(
         return Ok(IpcEnvelopeAuth::TrustedCaller);
     }
     // FIX-03: Remove blanket `ServiceClass::Exosh => TrustedCaller` bypass.
-    // Exosh only gets untokenized typed IPC to its non-critical interactive/console/broker
+    // Exosh only gets untokenized typed IPC to its non-critical interactive/console
     // endpoints; critical services (CryptoServer, ExoShield, MemoryServer, DeviceServer,
     // InitServer, SchedulerServer) MUST present a valid ExoCapTokenWire and obey POLICY.
     if caller_class == crate::security::ServiceClass::Exosh {
@@ -77,8 +77,7 @@ pub(super) fn validate_ipc_envelope_auth(
         let dst_class = crate::security::service_class_of(crate::process::core::pid::Pid(dst_pid));
         if matches!(
             dst_class,
-            crate::security::ServiceClass::IpcBroker
-                | crate::security::ServiceClass::InputServer
+            crate::security::ServiceClass::InputServer
                 | crate::security::ServiceClass::TtyServer
                 | crate::security::ServiceClass::FbServer
                 | crate::security::ServiceClass::AudioServer
@@ -453,28 +452,10 @@ fn authorize_and_stamp_ipc_send(endpoint: u64, payload: &mut [u8], flags: u64) -
         payload[..4].copy_from_slice(&caller_pid.to_le_bytes());
     } else if !caller_can_inject && !is_kernel_ephemeral_reply_endpoint(endpoint) {
         payload[..4].copy_from_slice(&caller_pid.to_le_bytes());
-    } else if caller_can_inject && !is_kernel_ephemeral_reply_endpoint(endpoint) && (endpoint >> 32) == 0 {
-        if crate::security::service_class_of(crate::process::core::pid::Pid(caller_pid))
-            == crate::security::ServiceClass::IpcBroker
-        {
-            // FIX-01 (defense-in-depth): IpcBroker forwarding to a server endpoint
-            // must never deliver a forged `sender_pid == 0` (kernel PID) or dead PID.
-            let claimed_pid = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
-            if claimed_pid == 0 {
-                return Err(EACCES);
-            }
-            #[cfg(not(test))]
-            if !crate::process::is_alive(claimed_pid) {
-                return Err(EACCES);
-            }
-        } else if is_registered_service_request_mailbox(endpoint, caller_pid) {
-            // FIX-01 / FIX-13: Non-broker Ring 1 services sending requests to a
-            // registered Ring 1 server mailbox ALWAYS have `sender_pid` kernel-stamped
-            // (both preventing Ring 1->Ring 1 spoofing and populating `sender_pid: 0`
-            // requests from ps2_driver, tty_server, usb_hid, exo_shield, etc., without
-            // corrupting `Reply.status` on replies to PID-encoded/ephemeral/client targets).
-            payload[..4].copy_from_slice(&caller_pid.to_le_bytes());
-        }
+    } else if (endpoint >> 32) == 0 && is_registered_service_request_mailbox(endpoint, caller_pid) {
+        // A service that writes to the mailbox of another one does it in its own name, always: nobody passes on the
+        // messages of others. An answer starts with a status, and goes to a process: it is left as it is.
+        payload[..4].copy_from_slice(&caller_pid.to_le_bytes());
     }
     if is_reserved_kernel_ipc(endpoint, payload) {
         return Err(EACCES);

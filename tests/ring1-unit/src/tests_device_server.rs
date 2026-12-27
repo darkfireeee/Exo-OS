@@ -29,7 +29,7 @@ impl MockDeviceOps {
     fn new() -> Self {
         let mut classes = HashMap::new();
         classes.insert(1, syscall::SVC_INIT_SERVER);
-        classes.insert(2, syscall::SVC_IPC_BROKER);
+        classes.insert(2, syscall::SVC_MEMORY_SERVER);
         classes.insert(6, syscall::SVC_DEVICE_SERVER);
         classes.insert(9, syscall::SVC_EXO_SHIELD);
         classes.insert(20, syscall::SVC_VIRTIO_DRIVER);
@@ -249,7 +249,7 @@ fn test_device_confinement_and_sender_auth() {
         syscall::EPERM
     );
 
-    // AudioServer has no inbound IPC edge to DeviceServer in ipc_policy.rs / exocordon.rs,
+    // AudioServer has no inbound IPC edge to DeviceServer in ipc_policy.rs,
     // so DEVICE_MSG_QUERY must also deny it (while AudioServer remains allowed to own PCI claims).
     let audio_ctx = DispatchContext {
         sender_pid: 23,
@@ -336,7 +336,7 @@ fn test_device_claim_validation_and_class_alignment() {
         0
     );
 
-    // SchedulerServer, InitServer (PID 1), IpcBroker (PID 2), DeviceServer (self_pid=6),
+    // SchedulerServer, InitServer (PID 1), MemoryServer (PID 2), DeviceServer (self_pid=6),
     // ExoShield (9), Exosh (40), Unknown (999) MUST be denied with EPERM and 0 kernel calls.
     for denied_pid in [1u32, 2, 6, 9, 30, 40, 41, 999] {
         let p = encode_claim(0xFE00_0000, 0x4000, denied_pid, 0x0018, DEVICE_CLAIM_FLAG_HAS_BDF);

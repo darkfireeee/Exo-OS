@@ -65,7 +65,7 @@ Exo-OS uses **six separate lockfile-pinned Cargo workspaces** to isolate `#![no_
 
 ---
 
-## 3. Actual Servers in `servers/` (19 crates)
+## 3. Actual Servers in `servers/` (18 crates)
 
 Every directory under `servers/` is a member of the root `Cargo.toml` workspace (system servers run in logical Stratum 1 / hardware DPL 3):
 
@@ -80,7 +80,6 @@ Every directory under `servers/` is a member of the root `Cargo.toml` workspace 
 | `fb_server` | Stratum 1 framebuffer MMIO guardian & emergency VT100 console |
 | `init_server` | PID 1 root supervisor, DAG service orchestration, fault recovery |
 | `input_server` | Keyboard and mouse event multiplexer |
-| `ipc_router` | IPC message routing and endpoint name registry |
 | `memory_server` | Logical Stratum 1 shared memory allocation and management |
 | `net_policy_server` | The Arbiter: signed network policy (Pacts), name resolution, admissions ([netpolicy](../networking/netpolicy.md)) |
 | `network_server` | ExoNet network stack (`smoltcp`, IP/TCP/UDP/DHCP/ICMP/routing) |
@@ -91,7 +90,7 @@ Every directory under `servers/` is a member of the root `Cargo.toml` workspace 
 | `vfs_server` | Virtual File System bridged over ExoFS |
 | `virtio_drivers` | VirtIO control plane & VirtIO-GPU scanout/flush |
 
-*(Note: `syscall_abi` is a shared ABI library crate under `servers/`, while the remaining 18 entries are server/shell binaries. `ps2_driver`, `loopback_driver`, `e1000_driver`, and `virtio_net_driver` live under `drivers/` rather than `servers/`.)*
+*(Note: `syscall_abi` is a shared ABI library crate under `servers/`, while the remaining 17 entries are server/shell binaries. `ps2_driver`, `loopback_driver`, `e1000_driver`, and `virtio_net_driver` live under `drivers/` rather than `servers/`.)*
 
 ---
 

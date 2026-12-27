@@ -11,7 +11,7 @@ use super::exec::{
 use super::files::{test_var28_private_files_stay_private, var28_stranger};
 use super::pressure::{TOTAL, free_memory, memory, take_memory};
 use super::servers::{
-    test_var01_ipc_router_sender_spoof_denied, test_var02_ephemeral_reply_cap_hijack_denied,
+    test_var01_nobody_writes_in_the_name_of_init, test_var02_ephemeral_reply_cap_hijack_denied,
     test_var03_forged_phoenix_wake_entropy_denied, test_var04_ipc_register_endpoint_hijack_denied,
     test_var05_exokairos_cap_ttl_expiration, test_var12_network_server_raw_socket_denied_for_ring3,
     test_var14_fb_server_root_desktop_and_surface1_protected,
@@ -47,7 +47,7 @@ pub fn run_security_helper(args: &[String]) -> ! {
                 "S1" => test_s1_wx_exec_and_at_secure(),
                 "S1-anonymous" => s1_anonymous_exec_denied(),
                 "S1-files" => s1_unsigned_files_exec_denied(),
-                "VAR-01" => test_var01_ipc_router_sender_spoof_denied(),
+                "VAR-01" => test_var01_nobody_writes_in_the_name_of_init(),
                 "VAR-02" => test_var02_ephemeral_reply_cap_hijack_denied(),
                 "VAR-03" => test_var03_forged_phoenix_wake_entropy_denied(),
                 "VAR-04" => test_var04_ipc_register_endpoint_hijack_denied(),

@@ -297,7 +297,7 @@ impl MemoryService {
             Ok(value) => value,
             Err(err) => return MemoryReply::error(err),
         };
-        if target_pid <= 2 {
+        if target_pid <= 1 {
             return MemoryReply::error(syscall::EINVAL);
         }
 

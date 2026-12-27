@@ -35,7 +35,7 @@ All three address types are `#[repr(transparent)]` newtypes with no implicit con
 
 - **`Rights(pub u32)`**: Bitmask flags — `READ (0x01)`, `WRITE (0x02)`, `EXEC (0x04)`, `INSPECT (0x08)`, `GRANT (0x10)`, `ALL (0x1F)`, `NONE (0x00)`.
 - **`CapabilityType` (`#[repr(u16)]`)**: Pure discriminant enum (no data-carrying variants, per `CORR-05`; parameters such as PCI BDF are encoded in `CapToken.object_id[0..3]`):
-  - `IpcBroker = 1`, `MemoryServer = 2`, `DriverPci = 3`, `SysDeviceAdmin = 4`, `ExoFsAccess = 5`, `CryptoServer = 6`, `ExoPhoenix = 7`, `VfsServer = 8`, `SchedulerServer = 9`.
+  - `MemoryServer = 2`, `DriverPci = 3`, `SysDeviceAdmin = 4`, `ExoFsAccess = 5`, `CryptoServer = 6`, `ExoPhoenix = 7`, `VfsServer = 8`, `SchedulerServer = 9`.
 - **`verify_cap_token()`**: Uses `subtle::ConstantTimeEq` for constant-time comparison (`CORR-52`).
 
 ### IPC Envelope (`libs/exo_types/src/ipc_msg.rs`)

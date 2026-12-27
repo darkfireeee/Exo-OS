@@ -47,15 +47,14 @@ const COLD_RESPAWN_TIMEOUT_NS: u64 = 15_000_000_000; // 15 s safety ceiling for 
 
 fn verify_strate1_waves_o1() -> u32 {
     // Closed Strate 1 wave membership (Spec §4 / P2):
-    // Wave R0: crypto_server, memory_server, ipc_router
+    // Wave R0: crypto_server, memory_server
     // Wave R1: vfs_server, device_server, fb_server
     // Wave R2: init_server
-    // O(1) endpoint lookup over the fixed 7-entry closed list — strictly independent
+    // O(1) endpoint lookup over the fixed 6-entry closed list — strictly independent
     // of the number of Strate 2 servers or user processes.
     const STRATE1_WAVE_ENDPOINTS: &[&[u8]] = &[
         b"crypto_server",
         b"memory_server",
-        b"ipc_router",
         b"vfs_server",
         b"device_server",
         b"fb_server",

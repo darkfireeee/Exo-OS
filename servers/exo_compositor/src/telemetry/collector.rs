@@ -89,8 +89,7 @@ pub struct TelemetryState {
     pub shield: super::shield::Shield,
 }
 
-const MONITORED_SERVICES: [(&str, bool); 13] = [
-    ("ipc_router", true),
+const MONITORED_SERVICES: [(&str, bool); 12] = [
     ("memory_server", true),
     ("vfs_server", true),
     ("crypto_server", true),
@@ -245,7 +244,7 @@ impl TelemetryState {
     /// Stop a non-critical user process via real `SYS_KILL(pid, SIGTERM = 15)`.
     pub fn terminate_process(&mut self, pid: u32) -> Result<(), &'static str> {
         if let Some(p) = self.processes.iter().find(|p| p.pid == pid) {
-            if p.critical || pid <= 2 {
+            if p.critical || pid <= 1 {
                 return Err("Processus système critique protégé par la politique");
             }
         }
@@ -413,7 +412,7 @@ impl TelemetryState {
                 for p in &raw[..count] {
                     let end = p.name.iter().position(|&b| b == 0).unwrap_or(p.name.len());
                     let name = String::from_utf8_lossy(&p.name[..end]).into_owned();
-                    let crit = p.pid <= 14 || name.ends_with("-server") || name == "exo-shield" || name == "exo-ipc-router";
+                    let crit = p.pid <= 14 || name.ends_with("-server") || name == "exo-shield";
                     self.processes.push(ProcessEntry {
                         pid: p.pid,
                         ppid: p.ppid,
@@ -431,7 +430,7 @@ impl TelemetryState {
             if self.processes.is_empty() {
                 self.processes = vec![
                     ProcessEntry { pid: 1, ppid: 0, state: 1, cpu_ticks: 420, memory_kb: 4096, name: String::from("exo-init-server"), critical: true },
-                    ProcessEntry { pid: 2, ppid: 1, state: 1, cpu_ticks: 980, memory_kb: 2048, name: String::from("exo-ipc-router"), critical: true },
+                    ProcessEntry { pid: 2, ppid: 1, state: 1, cpu_ticks: 980, memory_kb: 2048, name: String::from("exo-memory-server"), critical: true },
                     ProcessEntry { pid: 5, ppid: 1, state: 1, cpu_ticks: 610, memory_kb: 16384, name: String::from("exo-vfs-server"), critical: true },
                     ProcessEntry { pid: 10, ppid: 1, state: 1, cpu_ticks: 540, memory_kb: 8192, name: String::from("exo-shield"), critical: true },
                     ProcessEntry { pid: 13, ppid: 1, state: 1, cpu_ticks: 1120, memory_kb: 24576, name: String::from("exo-fb-server"), critical: true },
