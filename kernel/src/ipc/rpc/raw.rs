@@ -21,6 +21,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::ipc::channel::raw as channel_raw;
 use crate::ipc::core::constants::MAX_MSG_SIZE;
 use crate::ipc::core::types::{EndpointId, IpcError};
+use crate::ipc::stats::counters::{StatEvent, IPC_STATS};
 use crate::process::core::pid::Pid;
 use crate::scheduler::sync::spinlock::SpinLock;
 use crate::security::{service_class_of, ServiceClass};
@@ -373,6 +374,8 @@ pub fn call_raw_with_timeout(
         return Err(IpcError::MessageTooLarge);
     }
 
+    IPC_STATS.record(StatEvent::RpcCall);
+
     // 1. Allocate unpredictable cookie and ephemeral reply endpoint.
     let cookie = next_cookie();
     let reply_ep = ephemeral_ep(cookie).ok_or(IpcError::InternalError)?;
@@ -410,6 +413,9 @@ pub fn call_raw_with_timeout(
         deadline_ns,
     );
     if let Err(e) = send_result {
+        if e == IpcError::Timeout {
+            IPC_STATS.record(StatEvent::RpcTimeout);
+        }
         unregister_ephemeral_reply_cap(reply_ep.get());
         channel_raw::mailbox_close(reply_ep);
         return Err(e);
@@ -423,6 +429,9 @@ pub fn call_raw_with_timeout(
     unregister_ephemeral_reply_cap(reply_ep.get());
     channel_raw::mailbox_close(reply_ep);
 
+    if recv_result == Err(IpcError::Timeout) {
+        IPC_STATS.record(StatEvent::RpcTimeout);
+    }
     let n = recv_result?;
     if n < CALL_HEADER_SIZE {
         return Err(IpcError::ProtocolError);
@@ -642,6 +651,22 @@ mod tests {
         assert_eq!(got, Err(IpcError::Interrupted));
         // The request had left: the server still gets it.
         assert!(channel_raw::is_message_waiting(server_ep));
+        channel_raw::mailbox_close(server_ep);
+    }
+
+    /// What `exo_perf_read` shows to programs.
+    #[test]
+    fn calls_and_what_goes_nowhere_are_counted() {
+        let server_ep = EndpointId::new(0x4646).unwrap();
+        assert!(channel_raw::mailbox_open(server_ep));
+        let before = crate::ipc::ipc_stats_snapshot();
+        let mut reply = [0u8; 8];
+        assert_eq!(call_raw_with_timeout(server_ep, 0, 0, b"exo", &mut reply, 1_000_000), Err(IpcError::Timeout));
+        while channel_raw::send_raw(server_ep, b"full", RAW_NOWAIT).is_ok() {}
+        let after = crate::ipc::ipc_stats_snapshot();
+        assert_eq!(after.rpc_calls(), before.rpc_calls() + 1);
+        assert_eq!(after.rpc_timeouts(), before.rpc_timeouts() + 1);
+        assert_eq!(after.messages_dropped(), before.messages_dropped() + 1);
         channel_raw::mailbox_close(server_ep);
     }
 

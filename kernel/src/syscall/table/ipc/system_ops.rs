@@ -184,19 +184,24 @@ pub fn sys_exo_perf_read(metric: u64, index: u64, _a3: u64, _a4: u64, _a5: u64, 
         EXO_PERF_DISPATCH_FAST_PATH => perf_value(crate::syscall::dispatch_stats().fast_path),
         EXO_PERF_DISPATCH_SLOW_PATH => perf_value(crate::syscall::dispatch_stats().slow_path),
         EXO_PERF_DISPATCH_ENOSYS => perf_value(crate::syscall::dispatch_stats().enosys),
-        EXO_PERF_IPC_MESSAGES_SENT => perf_value(crate::ipc::ipc_stats_snapshot().messages_sent()),
-        EXO_PERF_IPC_MESSAGES_RECEIVED => {
-            perf_value(crate::ipc::ipc_stats_snapshot().messages_received())
-        }
-        EXO_PERF_IPC_MESSAGES_DROPPED => {
-            perf_value(crate::ipc::ipc_stats_snapshot().messages_dropped())
-        }
-        EXO_PERF_IPC_RPC_CALLS => perf_value(crate::ipc::ipc_stats_snapshot().rpc_calls()),
-        EXO_PERF_IPC_RPC_TIMEOUTS => perf_value(crate::ipc::ipc_stats_snapshot().rpc_timeouts()),
-        EXO_PERF_IPC_FUTEX_WAITS => perf_value(crate::ipc::ipc_stats_snapshot().futex_waits()),
-        EXO_PERF_IPC_FUTEX_WAKES => perf_value(crate::ipc::ipc_stats_snapshot().futex_wakes()),
-        _ => EINVAL,
+        _ => ipc_metric(metric).map_or(EINVAL, perf_value),
     }
+}
+
+/// The counters of messages and futexes that `exo_perf_read` shows.
+fn ipc_metric(metric: u64) -> Option<u64> {
+    use crate::memory::utils::futex_table::FUTEX_STATS;
+    let ipc = crate::ipc::ipc_stats_snapshot();
+    Some(match metric {
+        EXO_PERF_IPC_MESSAGES_SENT => ipc.messages_sent(),
+        EXO_PERF_IPC_MESSAGES_RECEIVED => ipc.messages_received(),
+        EXO_PERF_IPC_MESSAGES_DROPPED => ipc.messages_dropped(),
+        EXO_PERF_IPC_RPC_CALLS => ipc.rpc_calls(),
+        EXO_PERF_IPC_RPC_TIMEOUTS => ipc.rpc_timeouts(),
+        EXO_PERF_IPC_FUTEX_WAITS => FUTEX_STATS.wait_calls.load(Ordering::Relaxed),
+        EXO_PERF_IPC_FUTEX_WAKES => FUTEX_STATS.wake_calls.load(Ordering::Relaxed),
+        _ => return None,
+    })
 }
 
 fn caller_is_privileged_perf_controller() -> bool {
@@ -393,5 +398,18 @@ pub fn sys_exophoenix_test(
             ENOSYS
         }
         _ => EINVAL,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_futex_call_shows_in_its_metric() {
+        let before = ipc_metric(EXO_PERF_IPC_FUTEX_WAKES).expect("a metric");
+        crate::memory::utils::futex_table::FUTEX_STATS.wake_calls.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(ipc_metric(EXO_PERF_IPC_FUTEX_WAKES), Some(before + 1));
+        assert_eq!(ipc_metric(u64::MAX), None);
     }
 }

@@ -91,6 +91,10 @@ Bytes of pipes, streams and datagrams that nobody has read are counted by user (
 
 `net_resolve` may wait 15 s for `net_policy_server`, and holds one of the 64 reply places meanwhile: 4 at a time for one program and 16 for all; the others wait their turn.
 
+### Metrics (`exo_perf_read`)
+
+Messages sent and received, sends that found a full mailbox (each attempt), calls to servers and those whose time ran out, and futex waits and wakes (from the futex table's own counters).
+
 ### IRQ Notification Helper
 
 `send_irq_notification(endpoint: &IpcEndpoint, irq: u8, wave_gen: u64) -> Result<(), IpcError>` sends a bounded, non-blocking 9-byte payload (`[irq, wave_gen_le_bytes..]`) via `channel::raw::try_send_raw_nowait`.
