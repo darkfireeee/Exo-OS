@@ -201,13 +201,19 @@ pub unsafe fn obey_affinity(thread: NonNull<ThreadControlBlock>) {
 /// For the current thread, that goes back to its program: one that may not run here any more sleeps for an instant,
 /// and wakes elsewhere.
 pub fn leave_forbidden_processor(current: &ThreadControlBlock) {
-    // Long enough not to be over before it has started.
-    const INSTANT_NS: u64 = 100_000;
-    if is_ordinary(current) && !current.allowed_on(current.current_cpu()) {
-        // Otherwise a signal has come: it is dealt with first, and this is done on the next way back.
-        if !crate::scheduler::timer::sleep::sleep_ns(INSTANT_NS) {
-            current.request_preemption();
+    // On a busy computer, a short sleep may be over before it has started: the next one is longer.
+    const INSTANTS_NS: [u64; 4] = [100_000, 1_000_000, 10_000_000, 50_000_000];
+    for instant in INSTANTS_NS {
+        if !is_ordinary(current) || current.allowed_on(current.current_cpu()) {
+            return;
         }
+        if !crate::scheduler::timer::sleep::sleep_ns(instant) {
+            break;
+        }
+    }
+    if is_ordinary(current) && !current.allowed_on(current.current_cpu()) {
+        // A signal has come: it is dealt with first, and this is done on the next way back.
+        current.request_preemption();
     }
 }
 
