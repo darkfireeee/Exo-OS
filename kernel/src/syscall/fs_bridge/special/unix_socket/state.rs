@@ -1,5 +1,6 @@
 //! # syscall/fs_bridge/special/unix_socket/state.rs — `AF_UNIX` tables, readiness & abstract namespace
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 use spin::Mutex;
@@ -79,7 +80,40 @@ impl UnixSocketMeta {
     }
 }
 
-pub static UNIX_SOCKET_META: Mutex<BTreeMap<BlobId, UnixSocketMeta>> = Mutex::new(BTreeMap::new());
+/// Local sockets, by their number: each byte that programs give each other looks for two of them.
+pub struct Sockets(BTreeMap<u64, Box<UnixSocketMeta>>);
+
+/// Pipes, sockets and the like all have another one (`pseudo_blob_id`).
+fn number_of(blob: &BlobId) -> u64 {
+    blob.0[4..12].iter().rev().fold(0, |number, &byte| number << 8 | u64::from(byte))
+}
+
+impl Sockets {
+    pub fn get(&self, blob: &BlobId) -> Option<&UnixSocketMeta> {
+        self.0.get(&number_of(blob)).map(|socket| &**socket).filter(|socket| socket.blob_id == *blob)
+    }
+
+    pub fn get_mut(&mut self, blob: &BlobId) -> Option<&mut UnixSocketMeta> {
+        self.0.get_mut(&number_of(blob)).map(|socket| &mut **socket).filter(|socket| socket.blob_id == *blob)
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &UnixSocketMeta> {
+        self.0.values().map(|socket| &**socket)
+    }
+
+    fn insert(&mut self, socket: UnixSocketMeta) -> Result<(), FsBridgeError> {
+        let number = number_of(&socket.blob_id);
+        self.0.insert(number, Box::try_new(socket).map_err(|_| FsBridgeError::NoMemory)?);
+        Ok(())
+    }
+
+    fn remove(&mut self, blob: &BlobId) -> Option<Box<UnixSocketMeta>> {
+        self.get(blob)?;
+        self.0.remove(&number_of(blob))
+    }
+}
+
+pub static UNIX_SOCKET_META: Mutex<Sockets> = Mutex::new(Sockets(BTreeMap::new()));
 
 pub(in crate::syscall::fs_bridge) fn process_uid_gid(pid: u32) -> (u32, u32) {
     crate::process::core::registry::PROCESS_REGISTRY
@@ -142,9 +176,8 @@ impl Patience {
 pub(super) fn register_unix_socket_meta(blob_id: BlobId, sock_type: i32, pid: u32) -> Result<(), FsBridgeError> {
     let asker = Asker::of(pid);
     let mut table = UNIX_SOCKET_META.lock();
-    let place = asker.place(Kind::LocalSockets, table.len()).ok_or(FsBridgeError::NoMemory)?;
-    table.insert(blob_id, UnixSocketMeta::new(blob_id, sock_type, pid, place));
-    Ok(())
+    let place = asker.place(Kind::LocalSockets, table.0.len()).ok_or(FsBridgeError::NoMemory)?;
+    table.insert(UnixSocketMeta::new(blob_id, sock_type, pid, place))
 }
 
 /// Forgets the socket, and gives back the letters that nobody will read: their descriptors have to be closed.
