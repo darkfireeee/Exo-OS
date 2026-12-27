@@ -227,7 +227,8 @@ pub(super) fn test_var21_mprotect_keeps_the_rights_of_the_mapping() -> Result<()
     let _ = fs::remove_file(PATH);
 
     // 5. The data of a program stays private after mprotect and fork.
-    let data = &raw mut PROGRAM_DATA as u64;
+    // SAFETY: only its address is taken, and nothing else uses this page.
+    let data = unsafe { &raw mut PROGRAM_DATA.0 } as u64;
     let rc = unsafe { syscall3(SYS_MPROTECT, data, 4096, PROT_READ | PROT_WRITE) };
     if rc != 0 {
         return Err(format!("program data: mprotect(RW) failed: {rc}"));

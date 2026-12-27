@@ -1,7 +1,6 @@
 //! Where each thing is on the screen.
 
 #[cfg(target_os = "none")]
-use exo_syscall_abi as syscall;
 
 pub(super) const WP_SRC_W: u32 = 640;
 pub(super) const WP_SRC_H: u32 = 348;

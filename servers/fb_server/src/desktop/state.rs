@@ -2,7 +2,6 @@
 
 use crate::framebuffer::Framebuffer;
 #[cfg(target_os = "none")]
-use exo_syscall_abi as syscall;
 use super::clock::{days_in_month, format_clock_hms, month_full, rtc_now_utc, weekday_sun0_of_day};
 use super::draw::{blend_rect_shadow, draw_text_alpha_7px, draw_text_micro, write_u64_ascii};
 use super::sizes::{DOCK_BAR_H, HUD_H, HUD_W, WIN_RIGHT_MARGIN};

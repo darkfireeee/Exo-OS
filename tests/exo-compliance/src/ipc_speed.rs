@@ -243,7 +243,10 @@ pub fn repeat(what: &str) -> Result<(), String> {
 /// Measures everything.
 pub fn show() -> Result<(), String> {
     println!("ipc: on processor {}", processor());
-    Times::of(2000, || Ok(drop(call(SYS_GETPPID, 0, 0, 0))))?.show("system call");
+    Times::of(2000, || {
+        call(SYS_GETPPID, 0, 0, 0);
+        Ok(())
+    })?.show("system call");
     let socket = UdpSocket::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     Times::of(1000, || socket.local_addr().map(drop).map_err(|e| e.to_string()))?.show("question to a server");
     let (times, apart) = ping_pong(1000)?;

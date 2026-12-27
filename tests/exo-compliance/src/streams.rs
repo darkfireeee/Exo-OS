@@ -55,7 +55,7 @@ impl Pair {
 
 impl Drop for Pair {
     fn drop(&mut self) {
-        self.0.iter().for_each(|&end| drop(call(SYS_CLOSE, end as u64, 0, 0)));
+        self.0.iter().for_each(|&end| { call(SYS_CLOSE, end as u64, 0, 0); });
     }
 }
 
@@ -154,7 +154,7 @@ fn nobody_in_between() -> Result<(), String> {
     let friends = Pair::sockets()?;
     let pid = child(|| {
         // It has nothing from its parent.
-        friends.0.iter().for_each(|&end| drop(call(SYS_CLOSE, end as u64, 0, 0)));
+        friends.0.iter().for_each(|&end| { call(SYS_CLOSE, end as u64, 0, 0); });
         stranger(200)
     })?;
     let status = wait(pid);
@@ -320,34 +320,34 @@ fn wakes(what: &str, expected: i64, sleep: impl FnOnce() -> i32, wake: impl FnOn
 
 fn sleepers_are_told() -> Result<(), String> {
     const SIGPIPE: i64 = 13;
-    let close = |fd: u64| drop(call(SYS_CLOSE, fd, 0, 0));
+    let close = |fd: u64| { call(SYS_CLOSE, fd, 0, 0); };
     let full = |pair: &Pair, end: usize| while pair.write(end, &[1; 4096]) == 4096 {};
     let (block, none) = (0, &mut [0u8; 8]);
-    let blocking = |pair: &Pair| pair.0.iter().for_each(|&fd| drop(call(SYS_FCNTL, fd as u64, 4, 0)));
+    let blocking = |pair: &Pair| pair.0.iter().for_each(|&fd| { call(SYS_FCNTL, fd as u64, 4, 0); });
 
     let pipe = Pair::pipe(block)?;
-    wakes("a byte in a pipe", 0, || (pipe.read(0, none) != 1) as i32, || drop(pipe.write(1, b"x")))?;
+    wakes("a byte in a pipe", 0, || (pipe.read(0, none) != 1) as i32, || { pipe.write(1, b"x"); })?;
     let pipe = Pair::pipe(block)?;
     wakes("the last writer leaves", 0, || { close(pipe.end(1)); (pipe.read(0, none) != 0) as i32 }, || close(pipe.end(1)))?;
     let pipe = Pair::pipe(O_NONBLOCK)?;
     full(&pipe, 1);
     blocking(&pipe);
-    wakes("room in a pipe", 0, || (pipe.write(1, b"x") != 1) as i32, || drop(pipe.read(0, &mut [0; 9000])))?;
+    wakes("room in a pipe", 0, || (pipe.write(1, b"x") != 1) as i32, || { pipe.read(0, &mut [0; 9000]); })?;
     let pipe = Pair::pipe(O_NONBLOCK)?;
     full(&pipe, 1);
     blocking(&pipe);
     wakes("the last reader leaves", SIGPIPE, || { close(pipe.end(0)); pipe.write(1, b"x"); 1 }, || close(pipe.end(0)))?;
 
     let pair = Pair::new(SYS_SOCKETPAIR, block)?;
-    wakes("a byte in a socket", 0, || (pair.read(0, none) != 1) as i32, || drop(pair.write(1, b"x")))?;
+    wakes("a byte in a socket", 0, || (pair.read(0, none) != 1) as i32, || { pair.write(1, b"x"); })?;
     let pair = Pair::new(SYS_SOCKETPAIR, block)?;
     wakes("the other end leaves", 0, || { close(pair.end(1)); (pair.read(0, none) != 0) as i32 }, || close(pair.end(1)))?;
     let pair = Pair::new(SYS_SOCKETPAIR, block)?;
-    wakes("the other end says no more", 0, || (pair.read(0, none) != 0) as i32, || drop(call(SYS_SHUTDOWN, pair.end(1), 1, 0)))?;
+    wakes("the other end says no more", 0, || (pair.read(0, none) != 0) as i32, || { call(SYS_SHUTDOWN, pair.end(1), 1, 0); })?;
     let pair = Pair::sockets()?;
     full(&pair, 0);
     blocking(&pair);
-    wakes("room in a socket", 0, || (pair.write(0, b"x") != 1) as i32, || drop(pair.read(1, &mut [0; 9000])))?;
+    wakes("room in a socket", 0, || (pair.write(0, b"x") != 1) as i32, || { pair.read(1, &mut [0; 9000]); })?;
     let pair = Pair::sockets()?;
     full(&pair, 0);
     blocking(&pair);
@@ -375,8 +375,8 @@ fn sleepers_are_told() -> Result<(), String> {
         }
         longest = longest.max(began.elapsed());
     }
-    pairs.iter().for_each(|pair| drop(pair.write(0, &[0])));
-    echoes.into_iter().for_each(|pid| drop(wait(pid)));
+    pairs.iter().for_each(|pair| { pair.write(0, &[0]); });
+    echoes.into_iter().for_each(|pid| { wait(pid); });
     if longest > Duration::from_millis(700) {
         return Err(format!("one of eight programs has slept {longest:?}"));
     }

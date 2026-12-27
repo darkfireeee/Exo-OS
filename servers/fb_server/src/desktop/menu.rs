@@ -2,7 +2,6 @@
 
 use crate::framebuffer::Framebuffer;
 #[cfg(target_os = "none")]
-use exo_syscall_abi as syscall;
 use super::sizes::{
     DOCK_BAR_H, KICKOFF_CAT_PITCH, KICKOFF_H, KICKOFF_SIDEBAR_W, KICKOFF_W, KICKOFF_X,
 };
