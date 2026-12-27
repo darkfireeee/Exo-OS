@@ -7,6 +7,7 @@ use crate::memory::core::{PageFlags, VirtAddr, PAGE_SIZE};
 use crate::memory::virt::address_space::{UserAddressSpace, USER_MMAP_BASE};
 use crate::memory::virt::vma::{VmaBacking, VmaDescriptor, VmaFlags};
 
+use super::munmap_shootdown::do_munmap_range_in_as;
 use super::{free_removed_vma, get_current_user_as, MmapError, MremapZeroCopy, PtAllocOnly};
 
 /// False for the memory and the registers of a device: what has given them knows where they are.
@@ -191,6 +192,11 @@ pub fn do_brk(addr: u64) -> Result<u64, MmapError> {
 
     if user_as.heap_start.load(Ordering::Acquire) == 0 {
         user_as.init_heap_bounds(heap_base);
+    }
+
+    // What is given back goes back to the machine, and is zero when it comes again.
+    if new_brk < cur {
+        do_munmap_range_in_as(user_as, new_brk, (cur - new_brk) as usize)?;
     }
 
     if new_brk > cur {
