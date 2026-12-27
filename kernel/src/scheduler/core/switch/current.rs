@@ -23,6 +23,16 @@ pub static CURRENT_THREAD_PER_CPU: [AtomicUsize; MAX_CPUS] =
 pub(super) static LAST_VRUNTIME_TSC: [core::sync::atomic::AtomicU64; MAX_CPUS] =
     [const { core::sync::atomic::AtomicU64::new(0) }; MAX_CPUS];
 
+/// The most that one count can cost to a thread. The clock ticks every millisecond, and long system calls make room
+/// (`room.rs`): more than that is a processor that was stopped from outside, as by a computer that sleeps with a virtual
+/// machine. The thread that was there did not run either: charged for it, it would wait as long for each of the others.
+const MOST_AT_ONCE_NS: u64 = 50_000_000;
+
+/// What a thread has to pay for the time between two values of the TSC. A clock that goes back costs nothing.
+fn price_of(from_tsc: u64, to_tsc: u64) -> u64 {
+    tsc::tsc_cycles_to_ns(to_tsc.saturating_sub(from_tsc)).min(MOST_AT_ONCE_NS)
+}
+
 /// Charges elapsed CPU time since the last vruntime update on `cpu_idx` to `tcb`.
 #[inline]
 pub fn account_running_vruntime(cpu_idx: usize, tcb: &ThreadControlBlock) {
@@ -30,8 +40,7 @@ pub fn account_running_vruntime(cpu_idx: usize, tcb: &ThreadControlBlock) {
     let now_tsc = tsc::read_tsc();
     let prev_tsc = LAST_VRUNTIME_TSC[idx].swap(now_tsc, Ordering::AcqRel);
     if prev_tsc != 0 && !tcb.is_idle() && tcb.policy.is_fair() {
-        let delta_ns = tsc::tsc_cycles_to_ns(now_tsc.wrapping_sub(prev_tsc));
-        tcb.advance_vruntime(delta_ns, tcb.weight());
+        tcb.advance_vruntime(price_of(prev_tsc, now_tsc), tcb.weight());
     }
 }
 
@@ -127,5 +136,19 @@ pub unsafe fn notify_cpu_reschedule(target_cpu: usize) {
             fn arch_send_reschedule_ipi(target_cpu: u32);
         }
         arch_send_reschedule_ipi(target_cpu as u32);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A computer that sleeps for an hour with its virtual machine, or that gives an older clock back to it.
+    #[test]
+    fn nobody_pays_for_the_time_when_the_machine_was_stopped() {
+        let ns = tsc::tsc_cycles_to_ns(3_000_000);
+        assert_eq!(price_of(1_000, 3_001_000), ns);
+        assert_eq!(price_of(1_000, 1_000 + (3_600 << 32)), MOST_AT_ONCE_NS);
+        assert_eq!(price_of(1_000, 999), 0);
     }
 }

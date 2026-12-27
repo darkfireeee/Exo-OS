@@ -14,8 +14,8 @@ use super::current::{account_running_vruntime, current_thread_raw};
 ///
 /// Called from: sys_sched_yield(), mutex_lock() (contention), condvar_wait().
 ///
-/// `is_asked` says that the thread itself wants somebody else to run: otherwise, one with a fixed priority that is still
-/// the first goes on.
+/// `is_asked` says that the thread itself wants somebody else to run. Otherwise, one that is still the first goes on: it
+/// has a fixed priority, or it has had less than the others, whose turns may have been longer.
 ///
 /// # Safety
 /// `rq` and `current` must be valid, executed in context of current thread.
@@ -59,9 +59,9 @@ pub unsafe fn schedule_yield(
         let next_pick = match pick_next_task(&mut rq) {
             Some(next) if next != ptr => Some(next),
             Some(_) => {
-                // Current was chosen and dequeued. If another thread is ready,
+                // Current was chosen and dequeued. If it has asked for it and another thread is ready,
                 // pick it and re-enqueue current behind it; otherwise yield is a no-op.
-                let replacement = if rq.nr_running_usize() > 0 && (is_asked || current.policy.is_fair()) {
+                let replacement = if rq.nr_running_usize() > 0 && is_asked {
                     pick_next_task(&mut rq).filter(|&next| next != ptr)
                 } else {
                     None
