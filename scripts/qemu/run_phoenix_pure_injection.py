@@ -429,7 +429,8 @@ def check_user_pointers(guest: Guest, gdb: Gdb, sym: Symbols, target: str, say) 
         out = {"own buffer": path - 0x100, "kernel memory": sym.find("_exo_boot_stack_bottom"),
                "read-only page": rip & ~0xFFF}[name]
         kept = gdb.read(path, 16)
-        gdb.write(path, b"/no/such/file\0\0\0")
+        # One that is there: otherwise the kernel says so, and never looks at the buffer.
+        gdb.write(path, b"/bin/ls".ljust(16, b"\0"))
         before = gdb.read(out, size)
         frame = bytearray(saved)
         # rax = system call number, then rdi, rsi, rdx, r10.

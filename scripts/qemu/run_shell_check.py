@@ -78,7 +78,7 @@ A=1 B="2 3" sh -c 'echo $A $B'; echo [$A]
 unset SHOWN; sh -c 'echo [$SHOWN]'
 shift; echo $1 $#
 sh -c 'exit 7'; echo $?
-. /home/user/part; echo $from_part
+echo "from_part='read in place'" > /tmp/part; . /tmp/part; echo $from_part; rm /tmp/part
 """,
 }
 ARGUMENTS = "one 'two words' three"
@@ -109,7 +109,6 @@ def main() -> int:
         home.mkdir(parents=True, exist_ok=True)
         for name, text in SCRIPTS.items():
             (home / name).write_text(text)
-        (home / "part").write_text("from_part='read in place'\n")
         subprocess.run(["cargo", "run", "--locked", "-q", "-p", "exofs-mkroot", "--", "--image", disk, "--size", "128M",
                         "--root", root], cwd=REPO, check=True, stdout=subprocess.DEVNULL)
         try:

@@ -64,6 +64,11 @@ def copy_tree(tree: Path) -> None:
             continue
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
+    # A module that has become a folder would be there twice.
+    known = {tree / name for name in listed.decode().split("\0") if (REPO / name).is_file()}
+    for old in set(tree.glob("*/**/*.rs")) - known:
+        if old.relative_to(tree).parts[0] != "target":
+            old.unlink()
 
 
 def certificate(work: Path, name: str, ca: str | None, host: str) -> None:

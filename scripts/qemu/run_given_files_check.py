@@ -227,7 +227,9 @@ def main() -> int:
         vm.boot()
         vm.run("cd /home/user/box")
         quiet(vm, "after a restart, it is still given", "exosh keep.sh", "doc3")
-        vm.run("exo rights forget 1")
+        # Others may have been given something before it.
+        number = re.search(r"^\s*(\d+)\s+keep\.sh ", vm.run("exo rights"), re.M)[1]
+        vm.run(f"exo rights forget {number}")
         asked, text = ask(vm, "exosh keep.sh", "nn")
         check("until it is taken back", len(asked) >= 1 and "doc3" not in text, (asked, text))
 
