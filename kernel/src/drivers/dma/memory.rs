@@ -10,6 +10,7 @@ use crate::memory::virt::{shootdown_user, TlbFlushType, VmaBacking, VmaDescripto
 use crate::memory::{alloc_pages, free_pages, AllocFlags, Frame, PageFlags, PhysAddr, VirtAddr};
 
 use super::PAGE_SIZE;
+use super::map::MAX_DMA_BYTES;
 use super::mmio::rollback_mmio_pages;
 use super::pages::UserFaultAllocator;
 use super::records::{DMA_ALLOC_TABLE, DmaAllocRecord, align_up, user_as_for_pid};
@@ -126,7 +127,7 @@ pub fn sys_dma_alloc_for_pid(
     flags: DmaMapFlags,
     domain: IommuDomainId,
 ) -> Result<(u64, IovaAddr), DmaError> {
-    if size == 0 {
+    if size == 0 || size > MAX_DMA_BYTES {
         return Err(DmaError::InvalidParams);
     }
 

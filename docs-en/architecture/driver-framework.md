@@ -34,7 +34,7 @@ Verified against `libs/exo-abi/src/numbers.rs`:
 | `SYS_PCI_CFG_WRITE` | `538` | Write PCI configuration space (32-bit). |
 | `SYS_PCI_BUS_MASTER` | `539` | Enable or disable PCI Bus Mastering for the claimed device. |
 | `SYS_PCI_CLAIM` | `540` | Atomically claim a PCI device / hardware region. Self-claims allowed for the 6 hardware driver classes (`VirtioDriver`, `NetworkServer`, `FbServer`, `AudioServer`, `UsbServer`, `Ps2Driver`); cross-PID delegation restricted to `InitServer` and `DeviceServer`, with Zero-Trust confinement checks. Stores `Option<PciBdf>` for polling driver teardown. |
-| `SYS_DMA_MAP` | `541` | Map an existing virtual buffer into the caller's IOMMU domain, returning an `IoVirtAddr`. |
+| `SYS_DMA_MAP` | `541` | Map a buffer of the caller into its IOMMU domain, returning an `IoVirtAddr`. Only memory of the program itself (its own pages, not shared ones), of user mode, 64 MiB at most (the same bound holds for `SYS_DMA_ALLOC`). |
 | `SYS_DMA_UNMAP` | `542` | Unmap an `IoVirtAddr` from an IOMMU domain (verified against the caller's owned domain for `pid != 0`). |
 | `SYS_MSI_ALLOC` | `543` | Allocate MSI/MSI-X message handles. |
 | `SYS_MSI_CONFIG` | `544` | Configure an allocated MSI vector. |
