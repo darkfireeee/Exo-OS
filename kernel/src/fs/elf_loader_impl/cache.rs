@@ -111,12 +111,12 @@ impl FilePages for ProgramPart {
 /// The path of a program without its links, and its blob: found through the directories, like every other access to a
 /// file. A renamed or recreated program does not have the blob that its path would suggest.
 pub fn resolve_program(path: &[u8]) -> Result<(Vec<u8>, BlobId), ElfLoadError> {
-    use fs_bridge::{is_fs_ready, path_entry, resolve_path_with_symlinks, FsBridgeError};
+    use fs_bridge::{find_path, is_fs_ready, FsBridgeError};
 
     if is_fs_ready() {
         // What the tree answers is the answer. One exception: a signed system whose directory cannot be read still
         // starts the programs of its image, that are found by their path and checked against the signed list.
-        match resolve_path_with_symlinks(path, true, false).and_then(|path| path_entry(&path).map(|(blob, _)| (path, blob))) {
+        match find_path(path, true).and_then(|found| Ok((found.existing()?.0, found.path))).map(|(blob, path)| (path, blob)) {
             Ok(found) => return Ok(found),
             Err(FsBridgeError::Io) if system_files::are_checked() => {}
             Err(FsBridgeError::PermDenied) => return Err(ElfLoadError::PermissionDenied),

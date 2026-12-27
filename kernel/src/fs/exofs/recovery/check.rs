@@ -15,7 +15,6 @@ use crate::security::activity::on_disk;
 use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
 use crate::fs::exofs::core::types::object_id_from_blob_id;
 use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult, ObjectId};
-use crate::fs::exofs::path::path_component::validate_component;
 use crate::fs::exofs::path::path_index::{for_each_raw_name, is_directory_list, salvage_names, PathIndex};
 use crate::fs::exofs::syscall::epoch_commit::{self, commit_and_wait};
 use crate::fs::exofs::syscall::{attributes, blob_names, object_store};
@@ -120,7 +119,7 @@ impl Check {
         let mut check = Self { repair, totals: Totals::default(), paths: BTreeMap::new(), contents: Vec::new(), next: 0 };
         {
             let _names = blob_names::lock_names();
-            check.walk(blob_names::root_directory(), copy_of(b"/")?, out)?;
+            check.walk(blob_names::ROOT, copy_of(b"/")?, out)?;
         }
         check.contents = object_store::stored_contents()?;
         Ok(check)
@@ -192,7 +191,7 @@ impl Check {
         if self.repair && is_changed {
             let mut index = PathIndex::new(ObjectId([0; 32]));
             for name in names.iter().filter(|name| name.content.is_some() || name.kind > KIND_SYMLINK) {
-                match index.insert(&validate_component(&name.name)?, name.object, name.kind) {
+                match index.insert(&name.name, name.object, name.kind) {
                     // The same name twice in a damaged list: the first one is kept.
                     Ok(()) | Err(ExofsError::ObjectAlreadyExists) => {}
                     Err(error) => return Err(error),
@@ -299,7 +298,7 @@ impl Check {
             let _ = blob.0[..8].iter().try_for_each(|byte| write!(Line(&mut name), "{byte:02x}"));
             let path = join(LOST_AND_FOUND, &name)?;
             say(out, if self.repair { "without a name, now: " } else { "without a name: " }, if self.repair { &path } else { &name });
-            index.insert(&validate_component(&name)?, ObjectId(blob.0), if folders.contains(blob) { KIND_DIRECTORY } else { 1 })?;
+            index.insert(&name, ObjectId(blob.0), if folders.contains(blob) { KIND_DIRECTORY } else { 1 })?;
         }
         if self.repair && self.totals.lost != 0 {
             attach_lost(index)?;
@@ -354,11 +353,11 @@ pub(crate) fn lock_files_without_rights() -> ExofsResult<()> {
 
 /// Adds the names of `found` to `/lost+found`, created if needed. The names are locked.
 fn attach_lost(found: PathIndex) -> ExofsResult<()> {
-    let name = validate_component(&LOST_AND_FOUND[1..])?;
-    let root = blob_names::root_directory();
+    let name = &LOST_AND_FOUND[1..];
+    let root = blob_names::ROOT;
     let list = blob_names::current_list(&root)?.ok_or(ExofsError::ObjectNotFound)?;
     let mut top = PathIndex::from_bytes(&list)?;
-    let (folder, mut index) = match top.lookup(&name) {
+    let (folder, mut index) = match top.lookup(name) {
         Some((object, KIND_DIRECTORY)) => {
             let folder = content_of(&object).ok_or(ExofsError::ObjectNotFound)?;
             let list = blob_names::current_list(&folder)?.ok_or(ExofsError::ObjectNotFound)?;
@@ -368,15 +367,15 @@ fn attach_lost(found: PathIndex) -> ExofsResult<()> {
         Some(_) => return Err(ExofsError::ObjectAlreadyExists),
         None => (BlobId::from_bytes_blake3(LOST_AND_FOUND), PathIndex::new(ObjectId(root.0))),
     };
-    for entry in found.entries() {
-        match index.insert(&validate_component(entry.name_bytes())?, entry.oid, entry.kind) {
+    for (name, object, kind) in found.entries() {
+        match index.insert(name, object, kind) {
             Ok(()) | Err(ExofsError::ObjectAlreadyExists) => {}
             Err(error) => return Err(error),
         }
     }
     BLOB_CACHE.insert_dirty(folder, index.serialize()?)?;
-    if top.lookup(&name).is_none() {
-        top.insert(&name, ObjectId(folder.0), KIND_DIRECTORY)?;
+    if top.lookup(name).is_none() {
+        top.insert(name, ObjectId(folder.0), KIND_DIRECTORY)?;
         BLOB_CACHE.insert_dirty(root, top.serialize()?)?;
     }
     Ok(())
@@ -648,7 +647,7 @@ mod tests {
         let disk = disk();
         let mut list = PathIndex::new(ObjectId([0; 32]));
         let target = path_entry(b"/d0/e0/file0").unwrap().0;
-        list.insert(&validate_component(b"door").unwrap(), ObjectId(target.0), 1).unwrap();
+        list.insert(b"door", ObjectId(target.0), 1).unwrap();
         let fake = list.serialize().unwrap();
         write("/d2/fake", &fake);
         commit_and_wait().unwrap();

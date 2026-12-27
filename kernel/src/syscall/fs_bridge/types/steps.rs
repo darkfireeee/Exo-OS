@@ -13,9 +13,8 @@ use crate::ipc::core::types::IpcError;
 use crate::syscall::validation::{IO_BUF_MAX, copy_from_user, read_user_typed};
 use super::super::{
     TtyInputBuffer, check_name_change, check_open, close_handle_of,
-    close_object_handle_with_cleanup, ensure_directory_exists, is_fs_ready, is_tty_handle_u64,
-    may_change_rights, note_hard_link, path_entry, removable, resolve_path_with_symlinks,
-    split_parent_and_leaf, upsert_parent_entry,
+    close_object_handle_with_cleanup, find_path, give_name, is_fs_ready, is_tty_handle_u64,
+    may_change_rights, note_hard_link, removable,
 };
 use super::errors::FsBridgeError;
 use super::linux::LinuxIovec;
@@ -103,32 +102,30 @@ pub fn fs_link_with_follow(
     if removable::find(old_path, follow_last).or_else(|| removable::find(new_path, false)).is_some() {
         return Err(FsBridgeError::OpNotPermitted);
     }
-    let old_normalized = resolve_path_with_symlinks(old_path, follow_last, false)?;
-    let new_normalized = resolve_path_with_symlinks(new_path, false, true)?;
-    if new_normalized == b"/" {
+    let old = find_path(old_path, follow_last)?;
+    let (src_blob_id, src_kind) = old.existing()?;
+    let new = find_path(new_path, false)?;
+    if new.is_root() {
         return Err(FsBridgeError::PermDenied);
     }
-    if path_entry(&new_normalized).is_ok() {
+    if new.entry.is_some() {
         return Err(FsBridgeError::Exists);
     }
 
-    let (src_blob_id, src_kind) = path_entry(&old_normalized)?;
     if src_kind == PATH_INDEX_KIND_DIR {
         return Err(FsBridgeError::PermDenied);
     }
 
-    let (new_parent, new_leaf) = split_parent_and_leaf(&new_normalized)?;
-    ensure_directory_exists(&new_parent)?;
-    check_name_change(&new_normalized, None, pid)?;
+    check_name_change(&new.path, &new.folder, None, pid)?;
     // A name keeps the file for ever, even once its owner has removed it.
     if !may_change_rights(&src_blob_id, pid) {
         check_open(&src_blob_id, true, true, pid)?;
     }
     // Its new name may be in a folder that this program was given.
-    files::check(pid, &old_normalized, Some(&src_blob_id), files::wanted(true, true))?;
+    files::check(pid, &old.path, Some(&src_blob_id), files::wanted(true, true))?;
     // Recorded first: from now on, removing one name must look for the other.
     note_hard_link(src_blob_id);
-    upsert_parent_entry(&new_parent, &new_leaf, src_blob_id, src_kind)?;
+    give_name(&new.folder, new.name(), src_blob_id, src_kind)?;
     Ok(0)
 }
 
@@ -146,11 +143,14 @@ pub fn read_user_bytes(ptr: u64, len: usize) -> Result<Vec<u8>, FsBridgeError> {
     if ptr == 0 && len != 0 {
         return Err(FsBridgeError::Fault);
     }
-    let mut input = vec_with_zeroes(len)?;
+    let mut input: Vec<u8> = Vec::new();
+    input.try_reserve_exact(len).map_err(|_| FsBridgeError::NoMemory)?;
     if len != 0 {
         copy_from_user(input.as_mut_ptr(), ptr as *const u8, len)
             .map_err(|_| FsBridgeError::Fault)?;
     }
+    // SAFETY: there is room for `len` bytes, and `copy_from_user` has written all of them, or it has failed.
+    unsafe { input.set_len(len) };
     Ok(input)
 }
 

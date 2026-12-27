@@ -60,7 +60,7 @@ pub fn directory_renamed(old: &[u8], new: &[u8]) {
 }
 
 pub fn dir_path_for_blob(blob_id: &BlobId) -> Option<Vec<u8>> {
-    if *blob_id == BlobId::from_bytes_blake3(b"/") {
+    if *blob_id == crate::fs::exofs::syscall::blob_names::ROOT {
         return Some(alloc::vec![b'/']);
     }
     let lock = DIR_PATHS.lock();
@@ -134,14 +134,14 @@ pub fn fs_chdir(path: &[u8], pid: u32) -> Result<i64, FsBridgeError> {
         }
         return set_cwd(pid, place.full_path());
     }
-    let normalized_path = resolve_path_with_symlinks(path, true, false)?;
-    let (blob_id, kind) = path_entry(&normalized_path)?;
+    let found = find_path(path, true)?;
+    let (blob_id, kind) = found.existing()?;
     if kind != PATH_INDEX_KIND_DIR {
         return Err(FsBridgeError::NotDir);
     }
     Walker::new(pid).enter(&blob_id)?;
-    register_dir_path(blob_id, &normalized_path);
-    set_cwd(pid, normalized_path)
+    register_dir_path(blob_id, &found.path);
+    set_cwd(pid, found.path)
 }
 
 /// It belongs to the process: its children start there, and it goes away with it.

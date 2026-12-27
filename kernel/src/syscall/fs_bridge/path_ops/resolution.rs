@@ -1,51 +1,73 @@
-//! # syscall/fs_bridge/path_ops/resolution.rs — Path resolution, normalization and indexing
+//! # syscall/fs_bridge/path_ops/resolution.rs — From a path to what it leads to
+//!
+//! A path is followed once ([`find_path`]), and what was found on the way is passed on: the folder that has the last name,
+//! and what the name leads to. Nothing here remembers a path: a folder may be renamed at any time.
 
 use super::super::*;
 use alloc::vec::Vec;
-use core::mem::size_of;
 
+use crate::fs::exofs::cache::blob_cache::NameChange;
 use crate::fs::exofs::cache::BLOB_CACHE;
-use crate::fs::exofs::core::{BlobId, ExofsError, ObjectId};
-use crate::fs::exofs::path::path_component::{PathComponent, PathComponentBuf};
-use crate::fs::exofs::path::path_index::{
-    find_raw_entry, PathIndex, PathIndexHeader, PATH_INDEX_MAGIC, PATH_INDEX_VERSION,
-};
+use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult, ObjectId};
+use crate::fs::exofs::path::path_index::{check_name, PathIndex};
 use crate::fs::exofs::path::symlink::{is_valid_symlink_target, SYMLINK_MAX_DEPTH};
+use crate::fs::exofs::syscall::blob_names::ROOT;
 use crate::fs::exofs::syscall::{blob_load, object_store};
+
+const PATH_MAX: usize = 4096;
 
 #[inline]
 pub fn validate_path(path: &[u8]) -> Result<(), FsBridgeError> {
-    if path.is_empty() || path.len() > 4096 || path.contains(&0) {
+    if path.is_empty() || path.len() > PATH_MAX || path.contains(&0) {
         return Err(FsBridgeError::BadPath);
     }
     Ok(())
 }
 
-#[inline]
-pub fn normalize_path_buf(path: &[u8]) -> Result<PathComponentBuf, FsBridgeError> {
-    validate_path(path)?;
-    let mut buf = PathComponentBuf::from_path(path).map_err(exofs_to_bridge_error)?;
-    buf.normalize().map_err(exofs_to_bridge_error)?;
-    Ok(buf)
-}
-
-#[inline]
-pub fn path_buf_to_bytes(buf: &PathComponentBuf) -> Result<Vec<u8>, FsBridgeError> {
-    buf.to_bytes().map_err(exofs_to_bridge_error)
-}
-
-#[inline]
-pub fn split_parent_and_leaf(path: &[u8]) -> Result<(Vec<u8>, PathComponent), FsBridgeError> {
-    let buf = normalize_path_buf(path)?;
-    let leaf = buf.last().cloned().ok_or(FsBridgeError::BadPath)?;
-    let mut parent_buf = PathComponentBuf::new();
-    for comp in buf.parent() {
-        parent_buf
-            .push(comp.clone())
-            .map_err(exofs_to_bridge_error)?;
+/// Adds the names of `path` to `to`, a path without `.` nor `..` (empty: the root), as a program means them.
+fn follow_names(to: &mut Vec<u8>, path: &[u8]) -> Result<(), FsBridgeError> {
+    to.try_reserve(path.len() + 1).map_err(|_| FsBridgeError::NoMemory)?;
+    for name in path.split(|&byte| byte == b'/') {
+        match name {
+            b"" | b"." => {}
+            b".." => to.truncate(to.iter().rposition(|&byte| byte == b'/').unwrap_or(0)),
+            _ => {
+                check_name(name).map_err(exofs_to_bridge_error)?;
+                to.push(b'/');
+                to.extend_from_slice(name);
+            }
+        }
     }
-    let parent_path = path_buf_to_bytes(&parent_buf)?;
-    Ok((parent_path, leaf))
+    if to.len() > PATH_MAX { Err(exofs_to_bridge_error(ExofsError::PathTooLong)) } else { Ok(()) }
+}
+
+/// The path from the root, without `.` nor `..`. Links are not followed.
+pub fn absolute_path(path: &[u8]) -> Result<Vec<u8>, FsBridgeError> {
+    let mut whole = names_from_the_root(path)?;
+    if whole.is_empty() {
+        whole.push(b'/');
+    }
+    Ok(whole)
+}
+
+/// Same, where the root is empty.
+fn names_from_the_root(path: &[u8]) -> Result<Vec<u8>, FsBridgeError> {
+    validate_path(path)?;
+    let mut whole = Vec::new();
+    if !path.starts_with(b"/") {
+        let pid = crate::syscall::fast_path::syscall_current_pid();
+        follow_names(&mut whole, &crate::syscall::fs_bridge::cwd::current_cwd_for_pid(pid))?;
+    }
+    follow_names(&mut whole, path)?;
+    Ok(whole)
+}
+
+/// The folder and the last name of a path that [`find_path`] has given. The root has no name.
+pub fn split_path(path: &[u8]) -> (&[u8], &[u8]) {
+    match path.iter().rposition(|&byte| byte == b'/') {
+        Some(0) | None => (b"/", path.strip_prefix(b"/").unwrap_or(path)),
+        Some(at) => (&path[..at], &path[at + 1..]),
+    }
 }
 
 #[inline]
@@ -64,88 +86,76 @@ pub fn object_id_to_blob_id(object_id: ObjectId) -> BlobId {
     BlobId(*object_id.as_bytes())
 }
 
-#[inline]
 pub fn ensure_root_directory() -> Result<(), FsBridgeError> {
-    let root_blob = blob_id_for_path(b"/")?;
-    if BLOB_CACHE.contains(&root_blob) {
+    if BLOB_CACHE.contains(&ROOT) {
         return Ok(());
     }
-    if !blob_load::load_into_cache(&root_blob).map_err(exofs_to_bridge_error)? {
-        let dir_index = PathIndex::new_with_key(ObjectId::default(), directory_mount_key());
-        let bytes = dir_index.serialize().map_err(exofs_to_bridge_error)?;
+    if !blob_load::load_into_cache(&ROOT).map_err(exofs_to_bridge_error)? {
+        let bytes = PathIndex::new(ObjectId::default()).serialize().map_err(exofs_to_bridge_error)?;
         // Another program may have created it meanwhile, and even saved it.
-        let still_missing = || object_store::stored_state(&root_blob).is_none();
-        BLOB_CACHE
-            .insert_if_absent(root_blob, bytes, true, still_missing)
-            .map_err(exofs_to_bridge_error)?;
+        let still_missing = || object_store::stored_state(&ROOT).is_none();
+        BLOB_CACHE.insert_if_absent(ROOT, bytes, true, still_missing).map_err(exofs_to_bridge_error)?;
     }
-    directory_list(&root_blob).map(drop)
+    count_names(&ROOT).map(drop)
 }
 
-/// Serialized list of a directory, from the cache or the disk. Only for the root and for what an entry says is a
-/// folder: the form of the content is checked against damage, and never tells what something is.
-fn directory_list(blob_id: &BlobId) -> Result<alloc::sync::Arc<[u8]>, FsBridgeError> {
-    let list = blob_load::content(blob_id)
-        .map_err(exofs_to_bridge_error)?
-        .ok_or(FsBridgeError::NotFound)?;
-    if !blob_is_directory(&list) {
-        return Err(FsBridgeError::NotDir);
+/// Asks the cache for something about a folder, that is read from the disk first if need be. Only for the root and for what
+/// an entry says is a folder: the form of the content is checked against damage, and never tells what something is.
+fn in_folder<T>(folder: &BlobId, ask: impl Fn() -> ExofsResult<T>) -> Result<T, FsBridgeError> {
+    loop {
+        match ask() {
+            Err(ExofsError::BlobNotFound) if blob_load::load_into_cache(folder).map_err(exofs_to_bridge_error)? => {}
+            Err(ExofsError::BlobNotFound) => return Err(FsBridgeError::NotFound),
+            Err(ExofsError::InvalidMagic) => return Err(FsBridgeError::NotDir),
+            result => return result.map_err(exofs_to_bridge_error),
+        }
     }
-    Ok(list)
 }
 
-/// Finds one name in a directory.
-fn find_in_directory(
-    directory: &BlobId,
-    name: &PathComponent,
-) -> Result<Option<(BlobId, u8)>, FsBridgeError> {
-    let list = directory_list(directory)?;
-    let found = find_raw_entry(&list, name.as_bytes()).map_err(exofs_to_bridge_error)?;
+/// Finds one name in a folder.
+fn find_name(folder: &BlobId, name: &[u8]) -> Result<Option<(BlobId, u8)>, FsBridgeError> {
+    let found = in_folder(folder, || BLOB_CACHE.find_name(folder, name));
+    let found = match found {
+        // The first path that this disk has ever seen.
+        Err(FsBridgeError::NotFound) if *folder == ROOT => {
+            ensure_root_directory()?;
+            in_folder(folder, || BLOB_CACHE.find_name(folder, name))?
+        }
+        found => found?,
+    };
     Ok(found.map(|(object, kind)| (object_id_to_blob_id(object), kind)))
 }
 
-/// Blob holding the list of the directory `path` (normalized, without symlinks).
-///
-/// The directories are followed from the root, never guessed from the path: a renamed
-/// directory keeps the blob it was created with.
-pub fn directory_blob(path: &[u8]) -> Result<BlobId, FsBridgeError> {
-    let mut current = blob_id_for_path(b"/")?;
-    for name in normalize_path_buf(path)?.iter() {
-        let (blob_id, kind) = find_in_directory(&current, name)?.ok_or(FsBridgeError::NotFound)?;
-        if kind != PATH_INDEX_KIND_DIR {
-            return Err(FsBridgeError::NotDir);
-        }
-        current = blob_id;
-    }
-    Ok(current)
+/// How many names a folder has.
+pub fn count_names(folder: &BlobId) -> Result<usize, FsBridgeError> {
+    in_folder(folder, || BLOB_CACHE.count_names(folder))
 }
 
-#[inline]
+/// Calls `take` for the names of a folder: see `BlobCache::list_names`.
+pub fn list_names(folder: &BlobId, from: u64, mut take: impl FnMut(u64, &[u8], ObjectId, u8) -> bool) -> Result<(), FsBridgeError> {
+    let take = core::cell::RefCell::new(&mut take);
+    in_folder(folder, || BLOB_CACHE.list_names(folder, from, |next, name, object, kind| (*take.borrow_mut())(next, name, object, kind)))
+}
+
+/// Changes one or two names of a folder in a single step. The names must be locked.
+pub(super) fn change_names(folder: &BlobId, changes: &[NameChange]) -> Result<(), FsBridgeError> {
+    in_folder(folder, || BLOB_CACHE.change_names(*folder, changes))
+}
+
+/// `name` leads to `blob` from now on, whatever it led to before.
+pub fn give_name(folder: &BlobId, name: &[u8], blob: BlobId, kind: u8) -> Result<(), FsBridgeError> {
+    change_names(folder, &[NameChange::Give(name, blob_id_to_object_id(blob), kind)])
+}
+
+pub fn take_name(folder: &BlobId, name: &[u8]) -> Result<(), FsBridgeError> {
+    change_names(folder, &[NameChange::Take(name)])
+}
+
+#[cfg(test)]
 pub fn load_path_index(path: &[u8]) -> Result<PathIndex, FsBridgeError> {
-    load_directory(&directory_blob(path)?)
-}
-
-fn load_directory(directory: &BlobId) -> Result<PathIndex, FsBridgeError> {
-    PathIndex::from_bytes(&directory_list(directory)?).map_err(exofs_to_bridge_error)
-}
-
-fn store_directory(directory: BlobId, index: &PathIndex) -> Result<(), FsBridgeError> {
-    let bytes = index.serialize().map_err(exofs_to_bridge_error)?;
-    BLOB_CACHE
-        .insert_dirty(directory, bytes)
-        .map_err(exofs_to_bridge_error)
-}
-
-#[inline]
-pub fn ensure_directory_exists(path: &[u8]) -> Result<(), FsBridgeError> {
-    if path == b"/" {
-        return ensure_root_directory();
-    }
-
-    match path_entry(path) {
-        Ok((_, PATH_INDEX_KIND_DIR)) => Ok(()),
-        Ok(_) => Err(FsBridgeError::NotDir),
-        Err(err) => Err(err),
+    match path_entry(path)? {
+        (folder, PATH_INDEX_KIND_DIR) => PathIndex::from_bytes(&snapshot_blob(&folder)?).map_err(exofs_to_bridge_error),
+        _ => Err(FsBridgeError::NotDir),
     }
 }
 
@@ -221,199 +231,152 @@ pub fn resolve_dirfd_path(
 }
 
 /// Puts the empty list of a new directory in the cache.
-pub fn insert_empty_directory(
-    blob_id: BlobId,
-    parent_path: &[u8],
-) -> Result<(), FsBridgeError> {
-    let parent_oid = if parent_path == b"/" {
-        ObjectId::default()
-    } else {
-        blob_id_to_object_id(directory_blob(parent_path)?)
-    };
-    let index = PathIndex::new_with_key(parent_oid, directory_mount_key());
-    store_directory(blob_id, &index)
+pub fn insert_empty_directory(blob_id: BlobId, parent: &BlobId) -> Result<(), FsBridgeError> {
+    let parent = if *parent == ROOT { ObjectId::default() } else { blob_id_to_object_id(*parent) };
+    let list = PathIndex::new(parent).serialize().map_err(exofs_to_bridge_error)?;
+    BLOB_CACHE.insert_dirty(blob_id, list).map_err(exofs_to_bridge_error)
 }
 
-/// Changes the list of one directory in a single step.
-pub(super) fn change_directory(
-    path: &[u8],
-    change: impl FnOnce(&mut PathIndex) -> Result<(), ExofsError>,
-) -> Result<(), FsBridgeError> {
-    let directory = directory_blob(path)?;
-    let mut index = load_directory(&directory)?;
-    change(&mut index).map_err(exofs_to_bridge_error)?;
-    store_directory(directory, &index)
-}
-
-/// Gives `leaf` to `child`, replacing the entry of that name if there is one.
-pub(super) fn set_entry(
-    index: &mut PathIndex,
-    leaf: &PathComponent,
-    child: BlobId,
-    kind: u8,
-) -> Result<(), ExofsError> {
-    if index.lookup(leaf).is_some() {
-        index.remove(leaf)?;
-    }
-    index.insert(leaf, blob_id_to_object_id(child), kind)
-}
-
-#[inline]
-pub fn upsert_parent_entry(
-    parent_path: &[u8],
-    leaf: &PathComponent,
-    child_blob_id: BlobId,
-    kind: u8,
-) -> Result<(), FsBridgeError> {
-    change_directory(parent_path, |index| set_entry(index, leaf, child_blob_id, kind))
-}
-
-#[inline]
-pub fn remove_parent_entry(parent_path: &[u8], leaf: &PathComponent) -> Result<(), FsBridgeError> {
-    change_directory(parent_path, |index| index.remove(leaf).map(|_| ()))
-}
-
-#[inline]
-pub fn directory_mount_key() -> [u8; 16] {
-    #[cfg(target_os = "none")]
-    {
-        crate::fs::exofs::path::path_index::mount_secret_key()
-    }
-
-    #[cfg(not(target_os = "none"))]
-    {
-        [0xA5, 0, 0, 0, 0, 0, 0, 0x5A, 0, 0, 0, 0, 0, 0, 0, 0xC3]
-    }
-}
-
-#[inline]
-pub fn path_index_entry_count(data: &[u8]) -> Option<u32> {
-    if data.len() < size_of::<PathIndexHeader>() {
-        return None;
-    }
-
-    let magic = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-    if magic != PATH_INDEX_MAGIC {
-        return None;
-    }
-
-    let version = u16::from_le_bytes([data[4], data[5]]);
-    if version != PATH_INDEX_VERSION {
-        return None;
-    }
-
-    Some(u32::from_le_bytes([data[40], data[41], data[42], data[43]]))
-}
-
-#[inline]
-pub fn blob_is_directory(data: &[u8]) -> bool {
-    path_index_entry_count(data).is_some()
-}
-
-#[inline]
+/// What `path` leads to, for the kernel itself: links are not followed, and nobody is asked for their rights.
 pub fn path_entry(path: &[u8]) -> Result<(BlobId, u8), FsBridgeError> {
-    ensure_root_directory()?;
-    if path == b"/" {
-        return Ok((blob_id_for_path(path)?, PATH_INDEX_KIND_DIR));
+    let path = names_from_the_root(path)?;
+    if path.is_empty() {
+        ensure_root_directory()?;
     }
-    let (parent_path, leaf) = split_parent_and_leaf(path)?;
-    find_in_directory(&directory_blob(&parent_path)?, &leaf)?.ok_or(FsBridgeError::NotFound)
-}
-
-/// The path from the root, without `.` nor `..`. Links are not followed.
-pub fn absolute_path(path: &[u8]) -> Result<PathComponentBuf, FsBridgeError> {
-    if path.starts_with(b"/") {
-        return normalize_path_buf(path);
-    }
-    let pid = crate::syscall::fast_path::syscall_current_pid();
-    let mut full_path = crate::syscall::fs_bridge::cwd::current_cwd_for_pid(pid);
-    if !full_path.ends_with(b"/") {
-        full_path.push(b'/');
-    }
-    full_path.extend_from_slice(path);
-    normalize_path_buf(&full_path)
-}
-
-pub fn resolve_path_with_symlinks(
-    path: &[u8],
-    follow_last: bool,
-    allow_missing_final: bool,
-) -> Result<Vec<u8>, FsBridgeError> {
-    let mut pending = absolute_path(path)?;
-    let root = blob_id_for_path(b"/")?;
-    let mut resolved = PathComponentBuf::new();
-    // Directory that `resolved` leads to.
-    let mut directory = root;
-    let mut depth = 0usize;
-    let mut idx = 0usize;
-
-    ensure_root_directory()?;
-    let walker = Walker::new(crate::syscall::fast_path::syscall_current_pid());
-
-    while idx < pending.len() {
-        let comp = pending.as_slice()[idx].clone();
-        if idx == 1 && removable::is_mount_point(resolved.as_slice()[0].as_bytes(), comp.as_bytes()) {
-            // ExoFS knows nothing of what follows, and there are no links there.
-            return path_buf_to_bytes(&pending);
-        }
-        walker.enter(&directory)?;
-        let (blob_id, kind) = match find_in_directory(&directory, &comp)? {
-            Some(entry) => entry,
-            None => {
-                let is_last = idx + 1 == pending.len();
-                if !allow_missing_final || !is_last {
-                    return Err(FsBridgeError::NotFound);
-                }
-                resolved.push(comp).map_err(exofs_to_bridge_error)?;
-                return path_buf_to_bytes(&resolved);
-            }
-        };
-
-        let is_last = idx + 1 == pending.len();
-        if kind == PATH_INDEX_KIND_SYMLINK && (!is_last || follow_last) {
-            depth = depth.saturating_add(1);
-            if depth > SYMLINK_MAX_DEPTH {
-                return Err(FsBridgeError::Loop);
-            }
-
-            let raw_target = snapshot_blob(&blob_id)?;
-            if !is_valid_symlink_target(&raw_target) {
-                return Err(FsBridgeError::Invalid);
-            }
-
-            let mut next = if raw_target.starts_with(b"/") {
-                normalize_path_buf(&raw_target)?
-            } else {
-                let mut joined = resolved.clone();
-                let target_buf =
-                    PathComponentBuf::from_path(&raw_target).map_err(exofs_to_bridge_error)?;
-                joined
-                    .extend_from(&target_buf)
-                    .map_err(exofs_to_bridge_error)?;
-                joined
-            };
-
-            let mut rem_idx = idx + 1;
-            while rem_idx < pending.len() {
-                next.push(pending.as_slice()[rem_idx].clone())
-                    .map_err(exofs_to_bridge_error)?;
-                rem_idx += 1;
-            }
-            next.normalize().map_err(exofs_to_bridge_error)?;
-            pending = next;
-            resolved = PathComponentBuf::new();
-            directory = root;
-            idx = 0;
-            continue;
-        }
-
-        if !is_last && kind != PATH_INDEX_KIND_DIR {
+    let mut found = (ROOT, PATH_INDEX_KIND_DIR);
+    for name in path.split(|&byte| byte == b'/').skip(1) {
+        if found.1 != PATH_INDEX_KIND_DIR {
             return Err(FsBridgeError::NotDir);
         }
-        resolved.push(comp).map_err(exofs_to_bridge_error)?;
-        directory = blob_id;
-        idx += 1;
+        found = find_name(&found.0, name)?.ok_or(FsBridgeError::NotFound)?;
+    }
+    Ok(found)
+}
+
+/// What a path leads to.
+pub struct Found {
+    /// From the root, without links.
+    pub path: Vec<u8>,
+    /// The folder that has its last name. The root is in itself.
+    pub folder: BlobId,
+    /// Its content and its kind. `None`: nothing has this name yet.
+    pub entry: Option<(BlobId, u8)>,
+}
+
+impl Found {
+    pub fn existing(&self) -> Result<(BlobId, u8), FsBridgeError> {
+        self.entry.ok_or(FsBridgeError::NotFound)
     }
 
-    path_buf_to_bytes(&resolved)
+    pub fn name(&self) -> &[u8] {
+        split_path(&self.path).1
+    }
+
+    pub fn is_root(&self) -> bool {
+        self.path == b"/"
+    }
+}
+
+/// Follows a path for the current program: only through the folders that it may enter. Only the last name may be of
+/// something that is not there. `follow_last`: also when the last name is a link, that is what it leads to that counts.
+pub fn find_path(path: &[u8], follow_last: bool) -> Result<Found, FsBridgeError> {
+    let mut path = names_from_the_root(path)?;
+    let walker = Walker::new(crate::syscall::fast_path::syscall_current_pid());
+    let mut links = 0;
+    'from_the_root: loop {
+        if path.is_empty() {
+            ensure_root_directory()?;
+            return Ok(Found { path: b"/".to_vec(), folder: ROOT, entry: Some((ROOT, PATH_INDEX_KIND_DIR)) });
+        }
+        let mut folder = ROOT;
+        // Where the name being looked for starts, after its `/`, and how many there are before it.
+        let (mut start, mut depth) = (1, 0);
+        loop {
+            let end = path[start..].iter().position(|&byte| byte == b'/').map_or(path.len(), |size| start + size);
+            let is_last = end == path.len();
+            let name = &path[start..end];
+            // ExoFS knows nothing of what is on a stick, and there are no links there.
+            if depth == 1 && removable::is_mount_point(&path[1..start - 1], name) {
+                return Ok(Found { path, folder, entry: None });
+            }
+            walker.enter(&folder)?;
+            let Some((blob, kind)) = find_name(&folder, name)? else {
+                return if is_last { Ok(Found { path, folder, entry: None }) } else { Err(FsBridgeError::NotFound) };
+            };
+            if kind == PATH_INDEX_KIND_SYMLINK && (!is_last || follow_last) {
+                links += 1;
+                if links > SYMLINK_MAX_DEPTH {
+                    return Err(FsBridgeError::Loop);
+                }
+                path = through_link(&path, start - 1, end, &snapshot_blob(&blob)?)?;
+                continue 'from_the_root;
+            }
+            if is_last {
+                return Ok(Found { path, folder, entry: Some((blob, kind)) });
+            }
+            if kind != PATH_INDEX_KIND_DIR {
+                return Err(FsBridgeError::NotDir);
+            }
+            (folder, start, depth) = (blob, end + 1, depth + 1);
+        }
+    }
+}
+
+/// `path`, whose name from `start` to `end` is a link to `target`, once it is followed.
+fn through_link(path: &[u8], start: usize, end: usize, target: &[u8]) -> Result<Vec<u8>, FsBridgeError> {
+    if !is_valid_symlink_target(target) {
+        return Err(FsBridgeError::Invalid);
+    }
+    let mut next = Vec::new();
+    if !target.starts_with(b"/") {
+        next.try_reserve(start).map_err(|_| FsBridgeError::NoMemory)?;
+        next.extend_from_slice(&path[..start]);
+    }
+    follow_names(&mut next, target)?;
+    follow_names(&mut next, &path[end..])?;
+    Ok(next)
+}
+
+/// [`find_path`], for who only wants to know where it leads.
+pub fn resolve_path_with_symlinks(path: &[u8], follow_last: bool, allow_missing_final: bool) -> Result<Vec<u8>, FsBridgeError> {
+    let found = find_path(path, follow_last)?;
+    if found.entry.is_some() || allow_missing_final { Ok(found.path) } else { Err(FsBridgeError::NotFound) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_root_has_the_number_of_its_path() {
+        assert_eq!(ROOT, BlobId::from_bytes_blake3(b"/"));
+    }
+
+    #[test]
+    fn a_path_is_split_and_put_together() {
+        for (given, path, folder, name) in [
+            (&b"/home/user/file.txt"[..], &b"/home/user/file.txt"[..], &b"/home/user"[..], &b"file.txt"[..]),
+            (b"//a//b//", b"/a/b", b"/a", b"b"),
+            (b"/a/b/../c/./d", b"/a/c/d", b"/a/c", b"d"),
+            (b"/../../x", b"/x", b"/", b"x"),
+            (b"/a/..", b"/", b"/", b""),
+        ] {
+            let found = absolute_path(given).unwrap();
+            assert_eq!(found, path);
+            assert_eq!(split_path(&found), (folder, name));
+        }
+        let long = [&b"/"[..], &[b'a'; 256]].concat();
+        for bad in [&b""[..], b"/a\0b", b"/\xFF", &long, &b"/abc".repeat(1025)] {
+            assert!(absolute_path(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn a_link_is_followed_from_its_own_folder() {
+        let through = |target: &[u8]| through_link(b"/a/link/rest", 2, 7, target).map(|path| alloc::string::String::from_utf8(path).unwrap());
+        assert_eq!(through(b"/x").as_deref(), Ok("/x/rest"));
+        assert_eq!(through(b"y/z").as_deref(), Ok("/a/y/z/rest"));
+        assert_eq!(through(b"../../..").as_deref(), Ok("/rest"));
+        assert_eq!(through(b""), Err(FsBridgeError::Invalid));
+    }
 }

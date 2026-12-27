@@ -114,8 +114,7 @@ pub(super) fn names(dir: &str) -> BTreeSet<String> {
         .unwrap_or_else(|e| panic!("directory {dir} unreadable: {e:?}"));
     index
         .entries()
-        .iter()
-        .map(|e| String::from_utf8(e.name_bytes().to_vec()).expect("utf-8 name"))
+        .map(|(name, ..)| String::from_utf8(name.to_vec()).expect("utf-8 name"))
         .collect()
 }
 
@@ -129,9 +128,9 @@ pub(super) fn tree() -> BTreeMap<String, Option<Vec<u8>>> {
         let at = if dir.is_empty() { "/" } else { dir.as_str() };
         let index = load_path_index(at.as_bytes())
             .unwrap_or_else(|e| panic!("directory {at} unreadable: {e:?}"));
-        for e in index.entries() {
-            let path = format!("{dir}/{}", core::str::from_utf8(e.name_bytes()).expect("utf-8"));
-            if e.kind == KIND_DIR {
+        for (name, _, kind) in index.entries() {
+            let path = format!("{dir}/{}", core::str::from_utf8(name).expect("utf-8"));
+            if kind == KIND_DIR {
                 out.insert(path.clone(), None);
                 todo.push(path);
             } else {

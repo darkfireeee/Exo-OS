@@ -5,13 +5,8 @@ use alloc::vec::Vec;
 
 use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult};
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
-
-#[cfg(test)]
-use crate::fs::exofs::test_support::TestUnwrapExt;
 use super::entry::{BLOB_PAGE_SIZE, BlobEntry, Page, contiguous_buffer};
+use super::folder::without_the_gone;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // BlobPageWriter
@@ -53,15 +48,19 @@ impl BlobPageWriter {
         Ok(())
     }
 
-    pub(super) fn into_entry(mut self, now: u64) -> ExofsResult<BlobEntry> {
+    pub(super) fn into_entry(self, now: u64) -> ExofsResult<BlobEntry> {
+        let mut entry = BlobEntry::new(Vec::new(), now)?;
+        (entry.pages, entry.len) = self.into_pages()?;
+        Ok(entry)
+    }
+
+    /// The pages, and how many bytes they have.
+    pub(super) fn into_pages(mut self) -> ExofsResult<(Vec<Option<Page>>, usize)> {
         let len = self.pages.len() * BLOB_PAGE_SIZE + self.partial.len();
         if !self.partial.is_empty() {
             self.end_page()?;
         }
-        let mut entry = BlobEntry::new(Vec::new(), now)?;
-        entry.pages = self.pages;
-        entry.len = len;
-        Ok(entry)
+        Ok((self.pages, len))
     }
 }
 
@@ -71,13 +70,14 @@ impl BlobPageWriter {
 
 /// Frozen content of a blob, taken without copying its data.
 ///
-/// The pages are shared with the cache, which never modifies a page in place
-/// (`write_range` and `resize` install a new one): later changes are not seen.
+/// The pages are shared with the cache, which never modifies a page that somebody else holds (`BlobEntry::page_to_change`):
+/// later changes are not seen.
 pub struct BlobSnapshot {
     pub(super) id: BlobId,
     pub(super) version: u64,
     pub(super) len: usize,
     pub(super) pages: Vec<Option<Arc<[u8; BLOB_PAGE_SIZE]>>>,
+    has_gone_names: bool,
 }
 
 impl BlobSnapshot {
@@ -92,7 +92,17 @@ impl BlobSnapshot {
             version: entry.version,
             len: entry.len,
             pages,
+            has_gone_names: entry.has_gone_names(),
         })
+    }
+
+    /// Takes the names that are gone out of the list of a folder: the disk has only what is there.
+    pub(super) fn close_up(&mut self) -> ExofsResult<()> {
+        if self.has_gone_names {
+            (self.pages, self.len) = without_the_gone(&self.pages, self.len)?;
+            self.has_gone_names = false;
+        }
+        Ok(())
     }
 
     pub fn id(&self) -> BlobId {

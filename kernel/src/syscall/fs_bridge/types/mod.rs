@@ -16,7 +16,7 @@ pub use errors::{
 };
 pub use exec_policy::{
     BLOB_EXEC_NOEXEC_MOUNT, BLOB_EXEC_POLICY, BLOB_EXEC_TRUSTED_SYSTEM, BLOB_EXEC_WRITTEN_RUNTIME,
-    BlobExecPolicyRecord, blob_exec_policy_flags, is_noexec_mount_path, is_trusted_system_exec_path,
+    blob_exec_policy_flags, is_noexec_mount_path, is_trusted_system_exec_path,
     note_written_file, remove_blob_exec_policy, update_blob_exec_policy,
 };
 pub use linux::{

@@ -316,12 +316,11 @@ fn is_a_folder_at(path: &[u8]) -> bool {
 /// Where every program leaves what it only needs for a while. What others have left there is not for it.
 fn is_scratch(path: &[u8]) -> bool {
     [&b"/tmp"[..], b"/var/tmp"].into_iter().any(|folder| path.len() > folder.len() && is_in(path, folder))
-        && fs_bridge::split_parent_and_leaf(path).is_ok_and(|(parent, _)| parent == b"/tmp" || parent == b"/var/tmp")
+        && matches!(fs_bridge::split_path(path).0, b"/tmp" | b"/var/tmp")
 }
 
 fn is_in_own_folder(files: &Files, path: &[u8]) -> bool {
-    let parent = fs_bridge::split_parent_and_leaf(path).ok().and_then(|(parent, _)| entry_at(&parent));
-    parent.is_some_and(|(folder, _)| files.has_made(&folder))
+    entry_at(fs_bridge::split_path(path).0).is_some_and(|(folder, _)| files.has_made(&folder))
 }
 
 /// A program has made a file or a folder: it does what it wants with it, and so does whoever has started the program.
@@ -481,9 +480,9 @@ pub fn resolved(path: &[u8]) -> Option<(Vec<u8>, BlobId)> {
     if let Some((path, there)) = removable::entry(path) {
         return there.map(|(file, _)| (path, file));
     }
-    let path = fs_bridge::resolve_path_with_symlinks(path, true, false).ok()?;
-    let (file, _) = fs_bridge::path_entry(&path).ok()?;
-    Some((path, file))
+    let found = fs_bridge::find_path(path, true).ok()?;
+    let (file, _) = found.entry?;
+    Some((found.path, file))
 }
 
 /// Where a file that is not there would be, or the first folder on its way that is not there.
@@ -504,11 +503,14 @@ pub fn new_name(path: &[u8]) -> Option<Vec<u8>> {
         }
     };
     loop {
-        let (parent, _) = fs_bridge::split_parent_and_leaf(&path).ok()?;
-        if entry_at(&parent).is_some() {
+        let parent = fs_bridge::split_path(&path).0.len();
+        if path == b"/" {
+            return None;
+        }
+        if entry_at(&path[..parent]).is_some() {
             return Some(path);
         }
-        path = parent;
+        path.truncate(parent);
     }
 }
 

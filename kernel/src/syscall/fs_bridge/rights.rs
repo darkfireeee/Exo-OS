@@ -3,7 +3,7 @@
 //! The values live in `exofs::syscall::attributes`, which keeps them on the disk. Whoever may do what is only decided
 //! here, for the POSIX calls and for those of ExoFS.
 
-use super::path_ops::{check_fs_mutation_access, path_entry, split_parent_and_leaf};
+use super::path_ops::{check_fs_mutation_access, path_entry};
 use super::{caller_has_root_creds, is_pseudo_blob, remove_blob_exec_policy, FsBridgeError, LinuxTimespec, PSEUDO_MEMFD_TAG, S_IFMT, S_IFREG, S_IFSOCK};
 use crate::fs::exofs::core::BlobId;
 use crate::fs::exofs::syscall::attributes::{self, Attributes, FileTime};
@@ -260,22 +260,20 @@ impl Walker {
     }
 }
 
-/// Refuses a change of the name `path` (normalized, without symbolic links) to those who may not change the list of
-/// its directory. `removed`: the file or directory that loses this name.
-pub fn check_name_change(path: &[u8], removed: Option<&BlobId>, pid: u32) -> Result<(), FsBridgeError> {
-    check_right_on_names(path, removed, pid)?;
+/// Refuses a change of the name `path` (normalized, without symbolic links), that is in `folder`, to those who may not
+/// change the list of this folder. `removed`: the file or directory that loses this name.
+pub fn check_name_change(path: &[u8], folder: &BlobId, removed: Option<&BlobId>, pid: u32) -> Result<(), FsBridgeError> {
+    check_right_on_names(path, folder, removed, pid)?;
     files::check(pid, path, removed, if removed.is_some() { files::CHANGE } else { files::MAKE })
 }
 
-fn check_right_on_names(path: &[u8], removed: Option<&BlobId>, pid: u32) -> Result<(), FsBridgeError> {
+fn check_right_on_names(path: &[u8], folder: &BlobId, removed: Option<&BlobId>, pid: u32) -> Result<(), FsBridgeError> {
     check_fs_mutation_access(path, pid)?;
     let caller = Caller::of(pid);
     if caller.is_root || places::may_change(pid, path) {
         return Ok(());
     }
-    let (parent, _) = split_parent_and_leaf(path)?;
-    let (directory, _) = path_entry(&parent)?;
-    let rights = rights_of(&directory);
+    let rights = rights_of(folder);
     // As in `/tmp`: everybody adds names, and only removes those of their own files.
     let is_shared = rights.mode & attributes::STICKY != 0 && rights.uid != caller.uid;
     let is_theirs = |blob: &BlobId| rights_of(blob).uid == caller.uid;

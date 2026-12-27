@@ -5,14 +5,19 @@ use super::operations::fs_open;
 use super::resolution::*;
 
 use crate::security::capability::files;
+use alloc::vec::Vec;
+
+use crate::fs::exofs::cache::blob_cache::BlobCache;
 use crate::fs::exofs::cache::BLOB_CACHE;
-use crate::fs::exofs::path::path_index::PathIndex;
 use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
 use crate::syscall::validation::{copy_to_user, write_user_typed};
 
 /// `getdents64(fd, dirp, count)`.
-#[inline]
+///
+/// The names come in an order that does not depend on the others: a program that removes them while it lists them, like
+/// `rm -r`, is told every one of them, and none twice.
 pub fn fs_getdents64(fd: u32, dirp: u64, count: usize, pid: u32) -> Result<i64, FsBridgeError> {
+    const MOST_AT_ONCE: usize = 64 << 10;
     if !is_fs_ready() {
         return Err(FsBridgeError::NotReady);
     }
@@ -36,90 +41,56 @@ pub fn fs_getdents64(fd: u32, dirp: u64, count: usize, pid: u32) -> Result<i64, 
     if !entry.is_folder {
         return Err(FsBridgeError::NotDir);
     }
-    let data = snapshot_blob(&entry.blob_id)?;
-
-    let index = PathIndex::from_bytes(&data).map_err(exofs_to_bridge_error)?;
-    let entries = index.entries();
-    let mut cursor = entry.cursor as usize;
-    let mut written = 0usize;
-    while cursor < entries.len() {
-        let entry_ref = &entries[cursor];
-        let name = entry_ref.name_bytes();
-        let raw_size = DIRENT64_HEADER_SIZE
-            .checked_add(name.len())
-            .and_then(|v| v.checked_add(1))
-            .ok_or(FsBridgeError::NoSpace)?;
-        let reclen = (raw_size + 7) & !7usize;
-        if written.saturating_add(reclen) > count {
-            break;
-        }
-
-        let header = LinuxDirent64 {
-            d_ino: inode_from_object_id(&entry_ref.oid),
-            d_off: (cursor + 1) as i64,
-            d_reclen: reclen as u16,
-            d_type: dirent_type_from_kind(entry_ref.kind),
-        };
-
-        // SAFETY: LinuxDirent64 is #[repr(C)] and POD.
-        let header_bytes = unsafe {
-            core::slice::from_raw_parts(
-                &header as *const LinuxDirent64 as *const u8,
-                DIRENT64_HEADER_SIZE,
-            )
-        };
-
-        let base = dirp.saturating_add(written as u64);
-        copy_to_user(base as *mut u8, header_bytes.as_ptr(), header_bytes.len())
-            .map_err(|_| FsBridgeError::Fault)?;
-        copy_to_user(
-            base.saturating_add(DIRENT64_HEADER_SIZE as u64) as *mut u8,
-            name.as_ptr(),
-            name.len(),
-        )
-        .map_err(|_| FsBridgeError::Fault)?;
-
-        let zero = [0u8; 8];
-        copy_to_user(
-            base.saturating_add((DIRENT64_HEADER_SIZE + name.len()) as u64) as *mut u8,
-            zero.as_ptr(),
-            1,
-        )
-        .map_err(|_| FsBridgeError::Fault)?;
-
-        let pad = reclen.saturating_sub(raw_size);
-        if pad != 0 {
-            copy_to_user(
-                base.saturating_add(raw_size as u64) as *mut u8,
-                zero.as_ptr(),
-                pad,
-            )
-            .map_err(|_| FsBridgeError::Fault)?;
-        }
-
-        written = written.saturating_add(reclen);
-        cursor += 1;
+    // Told in one piece at the end: while a list is read, the memory of the program is not touched.
+    let room = count.min(MOST_AT_ONCE);
+    let mut out = Vec::new();
+    out.try_reserve_exact(room).map_err(|_| FsBridgeError::NoMemory)?;
+    let mut cursor = entry.cursor;
+    let mut is_full = false;
+    if cursor < BlobCache::PLACES {
+        list_names(&entry.blob_id, cursor, |next, name, object, kind| {
+            is_full = !add_name(&mut out, room, inode_from_object_id(&object), next, dirent_type_from_kind(kind), name);
+            if !is_full {
+                cursor = next;
+            }
+            !is_full
+        })?;
     }
-    // Then the volumes that are plugged in, if this is the directory where they show.
-    let directory = dir_path_for_blob(&entry.blob_id).unwrap_or_default();
-    for (i, name) in removable::names_in(&directory).enumerate() {
-        if cursor == entries.len() + i {
-            let (to, room) = (dirp.saturating_add(written as u64), count - written);
-            let number = inode_from_blob_id(&blob_id_for_path(name)?);
-            let Some(size) = removable::put_name(to, room, name, PATH_INDEX_KIND_DIR, number, cursor as u64 + 1)? else { break };
-            written += size;
-            cursor += 1;
+    if !is_full {
+        // Then the volumes that are plugged in, if this is the directory where they show.
+        let directory = dir_path_for_blob(&entry.blob_id).unwrap_or_default();
+        for (next, name) in (BlobCache::PLACES + 1..).zip(removable::names_in(&directory)) {
+            if cursor < next {
+                is_full = !add_name(&mut out, room, inode_from_blob_id(&blob_id_for_path(name)?), next, DT_DIR, name);
+                if is_full {
+                    break;
+                }
+                cursor = next;
+            }
         }
     }
-
-    if written == 0 {
-        return Ok(0);
+    if out.is_empty() {
+        return if is_full { Err(FsBridgeError::Invalid) } else { Ok(0) };
     }
+    copy_to_user(dirp as *mut u8, out.as_ptr(), out.len()).map_err(|_| FsBridgeError::Fault)?;
+    OBJECT_TABLE.set_cursor(obj_fd, cursor).map_err(exofs_to_bridge_error)?;
+    Ok(out.len() as i64)
+}
 
-    OBJECT_TABLE
-        .set_cursor(obj_fd, cursor as u64)
-        .map_err(exofs_to_bridge_error)?;
-    Ok(written as i64)
+/// Adds what `getdents64` says of a name, if there is room for it: `room` bytes in all.
+pub(in super::super) fn add_name(out: &mut Vec<u8>, room: usize, number: u64, next: u64, kind: u8, name: &[u8]) -> bool {
+    let size = (DIRENT64_HEADER_SIZE + name.len() + 1).next_multiple_of(8);
+    if room.min(out.capacity()) - out.len() < size {
+        return false;
+    }
+    let end = out.len() + size;
+    out.extend_from_slice(&number.to_le_bytes());
+    out.extend_from_slice(&next.to_le_bytes());
+    out.extend_from_slice(&(size as u16).to_le_bytes());
+    out.push(kind);
+    out.extend_from_slice(name);
+    out.resize(end, 0);
+    true
 }
 
 /// `access(path, mode)`.
@@ -137,8 +108,7 @@ pub fn fs_access(path: &[u8], mode: u32, pid: u32) -> Result<i64, FsBridgeError>
     if let Some(place) = removable::find(path, true) {
         return removable::access(&place, mode, pid);
     }
-    let normalized_path = resolve_path_with_symlinks(path, true, false)?;
-    let (blob_id, kind) = path_entry(&normalized_path)?;
+    let (blob_id, kind) = find_path(path, true)?.existing()?;
     if mode == 0 {
         return Ok(0);
     }
@@ -160,8 +130,7 @@ pub fn fs_statfs(path: &[u8], statfs_ptr: u64, pid: u32) -> Result<i64, FsBridge
         let space = removable::space(&place)?;
         return write_user_typed(statfs_ptr, space).map(|()| 0).map_err(|_| FsBridgeError::Fault);
     }
-    let normalized_path = resolve_path_with_symlinks(path, true, false)?;
-    let _ = path_entry(&normalized_path)?;
+    find_path(path, true)?.existing()?;
     write_user_typed(statfs_ptr, statfs_snapshot()).map_err(|_| FsBridgeError::Fault)?;
     Ok(0)
 }
@@ -196,12 +165,12 @@ pub fn fs_chmod(path: &[u8], mode: u32, pid: u32) -> Result<i64, FsBridgeError> 
     if let Some(place) = removable::find(path, false) {
         return removable::keep_rights(&place);
     }
-    let normalized_path = resolve_path_with_symlinks(path, false, false)?;
-    let (blob_id, kind) = path_entry(&normalized_path)?;
-    if !may_change_rights(&blob_id, pid) && !crate::security::capability::places::may_change(pid, &normalized_path) {
+    let found = find_path(path, false)?;
+    let (blob_id, kind) = found.existing()?;
+    if !may_change_rights(&blob_id, pid) && !crate::security::capability::places::may_change(pid, &found.path) {
         return Err(FsBridgeError::OpNotPermitted);
     }
-    files::check(pid, &normalized_path, Some(&blob_id), files::CHANGE)?;
+    files::check(pid, &found.path, Some(&blob_id), files::CHANGE)?;
     let type_bits = stat_mode_for_blob(&blob_id, kind, kind == PATH_INDEX_KIND_DIR) & S_IFMT;
     upsert_mode(blob_id, type_bits | (mode & 0o7777));
     Ok(0)
@@ -243,8 +212,7 @@ pub fn fs_chown(path: &[u8], uid: u32, gid: u32, pid: u32) -> Result<i64, FsBrid
     if let Some(place) = removable::find(path, false) {
         return removable::keep_rights(&place);
     }
-    let normalized_path = resolve_path_with_symlinks(path, false, false)?;
-    let (blob_id, _) = path_entry(&normalized_path)?;
+    let (blob_id, _) = find_path(path, false)?.existing()?;
     // Giving a file away is for `root` only.
     if !caller_has_root_creds(pid) {
         return Err(FsBridgeError::OpNotPermitted);
@@ -429,8 +397,7 @@ pub fn fs_statx(
             write_user_typed(statx_ptr, statx).map_err(|_| FsBridgeError::Fault)?;
             return Ok(0);
         } else if dirfd == AT_FDCWD {
-            let normalized_path = resolve_path_with_symlinks(b".", true, false)?;
-            let (blob_id, kind) = path_entry(&normalized_path)?;
+            let (blob_id, kind) = find_path(b".", true)?.existing()?;
             let statx = linux_statx_for_blob_meta(
                 blob_id,
                 blob_len(&blob_id).map_err(exofs_to_bridge_error)? as u64,
@@ -449,8 +416,7 @@ pub fn fs_statx(
     }
 
     let resolved_path = resolve_dirfd_path(dirfd, path, pid)?;
-    let normalized_path = resolve_path_with_symlinks(&resolved_path, follow, false)?;
-    let (blob_id, kind) = path_entry(&normalized_path)?;
+    let (blob_id, kind) = find_path(&resolved_path, follow)?.existing()?;
     let statx = linux_statx_for_blob_meta(
         blob_id,
         blob_len(&blob_id).map_err(exofs_to_bridge_error)? as u64,
@@ -504,9 +470,9 @@ pub fn fs_utimensat(
             if let Some(place) = removable::find(&resolved_path, follow) {
                 return removable::keep_rights(&place);
             }
-            let normalized = resolve_path_with_symlinks(&resolved_path, follow, false)?;
-            let (bid, _) = path_entry(&normalized)?;
-            files::check(pid, &normalized, Some(&bid), files::CHANGE)?;
+            let found = find_path(&resolved_path, follow)?;
+            let (bid, _) = found.existing()?;
+            files::check(pid, &found.path, Some(&bid), files::CHANGE)?;
             bid
         }
     };

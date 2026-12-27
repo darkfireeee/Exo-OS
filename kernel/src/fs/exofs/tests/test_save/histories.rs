@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use super::super::support::OrderedOp;
 use super::super::test_catalog_v2_crash::{assert_store_accounting, simulate_reboot, teardown};
 use crate::fs::exofs::core::BlobId;
-use crate::fs::exofs::path::path_component::validate_component;
+use crate::fs::exofs::path::path_index::check_name;
 use crate::fs::exofs::syscall::object_store;
 use crate::syscall::fs_bridge::{fs_link, fs_rmdir, fs_unlink};
 use super::support::{
@@ -199,5 +199,5 @@ fn random_histories_survive_every_cut() {
 
 #[test]
 fn component_names_used_by_the_model_are_valid() {
-    assert!(validate_component(b"n0").is_ok());
+    assert!(check_name(b"n0").is_ok());
 }

@@ -8,12 +8,6 @@ use core::sync::atomic::Ordering;
 #[cfg(test)]
 use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult};
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
-
-#[cfg(test)]
-use crate::fs::exofs::test_support::TestUnwrapExt;
 use super::cache::BlobCache;
 
 impl BlobCache {

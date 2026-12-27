@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
 use crate::fs::exofs::core::types::object_id_from_blob_id;
 use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult};
-use crate::fs::exofs::path::path_index::for_each_raw_entry;
+use crate::fs::exofs::path::path_index::for_each_raw_name;
 use crate::scheduler::sync::spinlock::SpinLock;
 
 use super::object_fd::OBJECT_TABLE;
@@ -140,10 +140,11 @@ pub(crate) fn restore_waiting() -> ExofsResult<()> {
     Ok(())
 }
 
-/// Root directory of the tree.
-pub(crate) fn root_directory() -> BlobId {
-    BlobId::from_bytes_blake3(b"/")
-}
+/// Root directory of the tree: the number of the path `/`.
+pub(crate) const ROOT: BlobId = BlobId([
+    0x32, 0x9F, 0x85, 0xAC, 0x6E, 0x63, 0x10, 0xF8, 0xFC, 0x81, 0x48, 0xA4, 0x83, 0x07, 0x00, 0x2A, 0xD1, 0xAB, 0x5C, 0x49, 0x3A, 0x81, 0x5F, 0xD6,
+    0x11, 0x6B, 0x2A, 0x52, 0xAD, 0xD8, 0x07, 0xD9,
+]);
 
 /// List of a directory as it is now, saved or not, for `without_name`.
 pub(crate) fn current_list(directory: &BlobId) -> ExofsResult<Option<Vec<u8>>> {
@@ -203,7 +204,7 @@ fn for_each_name(
 ) -> ExofsResult<()> {
     let mut seen: BTreeSet<[u8; 32]> = BTreeSet::new();
     let mut todo: Vec<[u8; 32]> = Vec::new();
-    let mut next = Some(root_directory().0);
+    let mut next = Some(ROOT.0);
     while let Some(id) = next.take().or_else(|| todo.pop()) {
         if !seen.insert(id) {
             continue;
@@ -216,7 +217,7 @@ fn for_each_name(
             }
         };
         let mut out_of_memory = false;
-        for_each_raw_entry(&list, |object, kind| {
+        for_each_raw_name(&list, |_, object, kind| {
             visit(&object.0);
             if kind == KIND_DIRECTORY {
                 match todo.try_reserve(1) {

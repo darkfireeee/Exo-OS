@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 
 use core::sync::atomic::AtomicU64;
 
-use crate::fs::exofs::core::{BlobId, ExofsError};
+use crate::fs::exofs::core::{BlobId, ExofsError, ObjectId};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Tests
@@ -18,6 +18,7 @@ use super::entry::{
     ARC_HEADER_BYTES, BLOB_ALLOC_PAGE_BYTES, BLOB_CACHE_MAX_BYTES, BLOB_PAGE_SIZE, BlobEntry,
     MAX_CONTIGUOUS_BYTES, contiguous_buffer,
 };
+use super::folder::NameChange;
 use super::snapshot::{BlobPageWriter, BlobPieces, BlobSnapshot};
 
 fn blob(b: u8) -> BlobId {
@@ -73,7 +74,14 @@ fn a_write_changes_its_bytes_and_no_other() {
         let size = 1 + (random >> 8) as usize % [6, BLOB_PAGE_SIZE + 5, 3 * BLOB_PAGE_SIZE][turn % 3];
         // Zeros now and then: they leave holes.
         let bytes: Vec<u8> = (0..size).map(|i| if random & 3 == 0 { 0 } else { (i + turn) as u8 }).collect();
-        entry.write_range(offset, &bytes).test_unwrap();
+        // Somebody may be reading what was there, or saving it.
+        let held = (random & 4 == 0).then(|| (BlobSnapshot::of(blob(1), &entry).test_unwrap(), model.clone()));
+        if size <= BlobEntry::IN_PLACE && random & 8 == 0 {
+            entry.write_in_place(offset, &bytes).test_unwrap();
+        } else {
+            entry.write_range(offset, &bytes).test_unwrap();
+        }
+        assert!(held.is_none_or(|(held, before)| held.to_vec().test_unwrap() == before));
         model.resize(model.len().max(offset + size), 0);
         model[offset..offset + size].copy_from_slice(&bytes);
         assert_eq!(entry.len, model.len());
@@ -486,4 +494,128 @@ fn test_hit_ratio_pct() {
     c.get(&blob(1));
     c.get(&blob(2));
     assert_eq!(c.hit_ratio_pct(), 66);
+}
+
+// ── Folders ───────────────────────────────────────────────────────────────────
+
+fn folder(cache: &BlobCache, names: usize) -> BlobId {
+    use crate::fs::exofs::path::path_index::PathIndex;
+    let id = BlobId([0x77; 32]);
+    cache.insert(id, PathIndex::new(ObjectId([0; 32])).serialize().unwrap()).unwrap();
+    for i in 0..names {
+        give(cache, id, i, 1);
+    }
+    id
+}
+
+fn name(i: usize) -> Vec<u8> {
+    alloc::format!("a name of some length, number {i}").into_bytes()
+}
+
+fn give(cache: &BlobCache, id: BlobId, i: usize, kind: u8) {
+    cache.change_names(id, &[NameChange::Give(&name(i), ObjectId([i as u8; 32]), kind)]).unwrap();
+}
+
+/// What a save has frozen is what it writes, whatever is changed in place meanwhile.
+#[test]
+fn a_frozen_folder_does_not_change() {
+    let cache = BlobCache::new_const();
+    let id = folder(&cache, 300);
+    let frozen = cache.snapshot(&id).unwrap().unwrap();
+    let before = frozen.to_vec().unwrap();
+    for i in 0..300 {
+        match i % 3 {
+            0 => cache.change_names(id, &[NameChange::Take(&name(i))]).unwrap(),
+            1 => give(&cache, id, i, 2),
+            _ => give(&cache, id, i + 1000, 1),
+        }
+    }
+    assert!(frozen.to_vec().unwrap() == before);
+    assert_eq!(cache.count_names(&id), Ok(300));
+}
+
+/// The names that are gone stay in the memory for a while, and never go to the disk.
+#[test]
+fn a_save_writes_only_the_names_that_are_there() {
+    use crate::fs::exofs::path::path_index::{for_each_raw_name, PathIndex, REMOVED};
+    let cache = BlobCache::new_const();
+    let id = folder(&cache, 200);
+    for i in (0..200).step_by(4) {
+        cache.change_names(id, &[NameChange::Take(&name(i))]).unwrap();
+    }
+    let in_memory = cache.get(&id).unwrap();
+    let mut seen = 0;
+    for_each_raw_name(&in_memory, |_, _, _| seen += 1).unwrap();
+    assert_eq!(seen, 150);
+    let (saved, ()) = cache.snapshot_dirty(|_| Ok(())).unwrap();
+    let saved = saved[0].to_vec().unwrap();
+    assert!(saved.len() < in_memory.len());
+    let index = PathIndex::from_bytes(&saved).unwrap();
+    assert_eq!(index.entries().filter(|entry| entry.2 != REMOVED).count(), 150);
+    assert_eq!(saved.len(), index.serialize().unwrap().len());
+    // The save is the one of this version: the folder has nothing more to save.
+    let version = cache.snapshot(&id).unwrap().unwrap().version();
+    assert!(cache.mark_clean_if(&id, version));
+    assert!(!cache.has_dirty());
+}
+
+/// Two changes in one step: both, or none.
+#[test]
+fn half_a_change_of_names_is_never_done() {
+    let cache = BlobCache::new_const();
+    let id = folder(&cache, 3);
+    let object = ObjectId([9; 32]);
+    let both = |taken: &[u8], given: &[u8]| cache.change_names(id, &[NameChange::Take(taken), NameChange::Give(given, object, 1)]);
+    let version = || cache.snapshot(&id).unwrap().unwrap().version();
+    let before = version();
+    assert_eq!(both(b"nobody", b"new"), Err(ExofsError::ObjectNotFound));
+    assert_eq!(both(&name(0), b"with/slash"), Err(ExofsError::InvalidPathComponent));
+    assert_eq!(both(&name(0), &[b'x'; 256]), Err(ExofsError::PathTooLong));
+    assert_eq!((version(), cache.count_names(&id)), (before, Ok(3)));
+    assert_eq!(cache.find_name(&id, &name(0)), Ok(Some((ObjectId([0; 32]), 1))));
+    // Onto a name that is there: the former one is replaced.
+    assert_eq!(both(&name(0), &name(1)), Ok(()));
+    assert_eq!((cache.count_names(&id), cache.find_name(&id, &name(1))), (Ok(2), Ok(Some((object, 1)))));
+}
+
+/// A temporary file made and removed for ever does not make its folder grow.
+#[test]
+fn a_folder_does_not_keep_the_room_of_what_is_gone() {
+    let cache = BlobCache::new_const();
+    let id = folder(&cache, 100);
+    let size = cache.len(&id).unwrap();
+    for i in 0..5000 {
+        give(&cache, id, 1000 + i, 1);
+        cache.change_names(id, &[NameChange::Take(&name(1000 + i))]).unwrap();
+        assert!(cache.len(&id).unwrap() < size * 3 + 3 * 4096, "{i}");
+    }
+    assert_eq!(cache.count_names(&id), Ok(100));
+    assert_eq!(cache.used_bytes(), cache.len(&id).unwrap() as u64);
+}
+
+/// The content of a file, or a damaged list, never becomes a folder nor stops the kernel.
+#[test]
+fn what_is_not_a_list_is_not_a_folder() {
+    let cache = BlobCache::new_const();
+    let good = cache.get(&folder(&cache, 40)).unwrap().to_vec();
+    let id = BlobId([0x78; 32]);
+    let mut random = 7u32;
+    for turn in 0..3000 {
+        let mut bytes = good.clone();
+        random = random.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        if turn % 10 == 0 {
+            bytes.truncate(random as usize >> 8 & 0x7FF);
+        } else {
+            let at = random as usize >> 8 & 0x7FF;
+            bytes[at] = random as u8;
+        }
+        cache.insert(id, bytes).unwrap();
+        let _ = cache.find_name(&id, &name(3));
+        let _ = cache.list_names(&id, 0, |_, _, _, _| true);
+        let _ = cache.change_names(id, &[NameChange::Take(&name(4)), NameChange::Give(b"new", ObjectId([1; 32]), 1)]);
+        let _ = cache.count_names(&id);
+    }
+    cache.insert(id, b"hello".to_vec()).unwrap();
+    assert_eq!(cache.find_name(&id, b"hello"), Err(ExofsError::InvalidMagic));
+    assert_eq!(cache.find_name(&BlobId([1; 32]), b"hello"), Err(ExofsError::BlobNotFound));
 }

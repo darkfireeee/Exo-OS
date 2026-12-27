@@ -138,7 +138,7 @@ pub(super) fn salvage(
     if !rivals.is_empty() {
         let named = named(device, &found)?;
         let is_known = |blob: &BlobId| {
-            *blob == blob_names::root_directory()
+            *blob == blob_names::ROOT
                 || attributes::is_record(blob)
                 || crate::security::activity::on_disk::is_record(blob)
                 || blob_names::is_record(blob)

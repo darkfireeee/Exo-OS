@@ -1,5 +1,6 @@
 //! One content in memory, page by page.
 
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -7,13 +8,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use crate::memory::core::constants::{BUDDY_MAX_BYTES, PAGE_SIZE};
+use super::folder::FolderIndex;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
-
-#[cfg(test)]
-use crate::fs::exofs::test_support::TestUnwrapExt;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Constants
@@ -69,6 +65,8 @@ pub(super) struct BlobEntry {
     pub(super) dirty: bool,
     /// Changes with every modification of the content.
     pub(super) version: u64,
+    /// Where its names are, if this is a folder that somebody has used.
+    pub(super) folder: Option<Box<FolderIndex>>,
     /// Last access ticks.
     pub(super) last_accessed: u64,
     /// Number of accesses.
@@ -84,6 +82,7 @@ impl BlobEntry {
             len,
             dirty: false,
             version: next_content_version(),
+            folder: None,
             last_accessed: now,
             access_count: 1,
         };
@@ -106,29 +105,44 @@ impl BlobEntry {
     }
 
     pub(super) fn is_zero_slice(data: &[u8]) -> bool {
-        let mut i = 0usize;
-        while i < data.len() {
-            if data[i] != 0 {
-                return false;
+        let (words, rest) = data.as_chunks::<8>();
+        words.iter().all(|word| u64::from_ne_bytes(*word) == 0) && rest.iter().all(|&byte| byte == 0)
+    }
+
+    /// A new page with `piece` at `from`, and what `former` has around it, or zeros. Fails without stopping the kernel when
+    /// memory runs out.
+    fn page_with(former: Option<&[u8; BLOB_PAGE_SIZE]>, from: usize, piece: &[u8]) -> ExofsResult<Page> {
+        let end = from.checked_add(piece.len()).filter(|&end| end <= BLOB_PAGE_SIZE).ok_or(ExofsError::InvalidArgument)?;
+        let mut page = Arc::<[u8; BLOB_PAGE_SIZE]>::try_new_uninit().map_err(|_| ExofsError::NoMemory)?;
+        let place = Arc::get_mut(&mut page).ok_or(ExofsError::InternalError)?.as_mut_ptr().cast::<u8>();
+        // SAFETY: `place` is a page that nobody else has. The three parts, all inside of it, write each of its bytes once:
+        // `0..from`, `from..end` and `end..BLOB_PAGE_SIZE`.
+        unsafe {
+            place.add(from).copy_from_nonoverlapping(piece.as_ptr(), piece.len());
+            match former {
+                Some(former) => {
+                    place.copy_from_nonoverlapping(former.as_ptr(), from);
+                    place.add(end).copy_from_nonoverlapping(former.as_ptr().add(end), BLOB_PAGE_SIZE - end);
+                }
+                None => {
+                    place.write_bytes(0, from);
+                    place.add(end).write_bytes(0, BLOB_PAGE_SIZE - end);
+                }
             }
-            i = i.wrapping_add(1);
+            Ok(page.assume_init())
         }
-        true
     }
 
-    /// Fails without stopping the kernel when memory runs out.
-    fn zero_page() -> ExofsResult<Arc<[u8; BLOB_PAGE_SIZE]>> {
-        Arc::try_new([0u8; BLOB_PAGE_SIZE]).map_err(|_| ExofsError::NoMemory)
+    /// The bytes of a page, to be changed in place: of a copy if a save or a reader holds this one.
+    pub(super) fn page_to_change(page: &mut Option<Page>) -> ExofsResult<&mut [u8; BLOB_PAGE_SIZE]> {
+        if !page.as_mut().is_some_and(|page| Arc::get_mut(page).is_some()) {
+            *page = Some(Self::page_with(page.as_deref(), 0, &[])?);
+        }
+        page.as_mut().and_then(Arc::get_mut).ok_or(ExofsError::InternalError)
     }
 
-    pub(super) fn page_from_slice(data: &[u8]) -> ExofsResult<Option<Arc<[u8; BLOB_PAGE_SIZE]>>> {
-        if Self::is_zero_slice(data) {
-            return Ok(None);
-        }
-        let mut page = Self::zero_page()?;
-        Arc::get_mut(&mut page).ok_or(ExofsError::InternalError)?[..data.len()]
-            .copy_from_slice(data);
-        Ok(Some(page))
+    pub(super) fn page_from_slice(data: &[u8]) -> ExofsResult<Option<Page>> {
+        if Self::is_zero_slice(data) { Ok(None) } else { Self::page_with(None, 0, data).map(Some) }
     }
 
     pub(super) fn touch(&mut self, now: u64) {
@@ -192,7 +206,7 @@ impl BlobEntry {
         Ok(out)
     }
 
-    fn ensure_page(&mut self, page_idx: usize) -> ExofsResult<()> {
+    pub(super) fn ensure_page(&mut self, page_idx: usize) -> ExofsResult<()> {
         if self.pages.len() <= page_idx {
             let needed = page_idx
                 .checked_add(1)
@@ -222,10 +236,61 @@ impl BlobEntry {
             *place = page;
         }
         self.len = self.len.max(end);
-        self.snapshot = None;
+        (self.snapshot, self.folder) = (None, None);
         self.version = next_content_version();
         Ok(())
     }
+
+    /// Writes in the pages that are there. Nothing has changed if it fails: what it needs is made first.
+    ///
+    /// For a write of a few pages, that is over before the others miss the cache. See [`changed_pages`] for a longer one.
+    pub(super) fn write_in_place(&mut self, offset: usize, bytes: &[u8]) -> ExofsResult<()> {
+        const PAGES: usize = BlobEntry::IN_PLACE / BLOB_PAGE_SIZE + 2;
+        let end = offset + bytes.len();
+        let first = offset / BLOB_PAGE_SIZE;
+        self.ensure_page((end - 1) / BLOB_PAGE_SIZE)?;
+        // Each piece: its page, where it goes there, and its bytes.
+        let pieces = || {
+            let mut done = 0;
+            core::iter::from_fn(move || {
+                let at = offset + done;
+                let from = at % BLOB_PAGE_SIZE;
+                let piece = &bytes[done..(done + BLOB_PAGE_SIZE - from).min(bytes.len())];
+                done += piece.len();
+                (!piece.is_empty()).then_some((at / BLOB_PAGE_SIZE, from, piece))
+            })
+        };
+        let mut new: [Option<Page>; PAGES] = [const { None }; PAGES];
+        for (index, from, piece) in pieces() {
+            let page = &mut self.pages[index];
+            let is_whole = piece.len() == BLOB_PAGE_SIZE;
+            if !(page.as_mut().is_some_and(|page| Arc::get_mut(page).is_some()) || BlobEntry::is_zero_slice(piece) && (is_whole || page.is_none())) {
+                new[index - first] = Some(Self::page_with(page.as_deref(), from, piece)?);
+            }
+        }
+        for (index, from, piece) in pieces() {
+            let page = &mut self.pages[index];
+            match new[index - first].take() {
+                Some(new) => *page = Some(new),
+                None => {
+                    if let Some(content) = page.as_mut().and_then(Arc::get_mut) {
+                        content[from..from + piece.len()].copy_from_slice(piece);
+                    }
+                }
+            }
+            // A page of zeros takes no room.
+            if BlobEntry::is_zero_slice(piece) && (piece.len() == BLOB_PAGE_SIZE || page.as_ref().is_some_and(|page| BlobEntry::is_zero_slice(&page[..]))) {
+                *page = None;
+            }
+        }
+        self.len = self.len.max(end);
+        (self.snapshot, self.folder) = (None, None);
+        self.version = next_content_version();
+        Ok(())
+    }
+
+    /// Longest write in place.
+    pub(super) const IN_PLACE: usize = 16 << 10;
 
     #[cfg(test)]
     pub(super) fn write_range(&mut self, offset: usize, bytes: &[u8]) -> ExofsResult<()> {
@@ -236,6 +301,7 @@ impl BlobEntry {
 
     pub(super) fn resize(&mut self, new_len: usize) -> ExofsResult<()> {
         self.version = next_content_version();
+        self.folder = None;
         if new_len == 0 {
             self.pages.clear();
             self.snapshot = None;
@@ -279,16 +345,11 @@ pub(super) fn changed_pages(kept: [Option<Page>; 2], offset: usize, bytes: &[u8]
         let piece = &bytes[copied..copied + size];
         // The same page if the write is inside a single one.
         let former = if from != 0 { &kept[0] } else if from + size != BLOB_PAGE_SIZE { &kept[1] } else { &None };
-        let mut page = None;
-        if former.is_some() || !BlobEntry::is_zero_slice(piece) {
-            let mut new = BlobEntry::zero_page()?;
-            let content = Arc::get_mut(&mut new).ok_or(ExofsError::InternalError)?;
-            if let Some(former) = former {
-                content.copy_from_slice(&former[..]);
-            }
-            content[from..from + size].copy_from_slice(piece);
-            page = (!BlobEntry::is_zero_slice(content)).then_some(new);
-        }
+        let is_empty = BlobEntry::is_zero_slice(piece);
+        let page = match former {
+            None if is_empty => None,
+            former => Some(BlobEntry::page_with(former.as_deref(), from, piece)?).filter(|page| !is_empty || !BlobEntry::is_zero_slice(&page[..])),
+        };
         changed.push(page);
         copied += size;
     }

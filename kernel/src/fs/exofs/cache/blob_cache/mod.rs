@@ -7,11 +7,13 @@
 mod cache;
 mod entry;
 mod eviction;
+mod folder;
 mod saving;
 mod snapshot;
 #[cfg(test)]
 mod tests;
 
 pub use cache::{BLOB_CACHE, BlobCache};
+pub use folder::NameChange;
 pub(crate) use entry::{contiguous_buffer, next_content_version};
 pub use snapshot::{BlobPageWriter, BlobPieces, BlobSnapshot};

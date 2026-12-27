@@ -4,12 +4,6 @@ use alloc::vec::Vec;
 
 use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult};
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
-
-#[cfg(test)]
-use crate::fs::exofs::test_support::TestUnwrapExt;
 use super::cache::BlobCache;
 use super::snapshot::BlobSnapshot;
 
@@ -86,6 +80,8 @@ impl BlobCache {
         for (id, entry) in dirty() {
             out.push(BlobSnapshot::of(*id, entry)?);
         }
+        drop(inner);
+        out.iter_mut().try_for_each(BlobSnapshot::close_up)?;
         Ok((out, registered))
     }
 

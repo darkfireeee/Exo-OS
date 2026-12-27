@@ -7,6 +7,7 @@
 //! A file without an entry has the default rights and belongs to `root`: this is the case of the
 //! files of the system image.
 
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -68,8 +69,7 @@ impl Attributes {
     }
 }
 
-/// Sorted by blob.
-static TABLE: SpinLock<Vec<(BlobId, Attributes)>> = SpinLock::new(Vec::new());
+static TABLE: SpinLock<BTreeMap<BlobId, Attributes>> = SpinLock::new(BTreeMap::new());
 /// Something changed since the last save.
 static CHANGED: AtomicBool = AtomicBool::new(false);
 
@@ -88,23 +88,22 @@ pub(crate) fn is_record(blob: &BlobId) -> bool {
 }
 
 pub fn get(blob: &BlobId) -> Option<Attributes> {
-    let table = TABLE.lock();
-    table.binary_search_by(|entry| entry.0.cmp(blob)).ok().map(|i| table[i].1)
+    TABLE.lock().get(blob).copied()
 }
 
-/// Changes the attributes of a file, starting from the default ones if it has none. Without
-/// memory left, the file keeps those it had.
+/// Changes the attributes of a file, starting from the default ones if it has none.
 pub fn update(blob: BlobId, change: impl FnOnce(&mut Attributes)) {
+    use alloc::collections::btree_map::Entry;
     let mut table = TABLE.lock();
-    let at = table.binary_search_by(|entry| entry.0.cmp(&blob));
-    let before = at.map_or_else(|_| Attributes::default(), |i| table[i].1);
-    let mut after = before;
-    change(&mut after);
-    match at {
-        Ok(_) if after == before => return,
-        Ok(i) => table[i].1 = after,
-        Err(i) if table.try_reserve(1).is_ok() => table.insert(i, (blob, after)),
-        Err(_) => return,
+    match table.entry(blob) {
+        Entry::Occupied(mut entry) => {
+            let before = *entry.get();
+            change(entry.get_mut());
+            if *entry.get() == before {
+                return;
+            }
+        }
+        Entry::Vacant(entry) => change(entry.insert(Attributes::default())),
     }
     CHANGED.store(true, Ordering::Release);
 }
@@ -116,18 +115,16 @@ pub fn note_write(blob: BlobId) {
 }
 
 pub fn forget(blob: &BlobId) {
-    let mut table = TABLE.lock();
-    if let Ok(i) = table.binary_search_by(|entry| entry.0.cmp(blob)) {
-        table.remove(i);
+    if TABLE.lock().remove(blob).is_some() {
         CHANGED.store(true, Ordering::Release);
     }
 }
 
-fn encode(table: &[(BlobId, Attributes)]) -> ExofsResult<Vec<u8>> {
+fn encode<'a>(table: impl ExactSizeIterator<Item = (&'a BlobId, &'a Attributes)>) -> ExofsResult<Vec<u8>> {
     let mut out = Vec::new();
     out.try_reserve_exact(MAGIC.len() + table.len() * RECORD).map_err(|_| ExofsError::NoMemory)?;
     out.extend_from_slice(&MAGIC);
-    table.iter().for_each(|(blob, attributes)| encode_record(&mut out, blob, attributes));
+    table.for_each(|(blob, attributes)| encode_record(&mut out, blob, attributes));
     Ok(out)
 }
 
@@ -187,7 +184,7 @@ pub(crate) fn save_with_the_rest() {
     if !CHANGED.swap(false, Ordering::AcqRel) {
         return;
     }
-    let content = encode(&TABLE.lock());
+    let content = encode(TABLE.lock().iter());
     let saved = content.and_then(|content| BLOB_CACHE.insert_dirty(list_blob(), content).map(drop));
     if saved.is_err() {
         CHANGED.store(true, Ordering::Release);
@@ -210,7 +207,7 @@ pub(crate) fn restore(is_catalog_damaged: bool) -> ExofsResult<bool> {
         },
     };
     table.retain(|entry| on_disk(&entry.0));
-    *TABLE.lock() = table;
+    *TABLE.lock() = table.into_iter().collect();
     CHANGED.store(!is_good, Ordering::Release);
     Ok(is_good)
 }
@@ -247,6 +244,10 @@ pub(crate) fn forget_all() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn encode(table: &[(BlobId, Attributes)]) -> ExofsResult<Vec<u8>> {
+        super::encode(table.iter().map(|(blob, attributes)| (blob, attributes)))
+    }
 
     #[test]
     fn the_owner_is_judged_by_the_rights_of_the_owner() {

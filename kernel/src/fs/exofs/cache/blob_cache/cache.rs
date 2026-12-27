@@ -10,12 +10,6 @@ use super::super::cache_eviction::EvictionPolicy;
 use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult};
 use crate::scheduler::sync::spinlock::SpinLock;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
-
-#[cfg(test)]
-use crate::fs::exofs::test_support::TestUnwrapExt;
 use super::entry::{BLOB_CACHE_MAX_BYTES, BlobEntry, changed_pages};
 use super::snapshot::{BlobPageWriter, BlobPieces, BlobSnapshot};
 
@@ -42,7 +36,7 @@ impl BlobCacheInner {
         self.evict_to_fit_except(needed, max_bytes, None)
     }
 
-    fn evict_to_fit_except(
+    pub(super) fn evict_to_fit_except(
         &mut self,
         needed: u64,
         max_bytes: u64,
@@ -316,6 +310,21 @@ impl BlobCache {
         let end = offset.checked_add(bytes.len()).ok_or(ExofsError::NoSpace)?;
         let now = crate::arch::time::read_ticks();
         let max = self.max_bytes();
+        if bytes.len() <= BlobEntry::IN_PLACE {
+            let mut inner = self.inner.lock();
+            let size = inner.map.get(&id).ok_or(ExofsError::BlobNotFound)?.len;
+            if !is_right(size) {
+                return Ok(None);
+            }
+            let (before, after) = (size as u64, size.max(end) as u64);
+            inner.evict_to_fit_except(after - before, max, Some(id))?;
+            let entry = inner.map.get_mut(&id).ok_or(ExofsError::InternalError)?;
+            entry.write_in_place(offset, bytes)?;
+            entry.dirty = true;
+            entry.touch(now);
+            Self::has_new_size(&mut inner, id, before, after)?;
+            return Ok(Some(bytes.len()));
+        }
         // The bytes are copied without the lock: other files are used meanwhile. If this one changes, start again.
         let (mut inner, changed) = loop {
             let (version, kept) = {
@@ -350,19 +359,14 @@ impl BlobCache {
             entry.dirty = true;
             entry.touch(now);
         }
-        inner.eviction.remove(&id);
-
-        let final_size = inner
-            .map
-            .get(&id)
-            .map(|e| e.len() as u64)
-            .ok_or(ExofsError::InternalError)?;
-        inner.used = inner
-            .used
-            .saturating_sub(old_size)
-            .saturating_add(final_size);
-        inner.eviction.insert(id, final_size)?;
+        Self::has_new_size(&mut inner, id, old_size, new_size)?;
         Ok(Some(bytes.len()))
+    }
+
+    pub(super) fn has_new_size(inner: &mut BlobCacheInner, id: BlobId, before: u64, after: u64) -> ExofsResult<()> {
+        inner.used = inner.used.saturating_sub(before).saturating_add(after);
+        inner.eviction.remove(&id);
+        inner.eviction.insert(id, after)
     }
 
     /// Resizes a blob without materializing its content into a contiguous block.
@@ -388,10 +392,7 @@ impl BlobCache {
             entry.dirty = true;
             entry.touch(now);
         }
-        inner.eviction.remove(&id);
-
-        inner.used = inner.used.saturating_sub(old_size).saturating_add(new_size);
-        inner.eviction.insert(id, new_size)?;
+        Self::has_new_size(&mut inner, id, old_size, new_size)?;
         Ok(())
     }
 

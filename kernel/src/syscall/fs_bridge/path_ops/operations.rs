@@ -4,6 +4,7 @@ use super::super::*;
 use super::resolution::*;
 use alloc::vec::Vec;
 
+use crate::fs::exofs::cache::blob_cache::NameChange;
 use crate::fs::exofs::cache::BLOB_CACHE;
 use crate::fs::exofs::core::{BlobId, ExofsError};
 use crate::fs::exofs::syscall::blob_names;
@@ -111,14 +112,16 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
         return Err(FsBridgeError::Invalid);
     }
 
-    ensure_root_directory()?;
     // Until the file is registered as open, no other program changes a name: the file
     // found here cannot be removed, nor its name be given to another one.
     let names = blob_names::lock_names();
     // FIX-10: Honor POSIX O_NOFOLLOW — do not dereference terminal symlink, return -ELOOP.
     let nofollow = (fd_flags & open_flags::O_NOFOLLOW) != 0;
-    let normalized_path = resolve_path_with_symlinks(path, follow, fd_flags & open_flags::O_CREAT != 0)?;
-    let existing_entry = path_entry(&normalized_path).ok();
+    let found = find_path(path, follow)?;
+    let (normalized_path, existing_entry) = (&found.path[..], found.entry);
+    if existing_entry.is_none() && fd_flags & open_flags::O_CREAT == 0 {
+        return Err(FsBridgeError::NotFound);
+    }
     // Said under the lock of the names: two programs that ask at once do not both get it.
     if only_new && existing_entry.is_some() {
         return Err(FsBridgeError::Exists);
@@ -132,7 +135,7 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
     }
     let mut blob_id = match existing_entry {
         Some((existing_blob_id, _)) => existing_blob_id,
-        None => allocate_fresh_file_blob(&normalized_path)?,
+        None => allocate_fresh_file_blob(normalized_path)?,
     };
     let exists = existing_entry.is_some();
     let is_dir = existing_entry
@@ -150,19 +153,19 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
     let wants_write = open_flags::can_write(fd_flags)
         || (fd_flags & (open_flags::O_CREAT | open_flags::O_TRUNC)) != 0;
     if wants_write {
-        check_fs_mutation_access(&normalized_path, pid)?;
+        check_fs_mutation_access(normalized_path, pid)?;
     }
     let will_write = open_flags::can_write(fd_flags) || (fd_flags & open_flags::O_TRUNC) != 0;
     if exists {
         // A token for this place is enough to write there, or to read the log.
         use crate::security::capability::places::{may_change, may_read};
-        let reads_by_right = open_flags::can_read(fd_flags) && !may_read(pid, &normalized_path);
-        let writes_by_right = will_write && !may_change(pid, &normalized_path);
+        let reads_by_right = open_flags::can_read(fd_flags) && !may_read(pid, normalized_path);
+        let writes_by_right = will_write && !may_change(pid, normalized_path);
         check_open(&blob_id, reads_by_right, writes_by_right, pid)?;
         let is_socket = stored_mode(&blob_id).is_some_and(|mode| mode & S_IFMT == S_IFSOCK);
         let wanted = files::wanted(open_flags::can_read(fd_flags), will_write);
         if !is_socket && !wanted.is_empty() {
-            files::check(pid, &normalized_path, Some(&blob_id), wanted)?;
+            files::check(pid, normalized_path, Some(&blob_id), wanted)?;
         }
         if stored_mode(&blob_id).is_some_and(|mode| mode & S_IFMT == S_IFSOCK) {
             const ENXIO: i16 = -6;
@@ -171,32 +174,27 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
     }
 
     if !exists {
-        if fd_flags & open_flags::O_CREAT == 0 {
-            return Err(FsBridgeError::NotFound);
-        }
-        check_name_change(&normalized_path, None, pid)?;
+        check_name_change(normalized_path, &found.folder, None, pid)?;
     }
     let was = if is_dir {
         None
     } else {
         let file = exists.then_some(&blob_id);
-        crate::security::activity::opening(&normalized_path, file, open_flags::can_read(fd_flags), will_write, pid)
+        crate::security::activity::opening(normalized_path, file, open_flags::can_read(fd_flags), will_write, pid)
     };
     if !exists {
         let effective_mode = S_IFREG | apply_umask(mode, 0o666, pid);
-        let (parent_path, leaf) = split_parent_and_leaf(&normalized_path)?;
-        ensure_directory_exists(&parent_path)?;
         BLOB_CACHE
             .insert_dirty(blob_id, Vec::new())
             .map_err(exofs_to_bridge_error)?;
-        set_up_new_file(blob_id, effective_mode, pid, &normalized_path);
-        name_new_blob(&parent_path, &leaf, blob_id, PATH_INDEX_KIND_FILE)?;
+        set_up_new_file(blob_id, effective_mode, pid, normalized_path);
+        name_new_blob(&found.folder, found.name(), blob_id, PATH_INDEX_KIND_FILE)?;
         files::made(pid, &blob_id);
-        crate::security::activity::made(&normalized_path, &blob_id, pid);
+        crate::security::activity::made(normalized_path, &blob_id, pid);
     }
     let truncate = fd_flags & open_flags::O_TRUNC != 0;
     if exists && !is_dir && open_flags::can_write(fd_flags) {
-        blob_id = blob_to_change(&normalized_path, !truncate, pid)?;
+        blob_id = blob_to_change(&found, !truncate, pid)?;
     }
     if truncate {
         if !open_flags::can_write(fd_flags) {
@@ -216,20 +214,20 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
     }
 
     if existing_entry.map(|(_, kind)| kind == PATH_INDEX_KIND_DIR).unwrap_or(false) {
-        crate::syscall::fs_bridge::cwd::register_dir_path(blob_id, &normalized_path);
+        crate::syscall::fs_bridge::cwd::register_dir_path(blob_id, normalized_path);
     } else {
         // S2: Track execution trust and noexec mount origin on regular files.
         let writable = open_flags::can_write(fd_flags) || (fd_flags & open_flags::O_TRUNC) != 0;
         let mut set_bits = 0u8;
         let mut clear_bits = 0u8;
-        if is_noexec_mount_path(&normalized_path) {
+        if is_noexec_mount_path(normalized_path) {
             set_bits |= BLOB_EXEC_NOEXEC_MOUNT;
             clear_bits |= BLOB_EXEC_TRUSTED_SYSTEM;
         }
         if !exists || writable {
             set_bits |= BLOB_EXEC_WRITTEN_RUNTIME;
             clear_bits |= BLOB_EXEC_TRUSTED_SYSTEM;
-        } else if is_trusted_system_exec_path(&normalized_path)
+        } else if is_trusted_system_exec_path(normalized_path)
             && (blob_exec_policy_flags(&blob_id) & BLOB_EXEC_WRITTEN_RUNTIME) == 0
         {
             set_bits |= BLOB_EXEC_TRUSTED_SYSTEM;
@@ -258,7 +256,7 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
         ensure_blob_exists(blob_id)
     };
     let checked = checked
-        .and_then(|()| if reads_a_file { check_setting(path, &normalized_path, &blob_id) } else { Ok(()) });
+        .and_then(|()| if reads_a_file { check_setting(path, normalized_path, &blob_id) } else { Ok(()) });
     if let Err(err) = checked {
         close_object_handle_with_cleanup(fd);
         return Err(err);
@@ -287,8 +285,7 @@ pub(crate) fn stat_of_path(path: &[u8], follow: bool) -> Result<(LinuxStat, Blob
     if let Some(place) = removable::find(path, follow) {
         return Ok((removable::stat(&place)?, BlobId([0; 32])));
     }
-    let normalized_path = resolve_path_with_symlinks(path, follow, false)?;
-    let (blob_id, kind) = path_entry(&normalized_path)?;
+    let (blob_id, kind) = find_path(path, follow)?.existing()?;
     let size = blob_len(&blob_id).map_err(exofs_to_bridge_error)? as u64;
     Ok((linux_stat_for_blob_meta(blob_id, size, kind, kind == PATH_INDEX_KIND_DIR), blob_id))
 }
@@ -360,7 +357,7 @@ pub(crate) fn check_setting(asked: &[u8], found: &[u8], blob_id: &BlobId) -> Res
     use crate::arch::x86_64::terminal::debug_write;
     use crate::security::integrity_check::system_files::may_read;
 
-    let asked = path_buf_to_bytes(&absolute_path(asked)?)?;
+    let asked = absolute_path(asked)?;
     if [&asked[..], found].into_iter().all(|path| may_read(path, || snapshot_blob(blob_id).ok())) {
         return Ok(());
     }
@@ -395,26 +392,23 @@ pub fn fs_mkdir(path: &[u8], mode: u32, pid: u32) -> Result<i64, FsBridgeError> 
     if let Some(place) = removable::find(path, false) {
         return removable::create_directory(&place, pid);
     }
-    ensure_root_directory()?;
     // From here to the end, no other program changes a name.
     let _names = blob_names::lock_names();
-    let normalized_path = resolve_path_with_symlinks(path, false, true)?;
-    if normalized_path == b"/" {
+    let found = find_path(path, false)?;
+    if found.is_root() {
         return Err(FsBridgeError::Exists);
     }
-    let (parent_path, leaf) = split_parent_and_leaf(&normalized_path)?;
-    ensure_directory_exists(&parent_path)?;
-    check_name_change(&normalized_path, None, pid)?;
-    if path_entry(&normalized_path).is_ok() {
+    check_name_change(&found.path, &found.folder, None, pid)?;
+    if found.entry.is_some() {
         return Err(FsBridgeError::Exists);
     }
-    let blob_id = allocate_fresh_file_blob(&normalized_path)?;
+    let blob_id = allocate_fresh_file_blob(&found.path)?;
     let effective_mode = S_IFDIR | apply_umask(mode, 0o777, pid);
-    insert_empty_directory(blob_id, &parent_path)?;
-    set_up_new_file(blob_id, effective_mode, pid, &normalized_path);
-    name_new_blob(&parent_path, &leaf, blob_id, PATH_INDEX_KIND_DIR)?;
+    insert_empty_directory(blob_id, &found.folder)?;
+    set_up_new_file(blob_id, effective_mode, pid, &found.path);
+    name_new_blob(&found.folder, found.name(), blob_id, PATH_INDEX_KIND_DIR)?;
     files::made(pid, &blob_id);
-    crate::syscall::fs_bridge::cwd::register_dir_path(blob_id, &normalized_path);
+    crate::syscall::fs_bridge::cwd::register_dir_path(blob_id, &found.path);
     Ok(0)
 }
 
@@ -429,23 +423,20 @@ pub fn fs_rmdir(path: &[u8], pid: u32) -> Result<i64, FsBridgeError> {
     }
     // From here to the end, no other program changes a name.
     let _names = blob_names::lock_names();
-    let normalized_path = resolve_path_with_symlinks(path, false, false)?;
-    if normalized_path == b"/" {
+    let found = find_path(path, false)?;
+    let (blob_id, kind) = found.existing()?;
+    if found.is_root() {
         return Err(FsBridgeError::PermDenied);
     }
-    let (parent_path, leaf) = split_parent_and_leaf(&normalized_path)?;
-    let (blob_id, kind) = path_entry(&normalized_path)?;
-    check_name_change(&normalized_path, Some(&blob_id), pid)?;
+    check_name_change(&found.path, &found.folder, Some(&blob_id), pid)?;
     // Not loaded to find out: a file may be larger than one allocation.
     if kind != PATH_INDEX_KIND_DIR {
         return Err(FsBridgeError::NotDir);
     }
-    let data = snapshot_blob(&blob_id)?;
-    let entry_count = path_index_entry_count(&data).ok_or(FsBridgeError::NotDir)?;
-    if entry_count != 0 {
+    if count_names(&blob_id)? != 0 {
         return Err(FsBridgeError::NotEmpty);
     }
-    remove_parent_entry(&parent_path, &leaf)?;
+    take_name(&found.folder, found.name())?;
     name_removed(blob_id, pid)?;
     Ok(0)
 }
@@ -461,19 +452,18 @@ pub fn fs_unlink(path: &[u8], pid: u32) -> Result<i64, FsBridgeError> {
     }
     // From here to the end, no other program changes a name.
     let _names = blob_names::lock_names();
-    let normalized_path = resolve_path_with_symlinks(path, false, false)?;
-    if normalized_path == b"/" {
+    let found = find_path(path, false)?;
+    let (blob_id, kind) = found.existing()?;
+    if found.is_root() {
         return Err(FsBridgeError::PermDenied);
     }
-    let (parent_path, leaf) = split_parent_and_leaf(&normalized_path)?;
-    let (blob_id, kind) = path_entry(&normalized_path)?;
-    check_name_change(&normalized_path, Some(&blob_id), pid)?;
+    check_name_change(&found.path, &found.folder, Some(&blob_id), pid)?;
     // The content is not needed: a file whose data is missing can still be removed.
     if kind == PATH_INDEX_KIND_DIR {
         return Err(FsBridgeError::IsDir);
     }
-    crate::security::activity::removing(&normalized_path, &blob_id, pid);
-    remove_parent_entry(&parent_path, &leaf)?;
+    crate::security::activity::removing(&found.path, &blob_id, pid);
+    take_name(&found.folder, found.name())?;
     name_removed(blob_id, pid)?;
     Ok(0)
 }
@@ -489,34 +479,31 @@ pub fn fs_rename(old_path: &[u8], new_path: &[u8], pid: u32) -> Result<i64, FsBr
     }
     // From here to the end, no other program changes a name.
     let _names = blob_names::lock_names();
-    let old_normalized = resolve_path_with_symlinks(old_path, false, false)?;
-    let new_normalized = resolve_path_with_symlinks(new_path, false, true)?;
+    let old = find_path(old_path, false)?;
+    let (src_blob_id, src_kind) = old.existing()?;
+    let new = find_path(new_path, false)?;
+    let (old_normalized, new_normalized) = (&old.path[..], &new.path[..]);
     if old_normalized == new_normalized {
         return Ok(0);
     }
-    if old_normalized == b"/" || new_normalized == b"/" {
+    if old.is_root() || new.is_root() {
         return Err(FsBridgeError::PermDenied);
     }
-    let (old_parent, old_leaf) = split_parent_and_leaf(&old_normalized)?;
-    let (new_parent, new_leaf) = split_parent_and_leaf(&new_normalized)?;
-    ensure_directory_exists(&new_parent)?;
-
-    let (src_blob_id, src_kind) = path_entry(&old_normalized)?;
-    check_name_change(&old_normalized, Some(&src_blob_id), pid)?;
-    check_name_change(&new_normalized, path_entry(&new_normalized).ok().map(|(blob, _)| blob).as_ref(), pid)?;
+    check_name_change(old_normalized, &old.folder, Some(&src_blob_id), pid)?;
+    check_name_change(new_normalized, &new.folder, new.entry.map(|(blob, _)| blob).as_ref(), pid)?;
     let src_is_dir = src_kind == PATH_INDEX_KIND_DIR;
     if src_is_dir
         && new_normalized.len() > old_normalized.len()
-        && new_normalized.starts_with(&old_normalized)
+        && new_normalized.starts_with(old_normalized)
         && new_normalized[old_normalized.len()] == b'/'
     {
         return Err(FsBridgeError::Invalid);
     }
 
-    let replaced = match path_entry(&new_normalized) {
+    let replaced = match new.entry {
         // Two names of the same file: POSIX leaves both in place.
-        Ok((dst_blob_id, _)) if dst_blob_id == src_blob_id => return Ok(0),
-        Ok((dst_blob_id, dst_kind)) => {
+        Some((dst_blob_id, _)) if dst_blob_id == src_blob_id => return Ok(0),
+        Some((dst_blob_id, dst_kind)) => {
             let dst_is_dir = dst_kind == PATH_INDEX_KIND_DIR;
             if src_is_dir != dst_is_dir {
                 return if src_is_dir {
@@ -525,31 +512,28 @@ pub fn fs_rename(old_path: &[u8], new_path: &[u8], pid: u32) -> Result<i64, FsBr
                     Err(FsBridgeError::IsDir)
                 };
             }
-            if dst_is_dir && !load_path_index(&new_normalized)?.is_empty() {
+            if dst_is_dir && count_names(&dst_blob_id)? != 0 {
                 return Err(FsBridgeError::NotEmpty);
             }
             Some(dst_blob_id)
         }
-        Err(FsBridgeError::NotFound) => None,
-        Err(err) => return Err(err),
+        None => None,
     };
 
     if !src_is_dir {
-        crate::security::activity::renaming(&old_normalized, &new_normalized, &src_blob_id, replaced.as_ref(), pid);
+        crate::security::activity::renaming(old_normalized, new_normalized, &src_blob_id, replaced.as_ref(), pid);
     }
     // Whatever the instant at which a save freezes the directories, the file has a name,
     // and a replaced target is either still there or already the new file.
-    if old_parent == new_parent {
-        change_directory(&new_parent, |index| {
-            index.remove(&old_leaf)?;
-            set_entry(index, &new_leaf, src_blob_id, src_kind)
-        })?;
+    if old.folder == new.folder {
+        let new_name = NameChange::Give(new.name(), blob_id_to_object_id(src_blob_id), src_kind);
+        change_names(&new.folder, &[NameChange::Take(old.name()), new_name])?;
     } else {
-        upsert_parent_entry(&new_parent, &new_leaf, src_blob_id, src_kind)?;
-        remove_parent_entry(&old_parent, &old_leaf)?;
+        give_name(&new.folder, new.name(), src_blob_id, src_kind)?;
+        take_name(&old.folder, old.name())?;
     }
     if src_is_dir {
-        crate::syscall::fs_bridge::cwd::directory_renamed(&old_normalized, &new_normalized);
+        crate::syscall::fs_bridge::cwd::directory_renamed(old_normalized, new_normalized);
     }
     if let Some(dst_blob_id) = replaced {
         name_removed(dst_blob_id, pid)?;

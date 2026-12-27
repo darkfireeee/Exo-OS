@@ -26,23 +26,20 @@ pub fn fs_symlink(target: &[u8], linkpath: &[u8], pid: u32) -> Result<i64, FsBri
 
     // From here to the end, no other program changes a name.
     let _names = blob_names::lock_names();
-    let normalized_link = resolve_path_with_symlinks(linkpath, false, true)?;
-    if normalized_link == b"/" {
+    let found = find_path(linkpath, false)?;
+    if found.is_root() {
         return Err(FsBridgeError::BadPath);
     }
-    if path_entry(&normalized_link).is_ok() {
+    if found.entry.is_some() {
         return Err(FsBridgeError::Exists);
     }
-
-    let (parent_path, leaf) = split_parent_and_leaf(&normalized_link)?;
-    ensure_directory_exists(&parent_path)?;
-    check_name_change(&normalized_link, None, pid)?;
-    let blob_id = allocate_fresh_file_blob(&normalized_link)?;
+    check_name_change(&found.path, &found.folder, None, pid)?;
+    let blob_id = allocate_fresh_file_blob(&found.path)?;
     BLOB_CACHE
         .insert_dirty(blob_id, target.to_vec())
         .map_err(exofs_to_bridge_error)?;
-    set_up_new_file(blob_id, S_IFLNK | 0o777, pid, &normalized_link);
-    name_new_blob(&parent_path, &leaf, blob_id, PATH_INDEX_KIND_SYMLINK)?;
+    set_up_new_file(blob_id, S_IFLNK | 0o777, pid, &found.path);
+    name_new_blob(&found.folder, found.name(), blob_id, PATH_INDEX_KIND_SYMLINK)?;
     Ok(0)
 }
 
@@ -74,8 +71,7 @@ pub fn fs_readlink(path: &[u8], buf: u64, bufsize: usize, pid: u32) -> Result<i6
     if buf == 0 && bufsize != 0 {
         return Err(FsBridgeError::Fault);
     }
-    let normalized_path = resolve_path_with_symlinks(path, false, false)?;
-    let (blob_id, kind) = path_entry(&normalized_path)?;
+    let (blob_id, kind) = find_path(path, false)?.existing()?;
     if kind != PATH_INDEX_KIND_SYMLINK {
         return Err(FsBridgeError::Invalid);
     }
