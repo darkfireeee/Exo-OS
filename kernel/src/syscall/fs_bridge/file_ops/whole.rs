@@ -11,7 +11,7 @@ use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
 use crate::fs::exofs::syscall::{blob_load, blob_names, object_store};
 use crate::syscall::validation::{copy_from_user, copy_to_user, read_user_typed, write_user_typed};
 use super::super::{
-    FALLOC_FL_KEEP_SIZE, FsBridgeError, KernelFdKind, PSEUDO_EVENTFD_TAG, PSEUDO_INOTIFY_TAG,
+    FALLOC_FL_KEEP_SIZE, FsBridgeError, KernelFdKind, PSEUDO_EVENTFD_TAG, 
     PSEUDO_NET_SOCKET_TAG, PSEUDO_PIPE_TAG, PSEUDO_SOCKET_TAG, blob_to_change, check_content_change,
     exofs_to_bridge_error, fd, is_fs_ready, is_pseudo_blob, path_entry, read_signed_offset,
     removable, resolve_fd, resolve_path_with_symlinks, save_now, PATH_INDEX_KIND_DIR,
@@ -67,7 +67,6 @@ pub fn fs_ftruncate(fd: u32, length: u64, pid: u32) -> Result<i64, FsBridgeError
         || is_pseudo_blob(&entry.blob_id, PSEUDO_SOCKET_TAG)
         || is_pseudo_blob(&entry.blob_id, PSEUDO_NET_SOCKET_TAG)
         || is_pseudo_blob(&entry.blob_id, PSEUDO_EVENTFD_TAG)
-        || is_pseudo_blob(&entry.blob_id, PSEUDO_INOTIFY_TAG)
     {
         return Err(FsBridgeError::Invalid);
     }

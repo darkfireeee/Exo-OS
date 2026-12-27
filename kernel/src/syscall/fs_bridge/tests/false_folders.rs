@@ -63,3 +63,18 @@ fn a_file_that_holds_a_list_of_names_is_not_a_folder() {
         assert_eq!(fs_unlink(b"/t/fake", PID), Ok(0));
     }
 }
+
+#[test]
+fn a_program_that_the_tree_does_not_lead_to_is_not_looked_for_elsewhere() {
+    use crate::fs::elf_loader_impl::cache::resolve_program;
+    use crate::syscall::fs_bridge::fs_symlink;
+
+    init_bridge();
+    fs_mkdir(b"/t", 0o777, PID).unwrap();
+    put(b"/t/file", b"x");
+    fs_symlink(b"/t/round", b"/t/round", PID).unwrap();
+    assert!(resolve_program(b"/t/file").is_ok());
+    for path in [&b"/t/file/program"[..], b"/t/round", b"/t/absent"] {
+        assert!(resolve_program(path).is_err(), "{}", core::str::from_utf8(path).unwrap());
+    }
+}

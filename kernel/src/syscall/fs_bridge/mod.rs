@@ -8,7 +8,7 @@
 //! - `file_ops`  : Direct blob access primitives and I/O operations (read, write, lseek...)
 //! - `path_ops`  : Tree path resolution, indexing, symlinks and metadata
 //! - `removable` : Files of USB sticks, through `usb_server`
-//! - `poll`      : Synchronous and asynchronous I/O multiplexing (poll, select, epoll, inotify)
+//! - `poll`      : Synchronous and asynchronous I/O multiplexing (poll, select, epoll)
 //! - `tests`     : Unit and integration test suite
 
 use core::sync::atomic::{AtomicBool, Ordering};

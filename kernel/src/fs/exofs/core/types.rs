@@ -94,7 +94,7 @@ impl BlobId {
     }
 
     /// True for kernel objects that only live in RAM (pipes, sockets, eventfd,
-    /// epoll, memfd, inotify): `[tag, "EXO", sequence: u64, zeros]`.
+    /// epoll, memfd): `[tag, "EXO", sequence: u64, zeros]`.
     ///
     /// They use the blob cache as a buffer but are not files: they must never be
     /// saved to disk nor dropped from the cache under memory pressure.

@@ -11,7 +11,7 @@ use crate::fs::exofs::syscall::object_fd::{open_flags, ObjectFdEntry, OBJECT_TAB
 use crate::fs::exofs::syscall::{blob_load, blob_names, object_store};
 use crate::syscall::validation::{copy_from_user, copy_to_user, read_user_typed, write_user_typed};
 use super::super::{
-    FsBridgeError, KernelFdKind, O_NONBLOCK, PSEUDO_EVENTFD_TAG, PSEUDO_INOTIFY_TAG,
+    FsBridgeError, KernelFdKind, O_NONBLOCK, PSEUDO_EVENTFD_TAG, 
     PSEUDO_NET_SOCKET_TAG, PSEUDO_PIPE_TAG, PSEUDO_SOCKET_TAG, SEEK_CUR, SEEK_END, SEEK_SET,
     errno_to_fs_error, exofs_to_bridge_error, fd, fd_can_read_flags,
     fd_can_write_flags, is_fs_ready, is_pseudo_blob, is_tty_handle, note_write, read_device,
@@ -68,10 +68,6 @@ pub fn fs_read(fd: u32, buf_ptr: u64, count: usize, pid: u32) -> Result<i64, FsB
             return Err(FsBridgeError::Invalid);
         }
         return read_eventfd_to_user(entry.blob_id, buf_ptr);
-    }
-
-    if is_pseudo_blob(&entry.blob_id, PSEUDO_INOTIFY_TAG) {
-        return Err(FsBridgeError::WouldBlock);
     }
 
     if let Some(result) = read_device(entry.blob_id, buf_ptr, count) {
@@ -366,7 +362,6 @@ pub fn fs_lseek(fd: u32, offset: i64, whence: u32, pid: u32) -> Result<i64, FsBr
         || is_pseudo_blob(&entry.blob_id, PSEUDO_SOCKET_TAG)
         || is_pseudo_blob(&entry.blob_id, PSEUDO_NET_SOCKET_TAG)
         || is_pseudo_blob(&entry.blob_id, PSEUDO_EVENTFD_TAG)
-        || is_pseudo_blob(&entry.blob_id, PSEUDO_INOTIFY_TAG)
         || matches!(KernelFdKind::classify(entry.blob_id), KernelFdKind::Event(_))
     {
         return Err(FsBridgeError::IllegalSeek);

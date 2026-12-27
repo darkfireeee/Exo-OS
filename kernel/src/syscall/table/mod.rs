@@ -128,7 +128,6 @@ pub fn get_handler(nr: u64) -> SyscallHandler {
         SYS_EPOLL_PWAIT2 => sys_epoll_pwait2,
         SYS_EVENTFD => sys_eventfd,
         SYS_EVENTFD2 => sys_eventfd2,
-        SYS_INOTIFY_INIT1 => sys_inotify_init1,
         SYS_SOCKET => sys_socket,
         SYS_CONNECT => sys_connect,
         SYS_ACCEPT => sys_accept,
