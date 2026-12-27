@@ -82,6 +82,8 @@ static POLICY: &[(ServiceClass, ServiceClass)] = &[
     (ServiceClass::TtyServer, ServiceClass::VfsServer),
     (ServiceClass::VfsServer, ServiceClass::TtyServer),
     (ServiceClass::Exosh, ServiceClass::IpcBroker),
+    // `init` tells the router that a service has died: it forgets its routes. The router answers nothing.
+    (ServiceClass::InitServer, ServiceClass::IpcBroker),
     (ServiceClass::Exosh, ServiceClass::CryptoServer),
     (ServiceClass::CryptoServer, ServiceClass::Exosh),
     (ServiceClass::Exosh, ServiceClass::InputServer),
@@ -157,7 +159,7 @@ static POLICY: &[(ServiceClass, ServiceClass)] = &[
 ];
 
 const _: () = assert!(
-    POLICY.len() == 101,
+    POLICY.len() == 102,
     "IPC policy Ring 1 doit rester synchronisée avec Architecture v7"
 );
 
@@ -386,6 +388,16 @@ mod tests {
 
         let _ = unregister_service(network);
         let _ = unregister_service(driver);
+    }
+
+    #[test]
+    fn init_tells_the_router_that_a_service_has_died() {
+        let broker = with_service(56, ServiceClass::IpcBroker);
+        let network = with_service(57, ServiceClass::NetworkServer);
+        assert_eq!(check_direct_ipc(Pid(INIT_SERVER_PID), broker), IpcPolicyResult::Allowed);
+        assert_eq!(check_direct_ipc(network, broker), IpcPolicyResult::Denied);
+        let _ = unregister_service(broker);
+        let _ = unregister_service(network);
     }
 
     #[test]
