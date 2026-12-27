@@ -90,6 +90,10 @@ pub fn run_security_audit(exit_qemu: bool) -> ! {
         ("VAR-48", crate::shared_files::run),
         ("VAR-49", crate::stopped::run),
         ("VAR-50", crate::given_files::run),
+        ("VAR-51", || run_isolated_tier("VAR-51")),
+        ("VAR-52", || run_isolated_tier("VAR-52")),
+        ("VAR-53", || run_isolated_tier("VAR-53")),
+        ("VAR-54", || run_isolated_tier("VAR-54")),
     ];
 
     let mut pass = 0usize;

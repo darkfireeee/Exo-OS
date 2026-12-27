@@ -40,6 +40,7 @@ pub fn run_security_helper(args: &[String]) -> ! {
                 std::process::exit(1);
             }
         },
+        Some("var51") => crate::lives::after_exec(args.get(1).map_or("", String::as_str)),
         Some("sec-tier") => {
             let tier = args.get(1).map(|s| s.as_str()).unwrap_or("");
             let res = match tier {
@@ -81,6 +82,10 @@ pub fn run_security_helper(args: &[String]) -> ! {
                 "VAR-48" => crate::shared_files::run(),
                 "VAR-49" => crate::stopped::run(),
                 "VAR-50" => crate::given_files::run(),
+                "VAR-51" => crate::lives::run(),
+                "VAR-52" => crate::memory_limits::run(),
+                "VAR-53" => crate::doors_between::run(),
+                "VAR-54" => crate::false_folders::run(),
                 "VAR-21" => test_var21_mprotect_keeps_the_rights_of_the_mapping(),
                 other => Err(format!("unknown sec-tier: {other}")),
             };
