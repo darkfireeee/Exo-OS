@@ -69,6 +69,8 @@ pub struct UserAddressSpace {
     /// Processes that have this memory: more than one after `clone(CLONE_VM)`. The last one frees it.
     owners: AtomicU32,
     pub stats: UserAsStats,
+    /// Bytes of all the areas: what `RLIMIT_AS` bounds, without a walk.
+    mapped: AtomicU64,
     pml4_phys: PhysAddr,
     /// Associated process ID (for targeted TLB shootdown).
     pub pid: u64,
@@ -104,6 +106,7 @@ impl UserAddressSpace {
             remote_refs: AtomicU32::new(0),
             owners: AtomicU32::new(1),
             stats: UserAsStats::new(),
+            mapped: AtomicU64::new(0),
             pml4_phys,
             pid,
             heap_start: AtomicU64::new(0),
@@ -114,6 +117,10 @@ impl UserAddressSpace {
     /// Physical address of this space's PML4.
     pub fn pml4_phys(&self) -> PhysAddr {
         self.pml4_phys
+    }
+
+    pub fn mapped_bytes(&self) -> u64 {
+        self.mapped.load(Ordering::Relaxed)
     }
 
     /// One more process has this memory.
@@ -327,6 +334,7 @@ impl UserAddressSpace {
             return false;
         };
         let cloned_count = cloned_tree.len() as u64;
+        child.mapped.store(cloned_tree.iter().map(|vma| vma.size() as u64).sum(), Ordering::Relaxed);
 
         let mut dst = child.inner.lock();
         dst.vma_tree = cloned_tree;
@@ -342,8 +350,11 @@ impl UserAddressSpace {
     /// yields ownership to the VmaTree.
     pub unsafe fn insert_vma(&self, vma: *mut VmaDescriptor) -> bool {
         let mut inner = self.inner.lock();
+        // SAFETY: a descriptor that the caller gives, not in any tree yet.
+        let size = unsafe { (*vma).size() } as u64;
         let result = inner.vma_tree.insert(vma);
         if result {
+            self.mapped.fetch_add(size, Ordering::Relaxed);
             self.stats.vma_count.fetch_add(1, Ordering::Relaxed);
         }
         result
@@ -353,7 +364,9 @@ impl UserAddressSpace {
     pub fn remove_vma(&self, start: VirtAddr) -> Option<*mut VmaDescriptor> {
         let mut inner = self.inner.lock();
         let result = inner.vma_tree.remove(start);
-        if result.is_some() {
+        if let Some(vma) = result {
+            // SAFETY: just out of the tree, and still there.
+            self.mapped.fetch_sub(unsafe { (*vma).size() } as u64, Ordering::Relaxed);
             self.stats.vma_count.fetch_sub(1, Ordering::Relaxed);
         }
         result
@@ -423,6 +436,7 @@ impl UserAddressSpace {
             }
         }
 
+        self.mapped.fetch_sub(removed.size() as u64, Ordering::Relaxed);
         Ok(Some(removed))
     }
 
@@ -430,6 +444,7 @@ impl UserAddressSpace {
     pub fn forget_areas(&self) {
         let areas = core::mem::take(&mut self.inner.lock().vma_tree);
         self.stats.vma_count.store(0, Ordering::Relaxed);
+        self.mapped.store(0, Ordering::Relaxed);
         drop(areas);
     }
 

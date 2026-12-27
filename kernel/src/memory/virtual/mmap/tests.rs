@@ -309,3 +309,23 @@ fn the_memory_of_a_device_does_not_move() {
     assert!(!may(rw | VmaFlags::IO, VmaBacking::Device));
     assert!(may(rw, VmaBacking::Anonymous) && may(rw, VmaBacking::Shared) && may(rw, VmaBacking::File));
 }
+
+/// What `RLIMIT_AS` looks at, after areas have come, been cut and gone.
+#[test]
+fn the_size_of_the_memory_of_a_program_is_counted() {
+    let space = UserAddressSpace::new(PhysAddr::new(0), 1);
+    let area = |start: u64, end: u64| {
+        let area = VmaDescriptor::new(VirtAddr::new(start), VirtAddr::new(end), VmaFlags::READ, PageFlags::USER_DATA, VmaBacking::Anonymous);
+        Box::into_raw(Box::new(area))
+    };
+    // SAFETY: new descriptors, that the tree takes.
+    assert!(unsafe { space.insert_vma(area(0x10_000, 0x20_000)) && space.insert_vma(area(0x30_000, 0x32_000)) });
+    assert_eq!(space.mapped_bytes(), 0x12_000);
+    // Its middle, its end, and the whole of the other one.
+    for (start, end, left) in [(0x12_000, 0x14_000, 0x10_000), (0x1f_000, 0x20_000, 0xf_000), (0x30_000, 0x40_000, 0xd_000)] {
+        while space.unmap_vma_range_next(VirtAddr::new(start), VirtAddr::new(end)).unwrap().is_some() {}
+        assert_eq!(space.mapped_bytes(), left);
+    }
+    space.forget_areas();
+    assert_eq!(space.mapped_bytes(), 0);
+}

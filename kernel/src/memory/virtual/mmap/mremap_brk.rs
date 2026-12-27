@@ -8,6 +8,7 @@ use crate::memory::virt::address_space::{UserAddressSpace, USER_MMAP_BASE};
 use crate::memory::virt::vma::{VmaBacking, VmaDescriptor, VmaFlags};
 
 use super::munmap_shootdown::do_munmap_range_in_as;
+use super::{room_for_areas, room_for_heap};
 use super::{free_removed_vma, get_current_user_as, MmapError, MremapZeroCopy, PtAllocOnly};
 
 /// False for the memory and the registers of a device: what has given them knows where they are.
@@ -72,6 +73,8 @@ pub fn do_mremap_zero_copy(
     if new_len_aligned > old_len_aligned && old_vma.flags.contains(VmaFlags::DONTEXPAND) {
         return Err(MmapError::PermissionDenied);
     }
+
+    room_for_areas(user_as, (new_len_aligned - old_len_aligned) as u64)?;
 
     let target_start = if flags & MREMAP_FIXED != 0 {
         VirtAddr::new(new_addr)
@@ -200,6 +203,8 @@ pub fn do_brk(addr: u64) -> Result<u64, MmapError> {
     }
 
     if new_brk > cur {
+        room_for_heap(new_brk - heap_base)?;
+        room_for_areas(user_as, new_brk - cur)?;
         let start = user_as
             .heap_covered_end_from(VirtAddr::new(cur), VirtAddr::new(new_brk))
             .ok_or(MmapError::PermissionDenied)?;

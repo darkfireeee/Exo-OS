@@ -300,7 +300,8 @@
 #define __NR_recvmmsg				299
 #define __NR_fanotify_init			300
 #define __NR_fanotify_mark			301
-#define __NR_prlimit64				302
+/* 302 is another call here: a number that the kernel does not serve, so that musl uses getrlimit and setrlimit. */
+#define __NR_prlimit64			1302
 #define __NR_name_to_handle_at			303
 #define __NR_open_by_handle_at			304
 #define __NR_clock_adjtime			305

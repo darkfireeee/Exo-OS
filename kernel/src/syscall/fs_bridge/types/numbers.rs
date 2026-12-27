@@ -102,9 +102,7 @@ pub const SYNC_FILE_RANGE_WRITE: u32 = 0x02;
 
 pub const SYNC_FILE_RANGE_WAIT_AFTER: u32 = 0x04;
 
-pub const RLIMIT_NOFILE: u32 = 7;
 
-pub const RLIMIT_NLIMITS: u32 = 16;
 
 pub const STAT_BLOCK_SIZE: i64 = 4096;
 

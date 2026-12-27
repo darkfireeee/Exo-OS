@@ -29,7 +29,7 @@ pub use helpers::is_shared_here;
 pub use helpers::{MmapError, MremapZeroCopy};
 use helpers::{
     free_removed_vma, get_current_user_as, prot_to_page_flags, prot_to_vma_flags,
-    record_exec_mapping_denied, rollback_shm_into_process, shared_vma_flags,
+    record_exec_mapping_denied, rollback_shm_into_process, room_for_areas, room_for_heap, shared_vma_flags,
     validate_prot,
     PtAllocOnly, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_SHARED, PROT_EXEC, PROT_READ, PROT_WRITE,
 };

@@ -56,6 +56,14 @@ and the child has a copy. The memory and the registers that the kernel maps for 
 pinned in its tables, are not given to its children, cannot be moved by `mremap` nor shared, and are taken back when
 the driver runs another program.
 
+## Limits of a program (`setrlimit`)
+
+Kept in the PCB (`process/core/pcb/limits.rs`), the same for the children of a `fork`, kept by `execve`; only the
+administrator raises a hard one. What is kept: `RLIMIT_NOFILE` (1024, 65536 at most), `RLIMIT_AS` (all the areas;
+`mmap`, `brk`, `mremap`), `RLIMIT_DATA` (the heap of `brk`) and `RLIMIT_NPROC`. `RLIMIT_STACK` (8 MiB) and
+`RLIMIT_CORE` (0) say what is. A change of anything else is refused with `EINVAL`. There is no `prlimit64` (302 is
+another call).
+
 ## Verified 48-bit x86_64 Virtual Memory Layout (`core/layout.rs`)
 
 All boundaries are verified at compile time with `const _: () = assert!(...)`.

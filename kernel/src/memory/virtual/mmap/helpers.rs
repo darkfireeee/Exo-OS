@@ -4,6 +4,7 @@ use alloc::boxed::Box;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::memory::core::{PageFlags, VirtAddr, PAGE_SIZE};
+use crate::process::core::pcb::limits;
 use crate::memory::virt::address_space::UserAddressSpace;
 use crate::memory::virt::vma::VmaFlags;
 
@@ -78,6 +79,27 @@ pub fn is_shared_here(address: u64) -> bool {
         let space = unsafe { &*space };
         space.with_vma(VirtAddr::new(address), |area| area.is_shared()).unwrap_or(false)
     })
+}
+
+/// The limit `resource` of the current program. Nothing before there is one.
+fn current_limit(resource: u32) -> u64 {
+    use crate::process::core::{pid::Pid, registry::PROCESS_REGISTRY};
+    let thread = crate::scheduler::core::switch::current_thread_raw();
+    // SAFETY: the thread that runs on this CPU.
+    let pid = unsafe { thread.as_ref() }.map(|thread| Pid(thread.pid.0));
+    pid.and_then(|pid| PROCESS_REGISTRY.find_by_pid(pid))
+        .map_or(u64::MAX, |program| program.limit_of(resource))
+}
+
+/// `RLIMIT_AS`: refuses `more` bytes of memory to the current program.
+pub(super) fn room_for_areas(user_as: &UserAddressSpace, more: u64) -> Result<(), MmapError> {
+    let total = user_as.mapped_bytes().saturating_add(more);
+    (total <= current_limit(limits::RLIMIT_AS)).then_some(()).ok_or(MmapError::OutOfVirtualMemory)
+}
+
+/// `RLIMIT_DATA`: the most that the heap of the current program (`brk`) holds.
+pub(super) fn room_for_heap(size: u64) -> Result<(), MmapError> {
+    (size <= current_limit(limits::RLIMIT_DATA)).then_some(()).ok_or(MmapError::OutOfVirtualMemory)
 }
 
 pub(super) const PROT_READ: u32 = 1;

@@ -2,6 +2,7 @@
 
 #![allow(unused_imports)]
 use super::*;
+use crate::process::core::pcb::limits::{Limit, LimitError, MOST_FILES, RLIMIT_NOFILE};
 use crate::process::core::pid::Pid;
 use crate::process::core::registry::PROCESS_REGISTRY;
 use alloc::sync::Arc;
@@ -181,50 +182,28 @@ pub fn fs_umask(mask: u32, pid: u32) -> Result<i64, FsBridgeError> {
     Ok(old as i64)
 }
 
-/// `getrlimit(resource, rlim)`.
+/// `getrlimit(resource, rlim)`: what holds for this program.
 #[inline]
 pub fn fs_getrlimit(resource: u32, rlim_ptr: u64, pid: u32) -> Result<i64, FsBridgeError> {
-    if !is_fs_ready() {
-        return Err(FsBridgeError::NotReady);
-    }
-    let _ = pid;
-    if resource >= RLIMIT_NLIMITS {
-        return Err(FsBridgeError::Invalid);
-    }
-    if rlim_ptr == 0 {
-        return Err(FsBridgeError::Fault);
-    }
-    let limit = if resource == RLIMIT_NOFILE {
-        LinuxRlimit {
-            rlim_cur: 65_536,
-            rlim_max: 65_536,
-        }
-    } else {
-        LinuxRlimit {
-            rlim_cur: u64::MAX,
-            rlim_max: u64::MAX,
-        }
-    };
-    write_user_typed(rlim_ptr, limit).map_err(|_| FsBridgeError::Fault)?;
+    let program = PROCESS_REGISTRY.find_by_pid(Pid(pid)).ok_or(FsBridgeError::Invalid)?;
+    let limit = program.limits.get(resource).ok_or(FsBridgeError::Invalid)?;
+    write_user_typed(rlim_ptr, LinuxRlimit { rlim_cur: limit.soft, rlim_max: limit.hard })
+        .map_err(|_| FsBridgeError::Fault)?;
     Ok(0)
 }
 
-/// `setrlimit(resource, rlim)`.
+/// `setrlimit(resource, rlim)`: done, or refused.
 #[inline]
 pub fn fs_setrlimit(resource: u32, rlim_ptr: u64, pid: u32) -> Result<i64, FsBridgeError> {
-    if !is_fs_ready() {
-        return Err(FsBridgeError::NotReady);
-    }
-    let _ = pid;
-    if resource >= RLIMIT_NLIMITS {
-        return Err(FsBridgeError::Invalid);
-    }
-    if rlim_ptr == 0 {
-        return Err(FsBridgeError::Fault);
-    }
-    let limit = read_user_typed::<LinuxRlimit>(rlim_ptr).map_err(|_| FsBridgeError::Fault)?;
-    if limit.rlim_cur > limit.rlim_max {
-        return Err(FsBridgeError::Invalid);
+    let program = PROCESS_REGISTRY.find_by_pid(Pid(pid)).ok_or(FsBridgeError::Invalid)?;
+    let asked = read_user_typed::<LinuxRlimit>(rlim_ptr).map_err(|_| FsBridgeError::Fault)?;
+    let new = Limit { soft: asked.rlim_cur, hard: asked.rlim_max };
+    program.limits.set(resource, new, program.is_root()).map_err(|error| match error {
+        LimitError::Invalid => FsBridgeError::Invalid,
+        LimitError::NotAllowed => FsBridgeError::OpNotPermitted,
+    })?;
+    if resource == RLIMIT_NOFILE {
+        program.files.lock().set_limit(new.soft.min(MOST_FILES) as usize);
     }
     Ok(0)
 }

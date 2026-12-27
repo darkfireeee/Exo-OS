@@ -12,7 +12,7 @@ use crate::memory::virt::vma::{FilePage, FilePages, VmaBacking, VmaDescriptor, V
 use super::munmap_shootdown::do_munmap_range_in_as;
 use super::{
     get_current_user_as, prot_to_page_flags, prot_to_vma_flags, record_exec_mapping_denied,
-    rollback_shm_into_process, shared_vma_flags, validate_prot, MmapError,
+    rollback_shm_into_process, room_for_areas, shared_vma_flags, validate_prot, MmapError,
     PtAllocOnly, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_SHARED, PROT_EXEC, PROT_WRITE,
 };
 
@@ -89,6 +89,7 @@ pub fn do_mmap(
 ) -> Result<usize, MmapError> {
     let user_as_ptr = get_current_user_as().ok_or(MmapError::NoAddressSpace)?;
     let user_as: &UserAddressSpace = unsafe { &*user_as_ptr };
+    room_for_areas(user_as, len as u64)?;
     do_mmap_in_as(user_as, addr, len, prot, flags)
 }
 
@@ -232,6 +233,7 @@ pub fn do_mmap_shared_frames(
         .ok_or(MmapError::InvalidLength)?
         & !(PAGE_SIZE - 1);
     let n_pages = len_aligned / PAGE_SIZE;
+    room_for_areas(user_as, len_aligned as u64)?;
     let (start, end) = resolve_mmap_range(user_as, addr, len_aligned, flags)?;
 
     let page_flags = prot_to_page_flags(prot) | PageFlags::PINNED;

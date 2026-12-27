@@ -4,6 +4,7 @@
 //! Method implementations reside in `pcb_impl.rs`.
 
 pub mod file_table;
+pub mod limits;
 mod pcb_impl;
 pub mod types;
 
@@ -66,6 +67,8 @@ pub struct ProcessControlBlock {
     pub creds: SpinLock<Credentials>,
     pub euid_atomic: AtomicU32,
     pub files: Arc<SpinLock<OpenFileTable>>,
+    /// `setrlimit`.
+    pub limits: limits::Limits,
 
     // ── Virtual memory ────────────────────────────────────────────────────────
     pub address_space: AtomicUsize, // *mut opaque
