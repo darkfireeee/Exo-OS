@@ -19,10 +19,11 @@ pub fn posix_policy_and_param(class: SchedulingClass, nice: i8) -> (u32, SchedPa
         SchedulingClass::Batch => (3, SchedParam { sched_priority: 0 }),
         SchedulingClass::Idle => (5, SchedParam { sched_priority: 0 }),
         SchedulingClass::Realtime => {
-            let rt_prio = (50i32 - (nice as i32) * 2).clamp(1, 99);
+            let rt_prio = (50i32 - (nice as i32) * 2).clamp(1, 98);
             (2, SchedParam { sched_priority: rt_prio })
         }
-        SchedulingClass::Deadline => (6, SchedParam { sched_priority: 0 }),
+        // The server has admitted the time that it needs (`realtime_admit.rs`): it goes before every `Realtime` one.
+        SchedulingClass::Deadline => (2, SchedParam { sched_priority: 99 }),
     }
 }
 

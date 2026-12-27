@@ -156,7 +156,10 @@ fn test_scheduler_server_confinement_wire_bounds_and_var16() {
     let (rr_pol, rr_param) = posix_policy_and_param(SchedulingClass::Realtime, -20);
     assert_eq!(rr_pol, 2);
     assert_eq!(rr_param.sched_priority, 90);
-    assert_eq!(posix_policy_and_param(SchedulingClass::Deadline, 0).0, 6);
+    // Before every other one, by a policy that the kernel has: it never kept the deadlines of its former policy 6.
+    let (policy, deadline) = posix_policy_and_param(SchedulingClass::Deadline, 0);
+    let (_, highest) = posix_policy_and_param(SchedulingClass::Realtime, -20);
+    assert_eq!((policy, deadline.sched_priority > highest.sched_priority), (2, true));
 
     let mut svc = SchedulerService::new();
     let mut ops = MockSchedulerOps::new();
