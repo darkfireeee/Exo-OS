@@ -1,14 +1,14 @@
 // kernel/src/memory/virtual/fault/handler.rs
 //
 // Page fault handler (#PF, vector 14).
-// Dispatches to demand_paging, cow, or swap_in depending on the cause.
+// Dispatches to demand_paging or cow depending on the cause.
 // Layer 0 — no external dependency except `spin`.
 
 use super::{FaultCause, FaultContext, FaultResult};
 use crate::memory::core::{AllocError, PageFlags, VirtAddr};
 use crate::memory::virt::address_space::tlb::flush_single;
 use crate::memory::virt::page_table::PageTableEntry;
-use crate::memory::virt::vma::{VmaBacking, VmaDescriptor, VmaFlags};
+use crate::memory::virt::vma::{VmaDescriptor, VmaFlags};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -19,7 +19,6 @@ pub struct FaultStats {
     pub total: AtomicU64,
     pub demand_paging: AtomicU64,
     pub cow_breaks: AtomicU64,
-    pub swap_ins: AtomicU64,
     pub not_mapped: AtomicU64,
     pub protection: AtomicU64,
     pub kernel_faults: AtomicU64,
@@ -38,7 +37,6 @@ impl FaultStats {
             total: AtomicU64::new(0),
             demand_paging: AtomicU64::new(0),
             cow_breaks: AtomicU64::new(0),
-            swap_ins: AtomicU64::new(0),
             not_mapped: AtomicU64::new(0),
             protection: AtomicU64::new(0),
             kernel_faults: AtomicU64::new(0),
@@ -205,24 +203,11 @@ pub fn handle_page_fault<A: FaultAllocator>(ctx: &FaultContext, alloc: &A) -> Fa
         };
     }
 
-    if crate::memory::swap::backend::SwapPte::is_swap(raw_pte) {
-        FAULT_STATS.swap_ins.fetch_add(1, Ordering::Relaxed);
-        super::swap_in::handle_swap_in(ctx, vma, alloc)
-    } else if vma.flags.contains(VmaFlags::ANONYMOUS)
-        || vma.backing == VmaBacking::File
-        || raw_pte == 0
-    {
-        match super::demand_paging::handle_demand_paging(ctx, vma, alloc) {
-            FaultResult::Handled => {
-                FAULT_STATS.demand_paging.fetch_add(1, Ordering::Relaxed);
-                FaultResult::Handled
-            }
-            other => other,
-        }
-    } else {
-        FAULT_STATS.swap_ins.fetch_add(1, Ordering::Relaxed);
-        super::swap_in::handle_swap_in(ctx, vma, alloc)
+    let result = super::demand_paging::handle_demand_paging(ctx, vma, alloc);
+    if result.is_handled() {
+        FAULT_STATS.demand_paging.fetch_add(1, Ordering::Relaxed);
     }
+    result
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -270,6 +255,7 @@ pub trait FaultAllocator: Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory::virt::vma::VmaBacking;
     use crate::memory::core::{Frame, PhysAddr};
     use crate::memory::integrity::guard_pages::GUARD_PTE_VALUE;
     use core::sync::atomic::AtomicUsize;

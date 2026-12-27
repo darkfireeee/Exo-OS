@@ -7,14 +7,12 @@
 //! - `forget`            : `do_madvise`, and the areas that hold the copy of a file
 //! - `mprotect`          : `do_mprotect`, `do_mprotect_verified_file_exec`, `do_mprotect_in_as`
 //! - `mremap_brk`        : `do_mremap_zero_copy`, `do_brk`
-//! - `ipc_shm`           : `ShmProviderFns` injection & `map_shm_into_process`
 //!
-//! LAYER 0 — upper layers inject callbacks via `register_current_as_getter` / `register_shm_provider`.
+//! LAYER 0 — upper layers inject callbacks via `register_current_as_getter`.
 
 mod anon_shared;
 mod forget;
 mod helpers;
-mod ipc_shm;
 mod mprotect;
 mod mremap_brk;
 mod munmap_shootdown;
@@ -33,9 +31,6 @@ use helpers::{
     validate_prot,
     PtAllocOnly, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_SHARED, PROT_EXEC, PROT_READ, PROT_WRITE,
 };
-#[allow(unused_imports)]
-pub use ipc_shm::{
-    register_shm_provider, ShmMapError, ShmProviderFns, ShmRegionInfo};
 
 pub use mprotect::{do_mprotect, do_mprotect_in_as, do_mprotect_verified_file_exec};
 pub use mremap_brk::{do_brk, do_mremap_zero_copy};

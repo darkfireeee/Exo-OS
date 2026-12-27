@@ -202,37 +202,6 @@ impl ShmDescEntry {
     }
 }
 
-/// Global SHM descriptor directory (protected by SpinLock)
-pub struct ShmDescDirectory {
-    entries: [ShmDescEntry; MAX_SHM_REGIONS],
-    count: usize,
-}
-
-// SAFETY: access protected by SpinLock in the global table
-unsafe impl Send for ShmDescDirectory {}
-
-impl ShmDescDirectory {
-    pub const fn new() -> Self {
-        const INIT: ShmDescEntry = ShmDescEntry::new();
-        Self {
-            entries: [INIT; MAX_SHM_REGIONS],
-            count: 0,
-        }
-    }
-
-    pub unsafe fn get(&self, idx: usize) -> Option<&ShmDescriptor> {
-        if idx < MAX_SHM_REGIONS && self.entries[idx].used {
-            Some(self.entries[idx].desc.assume_init_ref())
-        } else {
-            None
-        }
-    }
-}
-
-use crate::scheduler::sync::spinlock::SpinLock;
-
-pub static SHM_DESC_DIR: SpinLock<ShmDescDirectory> = SpinLock::new(ShmDescDirectory::new());
-
 // ---------------------------------------------------------------------------
 // High-level public API
 // ---------------------------------------------------------------------------

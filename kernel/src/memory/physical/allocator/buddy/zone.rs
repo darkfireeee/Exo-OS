@@ -130,7 +130,6 @@ impl BuddyZoneInner {
 /// Buddy allocator for a given memory zone.
 pub struct BuddyZone {
     pub zone_type: ZoneType,
-    pub numa_node: u8,
     pub phys_start: PhysAddr,
     pub phys_end: PhysAddr,
     /// Pages that belong to it, without the holes.
@@ -149,7 +148,6 @@ impl BuddyZone {
     pub const fn new_uninit() -> Self {
         BuddyZone {
             zone_type: ZoneType::Normal,
-            numa_node: 0,
             phys_start: PhysAddr::new(0),
             phys_end: PhysAddr::new(0),
             total_frames: AtomicUsize::new(0),
@@ -172,7 +170,6 @@ impl BuddyZone {
     pub unsafe fn init(
         &self,
         zone_type: ZoneType,
-        numa_node: u8,
         phys_start: PhysAddr,
         phys_end: PhysAddr,
         bitmap_buf: *mut u64,
@@ -180,7 +177,6 @@ impl BuddyZone {
     ) {
         let s = self as *const BuddyZone as *mut BuddyZone;
         (*s).zone_type = zone_type;
-        (*s).numa_node = numa_node;
         (*s).phys_start = phys_start;
         (*s).phys_end = phys_end;
 

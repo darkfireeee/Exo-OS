@@ -2,4 +2,3 @@
 //
 // Process state machine and DMA Wakeup bridge.
 
-pub mod wakeup;

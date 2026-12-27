@@ -4,4 +4,3 @@
 
 pub mod mapping;
 pub mod types;
-pub mod wakeup_iface;

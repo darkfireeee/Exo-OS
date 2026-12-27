@@ -4,39 +4,18 @@
 // MEMORY MODULE — Exo-OS Memory Subsystem Root (Layer 0)
 // ═══════════════════════════════════════════════════════════════════════════════
 //
-// Full hierarchy:
-//
 //   memory/
 //   ├── core/         — types, constants, layout, addresses
-//   ├── physical/     — buddy, zones, frame descriptors, SLUB, NUMA-aware
+//   ├── physical/     — buddy, zones, frame descriptors, pools of each CPU, SLUB
 //   ├── virt/         — page tables, VMA, address spaces, fault handler
-//   ├── heap/         — global allocator, vmalloc, per-CPU magazine
-//   ├── dma/          — DMA channels, IOMMU (VT-d / AMD-Vi), completion
-//   ├── swap/         — swap backend, CLOCK eviction policy
-//   ├── cow/          — lock-free COW tracker
-//   ├── huge_pages/   — 2 MiB THP
-//   ├── protection/   — NX, SMEP, SMAP, PKU
-//   ├── integrity/    — canary, guard pages, KASAN-lite
-//   ├── numa/         — nodes, distances, policy, migration
-//   └── utils/        — futex table (UNIQUE), shrinker
+//   ├── heap/         — global allocator, vmalloc
+//   ├── dma/          — IOVA mappings, IOMMU (Intel VT-d)
+//   ├── cow/          — pages shared since a `fork`
+//   ├── protection/   — NX, SMEP, SMAP, UMIP
+//   ├── integrity/    — guard entries
+//   └── utils/        — futex table (the only one)
 //
-// Architecture rules (docs/recast/regle_bonus.md):
-//   • LAYER 0: no scheduler/process/ipc/fs dependencies.
-//   • Lock ordering: Memory → Scheduler → Security → IPC → FS.
-//   • RULE IA-KERNEL-01: static .rodata tables only.
-//   • RULE EMERGENCY-01: EmergencyPool initialized FIRST.
-//   • DmaWakeupHandler trait: defined here, implemented by process/.
-//   • FutexTable: UNIQUE SINGLETON in this module.
-//
-// Initialization order:
-//   Phase 1  — physical::allocator init_phase1..4 (buddy + SLUB + NUMA)
-//   Phase 2  — virtual address spaces (KERNEL_AS.init() via arch/boot)
-//   Phase 3  — heap (#[global_allocator] already active via static)
-//   Phase 4  — DMA subsystem
-//   Phase 5  — protection (NX/SMEP/SMAP/PKU)
-//   Phase 6  — integrity (canary/guard/KASAN)
-//   Phase 7  — utils (futex/OOM/shrinker)
-//   Phase 8  — numa
+// Who dies when memory runs out: `process/oom.rs`.
 
 #![allow(clippy::module_inception)]
 
@@ -53,7 +32,6 @@ pub mod dma;
 pub mod heap;
 pub mod integrity;
 pub mod protection;
-pub mod swap;
 pub mod utils;
 #[path = "virtual/mod.rs"]
 pub mod virt;
@@ -69,21 +47,3 @@ pub use self::core::{
 
 // Physical allocator — frame allocation API.
 pub use physical::{alloc_page, alloc_pages, free_page, free_pages};
-
-// Heap — global allocator (SLUB / vmalloc).
-
-// DMA — wakeup trait injected by process/.
-
-// Swap.
-
-// COW.
-
-// Huge pages (THP 2 MiB).
-
-// Hardware protection (NX / SMEP / SMAP / PKU).
-
-// Integrity (canary / guard pages / KASAN-lite).
-
-// NUMA — policy from numa::policy (distinct from physical::allocator::NumaPolicy).
-
-// Utils (UNIQUE futex table + shrinker). Who dies when memory runs out: `process::oom`.
