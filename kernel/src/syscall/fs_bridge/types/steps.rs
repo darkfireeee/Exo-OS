@@ -75,16 +75,6 @@ pub fn dup_handle_for_fork(handle: u64) -> Option<u64> {
     OBJECT_TABLE.dup_checked_for_owner(u32::try_from(handle).ok()?, 0).ok().map(u64::from)
 }
 
-/// Close a single opaque handle removed on process exit or execve(O_CLOEXEC).
-pub fn close_handle_on_exit(handle: u64) {
-    if is_tty_handle_u64(handle) {
-        return;
-    }
-    if handle <= u32::MAX as u64 {
-        let _ = close_object_handle_with_cleanup(handle as u32);
-    }
-}
-
 /// Close the opaque handles removed from a PCB by execve(O_CLOEXEC).
 pub fn close_exec_handles_for_pid(pid: u32, handles: &[u64]) {
     for &handle in handles {

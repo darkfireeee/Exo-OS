@@ -12,7 +12,7 @@ use spin::Once;
 use crate::scheduler::sync::spinlock::SpinLock;
 
 pub type ForkDupHandleHook = fn(handle: u64) -> Option<u64>;
-pub type CloseHandleHook = fn(handle: u64);
+pub type CloseHandleHook = fn(pid: u32, handle: u64);
 
 static FORK_DUP_HANDLE_HOOK: Once<ForkDupHandleHook> = Once::new();
 static CLOSE_HANDLE_HOOK: Once<CloseHandleHook> = Once::new();
@@ -27,11 +27,11 @@ pub fn register_close_handle_hook(hook: CloseHandleHook) {
 
 /// Closes all the descriptors of a program that ends, without allocation. The table is free each time a
 /// file is closed: closing a connection waits for another program.
-pub fn close_all_files(files: &SpinLock<OpenFileTable>) {
+pub fn close_all_files(pid: u32, files: &SpinLock<OpenFileTable>) {
     loop {
         let Some(taken) = files.lock().take_any() else { return };
         if let Some(close) = CLOSE_HANDLE_HOOK.get() {
-            close(taken.handle);
+            close(pid, taken.handle);
         }
     }
 }
@@ -254,7 +254,8 @@ impl OpenFileTable {
                 let Some(handle) = h(d.handle) else {
                     // Those that the child has already got.
                     if let Some(close) = CLOSE_HANDLE_HOOK.get() {
-                        descriptors.iter().flatten().for_each(|copied: &FileDescriptor| close(copied.handle));
+                        // The copies hold no lock: the child has never run.
+                        descriptors.iter().flatten().for_each(|copied: &FileDescriptor| close(0, copied.handle));
                     }
                     return None;
                 };

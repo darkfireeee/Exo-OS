@@ -90,7 +90,7 @@ pub fn exofs_init() -> Result<(), ExofsError> {
         crate::syscall::fs_bridge::dup_handle_for_fork,
     );
     crate::process::core::pcb::file_table::register_close_handle_hook(
-        crate::syscall::fs_bridge::close_handle_on_exit,
+        crate::syscall::fs_bridge::close_handle_of,
     );
 
     // Phase 4: the thread that saves what has changed

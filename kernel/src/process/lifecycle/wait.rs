@@ -206,7 +206,7 @@ pub(super) fn collect(pid: Pid, parent: Pid) -> bool {
     }
     let addr_space_ptr = pcb.address_space.load(Ordering::Acquire);
     if alloc::sync::Arc::strong_count(&pcb.files) == 1 {
-        crate::process::core::pcb::close_all_files(&pcb.files);
+        crate::process::core::pcb::close_all_files(pcb.pid.0, &pcb.files);
     }
     pcb.set_state(ProcessState::Dead);
     drop(pcb);

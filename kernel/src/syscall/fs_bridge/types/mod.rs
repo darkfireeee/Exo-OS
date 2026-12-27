@@ -53,7 +53,7 @@ pub use stat::{
 };
 pub use steps::{
     NEXT_PSEUDO_ID, POSIX_UMASK, TTY_ENDPOINT_CACHE, TTY_STDIN, close_exec_handles_for_pid,
-    close_handle_on_exit, dup_handle_for_fork, fs_link_with_follow, read_signed_offset,
+    dup_handle_for_fork, fs_link_with_follow, read_signed_offset,
     read_user_bytes, vec_with_zeroes, vectored_io,
 };
 pub use unlinked::{

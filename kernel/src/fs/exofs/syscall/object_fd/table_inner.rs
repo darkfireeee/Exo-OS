@@ -7,6 +7,10 @@ use crate::fs::exofs::core::types::BlobId;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use super::entry::{ObjectFdEntry, FD_MAX, FD_RESERVED, MAX_FDS};
 use super::flags as open_flags;
+use crate::fs::exofs::posix_bridge::fcntl_lock::{lock_object, FLOCK_TABLE};
+use core::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_DESCRIPTION: AtomicU64 = AtomicU64::new(1);
 
 pub struct ObjectFdTableInner {
     /// Flat array of slots (replaces BTreeMap).
@@ -129,6 +133,8 @@ impl ObjectFdTableInner {
             owner_uid,
             was: None,
             is_folder: false,
+            description: NEXT_DESCRIPTION.fetch_add(1, Ordering::Relaxed),
+            is_flocked: false,
         };
         self.fill(idx, entry);
         self.open_count = self.open_count.saturating_add(1);
@@ -222,6 +228,26 @@ impl ObjectFdTableInner {
         let idx = self.canonical_slot_of_fd(fd)?;
         self.slots[idx].was = Some(was);
         Ok(())
+    }
+
+    pub fn set_flocked(&mut self, fd: u32) -> ExofsResult<()> {
+        let idx = self.canonical_slot_of_fd(fd)?;
+        self.slots[idx].is_flocked = true;
+        Ok(())
+    }
+
+    /// Closes `fd`. The locks of `flock` go with the last descriptor of their open file.
+    pub fn close_and_unlock(&mut self, fd: u32) -> bool {
+        let entry = self.get_entry(fd);
+        if !self.close_slot(fd) {
+            return false;
+        }
+        if let Ok(gone) = entry {
+            if gone.is_flocked && !self.slots[..self.end].iter().any(|slot| !slot.is_free() && slot.description == gone.description) {
+                FLOCK_TABLE.release_holder(lock_object(&gone.blob_id), gone.description);
+            }
+        }
+        true
     }
 
     pub fn set_folder(&mut self, fd: u32) -> ExofsResult<()> {
