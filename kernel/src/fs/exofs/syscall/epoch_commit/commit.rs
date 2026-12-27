@@ -123,6 +123,9 @@ pub fn commit_current_epoch() -> ExofsResult<EpochCommitResult> {
     }
     drop(set);
 
+    // Nothing reads the journal nor the root page. Their writes still count: each one saves the list of contents again,
+    // so that both of its copies know the files of this commit, and fails on a disk that was refused. Tried without them:
+    // a damaged copy lost the last save (`recovery/check.rs`), and a refused disk got a new record.
     // The content is safe at this point. An epoch describes a limited number of
     // objects: a larger commit takes several consecutive epochs.
     let mut epoch = sealed_epoch;
