@@ -48,7 +48,12 @@ fn release_memory(pcb: &ProcessControlBlock) {
 
 /// Nobody waits for the children of a dead process: the reaper collects those that are dead, or will be. Those that have
 /// asked for it (`PR_SET_PDEATHSIG`) are told.
-fn disown_children(parent: Pid) {
+fn disown_children(ending: &ProcessControlBlock) {
+    // Most programs never have any: the others are not looked at for nothing.
+    if ending.flags.load(Ordering::Acquire) & process_flags::HAS_MADE_CHILDREN == 0 {
+        return;
+    }
+    let parent = ending.pid;
     PROCESS_REGISTRY.for_each(|child| {
         if child.ppid() == parent {
             child.ppid.store(Pid::NOBODY.0, Ordering::Release);
@@ -146,7 +151,7 @@ fn mark_exit(thread: &mut ProcessThread, pcb: &ProcessControlBlock, exit_status:
             },
         );
         release_memory(pcb);
-        disown_children(pcb.pid);
+        disown_children(pcb);
         let ppid = pcb.ppid();
         tell_parent_of_the_end(pcb);
         pcb.set_state(ProcessState::Zombie);

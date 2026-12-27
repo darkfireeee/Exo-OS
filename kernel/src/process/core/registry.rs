@@ -125,8 +125,6 @@ pub struct ProcessRegistry {
     inserts: AtomicUsize,
     /// Total number of removals.
     removes: AtomicUsize,
-    /// Number of lookups (debugging instrumentation).
-    lookups: AtomicUsize,
 }
 
 // SAFETY: pointed slots are accessed exclusively or via atomics.
@@ -142,7 +140,6 @@ pub static PROCESS_REGISTRY: ProcessRegistry = ProcessRegistry {
     count: AtomicUsize::new(0),
     inserts: AtomicUsize::new(0),
     removes: AtomicUsize::new(0),
-    lookups: AtomicUsize::new(0),
 };
 
 impl ProcessRegistry {
@@ -258,7 +255,6 @@ impl ProcessRegistry {
     where
         F: FnOnce(&ProcessControlBlock) -> R,
     {
-        self.lookups.fetch_add(1, Ordering::Relaxed);
         let idx = pid.0 as usize;
         if idx == 0 || idx > self.capacity {
             return None;
@@ -286,7 +282,6 @@ impl ProcessRegistry {
     /// Returns a validated raw pointer or null.
     /// The pointer remains valid as long as the PCB is in the table.
     pub fn find_by_pid(&self, pid: Pid) -> Option<&ProcessControlBlock> {
-        self.lookups.fetch_add(1, Ordering::Relaxed);
         let idx = pid.0 as usize;
         if idx == 0 || idx > self.capacity {
             return None;

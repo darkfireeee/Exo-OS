@@ -23,7 +23,7 @@ use crate::process::core::pid::Pid;
 use crate::process::signal::default::SigHandlerTable;
 use crate::scheduler::core::task::ThreadId;
 use crate::scheduler::sync::spinlock::SpinLock;
-use crate::security::capability::table::CapTable;
+use crate::security::capability::table::{CapTable, TOKENS_OF_A_PROCESS};
 
 /// Process Control Block — central per-process structure.
 ///
@@ -90,7 +90,7 @@ pub struct ProcessControlBlock {
     pub next_service: AtomicU8,
 
     // ── Capabilities (FIX-P2-A03) ─────────────────────────────────────────
-    pub cap_table: Box<CapTable>,
+    pub cap_table: Box<CapTable<TOKENS_OF_A_PROCESS>>,
 
     /// What it does is counted there, with all that the same command has started. A server has none.
     pub story: spin::Once<Arc<crate::security::activity::Story>>,

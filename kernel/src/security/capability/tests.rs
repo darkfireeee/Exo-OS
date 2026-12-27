@@ -135,7 +135,7 @@ fn service_token_revocation_is_effective() {
 /// Tokens come and go in any order: one that was taken back never comes to life again, and the others are not lost.
 #[test]
 fn a_table_that_has_lost_tokens_still_finds_the_others() {
-    let table = super::table::CapTable::new();
+    let table = super::table::CapTable::<{ super::table::CAP_TABLE_CAPACITY }>::new();
     let mut held = alloc::collections::BTreeSet::new();
     let mut state = 7u64;
     let mut random = |below: u64| {

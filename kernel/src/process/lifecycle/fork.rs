@@ -654,6 +654,7 @@ pub fn do_fork(ctx: &ForkContext<'_>) -> Result<ForkResult, ForkError> {
     #[cfg(all(target_arch = "x86_64", debug_assertions, exo_kernel_trace))]
     fork_debug_parent(b"fork_dbg: after_child_setup", parent, parent_pcb);
 
+    parent_pcb.flags.fetch_or(process_flags::HAS_MADE_CHILDREN, Ordering::Release);
     // 5. Insert child into registry.
     // NOTE: If insert fails, child_pcb drop calls `cleanup_all_threads()`
     // which already frees `child_thread_ptr` and `child_tid_raw`.

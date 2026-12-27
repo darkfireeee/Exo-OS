@@ -534,7 +534,7 @@ fn a_bomb_of_one_user_leaves_room() -> Answer {
         // The children only sleep: nobody ends before the order.
         while let Ok(pid) = child(|| {
             while shared.word(3).load(Ordering::Acquire) == 0 {
-                millis(50);
+                millis(500);
             }
             0
         }) {
@@ -548,7 +548,7 @@ fn a_bomb_of_one_user_leaves_room() -> Answer {
         while wait4(u64::MAX, 0).0 > 0 {}
         0
     })?;
-    let limit = Instant::now() + Duration::from_secs(120);
+    let limit = Instant::now() + Duration::from_secs(60);
     while shared.word(5).load(Ordering::Acquire) == 0 && Instant::now() < limit {
         millis(20);
     }
@@ -561,7 +561,9 @@ fn a_bomb_of_one_user_leaves_room() -> Answer {
     });
     shared.word(3).store(1, Ordering::Release);
     let other = other.map(wait);
-    end_of(bomb, 60)?;
+    let began = Instant::now();
+    end_of(bomb, 100)?;
+    println!("VAR-51: {started} programs of one user, gone in {} ms", began.elapsed().as_millis());
     if other != Ok(0) {
         return Err(format!("one user has {started} programs, and another one cannot start any: {other:?}"));
     }

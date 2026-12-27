@@ -60,6 +60,8 @@ pub mod process_flags {
     pub const SESSION_LEADER: u32 = 1 << 2;
     /// Undergoing exit — do not send new signals.
     pub const EXITING: u32 = 1 << 4;
+    /// It has made at least one process: somebody may have to be told of its end.
+    pub const HAS_MADE_CHILDREN: u32 = 1 << 5;
     /// Core dump prohibited (prctl(PR_SET_DUMPABLE, 0)).
     pub const NO_DUMP: u32 = 1 << 7;
     /// Vfork pending — release blocked parent.
