@@ -21,7 +21,6 @@ pub const XSAVE_AVX: u64 = 1 << 2; // YMM0–15 (upper 128)
 pub const XSAVE_AVX512_K: u64 = 1 << 5; // K0–7 opmask
 pub const XSAVE_AVX512_ZMM_HI: u64 = 1 << 6; // ZMM0–15 upper 256
 pub const XSAVE_AVX512_HI16: u64 = 1 << 7; // ZMM16–31
-pub const XSAVE_PKRU: u64 = 1 << 9; // Protection Keys
 
 // ── Runtime-Determined XSAVE Size ───────────────────────────────────────
 
@@ -216,9 +215,6 @@ pub fn init_fpu_for_cpu() {
         }
         if features.has_avx512f() {
             xcr0 |= XSAVE_AVX512_K | XSAVE_AVX512_ZMM_HI | XSAVE_AVX512_HI16;
-        }
-        if features.has_pku() {
-            xcr0 |= XSAVE_PKRU;
         }
         xcr0 &= features.xsave_features_mask();
 

@@ -32,7 +32,7 @@
 | `dma/` | `dma` | `core/` (`mapping`, `types`, `wakeup_iface`), `iommu/` (`amd_iommu`, `intel_vtd`, `domain`, `page_table`) |
 | `swap/` | `swap` | `backend.rs`: the interface of a swap device. There is none yet |
 | `cow/` | `cow` | Lock-free CoW tracker (`tracker.rs`, `COW_TRACKER`) |
-| `protection/` | `protection` | Hardware protections & user-copy helpers: `nx.rs`, `smep.rs`, `smap.rs`, `pku.rs`, `umip.rs` (`copy_from_user`, `copy_to_user`, `zero_user`, `nx_page_flags`) |
+| `protection/` | `protection` | Hardware protections & user-copy helpers: `nx.rs`, `smep.rs`, `smap.rs`, `umip.rs` (`copy_from_user`, `copy_to_user`, `zero_user`, `nx_page_flags`) |
 | `integrity/` | `integrity` | `canary.rs`, `guard_pages.rs` |
 | `utils/` | `utils` | `futex_table.rs`, `futex/` (`bucket_table`, `syscall_ops`, `wait_wake`, `tests`) |
 
@@ -121,7 +121,7 @@ pub unsafe fn init(phys_start: PhysAddr, phys_end: PhysAddr, regions: &[(u64, u6
 2. **Phase 2 — Virtual (external):** `arch/` calls `virt::address_space::kernel::KERNEL_AS.init(pml4_phys)` after the boot PML4 is ready, then registers the swap-in provider via `virt::fault::swap_in::register_backend_swap_provider()`.
 3. **Phase 3 — Heap:** `#[global_allocator]` (`KernelAllocator`) is statically linked; delegates allocations up to `2 KiB` to SLUB, up to `4 KiB` to one physical page, and larger ones to `vmalloc` (at most `4096` live blocks, `16 MiB` each).
 4. **Phase 4 — DMA:** `dma::init()`.
-5. **Phase 5 — Protection:** `protection::init()` (NX / SMEP / SMAP / PKU).
+5. **Phase 5 — Protection:** `protection::init()` (NX / SMEP / SMAP / UMIP).
 6. **Phase 6 — Integrity:** `integrity::init()` (canary / guard pages / KASAN-lite).
 7. **Phase 7 — Utils:** `utils::init()` (futex table, shrinkers). When user memory runs out, `process/oom.rs` kills the program that holds the most; 1/64 of the memory (8 to 64 MiB) is kept for the kernel.
 8. **Phase 8 — NUMA:** `numa::init()`.

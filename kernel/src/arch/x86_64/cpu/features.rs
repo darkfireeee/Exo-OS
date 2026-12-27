@@ -91,7 +91,6 @@ const LEAF1_ECX_PCID: u32 = 1 << 17; // Process-Context Identifiers
 
 // ── Bits of interest in Leaf 7 ECX ───────────────────────────────────────────
 const LEAF7_ECX_UMIP: u32 = 1 << 2;
-const LEAF7_ECX_PKU: u32 = 1 << 3;
 const LEAF7_ECX_PKS: u32 = 1 << 31; // Protection Keys for Supervisor
 
 // ── Bits of interest in Leaf 7 EDX ───────────────────────────────────────────
@@ -334,10 +333,6 @@ impl CpuFeatures {
     #[inline(always)]
     pub fn has_umip(&self) -> bool {
         self.flags.leaf7_ecx & LEAF7_ECX_UMIP != 0
-    }
-    #[inline(always)]
-    pub fn has_pku(&self) -> bool {
-        self.flags.leaf7_ecx & LEAF7_ECX_PKU != 0
     }
     #[inline(always)]
     pub fn has_pks(&self) -> bool {
