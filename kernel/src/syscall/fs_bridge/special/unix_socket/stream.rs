@@ -81,7 +81,7 @@ pub fn write_unix_socket_bytes(
         return Err(FsBridgeError::NotConnected);
     }
     if socket_is_dgram(self_blob) {
-        return dgram_send_to_blob(self_blob, peer, input, nonblock, nosignal, pid);
+        return dgram_send_to_blob(self_blob, peer, input, nonblock, pid);
     }
     if input.is_empty() {
         return append_socket_payload(peer, &[]);

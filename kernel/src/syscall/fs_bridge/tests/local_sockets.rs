@@ -236,3 +236,15 @@ fn an_option_that_is_accepted_holds() {
     fs_close(from, 127).unwrap();
     fs_close(to, 127).unwrap();
 }
+
+/// As on Linux: only a stream that nobody reads any more sends `SIGPIPE`. A letter is refused, and that is all.
+#[test]
+fn a_refused_letter_is_no_broken_pipe() {
+    init_bridge();
+    let to = bound(LETTERS, "letters-quiet", 128);
+    let from = socket(LETTERS, 128);
+    connect(from, "letters-quiet", 128);
+    fs_close(to, 128).unwrap();
+    let got = fs_unix_sendto(from, b"x".as_ptr() as u64, 1, DONTWAIT, 0, 0, 128);
+    assert_eq!(got, Err(FsBridgeError::ConnRefused));
+}

@@ -297,7 +297,7 @@ pub fn fs_unix_sendmsg(
     }
 
     if is_letter {
-        return send_letter_with_rights(entry.blob_id, peer, &payload, &staged_fds, nonblock, nosignal, pid);
+        return send_letter_with_rights(entry.blob_id, peer, &payload, &staged_fds, nonblock, pid);
     }
 
     let mut patience = Patience::sending(entry.blob_id);
@@ -383,7 +383,6 @@ fn send_letter_with_rights(
     payload: &[u8],
     staged: &[(BlobId, u32, u32, u32)],
     nonblock: bool,
-    nosignal: bool,
     pid: u32,
 ) -> Result<i64, FsBridgeError> {
     let mut fds = Vec::new();
@@ -398,7 +397,7 @@ fn send_letter_with_rights(
     let sent = if is_too_many {
         Err(FsBridgeError::TooManyFds)
     } else {
-        send_letter(from, to, payload, &mut fds, nonblock, nosignal, pid)
+        send_letter(from, to, payload, &mut fds, nonblock, pid)
     };
     if sent.is_err() {
         rollback_staged_ancillary(staged);

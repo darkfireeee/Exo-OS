@@ -107,10 +107,9 @@ pub(super) fn dgram_send_to_blob(
     target_blob: BlobId,
     data: &[u8],
     nonblock: bool,
-    nosignal: bool,
     pid: u32,
 ) -> Result<i64, FsBridgeError> {
-    send_letter(self_blob, target_blob, data, &mut Vec::new(), nonblock, nosignal, pid)
+    send_letter(self_blob, target_blob, data, &mut Vec::new(), nonblock, pid)
 }
 
 /// Sends one letter, and waits for room if the caller may.
@@ -120,7 +119,6 @@ pub(super) fn send_letter(
     data: &[u8],
     fds: &mut Vec<(u32, u32)>,
     nonblock: bool,
-    nosignal: bool,
     pid: u32,
 ) -> Result<i64, FsBridgeError> {
     if data.len() > MAX_DGRAM_PACKET_SIZE {
@@ -144,15 +142,6 @@ pub(super) fn send_letter(
                 return Ok(data.len() as i64);
             }
             Ok(false) => {}
-            Err(FsBridgeError::ConnRefused) => {
-                if !nosignal {
-                    let _ = crate::process::signal::delivery::send_signal_to_pid(
-                        crate::process::core::pid::Pid(pid),
-                        crate::process::signal::default::Signal::SIGPIPE,
-                    );
-                }
-                return Err(FsBridgeError::ConnRefused);
-            }
             Err(error) => return Err(error),
         }
         if nonblock {
@@ -275,7 +264,7 @@ pub fn fs_unix_sendto(
             return Err(FsBridgeError::BrokenPipe);
         }
         let target_blob = letter_target(entry.blob_id, addr_ptr, addr_len, pid)?;
-        return dgram_send_to_blob(entry.blob_id, target_blob, &input, nonblock, nosignal, pid);
+        return dgram_send_to_blob(entry.blob_id, target_blob, &input, nonblock, pid);
     }
 
     if addr_ptr != 0 {
