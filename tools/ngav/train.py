@@ -26,7 +26,11 @@ def load(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     rows = [row for row in csv.reader(path.open()) if row]
     # The age is left out: a machine that is emulated says nothing about time.
     counts = np.array([[float(cell) for cell in row[4:]] for row in rows])
-    return counts, np.array([row[0] == "bad" for row in rows]), np.array([row[1] for row in rows]), by_the_rules(counts)
+    ruled = by_the_rules(counts)
+    # `Seen::could_be_theirs`, in the server.
+    read, sent = COLUMNS.index("read_kib"), COLUMNS.index("send_kib")
+    counts[:, sent] = np.minimum(counts[:, sent], np.floor(counts[:, read] * 3 / 2))
+    return counts, np.array([row[0] == "bad" for row in rows]), np.array([row[1] for row in rows]), ruled
 
 
 def by_the_rules(rows: np.ndarray) -> np.ndarray:

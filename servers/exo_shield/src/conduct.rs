@@ -91,12 +91,19 @@ impl Seen {
         ]
     }
 
+    /// Of what was sent, what may come from the files of people: no more than what was read of them, written as text (a third
+    /// more) or a little worse. A program that reads its settings and then talks all day has stolen nothing.
+    fn could_be_theirs(&self) -> u64 {
+        let read = self.count(Did::ReadBytes);
+        self.count(Did::Send).min(read.saturating_add(read / 2))
+    }
+
     /// Whatever the model says, nobody is held for less than this. `tools/ngav/train.py` counts the same way.
     fn has_done_harm(&self) -> bool {
         let [read, noise, removed] = [Did::Read, Did::MakeNoise, Did::Remove].map(|what| self.count(what));
         let in_one = if noise != 0 && read >= removed { removed } else { 0 };
         let lost = self.count(Did::Spoil) + self.count(Did::Convert) + self.count(Did::Erase) + noise.min(removed).max(in_one);
-        lost >= HOSTAGES || self.count(Did::Send) >= STOLEN_BYTES / 2 && read >= STOLEN_FILES * 2 / 3
+        lost >= HOSTAGES || self.could_be_theirs() >= STOLEN_BYTES / 2 && read >= STOLEN_FILES * 2 / 3
     }
 
     /// As in the traces that the model has learned from: `tools/ngav/collect.py`.
@@ -104,6 +111,7 @@ impl Seen {
         let mut columns = [0; COLUMNS];
         columns[0] = self.folders;
         for (i, (column, &count)) in columns[1..].iter_mut().zip(&self.counts).enumerate() {
+            let count = if i == Did::Send as usize { self.could_be_theirs() } else { count };
             let is_size = i == Did::ReadBytes as usize || i == Did::Send as usize;
             *column = u32::try_from(if is_size { count / 1024 } else { count }).unwrap_or(u32::MAX);
         }
@@ -167,6 +175,16 @@ mod tests {
         ] {
             assert_eq!(did(way).attack(), Some(Why::TakesHostages), "{way:?}");
         }
+    }
+
+    /// A server reads its settings, then talks all day: what it says cannot come from the files of people.
+    #[test]
+    fn nobody_steals_more_than_they_have_read() {
+        let talker = did(&[(Did::Start, 118), (Did::Read, 3), (Did::ReadBytes, 20_000), (Did::Send, 1 << 40), (Did::Connect, 90_000)]);
+        assert_eq!((talker.could_be_theirs(), talker.attack()), (30_000, None));
+        // As text, what is stolen takes a third more. It is all counted.
+        let thief = did(&[(Did::Read, 12), (Did::ReadBytes, 300_000), (Did::Send, 400_000), (Did::Connect, 1)]);
+        assert_eq!((thief.could_be_theirs(), thief.attack()), (400_000, Some(Why::SendsFilesAway)));
     }
 
     #[test]
