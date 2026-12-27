@@ -254,7 +254,6 @@ fn main() {
     // Rebuild if an ASM file changes (.s files are included via include_str!).
     println!("cargo:rerun-if-changed={dir}/src/scheduler/asm/switch_asm.s");
     println!("cargo:rerun-if-changed={dir}/src/scheduler/asm/fast_path.s");
-    println!("cargo:rerun-if-changed={dir}/src/ipc/core/fastcall_asm.s");
     println!("cargo:rerun-if-env-changed=EXOPHOENIX_BUILD_ROLE");
     println!("cargo:rerun-if-env-changed=EXOPHOENIX_RESCUE_TEST");
     println!("cargo:rustc-check-cfg=cfg(exophoenix_resurrection_test)");

@@ -27,7 +27,7 @@ Welcome to the English technical documentation for **Exo-OS** (`v0.2.0 "Strata"`
 - [Memory (`memory/`)](kernel/memory.md) — Physical frame allocation, `EmergencyPool`, SLUB/hybrid heap, CoW, VMA, and KPTI.
 - [Scheduler (`scheduler/`)](kernel/scheduler.md) — TCB layout, context switching, lazy FPU, CFS/RT/EDF policies, and SMP load balancing.
 - [Process (`process/`)](kernel/process.md) — PCB lifecycle, `fork`/`exec`/`exit`, signals, `SignalTcb`, and ELF loading.
-- [IPC (`ipc/`)](kernel/ipc.md) — `SpscRing`, endpoints, capabilities, zero-copy SHM, and mailboxes.
+- [IPC (`ipc/`)](kernel/ipc.md) — mailboxes, endpoint names, calls, local sockets.
 - [ExoFS (`fs/`)](kernel/exofs.md) — Native object filesystem: what is in use, on-disk format, write path, power-loss behavior, and known limits.
 
 ### Security

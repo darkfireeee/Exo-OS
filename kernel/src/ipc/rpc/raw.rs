@@ -255,7 +255,7 @@ fn send_request(
         }
         match channel_raw::send_raw(server_ep, data, flags) {
             Ok(_) => return Ok(()),
-            Err(IpcError::WouldBlock) | Err(IpcError::QueueFull) | Err(IpcError::Full) => {
+            Err(IpcError::WouldBlock) | Err(IpcError::QueueFull) => {
                 if monotonic_ns() >= deadline_ns {
                     return Err(IpcError::Timeout);
                 }

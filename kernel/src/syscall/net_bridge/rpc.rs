@@ -33,13 +33,11 @@ pub(in crate::syscall::net_bridge) fn network_endpoint() -> Result<EndpointId, i
 pub(in crate::syscall::net_bridge) fn ipc_errno(err: IpcError) -> i64 {
     match err {
         IpcError::MessageTooLarge => EMSGSIZE,
-        IpcError::WouldBlock | IpcError::QueueEmpty | IpcError::QueueFull | IpcError::Full => -11,
-        IpcError::OutOfResources | IpcError::ResourceExhausted | IpcError::ShmPoolFull => -12,
+        IpcError::WouldBlock | IpcError::QueueEmpty | IpcError::QueueFull => -11,
+        IpcError::OutOfResources | IpcError::ResourceExhausted => -12,
         IpcError::NotFound
         | IpcError::EndpointNotFound
-        | IpcError::ChannelClosed
-        | IpcError::Closed
-        | IpcError::ConnRefused => {
+        | IpcError::Closed => {
             NETWORK_ENDPOINT.store(0, Ordering::Release);
             *data_window::NET_DATA_WINDOW_CACHE.lock() = None;
             ENETDOWN
@@ -49,14 +47,9 @@ pub(in crate::syscall::net_bridge) fn ipc_errno(err: IpcError) -> i64 {
         IpcError::NullEndpoint
         | IpcError::InvalidEndpoint
         | IpcError::InvalidParam
-        | IpcError::Invalid
-        | IpcError::InvalidArgument
-        | IpcError::InvalidHandle
-        | IpcError::ProtocolError
-        | IpcError::HandshakeFailed
-        | IpcError::OutOfOrder => EINVAL,
+        | IpcError::ProtocolError => EINVAL,
         IpcError::PermissionDenied => -13,
-        _ => ENETDOWN,
+        IpcError::AlreadyConnected | IpcError::InternalError => ENETDOWN,
     }
 }
 

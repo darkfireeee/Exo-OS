@@ -186,33 +186,17 @@ pub(super) fn is_kernel_ephemeral_reply_endpoint(endpoint: u64) -> bool {
 
 pub(super) fn ipc_error_to_errno(err: IpcError) -> i64 {
     match err {
-        IpcError::WouldBlock
-        | IpcError::Retry
-        | IpcError::Full
-        | IpcError::QueueFull
-        | IpcError::QueueEmpty => EAGAIN,
+        IpcError::WouldBlock | IpcError::QueueFull | IpcError::QueueEmpty => EAGAIN,
         IpcError::EndpointNotFound | IpcError::NotFound => ENOENT,
         IpcError::PermissionDenied => EACCES,
         IpcError::MessageTooLarge => EMSGSIZE,
         IpcError::Timeout => crate::syscall::errno::ETIMEDOUT,
-        IpcError::ResourceExhausted | IpcError::ShmPoolFull | IpcError::OutOfResources => ENOMEM,
-        IpcError::ConnRefused => ENOENT,
+        IpcError::ResourceExhausted | IpcError::OutOfResources => ENOMEM,
         IpcError::AlreadyConnected => EBUSY,
-        IpcError::InvalidParam
-        | IpcError::InvalidHandle
-        | IpcError::Invalid
-        | IpcError::NullEndpoint
-        | IpcError::InvalidEndpoint
-        | IpcError::InvalidArgument => EINVAL,
+        IpcError::InvalidParam | IpcError::NullEndpoint | IpcError::InvalidEndpoint => EINVAL,
         IpcError::Interrupted => EINTR,
-        IpcError::ChannelClosed | IpcError::Closed => EBUSY,
-        IpcError::HandshakeFailed
-        | IpcError::OutOfOrder
-        | IpcError::ProtocolError
-        | IpcError::MappingFailed
-        | IpcError::InternalError
-        | IpcError::Internal
-        | IpcError::Loop => EINVAL,
+        IpcError::Closed => EBUSY,
+        IpcError::ProtocolError | IpcError::InternalError => EINVAL,
     }
 }
 
@@ -614,12 +598,7 @@ pub fn sys_exo_ipc_send(
         loop {
             match do_send(0x0001) {
                 Ok(_) => return 0,
-                Err(
-                    IpcError::Full
-                    | IpcError::QueueFull
-                    | IpcError::WouldBlock
-                    | IpcError::Retry,
-                ) => {
+                Err(IpcError::QueueFull | IpcError::WouldBlock) => {
                     let now = crate::scheduler::timer::clock::monotonic_ns();
                     if now >= deadline {
                         return ipc_error_to_errno(IpcError::Timeout);

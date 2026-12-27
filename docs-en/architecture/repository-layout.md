@@ -122,7 +122,7 @@ kernel/src/
 ├── drivers/            # GI-03 Ring 0 driver infra: IOMMU, DMA, PCI cfg/link/topology, device_claims, MSI
 ├── exophoenix/         # Dual-kernel Stage0, SSR, forge
 ├── fs/                 # ExoFS, block cache, ELF64 loader, VFS compat
-├── ipc/                # SpscRing, endpoints, SHM, mailboxes
+├── ipc/                # Mailboxes, endpoint names, calls
 ├── memory/             # EmergencyPool, physical, virtual, heap (SLUB/hybrid), CoW, DMA/IOMMU tables
 ├── process/            # PCB, lifecycle (fork/exec/exit), signals, cgroup
 ├── scheduler/          # TCB, context switch, runqueues, policies, SMP

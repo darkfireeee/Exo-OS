@@ -124,7 +124,7 @@ pub fn tty_send(req: &TtyRequestWire) -> Result<(), FsBridgeError> {
     loop {
         match crate::ipc::channel::raw::try_send_raw_nowait(endpoint, request) {
             Ok(_) => return Ok(()),
-            Err(IpcError::WouldBlock) | Err(IpcError::QueueFull) | Err(IpcError::Full) => {
+            Err(IpcError::WouldBlock) | Err(IpcError::QueueFull) => {
                 if crate::scheduler::timer::clock::monotonic_ns() >= deadline {
                     return Err(FsBridgeError::WouldBlock);
                 }

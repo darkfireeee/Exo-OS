@@ -32,7 +32,6 @@ pub fn fs_unix_setsockopt(
     const SO_REUSEADDR: i32 = 2;
     const SO_SNDBUF: i32 = 7;
     const SO_RCVBUF: i32 = 8;
-    const SO_PASSCRED: i32 = 16;
     const SO_RCVTIMEO: i32 = 20;
     const SO_SNDTIMEO: i32 = 21;
     if level != SOL_SOCKET {
