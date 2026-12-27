@@ -545,6 +545,38 @@ ExoShield n'entendait que les refus. Or un programme qui prend en otage les fich
 - Un programme peut afficher une fausse question de mot de passe : rien ne la distingue de celle du shell.
 - Les clés de protection (`exoveil.rs`) et les piles fantômes (`exocage.rs`) ne protègent encore aucune page.
 
+### Ordonnanceur, processus, messages : tout ce qui est écrit sert-il ? (27 décembre 2026)
+
+Chaque module a été relu avec une question : qui l'appelle, et que se passe-t-il si un programme s'en sert contre le système ? Les
+attaques sont `VAR-51` (vies des programmes), `VAR-52` (mémoire), `VAR-53` (messages) et `VAR-54` (fichiers).
+
+**Ordonnanceur et processus**
+
+- [x] **CPU-18 · CRITICAL · Exécuté — `SCHED_IDLE` faisait disparaître un programme pour toujours.** N'importe qui pouvait le demander pour un programme de la même personne, bureau compris ; `kill -9` n'y changeait rien. *Corrigé :* il passe en dernier, mais il passe. Attaque : `VAR-51 last`.
+- [x] **CPU-19 · CRITICAL · Exécuté — 256 programmes qui attendent leurs enfants figeaient la machine.** Le 257ᵉ tournait sans fin avec le verrou du noyau. *Corrigé :* la place de celui qui attend est sur sa propre pile, il n'y a plus de table à remplir. Attaque : `VAR-51 line`, 300 programmes à la file.
+- [x] **CPU-20 · CRITICAL · Lu — Un programme réveillé par un signal laissait sa place dans la file d'attente**, réutilisée après sa mort (écriture dans une mémoire rendue). *Corrigé :* chacun retire la sienne en partant.
+- [x] **CPU-21 · MAJOR · Lu — Un programme ajouté pouvait ralentir tous les autres** (`setpriority`, `sched_setaffinity`…). *Corrigé :* même règle que `kill` : il n'agit que sur sa propre commande.
+- [x] **CPU-22 · MINOR · Lu — `SCHED_DEADLINE` était accepté sans rien garantir.** *Corrigé :* refusé ; `scheduler_server` donne la plus haute priorité temps réel à la place.
+- [x] **SYS-16 · MAJOR · Exécuté — `SIG_DFL` voulait dire « meurs » pour tous les signaux** : après `signal(SIGCHLD, SIG_DFL)`, la fin d'un enfant tuait le parent. *Corrigé :* c'est l'action normale de chaque signal. Attaque : `VAR-51 default`.
+- [x] **SYS-17 · MAJOR · Exécuté — Un `execve` depuis un programme à plusieurs fils le marquait comme tué**, et un `kill -9` arrivé à ce moment était perdu. *Corrigé.* Attaque : `VAR-51 exec`.
+- [x] **SYS-18 · MAJOR · Lu — Chaque fil refusé coûtait 2,7 Kio au noyau, sans limite.** *Corrigé :* tout est rendu, et une personne qui a beaucoup de fils laisse de la place aux autres.
+- [x] **SYS-19 · MAJOR · Exécuté — Les signaux perdaient leur expéditeur, leur ordre et parfois leur destinataire** (envoyés à un fil qui les bloque). *Corrigé :* une file par fil, 4 Kio au lieu de 57 ; l'ordre de finir passe avant tout. Attaque : `VAR-51 stop order`.
+- [x] **SYS-20 · MINOR · Exécuté — `waitid`, `SA_RESTART`, `PR_SET_PDEATHSIG`, `SA_NOCLDWAIT`, `times` et les horloges de temps processeur répondaient au hasard ou rien.** *Corrigé.* Attaque : `VAR-51 look bury master limits time traps`.
+
+**Messages entre programmes**
+
+- [x] **IPC-05 · CRITICAL · Exécuté (test unitaire) — Un programme pouvait prendre les 128 boîtes aux lettres de la machine en attendant sur des numéros au hasard.** Plus aucun appel au réseau ou à la crypto n'avait de réponse. *Corrigé :* attendre n'ouvre plus rien, 16 boîtes au plus par serveur.
+- [x] **IPC-06 · MAJOR · Exécuté (test unitaire) — Les paquets envoyés à un socket local fermé restaient en mémoire pour toujours.** *Corrigé :* ils partent avec lui.
+- [x] **IPC-07 · MAJOR · Exécuté (test unitaire) — Rien ne limitait ce qui attend dans le noyau** : 153 Mo avec un seul programme. *Corrigé :* 64 Mio par utilisateur ; chaque serveur a le sien.
+- [x] **IPC-08 · MAJOR · Lu — Seize demandes de noms de sites bloquaient tous les appels aux serveurs pendant 15 s.** *Corrigé :* 4 par programme, 16 en tout.
+- [x] **IPC-09 · MAJOR · Exécuté (test unitaire) — `sendmsg` et `recvmsg` perdaient les paquets et les descripteurs** sur les sockets à paquets. *Corrigé.*
+- [x] **IPC-10 · MINOR · Exécuté (test unitaire) — `SO_RCVTIMEO`, `SO_SNDBUF`, un `eventfd` bloquant et les compteurs de `exo top` ne faisaient rien.** *Corrigé* ; `SO_PASSCRED`, qui n'existe pas, est refusé.
+- [x] **IPC-11 · MINOR — Des anneaux et une réserve de mémoire partagée que personne n'utilisait prenaient 22 Mio.** *Retirés.*
+
+**Sécurité : ce qui était écrit et n'existait pas**
+
+- [x] **SEC-77 · MAJOR · Lu — `access_control` était vide, alors que la documentation disait que tout accès passait par lui.** Le moteur Zero Trust ne jugeait qu'une sorte de ressource sur neuf, et ExoKairos annonçait des budgets et une signature absents. *Corrigé :* le code qui décide est gardé, le reste est retiré, et les documents disent où chaque chose est vraiment jugée.
+
 ---
 
 ## 7. Documentation
