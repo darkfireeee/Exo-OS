@@ -3,7 +3,7 @@
 use crate::fs::exofs::core::{DiskOffset, EpochFlags, EpochId, ExofsError, ExofsResult, ObjectId};
 use crate::fs::exofs::epoch::epoch_record::EpochRecord;
 use crate::fs::exofs::storage::superblock::ExoSuperblockDisk;
-use crate::fs::exofs::storage::superblock_backup::{self, MirrorIndex, MirrorStatus};
+use crate::fs::exofs::storage::superblock_backup::{self, MirrorStatus};
 use crate::fs::exofs::storage::{layout, virtio_adapter};
 use crate::fs::exofs::syscall::epoch_commit::{commit_current_epoch, current_epoch};
 use crate::fs::exofs::syscall::object_store::{self, PersistedBlobMapping};
@@ -150,7 +150,7 @@ fn test_forged_superblock_in_reserved_zone_sb_end() {
     };
     let sb_end_off = layout::superblock_mirror_end(DISK_SIZE_16_MIB).expect("sb end offset");
     let raw_mirror =
-        superblock_backup::read_superblock_mirror(MirrorIndex::MirrorEnd, sb_end_off, &read_fn);
+        superblock_backup::read_superblock_mirror(sb_end_off, &read_fn);
     assert_eq!(raw_mirror.status, MirrorStatus::Valid);
     assert_eq!(raw_mirror.data.epoch_current, u64::MAX);
     assert_eq!(raw_mirror.data.uuid, fake_uuid);

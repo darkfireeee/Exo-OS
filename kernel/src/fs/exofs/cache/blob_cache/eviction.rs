@@ -4,7 +4,6 @@ use alloc::vec::Vec;
 
 use core::sync::atomic::Ordering;
 
-use super::super::cache_stats::CACHE_STATS;
 use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult};
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -84,7 +83,6 @@ impl BlobCache {
                 inner.eviction.remove(id);
                 inner.used = inner.used.saturating_sub(sz);
                 freed = freed.saturating_add(sz);
-                CACHE_STATS.record_eviction(sz);
             }
         }
         freed
@@ -133,7 +131,6 @@ impl BlobCache {
             .map(|e| e.len())
             .sum();
         if lost > 0 {
-            CACHE_STATS.record_eviction(lost);
         }
         inner.map.clear();
         inner.used = 0;

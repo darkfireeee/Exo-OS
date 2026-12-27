@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 
 use super::epoch_commit::commit_and_wait;
 use super::object_store;
-use crate::fs::exofs::cache::blob_cache::{BlobSnapshot, BLOB_CACHE};
+use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
 use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult};
 use crate::fs::exofs::storage::virtio_adapter::has_global_disk;
 
@@ -33,22 +33,10 @@ pub(crate) fn load_into_cache(blob_id: &BlobId) -> ExofsResult<bool> {
 }
 
 /// Content of a blob in one piece, `None` if it does not exist. `NoMemory` for a large file:
-/// only for small objects, such as directories. See `read_at` and `freeze`.
+/// only for small objects, such as directories. See `read_at`.
 pub(crate) fn content(blob_id: &BlobId) -> ExofsResult<Option<Arc<[u8]>>> {
     loop {
         if let Some(content) = BLOB_CACHE.get_checked(blob_id)? {
-            return Ok(Some(content));
-        }
-        if !load_into_cache(blob_id)? {
-            return Ok(None);
-        }
-    }
-}
-
-/// Content of a blob at this instant, whatever its size, `None` if it does not exist.
-pub(crate) fn freeze(blob_id: &BlobId) -> ExofsResult<Option<BlobSnapshot>> {
-    loop {
-        if let Some(content) = BLOB_CACHE.freeze(blob_id)? {
             return Ok(Some(content));
         }
         if !load_into_cache(blob_id)? {

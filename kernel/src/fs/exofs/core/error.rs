@@ -40,8 +40,6 @@ pub enum ExofsError {
     IncompatibleVersion,
     /// Corrupted on-disk structure (field out of bounds).
     CorruptedStructure,
-    /// Chained EpochRoot page: invalid magic or checksum (rule CHAIN-01).
-    CorruptedChain,
 
     // ── Objects ──────────────────────────────────────────────────────────────
     /// ObjectId not found in table.
@@ -52,8 +50,6 @@ pub enum ExofsError {
     ObjectAlreadyExists,
     /// Incompatible object kind for the requested operation.
     WrongObjectKind,
-    /// Incompatible object class (e.g., write on immutable Class1).
-    WrongObjectClass,
 
     // ── Paths ────────────────────────────────────────────────────────────────
     /// Invalid path component (too long, forbidden character).
@@ -62,40 +58,21 @@ pub enum ExofsError {
     PathTooLong,
     /// Symlink depth exceeded (> SYMLINK_MAX_DEPTH).
     TooManySymlinks,
-    /// Directory is not empty.
-    DirectoryNotEmpty,
-    /// Target is not a directory.
-    NotADirectory,
 
     // ── Security / Capabilities ──────────────────────────────────────────────
     /// Invalid or revoked CapToken.
     PermissionDenied,
     /// Capability quota exceeded.
     QuotaExceeded,
-    /// Attempt to expose the BlobId of a Secret (rule SEC-07).
-    SecretBlobIdLeakPrevented,
 
-    // ── Epoch ────────────────────────────────────────────────────────────────
-    /// No valid Epoch found during recovery.
-    NoValidEpoch,
     /// Epoch full (> EPOCH_MAX_OBJECTS).
     EpochFull,
     /// Commit conflict (EPOCH_COMMIT_LOCK held).
     CommitInProgress,
 
-    // ── GC ───────────────────────────────────────────────────────────────────
-    /// GC grey queue full (> GC_MAX_GREY_QUEUE).
-    GcQueueFull,
-    /// ref_count underflow detected (rule REFCNT-01 — normally panics).
-    RefCountUnderflow,
 
-    // ── Generic ──────────────────────────────────────────────────────────────
-    /// Unsupported operation.
-    NotSupported,
     /// Invalid argument passed to function.
     InvalidArgument,
-    /// Object too large (exceeds kind limit).
-    ObjectTooLarge,
     /// Unexpected internal error (kernel bug).
     InternalError,
     /// Attempt to flush cache while N dirty entries have not been
@@ -105,82 +82,22 @@ pub enum ExofsError {
     // ── Mount / Boot ─────────────────────────────────────────────────────────
     /// ExoFS is already initialized (duplicate call to exofs_init).
     AlreadyMounted,
-    /// Disk is too small to hold minimal ExoFS structures.
-    DiskTooSmall { actual: u64, minimum: u64 },
     /// Boot recovery sequence failed (no recoverable epoch).
     RecoveryFailed,
 
-    // ── Corruption / Integrity ───────────────────────────────────────────────
-    /// Generic corruption detected.
-    Corrupt,
     /// Corrupted filesystem (critical level).
     CorruptFilesystem,
     /// Invalid magic number (generic variant).
     BadMagic,
-    /// Magic number does not match.
-    MagicMismatch,
-    /// Computed BlobId != stored BlobId.
-    BlobIdMismatch,
-    /// Invalid data hash.
-    DataHashMismatch,
 
-    // ── Overflows / Bounds ───────────────────────────────────────────────────
-    /// Generic arithmetic overflow.
-    Overflow,
-    /// Arithmetic underflow.
-    Underflow,
-    /// Unexpected end of file.
-    EndOfFile,
-    /// Unexpected end of file during read.
-    UnexpectedEof,
-    /// Inline size exceeded.
-    InlineTooLarge,
     /// Invalid size for operation.
     InvalidSize,
-    /// Short partial write.
-    ShortWrite,
 
-    // ── Objects / Types ──────────────────────────────────────────────────────
-    /// Object already exists.
-    AlreadyExists,
-    /// Incompatible object kind for operation.
-    InvalidObjectKind,
-    /// Invalid object class.
-    InvalidObjectClass,
     /// Invalid internal state.
     InvalidState,
-    /// Module or component already initialized.
-    AlreadyInitialized,
     /// Resource unavailable.
     Resource,
-    /// Object not found (generic variant).
-    NotFound,
-    /// Concurrency / access conflict.
-    Concurrency,
-    /// Buffer full.
-    BufferFull,
-    /// I/O error (alias of IoError).
-    IoFailed,
-    /// Decompression error.
-    DecompressError,
-    /// Logic error (kernel bug).
-    Logic,
-    /// Subsystem shutdown in progress.
-    Shutdown,
-    /// Pin count exceeded.
-    TooManyPins,
-    /// Invalid pin.
-    InvalidPin,
 
-    // ── Epoch ────────────────────────────────────────────────────────────────
-    /// Invalid epoch ID.
-    InvalidEpochId,
-    /// Epoch counter overflow.
-    EpochOverflow,
-    /// Epoch sequence violation.
-    EpochSequenceViolation,
-    /// Epoch in the future (skewed clock).
-    FutureEpoch,
 
     // ── NVMe / Storage ───────────────────────────────────────────────────────
     /// NVMe flush failed.
@@ -199,38 +116,24 @@ impl fmt::Display for ExofsError {
             Self::ChecksumMismatch => write!(f, "exofs: checksum mismatch"),
             Self::IncompatibleVersion => write!(f, "exofs: incompatible version"),
             Self::CorruptedStructure => write!(f, "exofs: corrupted structure"),
-            Self::CorruptedChain => write!(f, "exofs: corrupted page chain"),
             Self::ObjectNotFound => write!(f, "exofs: object not found"),
             Self::BlobNotFound => write!(f, "exofs: blob not found"),
             Self::ObjectAlreadyExists => write!(f, "exofs: object already exists"),
             Self::WrongObjectKind => write!(f, "exofs: wrong object kind"),
-            Self::WrongObjectClass => write!(f, "exofs: wrong object class"),
             Self::InvalidPathComponent => write!(f, "exofs: invalid path component"),
             Self::PathTooLong => write!(f, "exofs: path too long"),
             Self::TooManySymlinks => write!(f, "exofs: too many symlinks"),
-            Self::DirectoryNotEmpty => write!(f, "exofs: directory not empty"),
-            Self::NotADirectory => write!(f, "exofs: not a directory"),
             Self::PermissionDenied => write!(f, "exofs: permission denied"),
             Self::QuotaExceeded => write!(f, "exofs: quota exceeded"),
-            Self::SecretBlobIdLeakPrevented => write!(f, "exofs: secret blob-id protected"),
-            Self::NoValidEpoch => write!(f, "exofs: no valid epoch found"),
             Self::EpochFull => write!(f, "exofs: epoch full"),
             Self::CommitInProgress => write!(f, "exofs: commit in progress"),
-            Self::GcQueueFull => write!(f, "exofs: GC grey queue full"),
-            Self::RefCountUnderflow => write!(f, "exofs: ref_count underflow (BUG)"),
-            Self::NotSupported => write!(f, "exofs: not supported"),
             Self::InvalidArgument => write!(f, "exofs: invalid argument"),
-            Self::ObjectTooLarge => write!(f, "exofs: object too large"),
             Self::InternalError => write!(f, "exofs: internal error"),
             Self::DirtyDataLoss(n) => write!(
                 f,
                 "exofs: flush_all() would lose {n} dirty blobs — flush to disk first"
             ),
             Self::AlreadyMounted => write!(f, "exofs: already mounted"),
-            Self::DiskTooSmall { actual, minimum } => write!(
-                f,
-                "exofs: disk too small ({actual} bytes < minimum {minimum} bytes)"
-            ),
             Self::RecoveryFailed => write!(f, "exofs: recovery failed"),
             _ => write!(f, "exofs: error"),
         }

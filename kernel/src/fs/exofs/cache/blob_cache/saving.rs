@@ -2,7 +2,6 @@
 
 use alloc::vec::Vec;
 
-use super::super::cache_stats::CACHE_STATS;
 use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult};
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -23,7 +22,6 @@ impl BlobCache {
             Some(e) => {
                 if !e.dirty {
                     e.dirty = true;
-                    CACHE_STATS.record_dirty_add(e.len());
                 }
                 Ok(())
             }
@@ -100,11 +98,7 @@ impl BlobCache {
         let mut inner = self.inner.lock();
         match inner.map.get_mut(id) {
             Some(e) if e.version == version => {
-                if e.dirty {
-                    let sz = e.len();
-                    e.dirty = false;
-                    CACHE_STATS.record_dirty_flush(sz);
-                }
+                e.dirty = false;
                 true
             }
             _ => false,
@@ -117,11 +111,7 @@ impl BlobCache {
         let mut inner = self.inner.lock();
         match inner.map.get_mut(id) {
             Some(e) => {
-                if e.dirty {
-                    let sz = e.len();
-                    e.dirty = false;
-                    CACHE_STATS.record_dirty_flush(sz);
-                }
+                e.dirty = false;
                 Ok(())
             }
             None => Err(ExofsError::ObjectNotFound),

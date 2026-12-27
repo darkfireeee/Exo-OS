@@ -445,7 +445,7 @@ pub fn fs_rmdir(path: &[u8], pid: u32) -> Result<i64, FsBridgeError> {
         return Err(FsBridgeError::NotEmpty);
     }
     remove_parent_entry(&parent_path, &leaf)?;
-    name_removed(blob_id, PATH_INDEX_KIND_DIR, pid)?;
+    name_removed(blob_id, pid)?;
     Ok(0)
 }
 
@@ -473,7 +473,7 @@ pub fn fs_unlink(path: &[u8], pid: u32) -> Result<i64, FsBridgeError> {
     }
     crate::security::activity::removing(&normalized_path, &blob_id, pid);
     remove_parent_entry(&parent_path, &leaf)?;
-    name_removed(blob_id, kind, pid)?;
+    name_removed(blob_id, pid)?;
     Ok(0)
 }
 
@@ -527,14 +527,14 @@ pub fn fs_rename(old_path: &[u8], new_path: &[u8], pid: u32) -> Result<i64, FsBr
             if dst_is_dir && !load_path_index(&new_normalized)?.is_empty() {
                 return Err(FsBridgeError::NotEmpty);
             }
-            Some((dst_blob_id, dst_kind))
+            Some(dst_blob_id)
         }
         Err(FsBridgeError::NotFound) => None,
         Err(err) => return Err(err),
     };
 
     if !src_is_dir {
-        crate::security::activity::renaming(&old_normalized, &new_normalized, &src_blob_id, replaced.as_ref().map(|(blob, _)| blob), pid);
+        crate::security::activity::renaming(&old_normalized, &new_normalized, &src_blob_id, replaced.as_ref(), pid);
     }
     // Whatever the instant at which a save freezes the directories, the file has a name,
     // and a replaced target is either still there or already the new file.
@@ -550,8 +550,8 @@ pub fn fs_rename(old_path: &[u8], new_path: &[u8], pid: u32) -> Result<i64, FsBr
     if src_is_dir {
         crate::syscall::fs_bridge::cwd::directory_renamed(&old_normalized, &new_normalized);
     }
-    if let Some((dst_blob_id, dst_kind)) = replaced {
-        name_removed(dst_blob_id, dst_kind, pid)?;
+    if let Some(dst_blob_id) = replaced {
+        name_removed(dst_blob_id, pid)?;
     }
     Ok(0)
 }

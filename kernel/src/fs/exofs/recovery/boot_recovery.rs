@@ -4,7 +4,6 @@
 //! `boot_recovery_sequence` entry point invoked during ExoFS initialization.
 
 use crate::fs::exofs::core::{DiskOffset, ExofsError, ExofsResult};
-use crate::fs::exofs::epoch::epoch_stats::EPOCH_STATS;
 use crate::fs::exofs::storage::{superblock, superblock_backup, virtio_adapter};
 use crate::fs::exofs::syscall::epoch_commit::{self, SlotReadOutcome};
 use crate::fs::exofs::syscall::{attributes, blob_names, object_store};
@@ -158,13 +157,10 @@ fn restore_epoch_at_boot() -> ExofsResult<()> {
             }
             SlotReadOutcome::Empty | SlotReadOutcome::Absent => {}
             SlotReadOutcome::InvalidMagic => {
-                EPOCH_STATS.inc_recovery_slot_magic_errors();
             }
             SlotReadOutcome::BadChecksum => {
-                EPOCH_STATS.inc_recovery_checksum_errors();
             }
             SlotReadOutcome::IoError => {
-                EPOCH_STATS.inc_recovery_slot_io_errors();
             }
         }
         i = i.wrapping_add(1);

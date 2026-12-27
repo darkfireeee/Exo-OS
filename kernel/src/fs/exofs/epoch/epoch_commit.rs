@@ -27,10 +27,9 @@ use crate::fs::exofs::core::{DiskOffset, EpochId, ExofsError, ExofsResult, Objec
 use crate::fs::exofs::epoch::epoch_barriers::{
     nvme_barrier_after_data, nvme_barrier_after_record, nvme_barrier_after_root,
 };
-use crate::fs::exofs::epoch::epoch_commit_lock::{CommitActiveGuard, EPOCH_COMMIT_LOCK};
+use crate::fs::exofs::epoch::epoch_commit_lock::{CommitActiveGuard};
 use crate::fs::exofs::epoch::epoch_record::EpochRecord;
 use crate::fs::exofs::epoch::epoch_root::EpochRootInMemory;
-use crate::fs::exofs::epoch::epoch_stats::EPOCH_STATS;
 
 // =============================================================================
 // CommitCallbacks — dependency injection (no storage/ import)
@@ -117,11 +116,6 @@ pub struct CommitInput<'a> {
 /// - `Ok(CommitResult)`: epoch committed, superblock updated.
 /// - `Err(ExofsError::CommitInProgress)`: lock already held.
 /// - Other errors: I/O failure, overflow, OOM, etc.
-fn record_commit_abort() {
-    let mut lock = EPOCH_COMMIT_LOCK.lock();
-    lock.aborted_commits = lock.aborted_commits.saturating_add(1);
-    EPOCH_STATS.inc_commits_aborted();
-}
 
 pub fn commit_epoch(input: CommitInput<'_>) -> ExofsResult<CommitResult> {
     let t_start = (input.callbacks.get_tsc)();
@@ -129,15 +123,10 @@ pub fn commit_epoch(input: CommitInput<'_>) -> ExofsResult<CommitResult> {
     // Serialize concurrent commits atomically without holding a `SpinLock`
     // (`PreemptGuard`) across blocking NVMe flushes and superblock I/O.
     let _active_commit = CommitActiveGuard::try_begin()?;
-    {
-        let mut lock = EPOCH_COMMIT_LOCK.lock();
-        lock.commit_seq = lock.commit_seq.wrapping_add(1);
-    }
 
     // Compute the next EpochId.
     let current_epoch = (input.callbacks.get_current_epoch)();
     let next_epoch = current_epoch.next().ok_or_else(|| {
-        record_commit_abort();
         ExofsError::OffsetOverflow
     })?;
 
@@ -145,22 +134,16 @@ pub fn commit_epoch(input: CommitInput<'_>) -> ExofsResult<CommitResult> {
     // The payload was written by the caller BEFORE this call.
     // RULE EPOCH-01 Phase 1: nvme_flush() ← MANDATORY.
     if let Err(e) = nvme_barrier_after_data() {
-        record_commit_abort();
-        EPOCH_STATS.inc_barrier_failures();
         return Err(e);
     }
-    EPOCH_STATS.inc_barriers_data();
     crate::scheduler::core::switch::maybe_yield_kthread();
 
     // ── Phase 2: BARRIER after EpochRoot ───────────────────────────────────
     // The EpochRoot was serialized and written BEFORE this call.
     // RULE EPOCH-01 Phase 2: nvme_flush() ← MANDATORY.
     if let Err(e) = nvme_barrier_after_root() {
-        record_commit_abort();
-        EPOCH_STATS.inc_barrier_failures();
         return Err(e);
     }
-    EPOCH_STATS.inc_barriers_root();
     crate::scheduler::core::switch::maybe_yield_kthread();
 
     // ── Phase 3: Write EpochRecord into slot ───────────────────────────────
@@ -194,15 +177,12 @@ pub fn commit_epoch(input: CommitInput<'_>) -> ExofsResult<CommitResult> {
     // Physical write into the slot.
     let bytes_written =
         (input.callbacks.write_fn)(&record_bytes, input.slot_offset).map_err(|e| {
-            record_commit_abort();
             e
         })?;
     crate::scheduler::core::switch::maybe_yield_kthread();
 
     // Check bytes_written (RULE WRITE-01).
     if bytes_written != 104 {
-        record_commit_abort();
-        EPOCH_STATS.inc_partial_commits();
         return Err(ExofsError::PartialWrite);
     }
 
@@ -210,32 +190,20 @@ pub fn commit_epoch(input: CommitInput<'_>) -> ExofsResult<CommitResult> {
     if let Err(e) = nvme_barrier_after_record() {
         // The record is written but the barrier failed: ambiguous state.
         // The commit is considered aborted.
-        record_commit_abort();
-        EPOCH_STATS.inc_barrier_failures();
         return Err(e);
     }
-    EPOCH_STATS.inc_barriers_record();
     crate::scheduler::core::switch::maybe_yield_kthread();
 
     // ── Advance superblock ─────────────────────────────────────────────────
     // Injected via callback — RULE DAG-01.
     (input.callbacks.advance_epoch)(next_epoch).map_err(|e| {
-        record_commit_abort();
         e
     })?;
 
     // ── Statistics ─────────────────────────────────────────────────────────
     let t_end = (input.callbacks.get_tsc)();
     let duration = t_end.saturating_sub(t_start);
-    EPOCH_STATS.inc_commits_ok();
-    EPOCH_STATS.add_objects_committed(object_count as u64);
-    EPOCH_STATS.record_commit_cycles(duration);
     if input.root.flags.contains(EpochFlags::HAS_DELETIONS) {
-        EPOCH_STATS.inc_roots_with_deletions();
-    }
-    {
-        let mut lock = EPOCH_COMMIT_LOCK.lock();
-        lock.total_commits = lock.total_commits.saturating_add(1);
     }
 
     Ok(CommitResult {

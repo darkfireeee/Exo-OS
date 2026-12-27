@@ -8,11 +8,10 @@ use super::super::test_catalog_v2_crash::{setup_disk, simulate_reboot, teardown}
 use crate::fs::exofs::core::BlobId;
 use crate::fs::exofs::recovery::boot_recovery::boot_recovery_sequence;
 use crate::fs::exofs::syscall::attributes::{self, Attributes};
-use crate::fs::exofs::syscall::blob_load;
 use crate::fs::exofs::syscall::object_fd::open_flags;
 use crate::fs::exofs::syscall::object_store;
 use crate::syscall::fs_bridge::file_ops::copy_blob_to_user;
-use crate::syscall::fs_bridge::{
+use crate::syscall::fs_bridge::{fs_pread64, 
     fs_bridge_init, fs_chmod, fs_chown, fs_close, fs_mkdir, fs_open, fs_read, fs_rmdir, fs_unlink,
     fs_write, upsert_times, FsBridgeError, LinuxTimespec,
 };
@@ -99,12 +98,18 @@ fn a_large_file_is_not_a_directory() {
 }
 
 #[test]
-fn native_calls_read_a_large_file() {
+fn a_large_file_is_read_whole_after_a_restart() {
     let data = large_file_after_reboot("/big");
-    let blob = blob_of("/big");
-    let frozen = blob_load::freeze(&blob).expect("load").expect("exists");
-    assert_eq!(frozen.len(), LARGE);
-    assert_eq!(frozen.content_hash(), BlobId::from_bytes_blake3(&data));
+    // Larger than one allocation: piece by piece, and every piece in its place.
+    let fd = fs_open(b"/big", open_flags::O_RDONLY, 0, PID).expect("open") as u32;
+    let mut piece = alloc::vec![0u8; 1024 * 1024 + 17];
+    let mut at = 0;
+    while at < LARGE {
+        let got = fs_pread64(fd, piece.as_mut_ptr() as u64, piece.len(), at as u64, PID).expect("read") as usize;
+        assert!(got != 0 && piece[..got] == data[at..at + got], "at {at}");
+        at += got;
+    }
+    fs_close(fd, PID).expect("close");
     teardown();
 }
 

@@ -132,8 +132,8 @@ pub fn cleanup_closed_blob(blob_id: BlobId) {
             BLOB_CACHE.invalidate(&blob_id);
         }
         KernelFdKind::ExoFsObject(_) => {
-            if let Some(is_symlink) = take_deferred_unlink(&blob_id) {
-                removed_blob_closed(blob_id, is_symlink);
+            if take_deferred_unlink(&blob_id) {
+                removed_blob_closed(blob_id);
             }
         }
     }

@@ -28,7 +28,6 @@ use crate::fs::exofs::epoch::epoch_checksum::seal_epoch_root_page;
 use crate::fs::exofs::epoch::epoch_root::{
     EpochRootEntry, EpochRootInMemory, EpochRootPageHeader};
 
-use crate::fs::exofs::epoch::epoch_stats::EPOCH_STATS;
 
 // =============================================================================
 // Page layout constants
@@ -158,7 +157,6 @@ pub fn serialize_epoch_root_chain(root: &EpochRootInMemory) -> ExofsResult<Vec<V
 
     // Statistics.
     if page_count > 1 {
-        EPOCH_STATS.inc_chained_root_pages();
     }
 
     Ok(pages)
