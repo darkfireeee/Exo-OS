@@ -234,15 +234,13 @@ pub(super) unsafe fn futex_requeue_in_space(
             (dst_idx, src_idx)
         };
 
-        let lo_guard = FUTEX_TABLE.buckets[lo].inner.lock();
-        let hi_guard = FUTEX_TABLE.buckets[hi].inner.lock();
+        let mut lo_guard = FUTEX_TABLE.buckets[lo].inner.lock();
+        let mut hi_guard = FUTEX_TABLE.buckets[hi].inner.lock();
 
-        let lo_ptr = core::ptr::addr_of!(*lo_guard) as *mut BucketInner;
-        let hi_ptr = core::ptr::addr_of!(*hi_guard) as *mut BucketInner;
-        let (src_inner, dst_inner) = if src_idx < dst_idx {
-            (&mut *lo_ptr, &mut *hi_ptr)
+        let (src_inner, dst_inner): (&mut BucketInner, &mut BucketInner) = if src_idx < dst_idx {
+            (&mut lo_guard, &mut hi_guard)
         } else {
-            (&mut *hi_ptr, &mut *lo_ptr)
+            (&mut hi_guard, &mut lo_guard)
         };
 
         if let Some((uaddr, expected_val, is_user)) = cmp_expected {

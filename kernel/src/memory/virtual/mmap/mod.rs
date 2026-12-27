@@ -25,6 +25,7 @@ pub use anon_shared::{
     do_mmap, do_mmap_for_server, do_mmap_shared_frames, do_share_range_between_as,
 };
 pub use forget::{do_madvise, mark_as, mark_copy_of_file};
+pub use helpers::is_shared_here;
 pub use helpers::{MmapError, MremapZeroCopy};
 use helpers::{
     free_removed_vma, get_current_user_as, prot_to_page_flags, prot_to_vma_flags,

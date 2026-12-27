@@ -71,6 +71,15 @@ pub(super) fn get_current_user_as() -> Option<*mut UserAddressSpace> {
     }
 }
 
+/// True if what is written at `address` by the current program is seen by others: shared memory.
+pub fn is_shared_here(address: u64) -> bool {
+    get_current_user_as().is_some_and(|space| {
+        // SAFETY: that of the current process, which lives as long as the system call.
+        let space = unsafe { &*space };
+        space.with_vma(VirtAddr::new(address), |area| area.is_shared()).unwrap_or(false)
+    })
+}
+
 pub(super) const PROT_READ: u32 = 1;
 pub(super) const PROT_WRITE: u32 = 2;
 pub(super) const PROT_EXEC: u32 = 4;
