@@ -75,12 +75,12 @@ Note that `servers/exosh/Cargo.toml` depends directly on `wayland-backend`, `way
    - Supports `EPOLL_CTL_ADD`, `EPOLL_CTL_MOD`, and `EPOLL_CTL_DEL`.
    - Readiness polling for `EPOLLIN`, `EPOLLOUT`, `EPOLLERR`, `EPOLLHUP`, and `POLLHUP` with blocking timeouts (`timeout_ms > 0` or `-1`) and peer-close detection.
 
-2. **Unix Domain Sockets & `SCM_RIGHTS`** (`kernel/src/syscall/fs_bridge/special.rs`):
+2. **Unix Domain Sockets & `SCM_RIGHTS`** (`kernel/src/syscall/fs_bridge/special/unix_socket/`):
    - `AF_UNIX` stream socket pairs and named filesystem sockets (such as `/run/user/wayland-0`).
    - Spinlock-protected byte and ancillary FD queues (`UnixSocketPairState`) with reference-counted endpoint tracking (`a_refs`/`b_refs`), EOF/`EPIPE` on peer close, and cleanup on `close`, `fork`, and `exit`.
    - Ancillary message serialization/parsing for `SOL_SOCKET = 1` / `SCM_RIGHTS = 1`, transferring both ExoFS object FDs and special FDs across process boundaries.
 
-3. **Zero-Copy Shared Memory Pools (`wl_shm`)** (`kernel/src/syscall/handlers/memory.rs`, `kernel/src/syscall/fs_bridge/file_ops/`):
+3. **Zero-Copy Shared Memory Pools (`wl_shm`)** (`kernel/src/syscall/table/memory.rs`, `kernel/src/syscall/fs_bridge/file_ops/`):
    - `SYS_MEMFD_CREATE` (`319`) creates anonymous ExoFS-backed memory files under `/tmp/.memfd_*`.
    - `SYS_MMAP` (`9`) with `MAP_SHARED` maps physical frames from the shared `EXOFS_SHARED_MAPPING_TABLE` (retaining frame references across `munmap` and `fork`) for zero-copy pixel buffers between Wayland clients and the compositor.
 

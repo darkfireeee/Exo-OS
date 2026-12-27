@@ -33,7 +33,7 @@
 | Peer / Layer | Direction & Exact Contract |
 | :--- | :--- |
 | **IPC Policy (`ipc_policy.rs` / `exocordon.rs`)** | `AudioServer` (`ServiceClass::AudioServer = 16`, endpoint `16`) has 4 bidirectional ExoCordon edges: `InitServer`, `TtyServer`, `ExoShield`, and `Exosh` (plus `SVC_EXO_COMPOSITOR` / `SVC_AUDIO_SERVER` in server ACL). |
-| **PCI Claim (`device_server` & Ring 0 `drivers.rs`)** | `SVC_AUDIO_SERVER` is one of the 6 hardware driver classes authorized for `SYS_PCI_CLAIM`; `audio_server` registers endpoint `16` (establishing `ServiceClass::AudioServer`) before invoking `DeviceHandle::claim_and_map()`. |
+| **PCI Claim (`device_server` & Ring 0 `kernel/src/drivers/`)** | `SVC_AUDIO_SERVER` is one of the 6 hardware driver classes authorized for `SYS_PCI_CLAIM`; `audio_server` registers endpoint `16` (establishing `ServiceClass::AudioServer`) before invoking `DeviceHandle::claim_and_map()`. |
 | **Callers (`init_server`, `tty_server`, `exo_shield`, `exosh`)** | `init_server` plays `BOOT_COMPLETE` at boot; `tty_server` sends `BEEP (800 Hz, 100 ms)` on BEL (`0x07`); `exo_shield` sends `BEEP (300 Hz, 150 ms)` on high threats and `SECURITY_ALERT` on critical threats; `exosh` runs `exo beep` / `exo chime` (`BOOT_COMPLETE`). All send fire-and-forget (`reply_endpoint = 0`). |
 | **Compliance (`tests/exo-compliance`)** | `VAR-16` probes unauthorized Ring 3 `AUDIO_MSG_BEEP (1)` on `audio_server`, expecting rejection (`status = EPERM`). |
 

@@ -37,12 +37,11 @@
 | `x86_64/paging.rs` | TLB flush and page fault counters |
 | `x86_64/boot/high_half.rs` | Gives the kernel its random place and its page tables |
 | `x86_64/syscall.rs` | `SYSCALL`/`SYSRET` MSR setup and entry |
-| `x86_64/ipc_asm.rs` | Low-level x86_64 IPC assembly stubs |
 | `x86_64/memory_iface.rs` | Bridge between `arch/` and `memory/` |
 | `x86_64/sched_iface.rs` | C-ABI FFI bridge between `arch/` and `scheduler/` |
 | `x86_64/smp/` | Multi-core bring-up & per-CPU data: `init.rs`, `percpu.rs`, `hotplug.rs`, `kernel_lock.rs` (one processor at a time works on what the kernel shares), `ready.rs` (which processors may run programs) |
 | `x86_64/spectre/` | Mitigations: `kpti.rs`, `ibrs.rs`, `retpoline.rs`, `ssbd.rs` |
-| `x86_64/time/` | Full timekeeping subsystem: `ktime.rs`, `calibration/` (`chain.rs`, `cpuid_nominal.rs`, `validation.rs`, `window.rs`), `drift/` (`periodic.rs`, `pll.rs`), `percpu/` (`sync.rs`), `sources/` (`hpet.rs`, `pit.rs`, `pm_timer.rs`, `tsc.rs`) |
+| `x86_64/time/` | Full timekeeping subsystem: `ktime.rs`, `calibration/` (`chain.rs`, `cpuid_nominal.rs`, `validation.rs`, `window.rs`), `percpu/` (`sync.rs`), `sources/` (`hpet.rs`, `pit.rs`, `pm_timer.rs`, `tsc.rs`) |
 | `x86_64/virt/` | Hypervisor detection & paravirt: `detect.rs`, `stolen_time.rs` |
 | `x86_64/power.rs` | Power-management helpers |
 | `x86_64/boot_display.rs`, `framebuffer_early.rs`, `vga_early.rs`, `terminal.rs` | Early boot display, framebuffer, VGA, and terminal output |

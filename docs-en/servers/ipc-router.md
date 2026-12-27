@@ -40,7 +40,7 @@ Endpoint IDs and `ServiceId` discriminants are **distinct namespaces**. `exocord
 | `6` | `device_server` | `Device` (`6`) | Yes | `servers/device_server/src/protocol.rs` |
 | `7` | `network_server` | `Network` (`7`) | No | `libs/exo-wire/src/ipc.rs` (`NETWORK_SERVER_ENDPOINT`) |
 | `8` | `scheduler_server` | `Scheduler` (`8`) | No | `servers/scheduler_server/src/protocol.rs` |
-| `10` | `exo_shield` | `ExoShield` (`10`) | Yes | `servers/exo_shield/src/server/protocol.rs` |
+| `10` | `exo_shield` | `ExoShield` (`10`) | Yes | `servers/exo_shield/src/main.rs` |
 | `11` | `input_server` | `Input` (`11`) | No | `libs/exo-wire/src/ipc.rs` (`INPUT_SERVER_ENDPOINT`) |
 | `12` | `tty_server` | `Tty` (`12`) | No | `libs/exo-wire/src/ipc.rs` (`TTY_SERVER_ENDPOINT`) |
 | `13` | `virtio_drivers` | `VirtioDrivers` (`9`) | No | `libs/exo-wire/src/ipc.rs` (`VIRTIO_DRIVERS_ENDPOINT`) |

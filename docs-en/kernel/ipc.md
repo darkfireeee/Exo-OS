@@ -29,7 +29,7 @@ A call to a server ends with `EINTR` five seconds after the caller has been kill
 
 ### Memory that waits
 
-Bytes of pipes, streams and datagrams that nobody has read are counted by user (`special/waiting.rs`): 64 MiB each. A server runs under a user of its own, so a program of the person cannot use up its share. Over the share, writing waits or gives `EAGAIN`; an empty channel still passes one piece of at most 4 KiB.
+Bytes of pipes, streams and datagrams that nobody has read are counted by user (`security/shares.rs`): 64 MiB each. A server runs under a user of its own, so a program of the person cannot use up its share. The same file counts open files, memory files, local sockets, `epoll` watches, locked files and files without a name: a user has at most half of each table, and programs leave the last eighth to the servers. Over the share, writing waits or gives `EAGAIN`; an empty channel still passes one piece of at most 4 KiB.
 
 ### Questions that take long
 

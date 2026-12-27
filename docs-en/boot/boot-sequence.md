@@ -105,7 +105,7 @@ Implemented in `kernel/src/arch/x86_64/boot/early_init.rs` (called from `kernel/
 After `kernel_init()` completes, `kernel_main()` calls `kernel::userspace_boot::boot_userspace()`:
 
 - Loads `/sbin/exo-init-server` from the root ExoFS disk.
-- `/lib/ld-exo.so` (`loader/src/`: `entry.rs`, `elf/`, `dynamic_linker/`, `security/`, `alloc_mmap.rs`, `syscall.rs`) handles dynamic linking, relocation application, TLS setup, and security/capability checks before transferring control to PID 1.
+- `/lib/ld-exo.so` (`loader/src/`: `entry.rs`, `elf/`, `dynamic_linker/`, `security/`, `syscall.rs`) handles dynamic linking, relocation application, TLS setup, and security/capability checks before transferring control to PID 1.
 - On the BSP, `kernel_main()` finishes by entering `kernel::arch::x86_64::run_scheduler_idle()` (or triggering the self-destruct test when compiled with `--cfg exophoenix_resurrection_test`).
 
 ---
