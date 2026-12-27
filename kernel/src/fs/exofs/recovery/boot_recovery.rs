@@ -39,6 +39,18 @@ pub trait BlockDevice: Send + Sync {
     /// Implementations must guarantee that `buf.len() == block_size()`.
     fn write_block(&self, lba: u64, buf: &[u8]) -> ExofsResult<()>;
 
+    /// Reads several blocks that follow each other. A driver that can do it in one request should.
+    fn read_blocks(&self, lba: u64, out: &mut [u8]) -> ExofsResult<()> {
+        let mut blocks = out.chunks_exact_mut(self.block_size() as usize).enumerate();
+        blocks.try_for_each(|(i, block)| self.read_block(lba + i as u64, block))
+    }
+
+    /// Writes several blocks that follow each other.
+    fn write_blocks(&self, lba: u64, bytes: &[u8]) -> ExofsResult<()> {
+        let mut blocks = bytes.chunks_exact(self.block_size() as usize).enumerate();
+        blocks.try_for_each(|(i, block)| self.write_block(lba + i as u64, block))
+    }
+
     /// Returns the size of a block in bytes (e.g., 512, 4096).
     fn block_size(&self) -> u32;
 

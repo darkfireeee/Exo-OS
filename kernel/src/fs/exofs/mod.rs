@@ -12,6 +12,7 @@ pub mod platform;
 pub mod posix_bridge;
 pub mod recovery;
 pub mod storage;
+pub mod store;
 pub mod syscall;
 
 /// Unit tests, integration, fuzz (spec 2.0)

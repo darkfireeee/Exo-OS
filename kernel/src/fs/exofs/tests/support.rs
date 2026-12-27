@@ -99,6 +99,12 @@ impl MockBlockDevice {
         storage.copy_from_slice(data);
     }
 
+    /// Changes a block without anybody knowing.
+    pub(crate) fn change(&self, lba: u64, f: impl FnOnce(&mut [u8])) {
+        let size = self.block_size as usize;
+        f(&mut self.storage.lock()[lba as usize * size..][..size]);
+    }
+
     pub(crate) fn clear_op_log(&self) {
         self.op_log.lock().clear();
     }
