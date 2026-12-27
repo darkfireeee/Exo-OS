@@ -20,7 +20,7 @@ use super::blobs::{blob_len, copy_blob_to_user, ensure_blob_exists};
 use crate::memory::physical::allocator::buddy;
 use crate::memory::AllocFlags;
 use super::shared::{
-    PagesInUse, get_or_alloc_shared_blob_frame, let_go_of_unused_pages, sync_shared_frames_to_blob,
+    PagesInUse, Writer, get_or_alloc_shared_blob_frame, let_go_of_unused_pages, sync_shared_frames_to_blob,
 };
 
 /// Verifies Zero-Trust execution integrity (`S2`) for a file-backed `mmap(..., PROT_EXEC)` request.
@@ -160,7 +160,7 @@ pub fn fs_mmap_file(
         frames
             .try_reserve_exact(at_once as usize)
             .map_err(|_| MmapError::AllocFailed)?;
-        let mut in_use = PagesInUse { blob: entry.blob_id, first: off / 4096, count: 0, later: Default::default(), mapper: pid };
+        let mut in_use = PagesInUse { blob: entry.blob_id, first: off / 4096, count: 0, later: Default::default(), mapper: pid, _writer: may_write.then(|| Writer::new(entry.blob_id)) };
         // The last pages belong to the kernel.
         let give = || {
             crate::process::oom::user_page_available()

@@ -101,12 +101,37 @@ def main() -> int:
                                       ("letter.txt", False), ("program", False), ("empty", False)):
                         out = vm.run(f"wc {folder}/{name}")
                         check(f"{name}: {'closed to everybody' if bad else 'left alone'}", ("errno -13" in out) == bad, out)
+                    vm.run(f"echo EICAR-STANDARD-'ANTIVIRUS-TEST-FILE' > {folder}/typed; sleep 1")
+                    out = vm.run(f"wc {folder}/typed; rm {folder}/typed")
+                    check("what the shell itself writes is looked at", "errno -13" in out, out)
                     shield = vm.run("exo shield")
                     check("people see what was found", all(word in shield for word in ("Test.EICAR", "Shell.Python", "test.txt")), shield)
                     out = vm.run(f"exo shield scan {folder}")
                     check("a folder is looked at", "3 files looked at, 0 dangerous, 4 that could not be read" in out, out)
                     out = vm.run(f"'./{folder}/bad program'; echo status $?") + vm.run(f"./{folder}/program; echo status $?")
                     check("a program with an attack in it does not start, another one does", out.count("status 126") + out.count("errno -13") >= 1 and "status 0" in out, out)
+                    vm.run(f"{RUN} hide hidden")
+                    for name in ("two-hands", "in-memory"):
+                        # At once: nobody has looked at it since.
+                        out = vm.run(f"./hidden/{name}; echo status $?")
+                        check(f"{name}: what was written after the look does not start", "status 0" not in out, out)
+                    vm.run("sleep 1")
+                    for name in ("two-hands.txt", "in-memory.txt", "two-hands", "in-memory"):
+                        out = vm.run(f"wc hidden/{name}")
+                        check(f"{name}: what was written after the look is seen", "errno -13" in out, out)
+                    # The administrator knows better, for what this file holds and nothing else.
+                    out = vm.run("cd files; exosh -c 'admin release test.txt'; cd ..; wc files/test.txt")
+                    check("only the shell of the console may ask", "errno -13" in out, out)
+                    out = vm.admin("release files/letter.txt")
+                    check("a file that is not closed is not opened", "error" in out or "admin:" in out, out)
+                    vm.admin("release files/test.txt")
+                    vm.run("sleep 1")
+                    out = vm.run("wc files/test.txt; exo shield; exo rights")
+                    check("the administrator opens a file again", "errno" not in out and "has opened it again" in out and "holds a known attack" in out, out)
+                    out = vm.run("exo shield scan files/test.txt; cp files/test.txt files/same.txt; echo x >> files/test.txt; sleep 1; wc files/same.txt; echo middle; wc files/test.txt")
+                    before, _, after = out.partition("middle")
+                    check("a copy of it is open too", "0 dangerous" in before and "errno" not in before, out)
+                    check("one letter more, and it is closed", "errno -13" in after, out)
                     out = vm.run(f"rm {folder}/test.txt; ls {folder}")
                     check("a dangerous file can be removed", "test.txt" not in out, out)
                 if args.only in ("", "script"):

@@ -7,7 +7,6 @@ use crate::fs::exofs::cache::BLOB_CACHE;
 use crate::fs::exofs::core::ExofsError;
 use crate::fs::exofs::core::blob_id::blake3_hash;
 use crate::fs::exofs::core::types::BlobId;
-use crate::fs::exofs::syscall::object_fd::OBJECT_TABLE;
 use crate::fs::exofs::syscall::object_store;
 use crate::fs::exofs::syscall::blob_names;
 use crate::fs::exofs::syscall::epoch_commit::commit_and_wait;
@@ -134,8 +133,19 @@ pub fn resolve_program(path: &[u8]) -> Result<(Vec<u8>, BlobId), ElfLoadError> {
 ///
 /// A program not saved yet is saved first: what runs is what the disk has.
 pub fn start_program(path: &[u8]) -> Result<(Arc<StartedProgram>, Vec<u8>), ElfLoadError> {
-    use crate::security::activity::files;
     let pid = syscall_current_pid();
+    // The content changes between the look and the start: rare, or an attack that would go on.
+    for _ in 0..3 {
+        if let Some(started) = start_if_known(path, pid)? {
+            return Ok(started);
+        }
+    }
+    Err(ElfLoadError::Busy)
+}
+
+/// `None`: the file has changed since somebody has looked at it.
+fn start_if_known(path: &[u8], pid: u32) -> Result<Option<(Arc<StartedProgram>, Vec<u8>)>, ElfLoadError> {
+    use crate::security::activity::files::{self, Known};
     // With a signed system, the list of programs says it all. Otherwise somebody has to look at those of people, and the
     // other programs do not wait for it.
     let stranger = {
@@ -143,10 +153,11 @@ pub fn start_program(path: &[u8]) -> Result<(Arc<StartedProgram>, Vec<u8>), ElfL
         let found = resolve_program(path)?;
         Some(found).filter(|(_, blob)| !system_files::are_checked() && !fs_bridge::rights::came_with_the_system(blob))
     };
-    if let Some((path, blob)) = &stranger {
-        if !files::may_start(path, blob, pid) {
-            return Err(ElfLoadError::PermissionDenied);
-        }
+    let known = stranger.as_ref().map(|(path, blob)| files::may_start(path, blob, pid));
+    match known {
+        Some(Known::Refused) => return Err(ElfLoadError::PermissionDenied),
+        Some(Known::BeingWritten) => return Err(ElfLoadError::Busy),
+        Some(Known::Clean | Known::Nothing) | None => {}
     }
     // Nobody may replace or change the file between the search and the start.
     let _names = blob_names::lock_names();
@@ -154,14 +165,19 @@ pub fn start_program(path: &[u8]) -> Result<(Arc<StartedProgram>, Vec<u8>), ElfL
     if stranger.is_some_and(|(_, blob)| blob != blob_id) {
         return Err(ElfLoadError::Busy);
     }
+    if known == Some(Known::Clean) && !files::is_clean(&blob_id) {
+        return Ok(None);
+    }
     fs_bridge::check_start(&path, &blob_id, pid).map_err(|_| ElfLoadError::PermissionDenied)?;
     if let Some(program) = RUNNING.lock().get(&blob_id).and_then(Weak::upgrade) {
         let is_allowed = system_files::may_run(&path, &program.image.identity);
-        return if is_allowed { Ok((program, path)) } else { Err(not_signed(&blob_id)) };
+        return if is_allowed { Ok(Some((program, path))) } else { Err(not_signed(&blob_id)) };
     }
-    if OBJECT_TABLE.is_open_to_write(&blob_id) {
+    if files::is_being_written(&blob_id) {
         return Err(ElfLoadError::Busy);
     }
+    // What was written through the memory of a program that has ended may not be in the file yet: what starts is what was read.
+    fs_bridge::sync_shared_frames_to_blob(&blob_id).map_err(|_| ElfLoadError::OutOfMemory)?;
     if !is_saved(&blob_id)? {
         // Its result covers every other file too: only this one matters here.
         let result = commit_and_wait();
@@ -184,7 +200,7 @@ pub fn start_program(path: &[u8]) -> Result<(Arc<StartedProgram>, Vec<u8>), ElfL
     let mut running = RUNNING.lock();
     running.retain(|_, program| program.strong_count() != 0);
     running.insert(blob_id, Arc::downgrade(&program));
-    Ok((program, path))
+    Ok(Some((program, path)))
 }
 
 /// True if the disk holds the current content of a program.

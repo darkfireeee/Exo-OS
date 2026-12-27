@@ -36,6 +36,41 @@ pub(super) struct PagesInUse {
     /// Those that were touched since.
     pub(super) later: Mutex<BTreeSet<u64>>,
     pub(super) mapper: u32,
+    /// Whether what is written there goes to the file.
+    pub(super) _writer: Option<Writer>,
+}
+
+/// Files that somebody may change through their memory, without any call, and by how many areas.
+static WRITTEN_IN_MEMORY: Mutex<BTreeMap<BlobId, u32>> = Mutex::new(BTreeMap::new());
+
+/// One area of memory that may change a file.
+pub(super) struct Writer(BlobId);
+
+impl Writer {
+    pub(super) fn new(blob: BlobId) -> Self {
+        *WRITTEN_IN_MEMORY.lock().entry(blob).or_insert(0) += 1;
+        Self(blob)
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        let mut all = WRITTEN_IN_MEMORY.lock();
+        let left = all.get_mut(&self.0).map_or(0, |count| {
+            *count -= 1;
+            *count
+        });
+        if left == 0 {
+            all.remove(&self.0);
+            drop(all);
+            // Now it can be known what the file is.
+            crate::security::activity::files::closed(&self.0);
+        }
+    }
+}
+
+pub fn is_written_in_memory(blob: &BlobId) -> bool {
+    WRITTEN_IN_MEMORY.lock().contains_key(blob)
 }
 
 impl PagesInUse {

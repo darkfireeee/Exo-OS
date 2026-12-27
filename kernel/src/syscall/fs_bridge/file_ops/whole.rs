@@ -42,6 +42,8 @@ pub fn fs_truncate(path: &[u8], length: u64, pid: u32) -> Result<i64, FsBridgeEr
     let done = resize_regular_blob(blob_id, length);
     if let Some(was) = was {
         crate::security::activity::closed(&blob_id, was, pid);
+    } else {
+        crate::security::activity::files::closed(&blob_id);
     }
     done.map(|()| 0)
 }

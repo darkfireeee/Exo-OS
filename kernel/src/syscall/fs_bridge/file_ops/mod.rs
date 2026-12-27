@@ -23,7 +23,7 @@ pub use read_write::{
 pub use shared::{
     SHARED_BLOB_FRAMES, SharedBlobPage, SharedFrames, cut_shared_frames,
     get_or_alloc_shared_blob_frame, sync_all_shared_frames, sync_blob_write_to_shared_frames,
-    sync_shared_frames_to_blob,
+    is_written_in_memory, sync_shared_frames_to_blob,
 };
 pub use whole::{
     fs_copy_file_range, fs_fadvise64, fs_fallocate, fs_fsync, fs_ftruncate, fs_sendfile,

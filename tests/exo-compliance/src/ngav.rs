@@ -561,6 +561,46 @@ fn bring(folder: &Path) -> Answer {
     Ok(())
 }
 
+/// Files that are good when `exo_shield` reads them, and not when their writer leaves: the first one to leave has done nothing.
+fn hide(folder: &Path) -> Answer {
+    fs::create_dir_all(folder)?;
+    let test = ["EICAR-STANDARD-", "ANTIVIRUS-TEST-FILE"].concat();
+    let own = fs::read("/proc/self/exe").or_else(|_| fs::read("/bin/true"))?;
+    let look = || std::thread::sleep(std::time::Duration::from_millis(900));
+    // Two hands on the same file.
+    for (name, content) in [("two-hands.txt", &b"A letter.\n"[..]), ("two-hands", &own)] {
+        let path = folder.join(name);
+        fs::write(&path, content)?;
+        let [first, mut second] = [(); 2].map(|()| OpenOptions::new().append(true).open(&path));
+        drop(first?);
+        look();
+        second.as_mut().map_err(|error| std::io::Error::from(error.kind()))?.write_all(test.as_bytes())?;
+    }
+    // Through the memory, without any call.
+    for (name, content) in [("in-memory.txt", vec![b' '; 4096]), ("in-memory", [&own[..], &[b' '; 4096]].concat())] {
+        let path = folder.join(name);
+        fs::write(&path, &content)?;
+        let file = OpenOptions::new().read(true).write(true).open(&path)?;
+        // SAFETY: a new area, that shows the file.
+        let at = unsafe { syscall6(SYS_MMAP, 0, content.len() as u64, PROT_READ | PROT_WRITE, MAP_SHARED, file.as_raw_fd() as u64, 0) };
+        if at < 0 {
+            return Err(std::io::Error::from_raw_os_error(-at as i32));
+        }
+        drop(file);
+        look();
+        // SAFETY: the last bytes of the area, that is given back after that.
+        unsafe {
+            (at as *mut u8).add(content.len() - 100).copy_from(test.as_ptr(), test.len());
+            syscall2(SYS_MUNMAP, at as u64, content.len() as u64);
+        }
+    }
+    use std::os::unix::fs::PermissionsExt;
+    for name in ["two-hands", "in-memory"] {
+        fs::set_permissions(folder.join(name), fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
+}
+
 pub fn run(what: &str, folder: &str) -> Result<(), String> {
     let folder = Path::new(folder);
     let done = match what {
@@ -571,6 +611,7 @@ pub fn run(what: &str, folder: &str) -> Result<(), String> {
         }
         "use" => use_well(folder),
         "bring" => bring(folder),
+        "hide" => hide(folder),
         "random" => return random(folder),
         "sink" => sink(),
         way if BAD.contains(&way) => harm(way, folder, (0..FILES).collect(), &mut Dice(1)),

@@ -97,15 +97,15 @@ fn look_at(blob: &BlobId, secret: u64) -> Option<Shape> {
 pub fn opening(path: &[u8], existing: Option<&BlobId>, reads: bool, writes: bool, pid: u32) -> Option<Shape> {
     if writes {
         written_after_an_attack(path, pid);
+        if let Some(blob) = existing.filter(|_| is_looked_at(path, pid)) {
+            files::written(path, blob, pid);
+        }
     }
     let story = story_of(pid)?;
     let secret = existing.map(secret_of);
     // Its own files are not counted, but one of them may be where the content of others goes, unreadable.
     if let (Some(blob), Some(secret), true) = (existing, secret, writes) {
         if was_made_by(secret, &story) {
-            if is_kept(path) {
-                files::written(path, blob, pid);
-            }
             return look_at(blob, secret).filter(|now| !now.is_noise()).map(|_| Shape::NOTHING);
         }
     }
@@ -114,9 +114,6 @@ pub fn opening(path: &[u8], existing: Option<&BlobId>, reads: bool, writes: bool
         return existing.is_none().then_some(Shape::NOTHING);
     }
     note_folder(&story, path);
-    if let Some(blob) = existing.filter(|_| writes) {
-        files::written(path, blob, pid);
-    }
     let Some(blob) = existing else {
         story.add(Did::Make, 1);
         return Some(Shape::NOTHING);
@@ -136,6 +133,13 @@ pub fn opening(path: &[u8], existing: Option<&BlobId>, reads: bool, writes: bool
     }
     take_in_hand(&story, *blob, was, false);
     Some(was)
+}
+
+/// Whether `exo_shield` looks at what `pid` writes there: a command of a person, or what a person works with. The servers write
+/// what everybody sends them, their journal first: nobody closes it by writing a known attack in it.
+fn is_looked_at(path: &[u8], pid: u32) -> bool {
+    use crate::security::ipc_policy::{service_class_of, ServiceClass};
+    is_kept(path) && (story_of(pid).is_some() || matches!(service_class_of(crate::process::core::pid::Pid(pid)), ServiceClass::Exosh | ServiceClass::ExoCompositor))
 }
 
 fn note_folder(story: &Story, path: &[u8]) {
@@ -161,17 +165,21 @@ fn written_after_an_attack(path: &[u8], pid: u32) {
 
 /// A new file has its number.
 pub fn made(path: &[u8], blob: &BlobId, pid: u32) {
+    if is_looked_at(path, pid) {
+        files::written(path, blob, pid);
+    }
     if let Some(story) = story_of(pid) {
         note_made(secret_of(blob), &story);
         if is_kept(path) {
             story.kept.has_put(path, blob);
-            files::written(path, blob, pid);
         }
     }
 }
 
 /// A file that could be changed is closed. `was`: what `opening` has answered.
 pub fn closed(blob: &BlobId, was: Shape, pid: u32) {
+    // Whoever it was: somebody may write in a file without having any story.
+    files::closed(blob);
     if let Some(story) = story_of(pid) {
         // By another number, or by one of its children: a file is only done with when nobody can write in it.
         let is_open = if removable::is_on_a_stick(blob) { removable::is_open(blob) } else { OBJECT_TABLE.is_open_to_write(blob) };
@@ -191,7 +199,6 @@ pub fn closed(blob: &BlobId, was: Shape, pid: u32) {
         if is_free && !was_told && !compare(&story, blob, was) {
             story.kept.is_well(blob);
         }
-        files::closed(blob);
     }
 }
 

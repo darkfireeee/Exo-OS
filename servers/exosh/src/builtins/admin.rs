@@ -1,5 +1,5 @@
 //! `admin settings COMMAND`, `admin programs COMMAND`, `admin log`, `admin disk check`, `admin restart SERVER`,
-//! `admin release NUMBER`, `admin switch`, `admin --password`.
+//! `admin release NUMBER`, `admin release PATH`, `admin switch`, `admin --password`.
 //!
 //! The session has no right on the system, and nobody has them all: the password of the administrator gives one command a
 //! token for one part of the system. `init` checks it and starts the command itself: the shell only carries both. Nobody but
@@ -7,7 +7,7 @@
 
 use crate::terminal::{read_shell_key_poll, set_tty_echo};
 use crate::types::{ShellKey, ShellState};
-use crate::util::{print_errno, write_all};
+use crate::util::{absolute_path, first_token, print_errno, write_all, PATH_MAX};
 use exo_syscall_abi as syscall;
 
 const INIT_ENDPOINT: u64 = 1;
@@ -87,7 +87,8 @@ fn ask_init(kind: u32, password: &Secret, rest: &[u8]) -> Result<u32, i64> {
     let sent = syscall::send_with_token(INIT_ENDPOINT, kind, &content[..end], 1000);
     wipe(&mut content);
     if sent < 0 {
-        return Err(sent);
+        // Without a token, nobody was asked anything: this is not a wrong password.
+        return Err(if sent == syscall::EACCES { syscall::EPERM } else { sent });
     }
     let flags = syscall::IPC_FLAG_TIMEOUT | 1000;
     let mut reply = Reply { status: 0, data: [0; 56] };
@@ -127,12 +128,18 @@ fn choose(old: &Secret) -> Option<Secret> {
 }
 
 /// What `init` understands: a letter, then the command.
-fn request_of(rest: &[u8]) -> Option<Vec<u8>> {
+fn request_of(rest: &[u8], cwd: &[u8]) -> Option<Vec<u8>> {
     let (right, command) = rest.split_at(rest.iter().position(|&byte| byte == b' ').unwrap_or(rest.len()));
     let command = command.trim_ascii();
     match right {
         b"switch" => return command.is_empty().then(|| b"x".to_vec()),
         b"log" if command.is_empty() => return Some(b"lcat /var/log/system.log".to_vec()),
+        // A file, and not the number of a program: `init` does not know in which folder the shell is.
+        b"release" if !command.first()?.is_ascii_digit() => {
+            let mut path = [0u8; PATH_MAX];
+            let size = absolute_path(cwd, first_token(command).0, &mut path)?;
+            return Some([b"f", &path[..size]].concat());
+        }
         _ => {}
     }
     let letter = match right {
@@ -152,7 +159,7 @@ pub fn cmd_admin(rest: &[u8], state: &mut ShellState) {
     state.last_status = 1;
     let rest = rest.trim_ascii();
     let changes = rest == b"--password";
-    let request = request_of(rest);
+    let request = request_of(rest, state.cwd());
     if request.is_none() && !changes {
         write_all(b"admin settings COMMAND   changes the settings (/etc)\n");
         write_all(b"admin programs COMMAND   changes the programs (/bin, /lib, /usr, /apps)\n");
@@ -160,6 +167,7 @@ pub fn cmd_admin(rest: &[u8], state: &mut ShellState) {
         write_all(b"admin disk check|repair  checks the disk\n");
         write_all(b"admin restart SERVER     starts a server again\n");
         write_all(b"admin release NUMBER     lets a program that is held go on, `always` after it: and does not hold it for that again\n");
+        write_all(b"admin release PATH       opens a file again, that was closed for what it holds\n");
         write_all(b"admin switch             starts the kernel again under the programs (ExoPhoenix)\n");
         write_all(b"admin --password         changes the password\n");
         state.last_status = 2;
@@ -215,6 +223,7 @@ pub fn cmd_admin(rest: &[u8], state: &mut ShellState) {
         Err(syscall::EACCES) => {}
         Err(syscall::EAGAIN) => write_all(b"admin: too many wrong passwords, wait a little\n"),
         Err(syscall::ESRCH) => write_all(b"admin: no such server\n"),
+        Err(syscall::ETXTBSY) => write_all(b"admin: a program is still writing in this file\n"),
         Err(syscall::E2BIG) => write_all(b"admin: this command is too long: put it in a file\n"),
         Err(error) => print_errno(b"admin", error),
     }

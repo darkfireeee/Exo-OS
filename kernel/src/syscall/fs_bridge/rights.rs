@@ -63,6 +63,16 @@ pub fn put_in_quarantine(blob: BlobId) {
     });
 }
 
+/// The administrator opens it again: its owner and its mode say its levels, as for any other file.
+pub fn take_out_of_quarantine(blob: BlobId) {
+    attributes::update(blob, |rights| {
+        // Its owner may have changed them meanwhile.
+        if rights.label == QUARANTINE.encode() {
+            rights.label = 0;
+        }
+    });
+}
+
 /// The levels of a file. Those that it was created with, or else what its owner and its mode say.
 fn label_of(rights: &Attributes) -> SecurityLabel {
     let is_for_all = rights.mode & attributes::OTHERS_WRITE != 0 && rights.mode & S_IFMT != S_IFREG;

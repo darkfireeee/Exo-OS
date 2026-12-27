@@ -2,7 +2,7 @@
 
 use crate::syscall::table::common::*;
 use crate::syscall::numbers::*;
-use crate::syscall::validation::{copy_from_user, copy_to_user, check_user_buffer};
+use crate::syscall::validation::{copy_from_user, copy_to_user, check_user_buffer, read_user_path};
 
 /// `exo_cap_create(type, rights, target_pid, token_out_ptr)` -> handle or errno.
 pub fn sys_exo_cap_create(
@@ -233,7 +233,7 @@ pub fn sys_exo_shield_drain(
     _a6: u64,
 ) -> i64 {
     stat_inc(SYS_EXO_SHIELD_DRAIN);
-    use crate::security::shield_feed::{ShieldEvent, SHIELD_EVENT_SIZE};
+    use crate::security::{ipc_policy::ServiceClass, shield_feed::{ShieldEvent, SHIELD_EVENT_SIZE}};
 
     let caller_pid = crate::syscall::fast_path::syscall_current_pid();
     if caller_pid == 0 {
@@ -241,7 +241,7 @@ pub fn sys_exo_shield_drain(
     }
     let class = crate::security::ipc_policy::service_class_of(crate::process::core::pid::Pid(caller_pid));
     if cmd_and_pid >> 32 == 4 {
-        use crate::security::{ipc_policy::ServiceClass, shield_feed::{event_type, parent_of, push_event, severity}};
+        use crate::security::{shield_feed::{event_type, parent_of, push_event, severity}};
         let client = cmd_and_pid as u32;
         match class {
             ServiceClass::CryptoServer => push_event(client, event_type::CAPABILITY, severity::HIGH, 0, caller_pid.into(), 0),
@@ -249,6 +249,16 @@ pub fn sys_exo_shield_drain(
             _ => return EACCES,
         }
         return 0;
+    }
+    if cmd_and_pid >> 32 == 20 {
+        // A file that `exo_shield` has closed to everybody: `init` has asked for the password of the administrator.
+        if class != ServiceClass::InitServer {
+            return EPERM;
+        }
+        return match read_user_path(buf_ptr) {
+            Ok(path) => crate::security::activity::files::forgive(path.as_bytes(), caller_pid).map_or_else(|error| error.to_errno(), |()| 0),
+            Err(error) => error.to_errno(),
+        };
     }
     // Only exo_shield drains the feed or issues kernel containment updates.
     if class != crate::security::ipc_policy::ServiceClass::ExoShield {

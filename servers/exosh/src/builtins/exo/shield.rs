@@ -28,6 +28,8 @@ fn since(seconds: u64) -> String {
 
 /// `judge::Why::DangerousFile`.
 const DANGEROUS_FILE: u8 = 14;
+/// `judge::GOES_ON`.
+const GOES_ON: u8 = 2;
 /// `judge::Why::LooksLikeAnAttack`.
 const BY_THE_MODEL: u8 = 16;
 
@@ -117,6 +119,7 @@ pub fn show(state: &mut ShellState) {
     };
     let (lines, confined, now) = (status.u32(0), status.u32(4), status.u64(24));
     write_all(format!("{confined} programs held or confined, {} refusals heard, {} lost\n", status.u64(8), status.u64(16)).as_bytes());
+    let mut some_are_closed = false;
     for rank in 0..lines {
         let Ok(line) = ask(syscall::SHIELD_LINE, rank) else { break };
         let (pid, times, at) = (line.u32(0), line.u32(4), line.u64(8));
@@ -134,7 +137,9 @@ pub fn show(state: &mut ShellState) {
         };
         let ago = since(now.saturating_sub(at) / 1000);
         let text = if why == DANGEROUS_FILE {
-            format!("{ago:>7} ago  {pid:>5} has written {name}: it holds {}, and nobody opens it any more\n", rule(line.u32(20)))
+            let what_now = if is_over == GOES_ON { "and the administrator has opened it again" } else { "and nobody opens it any more" };
+            some_are_closed |= is_over != GOES_ON;
+            format!("{ago:>7} ago  {pid:>5} has written {name}: it holds {}, {what_now}\n", rule(line.u32(20)))
         } else {
             // What the model has looked at above all.
             let above_all = syscall::SHIELD_COLUMNS.get(line.u32(20) as usize).filter(|_| why == BY_THE_MODEL);
@@ -145,6 +150,9 @@ pub fn show(state: &mut ShellState) {
     }
     if confined != 0 {
         write_all(b"admin release NUMBER lets a program go on, exo shield end NUMBER ends it and gives the files back\n");
+    }
+    if some_are_closed {
+        write_all(b"admin release PATH opens a file again, if you know that it is not dangerous: rm PATH removes it\n");
     }
     state.last_status = 0;
 }

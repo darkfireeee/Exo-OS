@@ -332,6 +332,7 @@ pub fn shield_reason(why: u8) -> &'static str {
         11 => "gives its keyboard and its screen to the network",
         12 => "was turning files into noise, as those who ask for a ransom",
         13 => "was sending many files away",
+        14 => "holds a known attack",
         15 => "was emptying file after file",
         16 => "was doing a little of all that attacks do",
         17 => "was changing files when the machine stopped",

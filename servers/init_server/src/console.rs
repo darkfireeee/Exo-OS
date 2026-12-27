@@ -171,6 +171,7 @@ pub fn run(payload: &[u8], asked_by: u32) -> Answer<'_> {
         return match (right, number) {
             (b'r', _) => Answer::Restart(request),
             (b'x', _) => Answer::Now(switch()),
+            _ if request.starts_with(b"/") => Answer::Now(open_again(request)),
             (_, Some(pid)) => Answer::Release(pid, is_for_ever),
             _ => Answer::Now(syscall::EINVAL),
         };
@@ -190,6 +191,17 @@ fn switch() -> i64 {
     /// `PHOENIX_REASON_FORCE_SYSCALL`, in the kernel.
     const ASKED: u64 = 1;
     call(syscall::SYS_EXO_PHOENIX_FORCE, ASKED, 0, 0)
+}
+
+/// Opens again a file that `exo_shield` has closed to everybody. The kernel asks it to keep what the file holds. 0, or an error.
+fn open_again(path: &[u8]) -> i64 {
+    /// `sys_exo_shield_drain`, in the kernel.
+    const FORGIVE: u64 = 20 << 32;
+    let mut text = [0u8; syscall::IPC_INLINE_PAYLOAD_SIZE];
+    // The end stays 0.
+    let Some(place) = text[..syscall::IPC_INLINE_PAYLOAD_SIZE - 1].get_mut(..path.len()) else { return syscall::E2BIG };
+    place.copy_from_slice(path);
+    call(syscall::SYS_EXO_SHIELD_DRAIN, text.as_ptr() as u64, 0, FORGIVE)
 }
 
 /// Asks `exo_shield` to let a program go. 0, or an error.

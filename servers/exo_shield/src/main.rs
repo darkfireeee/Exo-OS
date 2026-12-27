@@ -10,7 +10,7 @@ use core::mem::size_of;
 use exo_shield::conduct::Seen;
 use exo_shield::decisions::{self, Decision, Decisions, TEXT};
 use exo_shield::rules::{Rules, OVERLAP};
-use exo_shield::judge::{self, Alert, Event, Judge, Role, Verdict, NAME};
+use exo_shield::judge::{self, Alert, Event, Judge, Role, Verdict, Why, NAME};
 use exo_syscall_abi as syscall;
 use exo_syscall_abi::{
     monotonic_ms, Question, ANSWER_ALWAYS, ANSWER_FOLDER, ANSWER_NO, ANSWER_YES, SHIELD_ANSWER, SHIELD_DECISION, SHIELD_END, SHIELD_FORGET, SHIELD_QUESTION, SHIELD_ENDPOINT, SHIELD_LINE, SHIELD_LOOK, SHIELD_RELEASE, SHIELD_RULE, SHIELD_STATUS, SHIELD_STORY, SVC_EXOSH, SVC_EXO_COMPOSITOR, SVC_EXO_SHIELD, SVC_INIT_SERVER,
@@ -327,6 +327,8 @@ struct File {
     number: u32,
     pid: u32,
     size: u64,
+    /// Not 0: the administrator says that it is not what it looks like.
+    is_forgiven: u64,
     path: [u8; 88],
 }
 
@@ -383,24 +385,65 @@ fn look_into(number: u32, size: u64) -> Option<usize> {
     search.and_then(|search| rules.end(&search))
 }
 
+/// What a file that the kernel has offered holds, all of it, as a hash.
+fn content_of(number: u32, size: u64) -> [u8; 32] {
+    /// The kernel offers no more of a file, and a person who asks for a look says no size.
+    const LARGEST: u64 = 64 << 20;
+    let mut reader = READER.lock();
+    let piece = &mut reader.piece[..PIECE];
+    let (mut hasher, mut at) = (blake3::Hasher::new(), 0u64);
+    while at < size.min(LARGEST) {
+        // SAFETY: `piece` with its size.
+        let count = unsafe { syscall::syscall4(syscall::SYS_EXO_SHIELD_DRAIN, piece.as_mut_ptr() as u64, PIECE as u64, READ_FILE << 32 | u64::from(number), at) };
+        let Some(read @ [_, ..]) = usize::try_from(count).ok().and_then(|count| piece.get(..count)) else { break };
+        hasher.update(read);
+        at += read.len() as u64;
+    }
+    *hasher.finalize().as_bytes()
+}
+
+/// Whether the administrator has opened a dangerous file again. They have opened what it holds: with one more letter, or for
+/// another file of the same name, it does not count.
+fn is_accepted(number: u32, size: u64, forgiven: Option<[u8; NAME]>) -> bool {
+    let code = content_of(number, size);
+    if KEPT.lock().decisions.accepts(&code, Why::DangerousFile) {
+        return true;
+    }
+    let Some(name) = forgiven else { return false };
+    let decision = Decision { code, why: Why::DangerousFile as u32, name: core::array::from_fn(|i| name[i]), ..Decision::NONE };
+    match add_decision(decision) {
+        // Only until the machine stops: the journal says so.
+        Ok(()) | Err(syscall::EIO) => true,
+        Err(_) => {
+            syscall::boot_log(b"exo_shield: this answer cannot be kept, the file stays closed\n");
+            false
+        }
+    }
+}
+
 /// Looks at the files that programs have written. `true`: there are more.
 fn look_at_files(judge: &mut Judge) -> bool {
     /// Between two looks at the messages.
     const AT_ONCE: u64 = 16 << 20;
     let mut done = 0;
     while done < AT_ONCE {
-        let mut file = File { number: 0, pid: 0, size: 0, path: [0; 88] };
+        let mut file = File { number: 0, pid: 0, size: 0, is_forgiven: 0, path: [0; 88] };
         // SAFETY: `file` lives through the call, with its size.
         let found = unsafe { syscall::syscall3(syscall::SYS_EXO_SHIELD_DRAIN, &raw mut file as u64, size_of::<File>() as u64, NEXT_FILE << 32) };
         if found != 1 {
             return false;
         }
-        let rule = look_into(file.number, file.size);
+        let forgiven = (file.is_forgiven != 0).then(|| leaf(&file.path));
+        let rule = look_into(file.number, file.size).filter(|_| !is_accepted(file.number, file.size, forgiven));
         // SAFETY: only numbers.
         unsafe { syscall::syscall3(syscall::SYS_EXO_SHIELD_DRAIN, 0, rule.is_some().into(), JUDGED_FILE << 32 | u64::from(file.number)) };
         if let Some(rule) = rule {
             judge.dangerous_file(file.pid, leaf(&file.path), rule as u32, monotonic_ms());
             syscall::boot_log(b"exo_shield: a dangerous file is closed, see `exo shield`\n");
+        }
+        if let Some(name) = forgiven.filter(|_| rule.is_none()) {
+            judge.file_is_back(name);
+            syscall::boot_log(b"exo_shield: the administrator has opened a dangerous file again\n");
         }
         // Even an empty one takes a while.
         done += file.size + (64 << 10);
@@ -483,7 +526,7 @@ fn answer(judge: &mut Judge, request: &Request) -> Reply {
             // SAFETY: only numbers.
             let file = unsafe { syscall::syscall3(syscall::SYS_EXO_SHIELD_DRAIN, 0, number.into(), FILE_OF << 32 | u64::from(request.sender_pid)) };
             let Ok(file @ 1..) = u32::try_from(file) else { return Reply::new(syscall::EINVAL) };
-            let rule = look_into(file, u64::MAX);
+            let rule = look_into(file, u64::MAX).filter(|_| !is_accepted(file, u64::MAX, None));
             // SAFETY: only numbers.
             unsafe { syscall::syscall3(syscall::SYS_EXO_SHIELD_DRAIN, 0, rule.is_some().into(), JUDGED_FILE << 32 | u64::from(file)) };
             reply.data[..4].copy_from_slice(&rule.map_or(0, |rule| rule as u32 + 1).to_le_bytes());

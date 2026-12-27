@@ -403,6 +403,13 @@ impl Judge {
         }
     }
 
+    /// The administrator has opened a dangerous file again.
+    pub fn file_is_back(&mut self, name: [u8; NAME]) {
+        for alert in self.alerts.iter_mut().filter(|alert| alert.why == Why::DangerousFile as u8 && alert.name == name) {
+            alert.is_over = GOES_ON;
+        }
+    }
+
     /// The process has ended: its number will be given to another one, that has done nothing.
     pub fn forget(&mut self, pid: u32) {
         for record in self.records.iter_mut().filter(|record| record.pid == pid) {
