@@ -3,11 +3,10 @@
 use crate::fs::exofs::syscall::object_fd::open_flags;
 
 use super::super::{
-    FIONBIO, F_GETFL, F_SETFL, FsBridgeError, LinuxPollFd, LinuxStat, O_CLOEXEC, O_NONBLOCK, POLLIN,
-    SEEK_SET, STAT_MODE_DIR, STAT_MODE_FILE, STAT_MODE_MASK, STAT_MODE_SYMLINK, current_cwd_for_pid,
-    fs_chdir, fs_close, fs_fcntl, fs_getdents64, fs_ioctl, fs_link, fs_lseek,
-    fs_lstat, fs_mkdir, fs_open, fs_openat, fs_poll, fs_read, fs_readlink, fs_rename, fs_rmdir,
-    fs_stat, fs_symlink, fs_unlink, fs_write,
+    FIONBIO, F_GETFL, F_SETFL, FsBridgeError, LinuxStat, O_NONBLOCK, SEEK_SET, STAT_MODE_DIR,
+    STAT_MODE_FILE, STAT_MODE_MASK, STAT_MODE_SYMLINK, current_cwd_for_pid, fs_chdir, fs_close,
+    fs_fcntl, fs_getdents64, fs_ioctl, fs_link, fs_lseek, fs_lstat, fs_mkdir, fs_open, fs_openat,
+    fs_read, fs_readlink, fs_rename, fs_rmdir, fs_stat, fs_symlink, fs_unlink, fs_write,
 };
 use super::support::{init_bridge, parse_dirent_names, write_u32_hex};
 

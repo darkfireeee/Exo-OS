@@ -1,7 +1,5 @@
 //! The switch itself, from the freeze to the first program that runs again.
 
-#[cfg(not(test))]
-use core::fmt::Write as _;
 use core::sync::atomic::Ordering;
 
 use crate::arch::x86_64::cpu::tsc;
@@ -14,7 +12,9 @@ use exo_phoenix_ssr::metrics::{
 };
 #[cfg(not(test))]
 use exo_phoenix_ssr::metrics::PHOENIX_FLAG_DEGRADED_FREEZE_TIMEOUT;
-use super::{IOMMU_DRAIN_CONFIRMED, PHOENIX_CYCLE_COUNTER, PHOENIX_FALLBACK_EPOCH};
+use super::{PHOENIX_CYCLE_COUNTER, PHOENIX_FALLBACK_EPOCH};
+#[cfg(test)]
+use super::IOMMU_DRAIN_CONFIRMED;
 use super::devices::{
     mask_all_msi_msix, reset_irq_watchdogs_after_restore, stage_hard_revoke_iommu,
     stage_soft_revoke_iommu,

@@ -162,7 +162,7 @@ pub(crate) fn before_a_save() -> bool {
         write_copies(story, *is_held);
         describe(story, *is_held, &mut list, &mut copies);
     }
-    let mut written = WRITTEN.lock();
+    let written = WRITTEN.lock();
     if copies.is_empty() && written.1.is_empty() {
         // Nothing before, and nothing now. A loss that comes in between says so again.
         if all.is_empty() {

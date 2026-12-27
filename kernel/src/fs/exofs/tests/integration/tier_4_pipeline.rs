@@ -1,11 +1,8 @@
 use super::support::{
-    close_fd, install_mock_disk, open_path, open_path_atomic, open_rdwr, read_at, readdir_fd,
-    reset_state, write_at,
+    close_fd, install_mock_disk, open_path, open_path_atomic, open_rdwr, read_at, reset_state,
+    write_at,
 };
 use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
-use crate::fs::exofs::core::{BlobId, ObjectId};
-use crate::fs::exofs::path::path_component::validate_component;
-use crate::fs::exofs::path::path_index::{mount_secret_key, PathIndex};
 use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
 use crate::fs::exofs::syscall::object_store;
 use crate::syscall::fs_bridge::DIRENT64_HEADER_SIZE as HEADER_SIZE;

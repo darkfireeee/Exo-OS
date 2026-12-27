@@ -585,6 +585,16 @@ attaques sont `VAR-51` (vies des programmes), `VAR-52` (mémoire), `VAR-53` (mes
 - [x] **MEM-32 · MINOR · Lu — `mprotect` sur les registres d'une carte les rendait ordinaires**, donc mis en cache. *Corrigé :* ils restent hors du cache, quels que soient les droits.
 - [x] **MEM-33 · MINOR — Mémoire d'échange, NUMA, AMD-Vi, clés de protection : 2 000 lignes qui ne tournaient jamais.** *Retirées.* Les documents disent qu'une machine AMD n'enferme pas ses cartes.
 
+**Fichiers**
+
+- [x] **FS-49 · CRITICAL · Exécuté (test unitaire) — Un fichier dont le contenu ressemble à une liste de noms passait pour un dossier** : un programme pouvait ainsi donner un nom à n'importe quel fichier et l'effacer. *Corrigé :* seule l'entrée du dossier parent dit ce qu'est un nom, même après une réparation du disque. Attaque : `VAR-54 folder`.
+- [x] **FS-50 · CRITICAL · Lu — Une seconde porte menait aux fichiers** (17 appels natifs, 501 à 520) : l'un arrêtait toutes les sauvegardes suivantes, un autre réécrivait un fichier sans qu'ExoShield le voie. *Corrigé :* il n'y a plus qu'une porte ; ce qui reste (500, 506, 519) passe par elle.
+- [x] **FS-51 · MAJOR · Exécuté (test unitaire) — `O_CREAT|O_EXCL` suivait un lien piégé.** *Corrigé.* Attaque : `VAR-54 link`.
+- [x] **FS-52 · MAJOR · Exécuté (test unitaire) — Les verrous de fichiers restaient après la mort du programme, et en libérer une partie les libérait tous.** *Corrigé :* `flock` et `fcntl` suivent POSIX. Attaque : `VAR-54 locks`.
+- [x] **FS-53 · MAJOR · Exécuté (test unitaire) — Quatre programmes qui ajoutent à un même fichier perdaient un cinquième des lignes.** *Corrigé :* chaque ajout se fait en un seul geste. Attaque : `VAR-54 lines`.
+- [x] **FS-54 · MAJOR · Exécuté (test unitaire) — Un seul `writev` pouvait prendre 1 Gio au noyau.** *Corrigé :* même limite que `write`.
+- [x] **FS-55 · MINOR — 9 000 lignes d'ExoFS que rien n'atteignait** (instantanés, relations, ramasse-miettes qui ne ramassait rien). *Retirées,* avec les tests qui ne testaient qu'elles. `inotify`, qui n'annonçait jamais rien, répond qu'il n'existe pas.
+
 **Sécurité : ce qui était écrit et n'existait pas**
 
 - [x] **SEC-77 · MAJOR · Lu — `access_control` était vide, alors que la documentation disait que tout accès passait par lui.** Le moteur Zero Trust ne jugeait qu'une sorte de ressource sur neuf, et ExoKairos annonçait des budgets et une signature absents. *Corrigé :* le code qui décide est gardé, le reste est retiré, et les documents disent où chaque chose est vraiment jugée.

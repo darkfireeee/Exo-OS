@@ -1,14 +1,10 @@
 //! What both kernels read and write to agree: the state of the handoff, and the slots.
 
-#[cfg(not(test))]
-use core::fmt::Write as _;
 use core::sync::atomic::Ordering;
 
 use crate::arch::x86_64::apic::{local_apic, x2apic};
 use crate::arch::x86_64::cpu::msr;
 use crate::exophoenix::{ssr, stage0};
-#[cfg(not(test))]
-use exo_phoenix_ssr::metrics::PHOENIX_FLAG_DEGRADED_FREEZE_TIMEOUT;
 
 pub(super) const HANDOFF_NORMAL: u64 = ssr::HANDOFF_NORMAL;
 pub(super) const HANDOFF_FREEZE_REQ: u64 = ssr::HANDOFF_FREEZE_REQ;

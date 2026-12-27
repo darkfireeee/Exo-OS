@@ -1,13 +1,9 @@
 //! Devices are cut from the memory, and their messages are masked.
 
-#[cfg(not(test))]
-use core::fmt::Write as _;
 use core::sync::atomic::Ordering;
 
 use crate::exophoenix::stage0;
 use crate::memory::dma::iommu::INTEL_VTD;
-#[cfg(not(test))]
-use exo_phoenix_ssr::metrics::PHOENIX_FLAG_DEGRADED_FREEZE_TIMEOUT;
 use super::IOMMU_DRAIN_CONFIRMED;
 
 pub(super) fn stage_soft_revoke_iommu() {

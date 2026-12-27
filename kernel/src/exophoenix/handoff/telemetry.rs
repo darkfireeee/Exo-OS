@@ -5,8 +5,6 @@ use core::fmt::Write as _;
 
 use crate::exophoenix::golden_mirror;
 use exo_phoenix_ssr::metrics::{PhoenixTimingRecord, PHOENIX_FLAG_KVM_ACCEL};
-#[cfg(not(test))]
-use exo_phoenix_ssr::metrics::PHOENIX_FLAG_DEGRADED_FREEZE_TIMEOUT;
 
 #[cfg(not(test))]
 pub(super) struct StackLineBuf<const N: usize> {

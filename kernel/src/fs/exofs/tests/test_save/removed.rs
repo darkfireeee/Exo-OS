@@ -9,8 +9,7 @@ use alloc::vec::Vec;
 use super::super::support::MockBlockDevice;
 use super::super::test_catalog_v2_crash::{assert_store_accounting, simulate_reboot, teardown};
 use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
-use crate::fs::exofs::core::BlobId;
-use crate::fs::exofs::syscall::epoch_commit::{commit_current_epoch, current_epoch};
+use crate::fs::exofs::syscall::epoch_commit::commit_current_epoch;
 use crate::fs::exofs::syscall::object_fd::open_flags;
 use crate::fs::exofs::syscall::object_store;
 use crate::syscall::fs_bridge::{

@@ -12,7 +12,9 @@ use super::extents::{
     ActiveWrite, FreeExtent, ObjectStoreInner, PersistedBlobMapping, PublishOutcome,
     merge_free_extents_vec,
 };
+#[cfg(test)]
 use super::load::{CATALOG_LOADED, CATALOG_LOAD_FAILED};
+#[cfg(test)]
 use super::persist::PERSIST_LOCK;
 use super::write::BlobWrite;
 use super::zones::{

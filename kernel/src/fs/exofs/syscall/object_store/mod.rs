@@ -42,10 +42,11 @@ pub use store::{OBJECT_STORE, ObjectStore};
 pub(crate) use store::StoreAccountingSnapshot;
 pub use write::{free_blob_mapping, persist_blob_data_if_disk};
 pub(crate) use write::{
-    BlobWrite, WriteTickets, persist_blob_data_if_disk_options, persist_positioned_blob, save_blobs,
+    BlobWrite, WriteTickets, persist_positioned_blob, save_blobs,
 };
-pub(crate) use zones::{
-    DiskGeometry, is_sb_mirror_end_occupied, is_slot_c_occupied, is_zero_pending_marker,
-    zero_pending_marker_for_lba,
-};
+#[cfg(test)]
+pub(crate) use write::persist_blob_data_if_disk_options;
+pub(crate) use zones::{is_sb_mirror_end_occupied, is_slot_c_occupied};
+#[cfg(test)]
+pub(crate) use zones::{DiskGeometry, is_zero_pending_marker, zero_pending_marker_for_lba};
 pub(super) use zones::{CatalogCopyLayout, blocks_for, data_lba_start};

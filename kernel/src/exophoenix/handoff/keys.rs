@@ -1,12 +1,8 @@
 //! The keys of the crypto server: forgotten before, renewed after.
 
-#[cfg(not(test))]
-use core::fmt::Write as _;
 use core::sync::atomic::Ordering;
 
 use crate::arch::x86_64::cpu::tsc;
-#[cfg(not(test))]
-use exo_phoenix_ssr::metrics::PHOENIX_FLAG_DEGRADED_FREEZE_TIMEOUT;
 use super::{FORGE_FAILURE_COUNT, PHOENIX_FALLBACK_EPOCH};
 use super::flags::{current_apic_id, handoff_flag_acquire, read_apic_timestamp_ticks};
 

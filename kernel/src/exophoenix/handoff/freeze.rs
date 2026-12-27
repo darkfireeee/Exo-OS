@@ -1,15 +1,11 @@
 //! Stops the other processors, and counts those that have answered.
 
-#[cfg(not(test))]
-use core::fmt::Write as _;
 use core::sync::atomic::Ordering;
 
 use crate::arch::x86_64::apic::{self, ipi, local_apic, x2apic};
 use crate::arch::x86_64::cpu::tsc;
 use crate::arch::x86_64::idt;
 use crate::exophoenix::ssr;
-#[cfg(not(test))]
-use exo_phoenix_ssr::metrics::PHOENIX_FLAG_DEGRADED_FREEZE_TIMEOUT;
 use super::IOMMU_DRAIN_CONFIRMED;
 #[cfg(not(test))]
 use super::flags::has_other_mapped_cores;

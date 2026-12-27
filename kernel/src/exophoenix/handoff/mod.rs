@@ -21,12 +21,8 @@ pub use freeze::{FREEZE_TIMEOUT_MS, count_acked_peer_cores};
 pub(crate) use keys::{WakeError, find_crypto_server_runtime_pid, renew_keys};
 pub use switch::{force_phoenix_switch_cycle, force_phoenix_switch_cycle_with_mode};
 
-#[cfg(not(test))]
-use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 
-#[cfg(not(test))]
-use exo_phoenix_ssr::metrics::PHOENIX_FLAG_DEGRADED_FREEZE_TIMEOUT;
 use keys::PhoenixWakeRequest;
 
 static IOMMU_DRAIN_CONFIRMED: AtomicBool = AtomicBool::new(false);

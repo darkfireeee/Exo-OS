@@ -248,44 +248,6 @@ unsafe fn write_pkrs_shadowed(new_val: u64) {
     store_cpu_pkrs(cpu, new_val);
 }
 
-/// RAII guard restoring previous PKRS value on scope exit.
-///
-/// This guard is designed for very short critical sections:
-/// momentary access to PKS-protected data without leaving a domain
-/// restored longer than necessary.
-#[must_use = "conserver la garde pendant toute la durée de l'accès PKS"]
-pub(crate) struct ScopedPkrsAccess {
-    previous_pkrs: u64,
-    active: bool,
-}
-
-impl ScopedPkrsAccess {
-    #[inline(always)]
-    const fn inactive() -> Self {
-        Self {
-            previous_pkrs: 0,
-            active: false,
-        }
-    }
-}
-
-impl Drop for ScopedPkrsAccess {
-    fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
-
-        let _irq = crate::scheduler::core::preempt::IrqGuard::new();
-        let cpu = current_cpu_slot();
-        // SAFETY: guard can only be active if PKS is available and
-        // a valid previous PKRS value was saved.
-        unsafe {
-            wrpkrs(self.previous_pkrs);
-        }
-        store_cpu_pkrs(cpu, self.previous_pkrs);
-    }
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // revoke_domain — O(1) revocation of a PKS domain
 // ─────────────────────────────────────────────────────────────────────────────
@@ -352,36 +314,6 @@ pub unsafe fn restore_domain(domain: PksDomain) {
     // SAFETY: Ring 0, PKS supported, valid PKRS value.
     unsafe {
         write_pkrs_shadowed(new_val);
-    }
-}
-
-/// Momentarily restores a PKS domain and automatically restores PKRS
-/// on scope exit.
-///
-/// # Safety
-/// - Ring 0 only
-/// - Protected scope must not modify IA32_PKRS itself
-/// - Reserve for very short critical sections without allocation
-// SAFETY: validated low-level operation — see block documentation.
-pub(crate) unsafe fn scoped_domain_access(
-    domain: PksDomain,
-    perm: PksPermission,
-) -> ScopedPkrsAccess {
-    if !PKS_AVAILABLE.load(Ordering::Acquire) {
-        return ScopedPkrsAccess::inactive();
-    }
-
-    let previous_pkrs = load_cpu_pkrs(current_cpu_slot());
-    let new_val = apply_domain_permission(previous_pkrs, domain, perm);
-
-    // SAFETY: Ring 0, PKS supported, valid PKRS value.
-    unsafe {
-        write_pkrs_shadowed(new_val);
-    }
-
-    ScopedPkrsAccess {
-        previous_pkrs,
-        active: true,
     }
 }
 

@@ -24,7 +24,7 @@ use crate::scheduler::sync::spinlock::SpinLock;
 use crate::security::activity;
 use crate::security::capability::files;
 use crate::syscall::server_window::{ServerWindow, WindowLock};
-use crate::syscall::validation::{copy_to_user, write_user_typed};
+use crate::syscall::validation::copy_to_user;
 use exo_abi::errno::{EIO, ENODEV};
 use exo_wire::files::*;
 
@@ -625,9 +625,4 @@ pub(super) fn list(place: &Place, handle: u32, entry: &ObjectFdEntry, to: u64, r
 /// `stat` of an open file.
 pub(super) fn stat_opened(blob: &BlobId) -> Option<Result<LinuxStat, FsBridgeError>> {
     opened(blob).map(|(place, _)| stat(&place))
-}
-
-/// Copies a `stat` to a program.
-pub(super) fn give_stat(to: u64, stat: LinuxStat) -> Result<i64, FsBridgeError> {
-    write_user_typed(to, stat).map_err(|_| FsBridgeError::Fault).map(|()| 0)
 }
