@@ -7,7 +7,7 @@ use crate::fs::exofs::core::flags::EpochFlags;
 use crate::fs::exofs::core::{DiskOffset, EpochId, ObjectId as ExofsObjectId};
 use crate::fs::exofs::epoch::epoch_record::{count_valid_records, select_best_record, EpochRecord};
 use crate::syscall::errno::{EFAULT, EINVAL, EIO};
-use crate::syscall::validation::{copy_to_user, UserBuf};
+use crate::syscall::validation::{copy_to_user, check_user_buffer};
 use exo_phoenix_ssr::metrics::{
     PhoenixTimingRecord, PHOENIX_MODE_COLD_RESPAWN, PHOENIX_MODE_CRASH_NMI, PHOENIX_REASON_EXONMI,
     PHOENIX_REASON_FORCE_SYSCALL, PHOENIX_REASON_PANIC,
@@ -194,7 +194,7 @@ pub extern "C" fn phoenix_inject_strate1_cold_kill(out_ptr: u64, out_len: u64) -
         if out_len != 0 && (out_len as usize) < rec_size {
             return EINVAL;
         }
-        if UserBuf::validate(out_ptr, rec_size, rec_size).is_err() {
+        if check_user_buffer(out_ptr, rec_size, rec_size).is_err() {
             return EFAULT;
         }
         let src = &rec as *const PhoenixTimingRecord as *const u8;

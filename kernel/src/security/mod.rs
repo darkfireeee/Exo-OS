@@ -3,7 +3,6 @@
 //! RULE SEC-INIT-01: No subsystem must be used prior to `security_init()`.
 //! RULE SEC-INIT-02: `integrity_check::integrity_init()` runs first before IRQs.
 
-pub mod access_control;
 pub mod activity;
 pub mod audit;
 pub mod capability;

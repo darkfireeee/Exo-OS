@@ -4,7 +4,7 @@ use crate::syscall::table::common::*;
 use crate::ipc::core::types::EndpointId;
 use crate::process::core::pid::Pid;
 use crate::syscall::numbers::*;
-use crate::syscall::validation::{copy_from_user, UserBuf};
+use crate::syscall::validation::{copy_from_user, check_user_buffer};
 
 const IPC_ENDPOINT_OWNER_SLOTS: usize = 128;
 
@@ -332,7 +332,7 @@ pub fn sys_exo_ipc_create(
         None => return EINVAL,
     };
 
-    if let Err(err) = UserBuf::validate(name_ptr, len, crate::ipc::core::constants::MAX_ENDPOINT_NAME_LEN) {
+    if let Err(err) = check_user_buffer(name_ptr, len, crate::ipc::core::constants::MAX_ENDPOINT_NAME_LEN) {
         return err.to_errno();
     }
     let mut name_buf = [0u8; 128];
@@ -468,7 +468,7 @@ pub fn sys_exo_ipc_lookup(
         return EFAULT;
     }
 
-    if let Err(err) = UserBuf::validate(name_ptr, len, max_len) {
+    if let Err(err) = check_user_buffer(name_ptr, len, max_len) {
         return err.to_errno();
     }
 

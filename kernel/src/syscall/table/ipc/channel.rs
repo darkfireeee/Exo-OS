@@ -8,7 +8,7 @@ use super::endpoints::*;
 use crate::arch::x86_64::smp::kernel_lock::be_alone;
 use crate::ipc::core::types::{EndpointId, IpcError};
 use crate::syscall::numbers::*;
-use crate::syscall::validation::{copy_from_user, copy_to_user, UserBuf};
+use crate::syscall::validation::{copy_from_user, copy_to_user, check_user_buffer};
 
 pub(super) const IPC_RECV_TIMEOUT_FLAG: u64 = 0x0001;
 pub(super) const IPC_FLAG_INJECT_SRC_PID: u64 = 0x0002;
@@ -564,7 +564,7 @@ pub fn sys_exo_ipc_send(
         Some(id) => id,
         None => return EINVAL,
     };
-    if let Err(e) = UserBuf::validate(msg_ptr, len, crate::ipc::core::constants::MAX_MSG_SIZE) {
+    if let Err(e) = check_user_buffer(msg_ptr, len, crate::ipc::core::constants::MAX_MSG_SIZE) {
         return e.to_errno();
     }
 
@@ -703,14 +703,14 @@ pub fn sys_exo_ipc_call(
     }
     if send_len != 0 {
         if let Err(e) =
-            UserBuf::validate(msg_ptr, send_len, crate::ipc::core::constants::MAX_MSG_SIZE)
+            check_user_buffer(msg_ptr, send_len, crate::ipc::core::constants::MAX_MSG_SIZE)
         {
             return e.to_errno();
         }
     }
     if recv_len != 0 {
         if let Err(e) =
-            UserBuf::validate(resp_ptr, recv_len, crate::ipc::core::constants::MAX_MSG_SIZE)
+            check_user_buffer(resp_ptr, recv_len, crate::ipc::core::constants::MAX_MSG_SIZE)
         {
             return e.to_errno();
         }

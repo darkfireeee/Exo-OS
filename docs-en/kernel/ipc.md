@@ -6,7 +6,7 @@
 
 ## Architecture Rules & Lock Ordering
 
-- **Layer 2a:** Permitted dependencies are `memory/` (Layer 0), `scheduler/` (Layer 1), and `security::access_control` (via `capability_bridge/`).
+- **Layer 2a:** Permitted dependencies are `memory/` (Layer 0), `scheduler/` (Layer 1), and `security/` (via `capability_bridge/`).
 - **Forbidden imports:** Never imports `fs/` or `process/` directly (`IPC-ROOT-02`). Never duplicates a local futex table (`ipc/sync/futex.rs` delegates to `memory::utils::futex_table`).
 - **Global lock order:** **Memory (1) → Scheduler (2) → Security (3) → IPC (4) → FS (5)**. Never acquire a `memory` or `scheduler` lock while holding an IPC lock.
 - **Initialization guard (`IPC-ROOT-01`):** `ipc_init()` must be called once before any IPC operation.

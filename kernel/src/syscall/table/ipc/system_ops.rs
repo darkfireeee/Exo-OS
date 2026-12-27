@@ -7,7 +7,7 @@ use crate::process::core::pcb::ProcessControlBlock;
 use crate::process::core::pid::Pid;
 use crate::process::core::registry::PROCESS_REGISTRY;
 use crate::syscall::numbers::*;
-use crate::syscall::validation::{copy_to_user, UserBuf};
+use crate::syscall::validation::{copy_to_user, check_user_buffer};
 
 /// `exo_log(buf_ptr, len, level)` — direct log to kernel ring buffer in 256-byte chunks.
 pub fn sys_exo_log(buf_ptr: u64, len: u64, level: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
@@ -34,7 +34,7 @@ pub fn sys_exo_log(buf_ptr: u64, len: u64, level: u64, _a4: u64, _a5: u64, _a6: 
     if log_len == 0 {
         return 0;
     }
-    if let Err(e) = UserBuf::validate(buf_ptr, log_len, 4096) {
+    if let Err(e) = check_user_buffer(buf_ptr, log_len, 4096) {
         return e.to_errno();
     }
     let mut kbuf = [0u8; 256];
@@ -127,7 +127,7 @@ pub fn sys_exo_process_list(
         Some(len) => len,
         None => return E2BIG,
     };
-    if UserBuf::validate(buf_ptr, total_len, EXO_PROCESS_LIST_MAX * expected).is_err() {
+    if check_user_buffer(buf_ptr, total_len, EXO_PROCESS_LIST_MAX * expected).is_err() {
         return EFAULT;
     }
 
@@ -320,7 +320,7 @@ pub fn sys_phoenix_force(
         if out_len != 0 && (out_len as usize) < rec_size {
             return EINVAL;
         }
-        if UserBuf::validate(out_ptr, rec_size, rec_size).is_err() {
+        if check_user_buffer(out_ptr, rec_size, rec_size).is_err() {
             return EFAULT;
         }
         let src = &record as *const exo_phoenix_ssr::metrics::PhoenixTimingRecord as *const u8;
@@ -368,7 +368,7 @@ pub fn sys_exophoenix_test(
             if arg1 != 0 && (arg1 as usize) < rec_size {
                 return EINVAL;
             }
-            if UserBuf::validate(arg0, rec_size, rec_size).is_err() {
+            if check_user_buffer(arg0, rec_size, rec_size).is_err() {
                 return EFAULT;
             }
             let record = crate::exophoenix::ssr::read_timing_record();

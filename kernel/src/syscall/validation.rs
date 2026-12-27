@@ -28,7 +28,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use alloc::vec::Vec;
 
-use super::numbers::{E2BIG, EFAULT, EINVAL, ENOMEM};
+use super::numbers::{E2BIG, EFAULT, EINVAL};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Address range constants
@@ -156,38 +156,14 @@ impl<T: Copy> ValidatedUserPtr<T> {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// UserBuf — validated userspace byte slice
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Represents a fully validated user buffer (address + length).
-pub struct UserBuf {
-    addr: u64,
-    len: usize,
-}
-
-impl UserBuf {
-    /// Validates a buffer (address + length) in user space.
-    ///
-    /// - `ptr`: starting address (from a syscall register)
-    /// - `len`: size in bytes
-    /// - `max`: maximum allowed upper bound (`IO_BUF_MAX`, `PATH_MAX`, etc.)
-    pub fn validate(ptr: u64, len: usize, max: usize) -> Result<Self, SyscallError> {
-        VALIDATION_COUNT.fetch_add(1, Ordering::Relaxed);
-        if len > max {
-            record_fault();
-            return Err(SyscallError::TooBig);
-        }
-        validate_user_range(ptr, len, 1)?;
-        Ok(Self { addr: ptr, len })
+/// A buffer of a program, from a system call: at most `max` bytes, all of them in the memory of the program.
+pub fn check_user_buffer(ptr: u64, len: usize, max: usize) -> Result<(), SyscallError> {
+    VALIDATION_COUNT.fetch_add(1, Ordering::Relaxed);
+    if len > max {
+        record_fault();
+        return Err(SyscallError::TooBig);
     }
-
-    /// Returns the validated address.
-    #[cfg(test)]
-    #[inline]
-    pub fn addr(&self) -> u64 {
-        self.addr
-    }
+    validate_user_range(ptr, len, 1)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -312,18 +288,6 @@ pub enum SyscallError {
     Invalid,
     /// Size or length exceeds allowed limit
     TooBig,
-    /// Permission denied (missing capability or permission)
-    Access,
-    /// Resource not found
-    NotFound,
-    /// Resource busy or lock unavailable
-    Busy,
-    /// Interrupted by signal
-    Interrupted,
-    /// Out of memory during kernel copy/validation
-    NoMemory,
-    /// Operation not supported
-    NotSupported,
 }
 
 impl SyscallError {
@@ -334,12 +298,6 @@ impl SyscallError {
             SyscallError::Fault => EFAULT,
             SyscallError::Invalid => EINVAL,
             SyscallError::TooBig => E2BIG,
-            SyscallError::Access => -13,     // EACCES
-            SyscallError::NotFound => -2,    // ENOENT
-            SyscallError::Busy => -16,       // EBUSY
-            SyscallError::Interrupted => -4, // EINTR
-            SyscallError::NoMemory => ENOMEM,
-            SyscallError::NotSupported => -38, // ENOSYS
         }
     }
 }
@@ -350,12 +308,6 @@ impl fmt::Display for SyscallError {
             SyscallError::Fault => "bad address (EFAULT)",
             SyscallError::Invalid => "invalid argument (EINVAL)",
             SyscallError::TooBig => "argument too large (E2BIG)",
-            SyscallError::Access => "permission denied (EACCES)",
-            SyscallError::NotFound => "not found (ENOENT)",
-            SyscallError::Busy => "resource busy (EBUSY)",
-            SyscallError::Interrupted => "interrupted (EINTR)",
-            SyscallError::NoMemory => "out of memory (ENOMEM)",
-            SyscallError::NotSupported => "not supported (ENOSYS)",
         };
         f.write_str(s)
     }

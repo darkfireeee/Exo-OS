@@ -5,6 +5,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::scheduler::sync::spinlock::SpinLock;
 
 use super::{rights::Rights, table, token, verify};
+use crate::security::exokairos::Deadline;
 
 static CAP_INIT_DONE: AtomicBool = AtomicBool::new(false);
 static KERNEL_CAP_TABLE: SpinLock<Option<table::CapTable>> = SpinLock::new(None);
@@ -17,6 +18,7 @@ struct ServiceCapMeta {
     owner_pid: u32,
     target_pid: u32,
     type_tag: token::CapObjectType,
+    deadline: Deadline,
 }
 
 impl ServiceCapMeta {
@@ -26,6 +28,7 @@ impl ServiceCapMeta {
             owner_pid: 0,
             target_pid: 0,
             type_tag: token::CapObjectType::Invalid,
+            deadline: Deadline::NEVER,
         }
     }
 
@@ -67,7 +70,6 @@ fn forget(object_id: token::ObjectId) {
         // Unknown there if it could not be created.
         let _is_known = table.remove(object_id).is_ok();
     }
-    crate::security::exokairos::cap_deadline_table::remove(object_id);
     remove_service_cap_meta(object_id);
 }
 
@@ -87,7 +89,7 @@ fn has_room(owner_pid: u32) -> bool {
         own >= TOKENS_PER_OWNER || !metas.iter().any(|meta| meta.is_free())
     };
     if is_full() {
-        revoke_all(|meta| crate::security::exokairos::verify_cap_deadline(meta.object_id).is_err());
+        revoke_all(|meta| meta.deadline.is_past());
     }
     !is_full()
 }
@@ -99,16 +101,22 @@ fn issue(
     rights: Rights,
     type_tag: token::CapObjectType,
 ) -> Result<token::CapToken, KernelCapError> {
-    let token = issue_without_term(owner_pid, target_pid, rights, type_tag)?;
-    if owner_pid != 0 && !crate::security::exokairos::register_ttl_for_cap(token.object_id(), rights) {
-        forget(token.object_id());
-        return Err(KernelCapError::NoRoom);
-    }
-    Ok(token)
+    let deadline = if owner_pid == 0 { Deadline::NEVER } else { Deadline::of(rights).ok_or(KernelCapError::NoRoom)? };
+    issue_until(deadline, owner_pid, target_pid, rights, type_tag)
 }
 
 /// Makes a token that only ends with its owner, or with the process that it lets speak to.
 fn issue_without_term(
+    owner_pid: u32,
+    target_pid: u32,
+    rights: Rights,
+    type_tag: token::CapObjectType,
+) -> Result<token::CapToken, KernelCapError> {
+    issue_until(Deadline::NEVER, owner_pid, target_pid, rights, type_tag)
+}
+
+fn issue_until(
+    deadline: Deadline,
     owner_pid: u32,
     target_pid: u32,
     rights: Rights,
@@ -123,7 +131,7 @@ fn issue_without_term(
     let is_noted = {
         let mut metas = SERVICE_CAP_META.lock();
         let free = metas.iter_mut().find(|meta| meta.is_free());
-        free.map(|slot| *slot = ServiceCapMeta { object_id, owner_pid, target_pid, type_tag }).is_some()
+        free.map(|slot| *slot = ServiceCapMeta { object_id, owner_pid, target_pid, type_tag, deadline }).is_some()
     };
     // Nothing would ever take it back.
     if !is_noted {
@@ -314,8 +322,7 @@ pub fn check_token(
         return Err(KernelCapError::PermissionDenied);
     }
 
-    // FIX-04: Enforce ExoKairos constant-time temporal TTL on capability checks.
-    if crate::security::exokairos::verify_cap_deadline(meta.object_id).is_err() {
+    if meta.deadline.is_past() {
         crate::security::exoledger::exo_ledger_append(
             crate::security::exoledger::ActionTag::AccessDenied {
                 oid: meta.object_id.as_u64(),
@@ -420,8 +427,18 @@ mod tests {
         let _guard = started();
         let held = core::iter::repeat_with(|| token_of(OWNER)).take(500).filter(Result::is_ok).count();
         assert_eq!(held, TOKENS_PER_OWNER);
+        let other = token_of(OTHER).expect("room");
+        assert!(is_good(other));
+        // They end by themselves, and that is said. Not one nanosecond before.
+        crate::security::exokairos::set_test_clock_ns(1_999_999_999);
+        assert!(is_good(other));
+        crate::security::exokairos::set_test_clock_ns(2_000_000_000);
+        let late = check_token(other, Rights::IPC_SEND.bits(), SERVER, token::CapObjectType::IpcEndpoint as u32);
+        assert_eq!(late, Err(KernelCapError::Expired));
         assert!(token_of(OTHER).is_ok_and(is_good));
-        // They end by themselves.
+        // Without a clock, nobody could tell when: none is given.
+        crate::security::exokairos::set_test_clock_ns(0);
+        assert_eq!(token_of(OTHER), Err(KernelCapError::NoRoom));
         crate::security::exokairos::set_test_clock_ns(1_000_000_000_000);
         assert!(token_of(OWNER).is_ok());
     }

@@ -2,7 +2,7 @@
 
 use crate::syscall::numbers::*;
 use crate::syscall::table::common::*;
-use crate::syscall::validation::{validate_fd, UserBuf, IO_BUF_MAX};
+use crate::syscall::validation::{validate_fd, check_user_buffer, IO_BUF_MAX};
 
 /// `read(fd, buf, count)` -> number of bytes read or errno.
 pub fn sys_read(fd: u64, buf_ptr: u64, count: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
@@ -12,7 +12,7 @@ pub fn sys_read(fd: u64, buf_ptr: u64, count: u64, _a4: u64, _a5: u64, _a6: u64)
         if len > IO_BUF_MAX {
             return E2BIG;
         }
-        if let Err(e) = UserBuf::validate(buf_ptr, len, IO_BUF_MAX) {
+        if let Err(e) = check_user_buffer(buf_ptr, len, IO_BUF_MAX) {
             return e.to_errno();
         }
         return crate::syscall::net_bridge::bridge_result(
@@ -29,10 +29,9 @@ pub fn sys_read(fd: u64, buf_ptr: u64, count: u64, _a4: u64, _a5: u64, _a6: u64)
         return E2BIG;
     }
     // Validate destination buffer
-    let _validated_buf = match UserBuf::validate(buf_ptr, len, IO_BUF_MAX) {
-        Ok(b) => b,
-        Err(e) => return e.to_errno(),
-    };
+    if let Err(e) = check_user_buffer(buf_ptr, len, IO_BUF_MAX) {
+        return e.to_errno();
+    }
     // FIX P0-04: wire to fs_bridge
     use crate::syscall::fs_bridge;
     let pid = current_pid_u32();
@@ -47,7 +46,7 @@ pub fn sys_write(fd: u64, buf_ptr: u64, count: u64, _a4: u64, _a5: u64, _a6: u64
         if len > IO_BUF_MAX {
             return E2BIG;
         }
-        if let Err(e) = UserBuf::validate(buf_ptr, len, IO_BUF_MAX) {
+        if let Err(e) = check_user_buffer(buf_ptr, len, IO_BUF_MAX) {
             return e.to_errno();
         }
         return crate::syscall::net_bridge::bridge_result(
@@ -62,10 +61,9 @@ pub fn sys_write(fd: u64, buf_ptr: u64, count: u64, _a4: u64, _a5: u64, _a6: u64
     if len > IO_BUF_MAX {
         return E2BIG;
     }
-    let _validated_buf = match UserBuf::validate(buf_ptr, len, IO_BUF_MAX) {
-        Ok(b) => b,
-        Err(e) => return e.to_errno(),
-    };
+    if let Err(e) = check_user_buffer(buf_ptr, len, IO_BUF_MAX) {
+        return e.to_errno();
+    }
     // FIX P0-04: wire to fs_bridge
     use crate::syscall::fs_bridge;
     let pid = current_pid_u32();
@@ -86,10 +84,9 @@ pub fn sys_pread64(fd: u64, buf_ptr: u64, count: u64, offset: u64, _a5: u64, _a6
     if len > IO_BUF_MAX {
         return E2BIG;
     }
-    let _validated_buf = match UserBuf::validate(buf_ptr, len, IO_BUF_MAX) {
-        Ok(b) => b,
-        Err(e) => return e.to_errno(),
-    };
+    if let Err(e) = check_user_buffer(buf_ptr, len, IO_BUF_MAX) {
+        return e.to_errno();
+    }
     use crate::syscall::fs_bridge;
     let pid = current_pid_u32();
     fs_bridge::bridge_result(fs_bridge::fs_pread64(fd as u32, buf_ptr, len, offset, pid))
@@ -109,10 +106,9 @@ pub fn sys_pwrite64(fd: u64, buf_ptr: u64, count: u64, offset: u64, _a5: u64, _a
     if len > IO_BUF_MAX {
         return E2BIG;
     }
-    let _validated_buf = match UserBuf::validate(buf_ptr, len, IO_BUF_MAX) {
-        Ok(b) => b,
-        Err(e) => return e.to_errno(),
-    };
+    if let Err(e) = check_user_buffer(buf_ptr, len, IO_BUF_MAX) {
+        return e.to_errno();
+    }
     use crate::syscall::fs_bridge;
     let pid = current_pid_u32();
     fs_bridge::bridge_result(fs_bridge::fs_pwrite64(fd as u32, buf_ptr, len, offset, pid))
@@ -154,7 +150,7 @@ pub fn sys_readv(fd: u64, iov_ptr: u64, iovcnt: u64, _a4: u64, _a5: u64, _a6: u6
             if len > IO_BUF_MAX {
                 return if total_read > 0 { total_read as i64 } else { E2BIG };
             }
-            if let Err(e) = UserBuf::validate(base, len, IO_BUF_MAX) {
+            if let Err(e) = check_user_buffer(base, len, IO_BUF_MAX) {
                 return if total_read > 0 { total_read as i64 } else { e.to_errno() };
             }
             match crate::syscall::net_bridge::net_recvfrom(sock_fd, base, len, 0, 0, 0) {
@@ -216,7 +212,7 @@ pub fn sys_writev(fd: u64, iov_ptr: u64, iovcnt: u64, _a4: u64, _a5: u64, _a6: u
             if len > IO_BUF_MAX {
                 return E2BIG;
             }
-            if let Err(e) = UserBuf::validate(base, len, IO_BUF_MAX) {
+            if let Err(e) = check_user_buffer(base, len, IO_BUF_MAX) {
                 return e.to_errno();
             }
             match crate::syscall::net_bridge::net_sendto(sock_fd, base, len, 0, 0, 0) {

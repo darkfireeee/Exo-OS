@@ -11,7 +11,7 @@ use crate::exophoenix::{handoff, ssr};
 use crate::memory::dma::iommu::INTEL_VTD;
 use crate::process::core::registry::PROCESS_REGISTRY;
 use crate::syscall::errno::{EACCES, EFAULT, EIO};
-use crate::syscall::validation::{copy_to_user, UserBuf};
+use crate::syscall::validation::{copy_to_user, check_user_buffer};
 use exo_phoenix_ssr::metrics::{PHOENIX_MODE_SOFT_FORCE, PHOENIX_REASON_FORCE_SYSCALL};
 
 use super::dispatch::PhoenixLeakSnapshot;
@@ -128,7 +128,7 @@ pub extern "C" fn phoenix_inject_exoveil_and_p0_stress(mode: u64, out_ptr: u64) 
             return EFAULT;
         }
         let sz = core::mem::size_of::<PhoenixLeakSnapshot>();
-        if UserBuf::validate(out_ptr, sz, sz).is_err() {
+        if check_user_buffer(out_ptr, sz, sz).is_err() {
             return EFAULT;
         }
         let ledger_verified = crate::security::exoledger::verify_chain_integrity()

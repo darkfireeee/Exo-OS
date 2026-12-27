@@ -86,14 +86,8 @@ pub enum ActionTag {
     WatchdogExpired { strikes: u32 },
 
     // ── Normal actions (ring buffer) ────────────────────────────────────────
-    /// Capability revoked.
-    CapabilityRevoked { oid: u64 },
-    /// PKS domain revoked.
-    PksDomainRevoked { domain: u8 },
     /// Unauthorized IPC access attempt (ExoCordon).
     IpcUnauthorized { src_pid: u32, dst_pid: u32 },
-    /// Capability budget exhausted (ExoKairos).
-    BudgetExhausted { oid: u64 },
     /// Access policy violation.
     AccessDenied { oid: u64, rights: u32 },
     /// Boot event (ExoSeal).
@@ -135,22 +129,10 @@ impl ActionTag {
                 buf[0..8].copy_from_slice(&5u64.to_le_bytes());
                 buf[8..12].copy_from_slice(&strikes.to_le_bytes());
             }
-            ActionTag::CapabilityRevoked { oid } => {
-                buf[0..8].copy_from_slice(&10u64.to_le_bytes());
-                buf[8..16].copy_from_slice(&oid.to_le_bytes());
-            }
-            ActionTag::PksDomainRevoked { domain } => {
-                buf[0..8].copy_from_slice(&11u64.to_le_bytes());
-                buf[8] = *domain;
-            }
             ActionTag::IpcUnauthorized { src_pid, dst_pid } => {
                 buf[0..8].copy_from_slice(&12u64.to_le_bytes());
                 buf[8..12].copy_from_slice(&src_pid.to_le_bytes());
                 buf[12..16].copy_from_slice(&dst_pid.to_le_bytes());
-            }
-            ActionTag::BudgetExhausted { oid } => {
-                buf[0..8].copy_from_slice(&13u64.to_le_bytes());
-                buf[8..16].copy_from_slice(&oid.to_le_bytes());
             }
             ActionTag::AccessDenied { oid, rights } => {
                 buf[0..8].copy_from_slice(&14u64.to_le_bytes());
@@ -660,8 +642,6 @@ pub enum LedgerIntegrityError {
     ChainBroken { entry_idx: usize },
     /// Entry hash does not match recomputed hash.
     HashMismatch { entry_idx: usize },
-    /// P0 zone full (cannot append).
-    P0ZoneFull,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

@@ -43,8 +43,6 @@ pub enum IntegrityError {
     TextSectionCorrupted,
     /// .rodata section altered.
     RodataSectionCorrupted,
-    /// Stack guard section altered.
-    StackGuardCorrupted,
     /// Not initialized.
     NotInitialized,
 }
@@ -233,7 +231,6 @@ pub fn handle_integrity_violation(e: IntegrityError) -> bool {
     let code = match e {
         IntegrityError::TextSectionCorrupted => 1,
         IntegrityError::RodataSectionCorrupted => 2,
-        IntegrityError::StackGuardCorrupted => 3,
         IntegrityError::NotInitialized => 0,
     };
     if code == 0 {

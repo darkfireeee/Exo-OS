@@ -69,17 +69,16 @@ kernel/src/security/
 ├── lifecycle.rs          # security_init(), periodic checks, ProductionSecurityStatus
 ├── ipc_policy.rs         # 101-route default-deny inter-service IPC allowlist
 ├── shield_feed.rs        # Non-blocking 256-entry ring buffer kernel → exo_shield
-├── access_control/       # ObjectKind mapping and access checker
 ├── audit/                # Operational ring-buffer audit logger + syscall audit
 ├── capability/           # CapTable, CapToken, delegation, revocation, service_tokens
 ├── crypto/               # Pure-Rust no_std cryptographic primitives
 ├── stack_protector.rs    # The guard of the kernel stacks
 ├── integrity_check/      # runtime_check (.text/.rodata BLAKE3), secure_boot, code_signing
-├── zero_trust/           # Per-PID lock-free restriction store + MLS policy engine
+├── zero_trust/           # Per-PID lock-free restriction store, levels of what is touched (Bell-LaPadula, Biba)
 ├── exoseal.rs            # Reverse-order boot seal + static NIC IOMMU policy
 ├── exoveil.rs            # Intel PKS (IA32_PKRS) domain revocation
 ├── exocage.rs            # Intel CET Shadow Stack + IBT + #CP trap handler (not enabled yet)
-├── exokairos.rs          # Hidden-deadline temporal capabilities (HMAC-BLAKE3)
+├── exokairos.rs          # How long the tokens of the services last
 ├── exoledger.rs          # BLAKE3-chained tamper-evident audit log (immutable P0 zone)
 ├── exoargos.rs           # Fixed-point PMC anomaly snapshot hook on context switch
 └── exonmi.rs             # Progressive 3-strike APIC NMI watchdog
@@ -95,14 +94,12 @@ Security initialization is orchestrated by `security_init(entropy)` in strict or
 4. `crypto_init()` — initializes the multi-source CSPRNG (`RDSEED`/`RDRAND` + TSC jitter + stack pointer, BLAKE3-conditioned).
 5. `mitigations_init()` — configures the global stack canary. The kernel has had its random address since its first instructions (`arch/x86_64/boot/high_half.rs`).
 6. `audit_init()` — initializes the operational audit ring buffer and default rules.
-7. `access_control::init()` — registers `ObjectKind` mappings.
-8. `exoledger::exo_ledger_init()` — initializes the BLAKE3-chained audit ledger in SSR.
-9. `exokairos::init_kernel_secret()` — seeds the 32-byte kernel-only HMAC secret from `rng_fill` (falling back to BLAKE3 over the boot entropy, the slide of the kernel and the TSC, only if RNG fails).
-10. `exoargos::exoargos_init()` — initializes PMC monitoring and installs `exoargos_context_switch_snapshot` on context switch out.
-11. `exonmi::exonmi_init()` — initializes the progressive NMI watchdog.
-12. `exocage::enable_cet_for_thread()` — enables per-thread CET on the current TCB if global CET is active (never, today).
-13. `exoseal::exoseal_boot_complete()` — restores operational PKS domains and publishes `SECURITY_READY`.
-14. `warn_if_not_production_hardened()` — emits a boot warning if any of the three production hardening flags is inactive.
+7. `exoledger::exo_ledger_init()` — initializes the BLAKE3-chained audit ledger in SSR.
+8. `exoargos::exoargos_init()` — initializes PMC monitoring and installs `exoargos_context_switch_snapshot` on context switch out.
+9. `exonmi::exonmi_init()` — initializes the progressive NMI watchdog.
+10. `exocage::enable_cet_for_thread()` — enables per-thread CET on the current TCB if global CET is active (never, today).
+11. `exoseal::exoseal_boot_complete()` — restores operational PKS domains and publishes `SECURITY_READY`.
+12. `warn_if_not_production_hardened()` — emits a boot warning if any of the three production hardening flags is inactive.
 
 ### Production Hardening Status (`ProductionSecurityStatus`)
 

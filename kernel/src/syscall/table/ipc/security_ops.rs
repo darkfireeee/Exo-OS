@@ -2,7 +2,7 @@
 
 use crate::syscall::table::common::*;
 use crate::syscall::numbers::*;
-use crate::syscall::validation::{copy_from_user, copy_to_user, UserBuf};
+use crate::syscall::validation::{copy_from_user, copy_to_user, check_user_buffer};
 
 /// `exo_cap_create(type, rights, target_pid, token_out_ptr)` -> handle or errno.
 pub fn sys_exo_cap_create(
@@ -265,12 +265,12 @@ pub fn sys_exo_shield_drain(
             }
             1 => crate::security::zero_trust::quarantine_process(target_pid),
             2 => crate::security::zero_trust::release_process_quarantine(target_pid),
-            5 => return crate::security::shield_feed::stats().dropped as i64,
+            5 => return crate::security::shield_feed::dropped() as i64,
             7 => {
                 use crate::security::activity::{read, Seen, SEEN_SIZE};
                 let mut seen = [Seen::default(); 8];
                 let wanted = (count as usize).min(seen.len());
-                if UserBuf::validate(buf_ptr, wanted * SEEN_SIZE, seen.len() * SEEN_SIZE).is_err() {
+                if check_user_buffer(buf_ptr, wanted * SEEN_SIZE, seen.len() * SEEN_SIZE).is_err() {
                     return EFAULT;
                 }
                 let found = read(&mut seen[..wanted]);
@@ -285,7 +285,7 @@ pub fn sys_exo_shield_drain(
             11 => {
                 use crate::security::activity::files::{next, Offered};
                 const SIZE: usize = size_of::<Offered>();
-                if count != SIZE as u64 || UserBuf::validate(buf_ptr, SIZE, SIZE).is_err() {
+                if count != SIZE as u64 || check_user_buffer(buf_ptr, SIZE, SIZE).is_err() {
                     return EFAULT;
                 }
                 let Some(file) = next() else { return 0 };
@@ -294,7 +294,7 @@ pub fn sys_exo_shield_drain(
             12 => {
                 const LARGEST_PIECE: usize = 64 << 10;
                 let count = (count as usize).min(LARGEST_PIECE);
-                if UserBuf::validate(buf_ptr, count, LARGEST_PIECE).is_err() {
+                if check_user_buffer(buf_ptr, count, LARGEST_PIECE).is_err() {
                     return EFAULT;
                 }
                 let Some(piece) = crate::security::activity::files::read(target_pid, offset, count) else { return ESRCH };
@@ -305,7 +305,7 @@ pub fn sys_exo_shield_drain(
             16 => {
                 use crate::security::capability::questions::{shown, Shown};
                 const SIZE: usize = size_of::<Shown>();
-                if count != SIZE as u64 || UserBuf::validate(buf_ptr, SIZE, SIZE).is_err() {
+                if count != SIZE as u64 || check_user_buffer(buf_ptr, SIZE, SIZE).is_err() {
                     return EFAULT;
                 }
                 let Some(question) = shown(target_pid as usize) else { return 0 };
@@ -317,7 +317,7 @@ pub fn sys_exo_shield_drain(
             // What a command is: the hash of its program or of its script.
             18 => {
                 let Some(code) = crate::security::activity::code_of(target_pid) else { return ESRCH };
-                if count != code.len() as u64 || UserBuf::validate(buf_ptr, code.len(), code.len()).is_err() || copy_to_user(buf_ptr as *mut u8, code.as_ptr(), code.len()).is_err() {
+                if count != code.len() as u64 || check_user_buffer(buf_ptr, code.len(), code.len()).is_err() || copy_to_user(buf_ptr as *mut u8, code.as_ptr(), code.len()).is_err() {
                     return EFAULT;
                 }
                 return 0;
@@ -331,7 +331,7 @@ pub fn sys_exo_shield_drain(
                 let name = crate::process::core::registry::PROCESS_REGISTRY.find_by_pid(pid).map(|pcb| pcb.name_snapshot());
                 let Some(name) = name.or_else(|| crate::security::activity::name_of(target_pid)) else { return ESRCH };
                 let size = name.len().min(count as usize);
-                if UserBuf::validate(buf_ptr, size, name.len()).is_err() || copy_to_user(buf_ptr as *mut u8, name.as_ptr(), size).is_err() {
+                if check_user_buffer(buf_ptr, size, name.len()).is_err() || copy_to_user(buf_ptr as *mut u8, name.as_ptr(), size).is_err() {
                     return EFAULT;
                 }
                 return size as i64;
@@ -348,7 +348,7 @@ pub fn sys_exo_shield_drain(
     // At most 64 events / call (~2.5 KiB) — bounds copy + lock.
     let n = count.min(64);
     let bytes = n * SHIELD_EVENT_SIZE;
-    if UserBuf::validate(buf_ptr, bytes, 64 * SHIELD_EVENT_SIZE).is_err() {
+    if check_user_buffer(buf_ptr, bytes, 64 * SHIELD_EVENT_SIZE).is_err() {
         return EFAULT;
     }
 

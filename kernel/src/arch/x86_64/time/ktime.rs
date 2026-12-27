@@ -15,7 +15,6 @@
 //   Writer: seq++ (odd = write in progress) -> update data -> seq++
 //
 // RULE ARCH-TIME-04: ktime NEVER regresses.
-//   If drift correction lowers tsc_hz, ns_base is adjusted in compensation.
 // ════════════════════════════════════════════════════════════════════════════
 
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -34,7 +33,7 @@ struct KtimeState {
     tsc_base: AtomicU64,
     /// Nanoseconds at the last anchor point (ns_base).
     ns_base: AtomicU64,
-    /// Current TSC frequency in Hz (updated by drift correction).
+    /// TSC frequency in Hz, measured at the start.
     tsc_hz: AtomicU64,
     /// Padding to complete the cache line (64 - 4×8 = 32 bytes).
     _pad: [u8; 32],
@@ -142,7 +141,7 @@ pub(crate) unsafe fn init_ktime(tsc_now: u64, ns_start: u64, tsc_hz: u64) {
     KTIME_STATE.seq.store(2, Ordering::Release);
 }
 
-/// Updates the clock anchor point (called by drift correction).
+/// Moves the anchor of the clock, after a switch between Kernel A and Kernel B.
 ///
 /// RULE TIME-ANCHOR-01: DO NOT call ktime_get_ns() here.
 ///   -> Read HPET and TSC directly to avoid circular dependency.
@@ -151,8 +150,6 @@ pub(crate) fn update_ktime_anchor(tsc_now: u64, ns_now: u64, new_tsc_hz: u64) {
     // Monotonicity check (RULE ARCH-TIME-04).
     let ns_current = KTIME_STATE.ns_base.load(Ordering::Relaxed);
     if ns_now < ns_current {
-        // Never step the clock backwards — use at least ns_current.
-        let _ = ns_current; // Guard is verified upstream by apply_drift_correction().
         return;
     }
 

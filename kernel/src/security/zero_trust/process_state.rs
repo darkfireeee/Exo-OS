@@ -4,15 +4,9 @@
 // ZERO-TRUST PROCESS STATE — Persistent per-process security state (TIER 1.1)
 // ═══════════════════════════════════════════════════════════════════════════════
 //
-// The `policy.rs` engine is REAL (Bell-LaPadula/Biba MLS, restrictions, per-
-// resource rules) but remained INERT for syscalls: dispatch reconstructed a
-// fresh `SecurityContext::new_normal` (restrictions=0, fixed trust) on each call,
-// ignoring the actual state of the process → de facto "TRUST_ALL" behavior.
-//
-// This module holds this actual state and constructs the context consulted at each
-// syscall (`dispatch.rs`):
+// What `verify.rs` looks at before each system call:
 //   • sandbox/pledge restrictions persisted per PID (harden-only);
-//   • trust level derived from system state (init/Ring 1/normal).
+//   • whether the process is distrusted (quarantine).
 //
 // STORAGE: lock-free array indexed by PID (`[AtomicU64; MAX_TRACKED_PIDS]`).
 //   - Default (slot=0) = NO restriction → identical to previous behavior
@@ -28,7 +22,7 @@
 
 use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
-use super::context::{restriction_flags, PrincipalId, SecurityContext, TrustLevel};
+use super::context::{restriction_flags, TrustLevel};
 use crate::syscall::numbers;
 
 /// Number of trackable PIDs without lock. Covers the entirety of Exo-OS PID space
@@ -229,22 +223,8 @@ pub fn trust_for_pid(pid: u32) -> TrustLevel {
     TrustLevel::Normal
 }
 
-/// Constructs the ACTUAL `SecurityContext` of the calling process: trust level
-/// derived from system state + persisted restrictions. Replaces the inert
-/// `new_normal` previously hardcoded in dispatch (TIER 1.1).
-pub fn context_for_caller(pid: u32, tid: u32) -> SecurityContext {
-    let principal = PrincipalId {
-        uid: 0,
-        gid: 0,
-        pid,
-        tid,
-        ns_id: 0,
-    };
-    SecurityContext::for_process(principal, trust_for_pid(pid), process_restrictions(pid))
-}
-
 /// Mask of restrictions that FORBID syscall `nr`. If caller holds
-/// one of these restrictions, the syscall is rejected by `policy::check_restrictions`.
+/// one of these restrictions, the syscall is rejected by `verify::verify_syscall`.
 ///
 /// Mapping (Linux-compat numbers, cf. [`crate::syscall::numbers`]):
 ///   - process creation (fork/clone/vfork) → `NO_FORK | NO_PROCESS_CREATE`
@@ -523,7 +503,7 @@ mod tests {
     /// and lifting quarantine restores prior `exo_pledge()` restrictions (RULE PLEDGE-01).
     #[test]
     fn fix07_quarantine_blocks_escape_syscalls_and_release_preserves_pledge() {
-        use super::super::verify::{verify_syscall, AccessError};
+        use super::super::verify::{verify_syscall, Refused};
         use restriction_flags::*;
 
         const P_VAR08: u32 = 718;
@@ -537,20 +517,19 @@ mod tests {
 
         // 2. exo_shield quarantines the PID.
         assert!(quarantine_process(P_VAR08));
-        let ctx_q = context_for_caller(P_VAR08, P_VAR08);
-        assert_eq!(verify_syscall(&ctx_q, numbers::SYS_EXO_IPC_SEND), Err(AccessError::Denied));
-        assert_eq!(verify_syscall(&ctx_q, numbers::SYS_MMAP), Err(AccessError::Denied));
-        assert_eq!(verify_syscall(&ctx_q, numbers::SYS_KILL), Err(AccessError::Denied));
-        assert_eq!(verify_syscall(&ctx_q, numbers::SYS_PRCTL), Err(AccessError::Denied));
-        assert_eq!(verify_syscall(&ctx_q, numbers::SYS_PTRACE), Err(AccessError::Denied));
-        assert_eq!(verify_syscall(&ctx_q, numbers::SYS_DMA_ALLOC), Err(AccessError::Denied));
+        assert_eq!(verify_syscall(P_VAR08, P_VAR08, numbers::SYS_EXO_IPC_SEND), Err(Refused));
+        assert_eq!(verify_syscall(P_VAR08, P_VAR08, numbers::SYS_MMAP), Err(Refused));
+        assert_eq!(verify_syscall(P_VAR08, P_VAR08, numbers::SYS_KILL), Err(Refused));
+        assert_eq!(verify_syscall(P_VAR08, P_VAR08, numbers::SYS_PRCTL), Err(Refused));
+        assert_eq!(verify_syscall(P_VAR08, P_VAR08, numbers::SYS_PTRACE), Err(Refused));
+        assert_eq!(verify_syscall(P_VAR08, P_VAR08, numbers::SYS_DMA_ALLOC), Err(Refused));
 
         // It can still end: nothing else frees what it holds, nor wakes its parent.
-        assert!(verify_syscall(&ctx_q, numbers::SYS_EXIT).is_ok());
-        assert!(verify_syscall(&ctx_q, numbers::SYS_EXIT_GROUP).is_ok());
+        assert!(verify_syscall(P_VAR08, P_VAR08, numbers::SYS_EXIT).is_ok());
+        assert!(verify_syscall(P_VAR08, P_VAR08, numbers::SYS_EXIT_GROUP).is_ok());
         // Nothing more: neither writing, nor ending someone else.
-        assert_eq!(verify_syscall(&ctx_q, numbers::SYS_WRITE), Err(AccessError::Denied));
-        assert_eq!(verify_syscall(&ctx_q, numbers::SYS_TGKILL), Err(AccessError::Denied));
+        assert_eq!(verify_syscall(P_VAR08, P_VAR08, numbers::SYS_WRITE), Err(Refused));
+        assert_eq!(verify_syscall(P_VAR08, P_VAR08, numbers::SYS_TGKILL), Err(Refused));
 
         // 3. Release quarantine -> SANDBOX_FULL lifted, but prior pledge MUST survive!
         assert!(release_process_quarantine(P_VAR08));
@@ -558,10 +537,9 @@ mod tests {
         assert_eq!(r_after & SANDBOX_FULL, 0, "quarantine bit lifted");
         assert_ne!(r_after & NO_NETWORK, 0, "PLEDGE-01: NO_NETWORK must survive release");
         assert_ne!(r_after & NO_EXEC, 0, "PLEDGE-01: NO_EXEC must survive release");
-        let ctx_after = context_for_caller(P_VAR08, P_VAR08);
-        assert_eq!(verify_syscall(&ctx_after, numbers::SYS_SOCKET), Err(AccessError::Denied));
-        assert_eq!(verify_syscall(&ctx_after, numbers::SYS_EXECVE), Err(AccessError::Denied));
-        assert!(verify_syscall(&ctx_after, numbers::SYS_MMAP).is_ok());
+        assert_eq!(verify_syscall(P_VAR08, P_VAR08, numbers::SYS_SOCKET), Err(Refused));
+        assert_eq!(verify_syscall(P_VAR08, P_VAR08, numbers::SYS_EXECVE), Err(Refused));
+        assert!(verify_syscall(P_VAR08, P_VAR08, numbers::SYS_MMAP).is_ok());
 
         reset(&[P_VAR08]);
     }

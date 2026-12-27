@@ -20,7 +20,7 @@ Exo-OS has **two distinct components** named ExoShield. They are complementary l
 | Unauthorized NIC exfiltration | Socket / MMIO / DMA | Policy locked at boot (`exoseal`); hardware translated NIC VT-d domain tracked in Phase 3 |
 | Boot-window attack | Early boot steps | Closed (`exoseal` reverse-order boot seal) |
 | Stratum 1 lateral movement | Unauthorized IPC | Blocked (101-route static `ipc_policy` allowlist) |
-| Privilege accumulation | Persistent capabilities | Bounded (`exokairos` monotonic budgets & hidden TTLs) |
+| Privilege accumulation | Persistent capabilities | Bounded (`exokairos`: every token of a service ends by itself) |
 | Post-attack trace erasure | Audit log tampering | Critical events are never overwritten; refusals only by other refusals, 16 at most for one process. The log is lost when the machine stops |
 | Control-flow violation | Any CET fault | Not detected while CET is off; the `#CP` handler (vector 21) exists but cannot fire |
 
@@ -36,7 +36,7 @@ Explicitly out of scope:
 | **ExoSeal** | `exoseal.rs` | Reverse-order boot (`exoseal_boot_phase0` / `exoseal_boot_complete`), static NIC IOMMU DMA policy (`0x0A00_0000..0x0B00_0000`, locked against runtime modification), `verify_p0_fixes()`. Failure logs `BootSealViolation` to `ExoLedger` and triggers SSR handoff. |
 | **ExoVeil** | `exoveil.rs` | Intel PKS (`IA32_PKRS`, MSR `0x6E1`) protection keys across domains `Default` (`0`), `Caps` (`1`), `Credentials` (`2`), and `TcbHot` (`4`). Revocation updates the MSR without TLB shootdowns. Active statically at boot and on ExoPhoenix handoff (`exoveil_revoke_all_on_handoff`). |
 | **ExoCage** | `exocage.rs` | **Not enabled** (`KERNEL_CET_READY = false`): the kernel has no live supervisor shadow stack, no `SETSSBSY` on system call entry and no `ENDBR64` targets, so turning CET on crashed the CPU at boot. A CET-capable CPU boots with `DEGRADED_NO_CET` recorded. Existing code: Intel CET Shadow Stack + IBT (`CR4.CET`, `IA32_U_CET` `0x6A0`, `IA32_S_CET` `0x6A2`, `IA32_PL0_SSP` `0x6A4`, `IA32_INTERRUPT_SSP_TABLE` `0x6A8`). Allocates shadow stacks with a busy-bit supervisor token (Intel CET §3.4) stored in TCB `_cold_reserve[144]` (preserving hardcoded GI-01 offsets). `#CP` handler logs `CpViolation` to P0 and immediately raises `HANDOFF_FREEZE_REQ`. |
-| **ExoKairos** | `exokairos.rs` | Inline constant-time temporal capabilities (`TemporalCap`). The real `deadline_tsc` is **never** exposed in the token; it lives in a kernel-only table, while the token carries a 16-byte truncated `HMAC-BLAKE3(oid \|\| deadline_tsc \|\| KERNEL_SECRET)` MAC. Atomic call and byte budgets decrement without IPC. Default TTLs: `NETWORK_SEND` 5 s, `FILE_WRITE` 30 s, `EXEC` 1 s, `IPC_CALL` 60 s, default 5 min. |
+| **ExoKairos** | `exokairos.rs` | No token lasts. A token that the kernel gives to a service ends by itself: 1 s if it allows to send or to run, 30 s to write, 60 s to connect or to receive, 5 min otherwise. Its last moment is kept with it in the kernel and is never told. |
 | **ExoLedger** | `exoledger.rs` | Append-only BLAKE3-chained audit log stored in SSR (`SSR_LOG_AUDIT_OFFSET = 0x8000`, 16 KiB). Contains an immutable P0 zone (`P0_ZONE_ENTRIES = 16`, never overwritten — saturates cleanly) for critical events (`CpViolation`, `IommuFault`, `HandoffTriggered`, `BootSealViolation`, `WatchdogExpired`) plus a circular ring buffer for operational events. ISR-safe (atomics, no allocation). |
 | **ExoArgos** | `exoargos.rs` | Minimal PMC telemetry hook installed on `context_switch` out (`IA32_FIXED_CTR0`, `IA32_FIXED_CTR1`, L3 misses, branch mispredicts, RDTSCP). Uses fixed-point integer math (zero `f64`), comparing against `DECEPTION_THRESHOLD = 3500` (0.35 fixed-point) and logging anomalies to `ExoLedger`. |
 | **ExoNmi** | `exonmi.rs` | Progressive APIC LVT NMI watchdog with 3 strikes before escalation to `ExoLedger` (`WatchdogExpired` P0) and ExoPhoenix handoff, avoiding single-jitter false positives. |
@@ -53,8 +53,8 @@ Phase 0: exoseal_boot_phase0()
   └─ verify_p0_fixes()                (fail → BootSealViolation + SSR handoff)
 
 Steps 1–17: Kernel A security subsystems initialize
-  └─ integrity, capability, crypto, mitigations, audit, access_control,
-     exoledger, exokairos secret, exoargos hook, exonmi, per-thread CET
+  └─ integrity, capability, crypto, mitigations, audit,
+     exoledger, exoargos hook, exonmi, per-thread CET
 
 Phase 1: exoseal_boot_complete()
   ├─ pks_restore_for_normal_ops()

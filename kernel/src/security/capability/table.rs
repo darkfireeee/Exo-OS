@@ -100,27 +100,6 @@ pub struct CapTable {
     write_lock: Mutex<()>,
     /// Number of currently occupied entries.
     count: AtomicU32,
-    /// Statistics.
-    stats: CapTableStats,
-}
-
-/// Statistics per table.
-struct CapTableStats {
-    grants: AtomicU64,
-    revocations: AtomicU64,
-    lookups: AtomicU64,
-    misses: AtomicU64,
-}
-
-impl CapTableStats {
-    const fn new() -> Self {
-        Self {
-            grants: AtomicU64::new(0),
-            revocations: AtomicU64::new(0),
-            lookups: AtomicU64::new(0),
-            misses: AtomicU64::new(0),
-        }
-    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -156,7 +135,6 @@ impl CapTable {
             entries: init_cap_entries!(),
             write_lock: Mutex::new(()),
             count: AtomicU32::new(0),
-            stats: CapTableStats::new(),
         }
     }
 
@@ -292,7 +270,6 @@ impl CapTable {
             next_gen
         };
 
-        self.stats.grants.fetch_add(1, Ordering::Relaxed);
         Ok(CapToken::new(object_id, rights, gen, type_tag))
     }
 
@@ -318,7 +295,6 @@ impl CapTable {
     /// Loads the entry for a given ObjectId — used by `revocation::verify()`.
     #[inline]
     pub(super) fn get(&self, object_id: ObjectId) -> Option<CapEntryView> {
-        self.stats.lookups.fetch_add(1, Ordering::Relaxed);
         if let Some(idx) = self.find_slot(object_id) {
             let entry = &self.entries[idx];
             let rights = Rights::from_bits_truncate(entry.rights.load(Ordering::Acquire));
@@ -330,7 +306,6 @@ impl CapTable {
                 type_tag: tt,
             })
         } else {
-            self.stats.misses.fetch_add(1, Ordering::Relaxed);
             None
         }
     }

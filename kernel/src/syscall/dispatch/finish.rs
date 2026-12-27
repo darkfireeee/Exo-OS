@@ -1,7 +1,6 @@
 //! # syscall/dispatch/finish.rs — The end of a system call: audit, signals, preemption, instrumentation
 
 use super::signals::check_and_deliver_signals;
-use super::stats;
 use crate::arch::x86_64::smp::kernel_lock::{kernel_lock_enter, kernel_lock_leave};
 use crate::arch::x86_64::syscall::SyscallFrame;
 use crate::scheduler::core::switch::current_thread_raw;
@@ -37,13 +36,13 @@ pub(super) fn finish_audited_syscall(effective_nr: u64, call: &AuditedCall, resu
 
 /// The end of a call that goes back to the program that made it. Usually nothing waits: the lock is given back first,
 /// for the other processors.
-pub(super) fn finish(frame: &mut SyscallFrame, effective_nr: u64, call: &AuditedCall, result: i64, tsc_start: u64) {
+pub(super) fn finish(frame: &mut SyscallFrame, effective_nr: u64, call: &AuditedCall, result: i64) {
     // SAFETY: the current thread is alive.
     let is_expected = unsafe { current_thread_raw().as_ref() }.is_none_or(|tcb| tcb.has_signal_pending() || tcb.need_resched());
     if is_expected {
         kernel_lock_enter();
         finish_audited_syscall(effective_nr, call, result);
-        post_dispatch_inner(frame, tsc_start, true, Some(effective_nr));
+        post_dispatch_inner(frame, true, Some(effective_nr));
     } else {
         // Interrupts are off until the program goes on: what comes now interrupts it as soon as it does.
         kernel_lock_leave();
@@ -51,23 +50,22 @@ pub(super) fn finish(frame: &mut SyscallFrame, effective_nr: u64, call: &Audited
         if result < 0 {
             crate::arch::x86_64::syscall::record_syscall_error();
         }
-        stats::sample_latency(tsc_start);
     }
 }
 
 /// Actions performed after each dispatch.
 #[inline]
-pub fn post_dispatch(frame: &mut SyscallFrame, tsc_start: u64) {
-    post_dispatch_inner(frame, tsc_start, true, None);
+pub fn post_dispatch(frame: &mut SyscallFrame) {
+    post_dispatch_inner(frame, true, None);
 }
 
 #[inline]
-pub fn post_dispatch_defer_resched(frame: &mut SyscallFrame, tsc_start: u64) {
-    post_dispatch_inner(frame, tsc_start, false, None);
+pub fn post_dispatch_defer_resched(frame: &mut SyscallFrame) {
+    post_dispatch_inner(frame, false, None);
 }
 
 #[inline]
-fn post_dispatch_inner(frame: &mut SyscallFrame, tsc_start: u64, allow_resched: bool, call: Option<u64>) {
+fn post_dispatch_inner(frame: &mut SyscallFrame, allow_resched: bool, call: Option<u64>) {
     if (frame.rax as i64) < 0 {
         crate::arch::x86_64::syscall::record_syscall_error();
     }
@@ -81,7 +79,4 @@ fn post_dispatch_inner(frame: &mut SyscallFrame, tsc_start: u64, allow_resched: 
             let _ = crate::scheduler::core::switch::schedule_current_if_needed();
         }
     }
-
-    // ── Latency instrumentation (1/256 sample) ───────────────────────────
-    stats::sample_latency(tsc_start);
 }

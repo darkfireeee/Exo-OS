@@ -3,7 +3,7 @@
 use crate::process::core::pid::Pid;
 use crate::process::core::registry::PROCESS_REGISTRY;
 use crate::syscall::errno::{EFAULT, EINVAL, EPERM};
-use crate::syscall::validation::{copy_from_user, copy_to_user, UserBuf};
+use crate::syscall::validation::{copy_from_user, copy_to_user, check_user_buffer};
 
 use super::dma::phoenix_inject_dma_iommu_stress;
 use super::kernel::{
@@ -99,7 +99,7 @@ pub fn dispatch_fault_injection(
         if arg1 != 0 && (arg1 as usize) < wire_len {
             return EINVAL;
         }
-        if UserBuf::validate(arg0, wire_len, wire_len).is_err() {
+        if check_user_buffer(arg0, wire_len, wire_len).is_err() {
             return EFAULT;
         }
         let token = match crate::security::capability::mint_phoenix_fault_inject_token(caller_pid) {

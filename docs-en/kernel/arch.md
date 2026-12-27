@@ -77,8 +77,7 @@ pub struct ArchInfo {
 | `MAX_MSG_SIZE` / `IPC_INLINE_MAX` | `240` / `200` | Kernel IPC ring slot payload limits |
 | `MAX_PROCESSES` / `MAX_ENDPOINTS` | `32_768` / `8_192` | Process and endpoint registry limits |
 | `USER_ELF_BASE_MIN` | `0x0040_0000` | Minimum fixed ELF Ring 3 load address |
-| `KAIROS_WINDOW_NS` | `1_000_000_000` | ExoKairos accounting window (1 s) |
-| `KAIROS_THROTTLE_PCT` / `KAIROS_KILL_PCT` | `100` / `200` | Throttle at 1× window, kill at 2× window |
+| `KAIROS_WINDOW_NS` | `1_000_000_000` | How long the shortest tokens last (1 s) |
 
 ### Public Primitives (`arch/x86_64/mod.rs`)
 

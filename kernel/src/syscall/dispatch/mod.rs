@@ -34,7 +34,6 @@ pub use process_ops::{
 pub use signals::handle_sigreturn_inplace;
 pub use stats::dispatch_stats;
 
-use crate::arch::x86_64::cpu::tsc::read_tsc;
 use crate::arch::x86_64::smp::kernel_lock::{kernel_lock_enter, kernel_lock_leave};
 use crate::arch::x86_64::syscall::SyscallFrame;
 use crate::scheduler::core::switch::current_thread_raw;
@@ -69,7 +68,6 @@ use finish::{finish, finish_audited_syscall};
 #[no_mangle]
 pub fn dispatch(frame: &mut SyscallFrame) {
     // ── [0] Start instrumentation ──────────────────────────────────────────
-    let tsc_start = read_tsc();
     stats::inc_total();
 
     // ── [1] Argument extraction ───────────────────────────────────────────
@@ -86,7 +84,7 @@ pub fn dispatch(frame: &mut SyscallFrame) {
         kernel_lock_enter();
         stats::inc_enosys();
         frame.rax = ENOSYS as u64;
-        post_dispatch(frame, tsc_start);
+        post_dispatch(frame);
         return;
     }
 
@@ -124,12 +122,12 @@ pub fn dispatch(frame: &mut SyscallFrame) {
         AuditVerdict::Allow => {}
         AuditVerdict::DenyEperm => {
             frame.rax = crate::syscall::numbers::EPERM as u64;
-            post_dispatch(frame, tsc_start);
+            post_dispatch(frame);
             return;
         }
         AuditVerdict::DenyEnosys => {
             frame.rax = ENOSYS as u64;
-            post_dispatch(frame, tsc_start);
+            post_dispatch(frame);
             return;
         }
         AuditVerdict::Kill => {
@@ -141,7 +139,7 @@ pub fn dispatch(frame: &mut SyscallFrame) {
                 );
             }
             frame.rax = crate::syscall::numbers::EPERM as u64;
-            post_dispatch(frame, tsc_start);
+            post_dispatch(frame);
             return;
         }
     }
@@ -154,21 +152,20 @@ pub fn dispatch(frame: &mut SyscallFrame) {
         && !crate::security::zero_trust::verify::may_call_anything(caller_pid)
     {
         let zt_ok = {
-            use crate::security::zero_trust::{awaits_a_look, context_for_caller, verify_syscall};
+            use crate::security::zero_trust::{awaits_a_look, verify_syscall};
             if awaits_a_look(caller_pid) && !matches!(nr, crate::syscall::numbers::SYS_EXIT | crate::syscall::numbers::SYS_EXIT_GROUP) {
                 kernel_lock_enter();
                 crate::security::activity::wait_for_a_look(caller_pid);
                 kernel_lock_leave();
             }
-            let ctx = context_for_caller(caller_pid, caller_tid);
-            verify_syscall(&ctx, nr).is_ok()
+            verify_syscall(caller_pid, caller_tid, nr).is_ok()
         };
         if !zt_ok {
             // `verify_syscall` has told `exo_shield`.
             kernel_lock_enter();
             frame.rax = crate::syscall::numbers::EPERM as u64;
             audit_syscall_exit(&call, crate::syscall::numbers::EPERM as i64);
-            post_dispatch(frame, tsc_start);
+            post_dispatch(frame);
             return;
         }
     }
@@ -176,12 +173,12 @@ pub fn dispatch(frame: &mut SyscallFrame) {
     if let Some(result) = try_without_lock(nr, arg1, arg2) {
         stats::inc_fast_path();
         frame.rax = result as u64;
-        finish(frame, nr, &call, result, tsc_start);
+        finish(frame, nr, &call, result);
         return;
     }
     if let Some(result) = try_together(nr, [arg1, arg2, arg3, arg4, arg5, arg6]) {
         frame.rax = result as u64;
-        finish(frame, nr, &call, result, tsc_start);
+        finish(frame, nr, &call, result);
         return;
     }
     kernel_lock_enter();
@@ -191,24 +188,18 @@ pub fn dispatch(frame: &mut SyscallFrame) {
     if let Some(result) = try_fast_path(nr, arg1, arg2, arg3, arg4, arg5, arg6) {
         stats::inc_fast_path();
         frame.rax = result as u64;
-        finish(frame, nr, &call, result, tsc_start);
+        finish(frame, nr, &call, result);
         return;
     }
 
     // ── [4] Linux compat number translation ────────────────────────────────
-    let effective_nr = match translate_linux_nr(nr) {
-        Some(translated) => {
-            stats::inc_compat();
-            translated
-        }
-        None => nr,
-    };
+    let effective_nr = translate_linux_nr(nr).unwrap_or(nr);
 
     // ── [5] Special case rt_sigreturn — needs access to arch frame ────────
     if effective_nr == crate::syscall::numbers::SYS_RT_SIGRETURN {
         handle_sigreturn_inplace(frame);
         audit_syscall_exit(&call, frame.rax as i64);
-        post_dispatch(frame, tsc_start);
+        post_dispatch(frame);
         return;
     }
 
@@ -220,7 +211,7 @@ pub fn dispatch(frame: &mut SyscallFrame) {
         stats::syscall_trace(b"sys_fork: result\n");
         frame.rax = result as u64;
         finish_audited_syscall(effective_nr, &call, result);
-        post_dispatch_defer_resched(frame, tsc_start);
+        post_dispatch_defer_resched(frame);
         stats::syscall_trace(b"sys_fork: post\n");
         return;
     }
@@ -234,7 +225,7 @@ pub fn dispatch(frame: &mut SyscallFrame) {
         );
         frame.rax = result as u64;
         finish_audited_syscall(effective_nr, &call, result);
-        post_dispatch_defer_resched(frame, tsc_start);
+        post_dispatch_defer_resched(frame);
         return;
     }
 
@@ -242,7 +233,7 @@ pub fn dispatch(frame: &mut SyscallFrame) {
         let result = handle_clone_inplace(frame);
         frame.rax = result as u64;
         finish_audited_syscall(effective_nr, &call, result);
-        post_dispatch_defer_resched(frame, tsc_start);
+        post_dispatch_defer_resched(frame);
         return;
     }
 
@@ -254,7 +245,7 @@ pub fn dispatch(frame: &mut SyscallFrame) {
         // failure, the process continues in the old image and must deliver
         // its pending signals before returning to userspace.
         if (frame.rax as i64) < 0 {
-            post_dispatch(frame, tsc_start);
+            post_dispatch(frame);
         }
         return;
     }
@@ -283,7 +274,7 @@ pub fn dispatch(frame: &mut SyscallFrame) {
     frame.rax = result as u64;
 
     // ── [8b] + [9] Audit, signals, preemption, instrumentation ────────────
-    finish(frame, effective_nr, &call, result, tsc_start);
+    finish(frame, effective_nr, &call, result);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

@@ -706,14 +706,7 @@ pub fn do_fork(ctx: &ForkContext<'_>) -> Result<ForkResult, ForkError> {
     // path and publish immediate effects (init/service bookkeeping, setpgid,
     // explicit vfork wait) before forced preemption. Scheduler tick and cooperative
     // blocking points will then take over without imposing a fragile child-first policy.
-    // FIX-APP-07 (Security_Application_Audit §GAP-07): initialize exokairos budget
-    // for child process immediately after enqueue.
-    // Without wiring, a forked process had no time limit —
-    // complete bypass of exokairos throttle/kill.
-    // FIX-APP-07: ExoKairos budgets for child process.
-    // init_process_budget() does not exist in v0.2.0 — initialization
-    // of exokairos budgets happens implicitly via init_kernel_secret()
-    // at boot. Here we log the fork event in audit for traceability.
+    // Noted in the journal.
     {
         use crate::security::audit::logger::{log_event, AuditCategory, AuditOutcome};
         log_event(

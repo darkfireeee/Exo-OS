@@ -4,9 +4,9 @@
 //! Extracted from `security/mod.rs` so the module root stays a thin wiring facade.
 
 use super::{
-    access_control, audit_init, capability, crypto_init,
-    exoargos, exocage, exokairos, exoledger, exonmi, exoseal, integrity_check, integrity_init,
-    rng_fill, stack_protector};
+    audit_init, capability, crypto_init,
+    exoargos, exocage, exoledger, exonmi, exoseal, integrity_check, integrity_init,
+    stack_protector};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // FIX-F6 — Production hardening report
@@ -83,11 +83,9 @@ fn exoargos_context_switch_snapshot(tcb: &crate::scheduler::core::task::ThreadCo
 /// 1. **integrity_check** — Must lead: calculates reference hashes of
 ///    `.text/.rodata` while sections are intact (prior to any IRQ).
 /// 2. **capability** — Capability tables, init of revocation mechanism.
-/// 3. **zero_trust** — MLS policy tables, initial trust context.
-/// 4. **crypto** — the random generator starts: a machine without one in its processor is told.
-/// 5. **stack_protector** — checks that the guard of the stacks was drawn.
-/// 6. **audit** — Ring-buffer logger, installs default rules.
-/// 7. **access_control** — ObjectKind mapping registration (v6, step 18).
+/// 3. **crypto** — the random generator starts: a machine without one in its processor is told.
+/// 4. **stack_protector** — checks that the guard of the stacks was drawn.
+/// 5. **audit** — Ring-buffer logger, installs default rules.
 pub fn security_init() {
     #[inline(always)]
     fn probe(byte: u8) {
@@ -111,7 +109,6 @@ pub fn security_init() {
     capability::init_capability_subsystem();
     probe(b'm');
 
-    // Zero Trust policy is lazy-initialized.
     probe(b'n');
 
     crypto_init();
@@ -126,17 +123,11 @@ pub fn security_init() {
     audit_init();
     probe(b'r');
 
-    access_control::init();
     probe(b's');
 
     exoledger::exo_ledger_init();
     probe(b't');
 
-    {
-        let mut secret = [0u8; 32];
-        rng_fill(&mut secret);
-        exokairos::init_kernel_secret(&secret);
-    }
     probe(b'u');
 
     unsafe {

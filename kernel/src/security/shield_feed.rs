@@ -114,8 +114,6 @@ static TAIL: AtomicUsize = AtomicUsize::new(0);
 static SEQ: AtomicU64 = AtomicU64::new(0);
 /// Dropped events (ring full — server lagging or absent).
 static DROPPED: AtomicU64 = AtomicU64::new(0);
-/// Total pushed events.
-static PUSHED: AtomicU64 = AtomicU64::new(0);
 
 /// The processes that exo_shield has heard of, one bit each. Only their end is told: programs that start and end by
 /// thousands must not fill the ring.
@@ -165,7 +163,6 @@ pub fn push(mut ev: ShieldEvent) -> bool {
     ev.seq = SEQ.fetch_add(1, Ordering::Relaxed);
     ring[head % RING_SIZE] = ev;
     HEAD.store(head.wrapping_add(1), Ordering::Release);
-    PUSHED.fetch_add(1, Ordering::Relaxed);
     true
 }
 
@@ -241,22 +238,9 @@ pub fn advance(count: usize) {
     TAIL.store(tail.wrapping_add(step), Ordering::Release);
 }
 
-/// Feed statistics snapshot.
-#[derive(Debug, Clone, Copy)]
-pub struct ShieldFeedStats {
-    pub pushed: u64,
-    pub dropped: u64,
-    pub pending: usize,
-}
-
-pub fn stats() -> ShieldFeedStats {
-    let head = HEAD.load(Ordering::Acquire);
-    let tail = TAIL.load(Ordering::Acquire);
-    ShieldFeedStats {
-        pushed: PUSHED.load(Ordering::Relaxed),
-        dropped: DROPPED.load(Ordering::Relaxed),
-        pending: head.wrapping_sub(tail),
-    }
+/// Events that found no room.
+pub fn dropped() -> u64 {
+    DROPPED.load(Ordering::Relaxed)
 }
 
 #[cfg(test)]
@@ -333,7 +317,7 @@ mod tests {
         const PID: u32 = 1250;
         reset();
         assert!(quarantine_process(PID));
-        let lost = stats().dropped;
+        let lost = dropped();
         for _ in 0..10 * RING_SIZE {
             push_event(PID, event_type::SYSCALL, severity::HIGH, 35, 0, 0);
             push_event(PID, event_type::FILESYSTEM, severity::LOW, 2, 0, 0);
@@ -345,7 +329,7 @@ mod tests {
         let n = drain(&mut out);
         let seen: Vec<_> = out[..n].iter().filter(|e| e.pid == PID).map(|e| (e.event_type, e.opcode)).collect();
         assert_eq!(seen, [(event_type::MEMORY, 0xDE), (event_type::SYSCALL, 1)]);
-        assert_eq!(stats().dropped, lost);
+        assert_eq!(dropped(), lost);
         assert!(release_process_quarantine(PID));
         push_event(PID, event_type::SYSCALL, severity::HIGH, 35, 0, 0);
         assert_eq!(drain(&mut out), 1);
@@ -366,7 +350,7 @@ mod tests {
         for i in 0..(RING_SIZE + 32) {
             push_event(i as u32, event_type::MEMORY, severity::LOW, 0, 0, 0);
         }
-        assert!(stats().dropped >= 32, "les surplus doivent être comptés");
+        assert!(dropped() >= 32, "les surplus doivent être comptés");
         // Ring contains at most RING_SIZE events.
         let mut out = [ShieldEvent::zero(); RING_SIZE];
         let n = drain(&mut out);

@@ -283,13 +283,7 @@ pub fn do_execve(
     }
     let _exec_guard = ExecFlagGuard(pcb);
     if pcb.pid.0 != 0 {
-        let ctx = crate::security::zero_trust::context_for_caller(pcb.pid.0, 0);
-        if crate::security::zero_trust::verify_syscall(
-            &ctx,
-            crate::syscall::numbers::SYS_EXECVE,
-        )
-        .is_err()
-        {
+        if crate::security::zero_trust::verify_syscall(pcb.pid.0, 0, crate::syscall::numbers::SYS_EXECVE).is_err() {
             return Err(ExecError::PermissionDenied);
         }
     }

@@ -28,7 +28,6 @@
 // ═══════════════════════════════════════════════════════════════════════════════
 
 use core::fmt;
-use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::rights::Rights;
 
@@ -38,19 +37,6 @@ use super::rights::Rights;
 /// but the stable wire format only carries useful fields
 /// `(object_id, rights, generation, type_tag)`.
 pub const CAP_TOKEN_WIRE_SIZE: usize = 20;
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Global tokens counter — Instrumentation
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Total tokens issued since startup.
-static TOKENS_ISSUED: AtomicU64 = AtomicU64::new(0);
-
-/// Total verification attempts.
-static TOKENS_VERIFIED: AtomicU64 = AtomicU64::new(0);
-
-/// Number of failed verifications (all causes combined).
-static TOKENS_DENIED: AtomicU64 = AtomicU64::new(0);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // ObjectId — System object identifier
@@ -229,7 +215,6 @@ impl CapToken {
         generation: u32,
         type_tag: CapObjectType,
     ) -> Self {
-        TOKENS_ISSUED.fetch_add(1, Ordering::Relaxed);
         Self {
             object_id,
             rights,
@@ -320,22 +305,6 @@ impl Default for CapToken {
     fn default() -> Self {
         Self::INVALID
     }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Global statistics — instrumentation
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Increments verification counter — called from revocation::verify().
-#[inline(always)]
-pub(super) fn stat_verified() {
-    TOKENS_VERIFIED.fetch_add(1, Ordering::Relaxed);
-}
-
-/// Increments denial counter — called from revocation::verify().
-#[inline(always)]
-pub(super) fn stat_denied() {
-    TOKENS_DENIED.fetch_add(1, Ordering::Relaxed);
 }
 
 #[cfg(test)]
