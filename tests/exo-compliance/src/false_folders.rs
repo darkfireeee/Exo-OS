@@ -294,12 +294,85 @@ fn lines_of_many() -> Answer {
     if next == [LINES; WRITERS as usize] { Ok(()) } else { Err(format!("lines that are missing: {next:?} of {LINES}")) }
 }
 
+/// What the kernel keeps for everybody: files that are open, memory files, watches, locks, files without a name.
+const TABLES: [(&str, usize, fn(&str) -> bool); 5] = [
+    ("open files", 40, |_| open("/dev/null", O_RDONLY, 0) >= 0),
+    ("memory files", 6, |_| call(SYS_MEMFD_CREATE, c"greedy".as_ptr() as u64, 0, 0) >= 0),
+    ("watches", 20, |_| {
+        // Its first number is the same in each program: the first call makes it.
+        static WATCHER: std::sync::OnceLock<(i64, i64)> = std::sync::OnceLock::new();
+        let &(watcher, bell) = WATCHER.get_or_init(|| (call(SYS_EPOLL_CREATE1, 0, 0, 0), call(SYS_EVENTFD2, 0, 0, 0)));
+        let event = [1u32, 0, 0];
+        let other = call(SYS_DUP, bell as u64, 0, 0);
+        // SAFETY: `event` lives through the call.
+        other >= 0 && unsafe { syscall6(SYS_EPOLL_CTL, watcher as u64, 1, other as u64, event.as_ptr() as u64, 0, 0) } == 0
+    }),
+    ("locks", 4, |name| {
+        const LOCK_EX_NB: u64 = 2 | 4;
+        let file = open(name, O_RDWR | O_CREAT, 0o600);
+        file >= 0 && call(SYS_FLOCK, file as u64, LOCK_EX_NB, 0) == 0
+    }),
+    ("files without a name", 18, |name| open(name, O_RDWR | O_CREAT, 0o600) >= 0 && call(SYS_UNLINK, path(name).as_ptr() as u64, 0, 0) == 0),
+];
+
+/// One user takes all that it can get of a table, with as many programs as it needs: another user still works.
+fn a_greedy_user_leaves_places() -> Answer {
+    let [greedy, other] = [1003u64, 1004];
+    let become_user = |user: u64| call(SYS_SETGID, user, 0, 0) == 0 && call(SYS_SETUID, user, 0, 0) == 0;
+    let mut wrong = Vec::new();
+    for (table, programs, take) in TABLES {
+        let shared = Shared::new()?;
+        let mut children = Vec::new();
+        for program in 0..programs {
+            let started = child(|| {
+                if !become_user(greedy) {
+                    return 1;
+                }
+                let taken = (0..1100).take_while(|i| take(&format!("{PLACE}/g{program}-{i}"))).count();
+                shared.word(1).fetch_add(taken as u64, Ordering::AcqRel);
+                shared.word(2).fetch_add(1, Ordering::AcqRel);
+                while shared.word(3).load(Ordering::Acquire) == 0 {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                0
+            });
+            match started {
+                Ok(pid) => children.push(pid),
+                // The table that a `fork` needs is full.
+                Err(_) => break,
+            }
+        }
+        let limit = Instant::now() + Duration::from_secs(60);
+        while shared.word(2).load(Ordering::Acquire) < children.len() as u64 && Instant::now() < limit {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let taken = shared.word(1).load(Ordering::Acquire);
+        let works = in_a_child("another user", || {
+            if !become_user(other) {
+                return 1;
+            }
+            if (0..20).any(|i| !take(&format!("{PLACE}/o{i}"))) {
+                return 2;
+            }
+            if child(|| 0).map(wait) == Ok(0) { 0 } else { 3 }
+        });
+        shared.word(3).store(1, Ordering::Release);
+        children.into_iter().for_each(|pid| { wait(pid); });
+        println!("VAR-54: {taken} {table} for one user");
+        if let Err(why) = works {
+            wrong.push(format!("{table}: one user has {taken}, and {why}"));
+        }
+    }
+    if wrong.is_empty() { Ok(()) } else { Err(wrong.join("; ")) }
+}
+
 const PARTS: &[(&str, fn() -> Answer)] = &[
     ("folder", a_file_that_says_it_is_a_folder),
     ("saves", the_last_of_all_saves),
     ("locks", locks_of_the_dead),
     ("link", a_name_taken_by_a_link),
     ("lines", lines_of_many),
+    ("places", a_greedy_user_leaves_places),
 ];
 
 pub fn run() -> Answer {

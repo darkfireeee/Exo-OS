@@ -7,7 +7,8 @@ use crate::fs::exofs::syscall::object_fd::OBJECT_TABLE;
 use crate::syscall::fs_bridge::*;
 use crate::syscall::validation::copy_to_user;
 
-use super::super::waiting::{Account, Charge};
+use super::super::byte_queue::ATOMIC;
+use crate::security::shares::{Account, Charge, Kind};
 use super::state::{
     Patience,    check_and_scope_abstract_unix_addr, check_may_talk, is_abstract_unix_addr, parse_sockaddr_un_path,
     write_sockaddr_un,
@@ -92,7 +93,7 @@ fn drop_letter(
     if socket.letters.len() >= MAX_DGRAM_QUEUE_PACKETS {
         return Ok(false);
     }
-    let Some(charge) = Charge::new(account, data.len(), socket.letters.is_empty()) else {
+    let Some(charge) = Charge::new(account, Kind::WaitingBytes, data.len(), socket.letters.is_empty() && data.len() <= ATOMIC) else {
         return Ok(false);
     };
     letter.charge = Some(charge);

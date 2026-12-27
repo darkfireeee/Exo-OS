@@ -25,7 +25,7 @@ pub use linux::{
 };
 pub use memfd::{
     F_ADD_SEALS, F_GET_SEALS, F_SEAL_ALL, F_SEAL_GROW, F_SEAL_SEAL, F_SEAL_SHRINK, F_SEAL_WRITE,
-    MAX_MEMFD_SEALS_ENTRIES, MEMFD_SEALS, MemfdSealRecord, add_memfd_seals, get_memfd_seals,
+    add_memfd_seals, get_memfd_seals,
     init_memfd_seals, remove_memfd_seals,
 };
 pub use numbers::{
@@ -57,7 +57,7 @@ pub use steps::{
     read_user_bytes, vec_with_zeroes, vectored_io,
 };
 pub use unlinked::{
-    DEFERRED_UNLINK_BLOBS, MAX_DEFERRED_UNLINKS_GLOBAL, MAX_DEFERRED_UNLINKS_PER_PID,
+    DEFERRED_UNLINK_BLOBS, MAX_DEFERRED_UNLINKS_PER_PID,
     NEXT_UNLINK_GEN, is_deferred_unlink, mark_deferred_unlink_for_pid, take_deferred_unlink,
 };
 

@@ -3,21 +3,18 @@
 //! Extracted from `exofs/syscall/object_fd/mod.rs` so `mod.rs` remains a pure wiring facade.
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
-use super::entry::{current_owner_pid, owner_matches, ObjectFdEntry, FD_RESERVED, MAX_FDS};
+use super::entry::{current_owner_pid, owner_matches, ObjectFdEntry};
 use super::flags as open_flags;
 use super::table_inner::ObjectFdTableInner;
 use crate::fs::exofs::core::types::BlobId;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
+use crate::security::shares::Asker;
 
 pub struct ObjectFdTable {
     inner: UnsafeCell<ObjectFdTableInner>,
     lock: AtomicU64,
-    next_hint: AtomicU32,
-    opens: AtomicU64,
-    closes: AtomicU64,
-    errors: AtomicU64,
 }
 
 unsafe impl Sync for ObjectFdTable {}
@@ -28,10 +25,6 @@ impl ObjectFdTable {
         Self {
             inner: UnsafeCell::new(ObjectFdTableInner::new()),
             lock: AtomicU64::new(0),
-            next_hint: AtomicU32::new(FD_RESERVED),
-            opens: AtomicU64::new(0),
-            closes: AtomicU64::new(0),
-            errors: AtomicU64::new(0),
         }
     }
 
@@ -60,7 +53,6 @@ impl ObjectFdTable {
         owner_uid: u64,
     ) -> ExofsResult<u32> {
         if !open_flags::validate(flags) {
-            self.errors.fetch_add(1, Ordering::Relaxed);
             return Err(ExofsError::InvalidArgument);
         }
         let effective_owner = if owner_uid == 0 {
@@ -68,31 +60,12 @@ impl ObjectFdTable {
         } else {
             owner_uid
         };
+        let asker = Asker::of(effective_owner as u32);
         self.acquire();
         // SAFETY: nothing else uses the table until `release`.
-        if !crate::security::may_take_a_place(unsafe { (*self.inner.get()).open_count as usize }, MAX_FDS, effective_owner as u32) {
-            self.release();
-            self.errors.fetch_add(1, Ordering::Relaxed);
-            return Err(ExofsError::NoSpace);
-        }
-        let r = unsafe { &mut *self.inner.get() }.open_slot(
-            blob_id,
-            flags,
-            size,
-            epoch_id,
-            effective_owner,
-            self.next_hint.load(Ordering::Relaxed),
-        );
+        let opened = unsafe { &mut *self.inner.get() }.open_slot(blob_id, flags, size, epoch_id, effective_owner, asker);
         self.release();
-        match &r {
-            Ok(_) => {
-                self.opens.fetch_add(1, Ordering::Relaxed);
-            }
-            Err(_) => {
-                self.errors.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        r
+        opened
     }
 
     pub fn close(&self, fd: u32) -> bool {
@@ -105,9 +78,7 @@ impl ObjectFdTable {
         };
         self.release();
         if found {
-            self.closes.fetch_add(1, Ordering::Relaxed);
         } else {
-            self.errors.fetch_add(1, Ordering::Relaxed);
         }
         found
     }
@@ -124,10 +95,8 @@ impl ObjectFdTable {
         };
         self.release();
         if found {
-            self.closes.fetch_add(1, Ordering::Relaxed);
             entry
         } else {
-            self.errors.fetch_add(1, Ordering::Relaxed);
             None
         }
     }
@@ -139,13 +108,11 @@ impl ObjectFdTable {
         match r {
             Ok(entry) => {
                 if !owner_matches(entry, current_owner_pid()) {
-                    self.errors.fetch_add(1, Ordering::Relaxed);
                     return Err(ExofsError::PermissionDenied);
                 }
                 Ok(entry)
             }
             Err(err) => {
-                self.errors.fetch_add(1, Ordering::Relaxed);
                 Err(err)
             }
         }
@@ -167,7 +134,7 @@ impl ObjectFdTable {
     pub fn set_cursor(&self, fd: u32, cursor: u64) -> ExofsResult<()> {
         self.get(fd)?;
         self.acquire();
-        let r = unsafe { &mut *self.inner.get() }.set_cursor(fd, cursor);
+        let r = unsafe { &mut *self.inner.get() }.change(fd, |entry| entry.cursor = cursor);
         self.release();
         r
     }
@@ -176,7 +143,7 @@ impl ObjectFdTable {
     pub fn set_was(&self, fd: u32, was: u16) -> ExofsResult<()> {
         self.acquire();
         // SAFETY: nothing else uses the table until `release`.
-        let r = unsafe { &mut *self.inner.get() }.set_was(fd, was);
+        let r = unsafe { &mut *self.inner.get() }.change(fd, |entry| entry.was = Some(was));
         self.release();
         r
     }
@@ -184,7 +151,7 @@ impl ObjectFdTable {
     pub fn set_flocked(&self, fd: u32) -> ExofsResult<()> {
         self.acquire();
         // SAFETY: nothing else uses the table until `release`.
-        let r = unsafe { &mut *self.inner.get() }.set_flocked(fd);
+        let r = unsafe { &mut *self.inner.get() }.change(fd, |entry| entry.is_flocked = true);
         self.release();
         r
     }
@@ -193,7 +160,7 @@ impl ObjectFdTable {
     pub fn set_folder(&self, fd: u32) -> ExofsResult<()> {
         self.acquire();
         // SAFETY: nothing else uses the table until `release`.
-        let r = unsafe { &mut *self.inner.get() }.set_folder(fd);
+        let r = unsafe { &mut *self.inner.get() }.change(fd, |entry| entry.is_folder = true);
         self.release();
         r
     }
@@ -201,7 +168,7 @@ impl ObjectFdTable {
     pub fn set_size(&self, fd: u32, size: u64) -> ExofsResult<()> {
         self.get(fd)?;
         self.acquire();
-        let r = unsafe { &mut *self.inner.get() }.set_size(fd, size);
+        let r = unsafe { &mut *self.inner.get() }.change(fd, |entry| entry.size = size);
         self.release();
         r
     }
@@ -226,8 +193,9 @@ impl ObjectFdTable {
                 Err(e)
             }
             Ok(i) => {
-                inner.slots[i].advance_cursor(n);
-                let new_cursor = inner.slots[i].cursor;
+                let entry = inner.entry_mut(i);
+                entry.advance_cursor(n);
+                let new_cursor = entry.cursor;
                 self.release();
                 Ok(new_cursor)
             }
@@ -235,25 +203,22 @@ impl ObjectFdTable {
     }
 
     pub fn dup(&self, fd: u32) -> ExofsResult<u32> {
-        self.acquire();
-        let owner = current_owner_pid();
-        let inner = unsafe { &mut *self.inner.get() };
-        let r = match inner.get_entry(fd) {
-            Ok(entry) if owner_matches(entry, owner) => inner.dup_fd(fd),
-            Ok(_) => Err(ExofsError::PermissionDenied),
-            Err(err) => Err(err),
-        };
-        self.release();
-        r
+        self.dup_for(fd, None)
     }
 
     pub fn dup_checked_for_owner(&self, fd: u32, target_owner: u64) -> ExofsResult<u32> {
-        self.acquire();
+        self.dup_for(fd, Some(target_owner))
+    }
+
+    /// `None`: for whoever has it already.
+    fn dup_for(&self, fd: u32, target_owner: Option<u64>) -> ExofsResult<u32> {
         let owner = current_owner_pid();
+        let asker = Asker::of(owner as u32);
+        self.acquire();
+        // SAFETY: nothing else uses the table until `release`.
         let inner = unsafe { &mut *self.inner.get() };
         let r = match inner.get_entry(fd) {
-            Ok(_) if !crate::security::may_take_a_place(inner.open_count as usize, MAX_FDS, owner as u32) => Err(ExofsError::NoSpace),
-            Ok(entry) if owner_matches(entry, owner) => inner.dup_fd_with_owner(fd, target_owner),
+            Ok(entry) if owner_matches(entry, owner) => inner.dup_fd_with_owner(fd, target_owner.unwrap_or(entry.owner_uid), asker),
             Ok(_) => Err(ExofsError::PermissionDenied),
             Err(err) => Err(err),
         };
@@ -261,42 +226,13 @@ impl ObjectFdTable {
         r
     }
 
+    /// What a message has brought: whoever takes it pays for it.
     pub fn dup_transferred(&self, fd: u32, target_owner: u64) -> ExofsResult<u32> {
+        let asker = Asker::of(target_owner as u32);
         self.acquire();
         let inner = unsafe { &mut *self.inner.get() };
         let r = match inner.get_entry(fd) {
-            Ok(entry) if entry.owner_uid == 0 => inner.dup_fd_with_owner(fd, target_owner),
-            Ok(_) => Err(ExofsError::PermissionDenied),
-            Err(err) => Err(err),
-        };
-        self.release();
-        r
-    }
-
-    pub fn dup2(&self, oldfd: u32, newfd: u32) -> ExofsResult<u32> {
-        self.acquire();
-        let owner = current_owner_pid();
-        let inner = unsafe { &mut *self.inner.get() };
-        let r = match inner.get_entry(oldfd) {
-            Ok(entry) if owner_matches(entry, owner) => match inner.get_entry(newfd) {
-                Ok(existing) if !owner_matches(existing, owner) => {
-                    Err(ExofsError::PermissionDenied)
-                }
-                _ => inner.dup2_fd(oldfd, newfd),
-            },
-            Ok(_) => Err(ExofsError::PermissionDenied),
-            Err(err) => Err(err),
-        };
-        self.release();
-        r
-    }
-
-    pub fn dup_from(&self, fd: u32, min_fd: u32) -> ExofsResult<u32> {
-        self.acquire();
-        let owner = current_owner_pid();
-        let inner = unsafe { &mut *self.inner.get() };
-        let r = match inner.get_entry(fd) {
-            Ok(entry) if owner_matches(entry, owner) => inner.dup_from_fd(fd, min_fd),
+            Ok(entry) if entry.owner_uid == 0 => inner.dup_fd_with_owner(fd, target_owner, asker),
             Ok(_) => Err(ExofsError::PermissionDenied),
             Err(err) => Err(err),
         };
@@ -326,15 +262,6 @@ impl ObjectFdTable {
     }
 
     #[cfg(test)]
-    pub fn stats(&self) -> (u64, u64, u64) {
-        (
-            self.opens.load(Ordering::Relaxed),
-            self.closes.load(Ordering::Relaxed),
-            self.errors.load(Ordering::Relaxed),
-        )
-    }
-
-    #[cfg(test)]
     pub fn check_readable(&self, fd: u32) -> ExofsResult<()> {
         let entry = self.get(fd)?;
         if !entry.can_read() {
@@ -358,9 +285,6 @@ impl ObjectFdTable {
         let inner = unsafe { &mut *self.inner.get() };
         inner.reset();
         self.release();
-        self.opens.store(0, Ordering::Relaxed);
-        self.closes.store(0, Ordering::Relaxed);
-        self.errors.store(0, Ordering::Relaxed);
     }
 
     #[cfg(test)]
@@ -373,30 +297,26 @@ impl ObjectFdTable {
     pub fn for_each_open(&self, mut look: impl FnMut(&BlobId)) {
         self.acquire();
         // SAFETY: nothing else uses the table until `release`.
-        let inner = unsafe { &*self.inner.get() };
-        for slot in inner.used().iter().filter(|slot| !slot.is_free()) {
-            look(&slot.blob_id);
-        }
+        unsafe { &*self.inner.get() }.all().for_each(|entry| look(&entry.blob_id));
         self.release();
     }
 
     pub fn open_count_for(&self, id: &BlobId) -> usize {
-        self.count(|entry| entry.blob_id == *id)
+        self.count(id, |_| true)
     }
 
     pub fn is_open_to_write(&self, id: &BlobId) -> bool {
-        self.count(|entry| entry.blob_id == *id && entry.can_write()) != 0
+        self.count(id, ObjectFdEntry::can_write) != 0
     }
 
     pub fn readable_count_for(&self, id: &BlobId) -> usize {
-        self.count(|entry| entry.blob_id == *id && entry.can_read())
+        self.count(id, ObjectFdEntry::can_read)
     }
 
-    fn count(&self, is_counted: impl Fn(&ObjectFdEntry) -> bool) -> usize {
+    fn count(&self, id: &BlobId, is_counted: impl Fn(&ObjectFdEntry) -> bool) -> usize {
         self.acquire();
         // SAFETY: nothing else uses the table until `release`.
-        let used = unsafe { (*self.inner.get()).used() };
-        let count = used.iter().filter(|entry| !entry.is_free() && is_counted(entry)).count();
+        let count = unsafe { &*self.inner.get() }.of(id).filter(|entry| is_counted(entry)).count();
         self.release();
         count
     }
@@ -405,8 +325,7 @@ impl ObjectFdTable {
     pub fn entry_for_blob(&self, id: &BlobId) -> Option<ObjectFdEntry> {
         self.acquire();
         // SAFETY: nothing else uses the table until `release`.
-        let used = unsafe { (*self.inner.get()).used() };
-        let found = used.iter().find(|entry| !entry.is_free() && entry.blob_id == *id).copied();
+        let found = unsafe { &*self.inner.get() }.of(id).next().copied();
         self.release();
         found
     }

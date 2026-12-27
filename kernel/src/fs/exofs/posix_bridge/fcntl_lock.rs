@@ -6,6 +6,7 @@
 //!
 //! RECUR-01 / OOM-02 / ARITH-02 — ExofsError exclusively.
 
+use crate::security::shares::{Asker, Charge, Kind};
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -15,7 +16,6 @@ use core::sync::atomic::{AtomicU64, Ordering};
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub const MAX_LOCKS_PER_OBJECT: usize = 256;
-pub const MAX_OBJECTS_LOCKED: usize = 1024;
 pub const LOCK_RANGE_MAX: u64 = u64::MAX / 2;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -68,6 +68,8 @@ const _: () = assert!(core::mem::size_of::<LockInfo>() == 40);
 struct ObjectLockSlot {
     object_id: u64,
     locks: Vec<ByteRangeLock>,
+    /// What it costs to the user whose program has locked it first.
+    _place: Charge,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -182,8 +184,9 @@ impl FcntlLockTable {
             return Err(ExofsError::InvalidArgument);
         }
 
+        let asker = Asker::of(crate::fs::exofs::syscall::object_fd::entry::current_owner_pid() as u32);
         self.lock_acquire();
-        let result = self.acquire_inner(lock);
+        let result = self.acquire_inner(lock, asker);
         self.lock_release();
         result
     }
@@ -209,7 +212,7 @@ impl FcntlLockTable {
         Ok(kept)
     }
 
-    fn acquire_inner(&self, lock: ByteRangeLock) -> ExofsResult<()> {
+    fn acquire_inner(&self, lock: ByteRangeLock, asker: Asker) -> ExofsResult<()> {
         // SAFETY: the spinlock is held by the caller.
         let slots = unsafe { &mut *self.slots.get() };
 
@@ -240,9 +243,7 @@ impl FcntlLockTable {
             kept.push(new);
             slots[idx].locks = kept;
         } else {
-            if !crate::security::may_take_a_place(slots.len(), MAX_OBJECTS_LOCKED, lock.pid as u32) {
-                return Err(ExofsError::QuotaExceeded);
-            }
+            let place = asker.place(Kind::LockedFiles, slots.len()).ok_or(ExofsError::QuotaExceeded)?;
             slots.try_reserve(1).map_err(|_| ExofsError::NoMemory)?;
             let mut v: Vec<ByteRangeLock> = Vec::new();
             v.try_reserve(1).map_err(|_| ExofsError::NoMemory)?;
@@ -250,6 +251,7 @@ impl FcntlLockTable {
             slots.push(ObjectLockSlot {
                 object_id: lock.object_id,
                 locks: v,
+                _place: place,
             });
             self.count.fetch_add(1, Ordering::Relaxed);
         }

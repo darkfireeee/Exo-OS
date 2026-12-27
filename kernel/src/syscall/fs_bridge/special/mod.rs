@@ -12,7 +12,6 @@ pub mod pseudo_blob;
 pub mod splice;
 pub mod tty_bridge;
 pub mod unix_socket;
-pub mod waiting;
 
 pub use devices::*;
 pub use event_fds::*;

@@ -1,6 +1,7 @@
 //! # syscall/fs_bridge/poll.rs
 
 #![allow(unused_imports)]
+use crate::security::shares::{Asker, Charge, Kind};
 use super::*;
 use alloc::vec::Vec;
 use core::mem::size_of;
@@ -274,10 +275,29 @@ struct EpollWatch {
 }
 
 pub const MAX_EPOLL_WATCHES_PER_PID: usize = 512;
-pub const MAX_EPOLL_WATCHES_GLOBAL: usize = 8192;
 const MAX_BLOB_EDGE_ENTRIES: usize = 16384;
 
-static EPOLL_WATCHES: Mutex<Vec<EpollWatch>> = Mutex::new(Vec::new());
+/// A watch, and what it costs to its user.
+struct Kept {
+    watch: EpollWatch,
+    _place: Charge,
+}
+
+impl core::ops::Deref for Kept {
+    type Target = EpollWatch;
+
+    fn deref(&self) -> &EpollWatch {
+        &self.watch
+    }
+}
+
+impl core::ops::DerefMut for Kept {
+    fn deref_mut(&mut self) -> &mut EpollWatch {
+        &mut self.watch
+    }
+}
+
+static EPOLL_WATCHES: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
 
 pub fn remove_epoll_watches_for_fd(pid: u32, fd: u32) {
     let mut watches = EPOLL_WATCHES.lock();
@@ -314,7 +334,7 @@ pub fn epoll_has_ready_watch(ep_blob: BlobId, pid: u32) -> bool {
         let mut out = Vec::new();
         for w in watches.iter() {
             if w.pid == pid && w.ep_blob == ep_blob && w.armed && out.try_reserve(1).is_ok() {
-                out.push(*w);
+                out.push(w.watch);
             }
         }
         out
@@ -378,6 +398,7 @@ pub fn fs_epoll_ctl(
     } else {
         None
     };
+    let asker = Asker::of(pid);
     let mut watches = EPOLL_WATCHES.lock();
     let existing_pos = watches
         .iter()
@@ -387,9 +408,7 @@ pub fn fs_epoll_ctl(
             if existing_pos.is_some() {
                 return Err(FsBridgeError::Exists);
             }
-            if !crate::security::may_take_a_place(watches.len(), MAX_EPOLL_WATCHES_GLOBAL, pid) {
-                return Err(FsBridgeError::NoSpace);
-            }
+            let place = asker.place(Kind::EpollWatches, watches.len()).ok_or(FsBridgeError::NoSpace)?;
             let pid_watches = watches.iter().filter(|w| w.pid == pid).count();
             if pid_watches >= MAX_EPOLL_WATCHES_PER_PID {
                 return Err(FsBridgeError::NoSpace);
@@ -400,7 +419,7 @@ pub fn fs_epoll_ctl(
             watches
                 .try_reserve(1)
                 .map_err(|_| FsBridgeError::NoMemory)?;
-            watches.push(EpollWatch {
+            watches.push(Kept { _place: place, watch: EpollWatch {
                 pid,
                 ep_blob: ep_entry.blob_id,
                 fd,
@@ -409,7 +428,7 @@ pub fn fs_epoll_ctl(
                 armed: true,
                 last_mask: 0,
                 last_edge_gen: 0,
-            });
+            } });
         }
         EPOLL_CTL_MOD => {
             let pos = existing_pos.ok_or(FsBridgeError::NotFound)?;
@@ -488,7 +507,7 @@ pub fn fs_epoll_wait_ns(
             for w in watches.iter() {
                 if w.pid == pid && w.ep_blob == ep_entry.blob_id {
                     if out.try_reserve(1).is_ok() {
-                        out.push(*w);
+                        out.push(w.watch);
                     }
                 }
             }

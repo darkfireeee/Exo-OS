@@ -7,10 +7,8 @@ use super::flags as open_flags;
 
 /// Reserved fds: 0 (stdin), 1 (stdout), 2 (stderr), 3 (exofs-ctrl).
 pub const FD_RESERVED: u32 = 4;
-/// Number of slots actually allocated in the static table.
-pub const MAX_FDS: usize = 4096;
-/// Maximum inclusive fd.
-pub const FD_MAX: u32 = FD_RESERVED + MAX_FDS as u32 - 1;
+/// Open files of all the programs together, at most.
+pub const MAX_FDS: usize = 65_536;
 /// Free slot marker.
 pub const SLOT_FREE: u32 = u32::MAX;
 

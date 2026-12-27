@@ -11,7 +11,7 @@ use crate::fs::exofs::core::BlobId;
 use crate::syscall::fs_bridge::FsBridgeError;
 
 use super::pseudo_blob::KernelFdKind;
-use super::waiting::Account;
+use crate::security::shares::{Account, Kind};
 
 /// Up to this size, a message goes whole or not at all (`PIPE_BUF`).
 pub const ATOMIC: usize = 4096;
@@ -33,7 +33,7 @@ struct Queue {
 
 impl Drop for Queue {
     fn drop(&mut self) {
-        self.account.give_back(self.bytes.len());
+        self.account.give_back(Kind::WaitingBytes, self.bytes.len());
     }
 }
 
@@ -83,16 +83,16 @@ impl Queues {
             return Err(FsBridgeError::WouldBlock);
         }
         let mut size = bytes.len().min(room);
-        if !account.take(size) {
+        if !account.take(Kind::WaitingBytes, size) {
             // The user has used up its share: an empty channel still passes one small piece.
             if !queue.is_empty() {
                 return Err(FsBridgeError::WouldBlock);
             }
             size = size.min(ATOMIC);
-            account.take_anyway(size);
+            account.take_anyway(Kind::WaitingBytes, size);
         }
         if queue.try_reserve(size).is_err() {
-            account.give_back(size);
+            account.give_back(Kind::WaitingBytes, size);
             return Err(FsBridgeError::NoMemory);
         }
         queue.extend(&bytes[..size]);
@@ -113,7 +113,7 @@ impl Queues {
         let taken = take(&first[..in_first], &second[..size - in_first])?;
         if consume {
             queue.drain(..size);
-            account.give_back(size);
+            account.give_back(Kind::WaitingBytes, size);
             if queue.is_empty() && queue.capacity() > KEPT {
                 *queue = VecDeque::new();
             }

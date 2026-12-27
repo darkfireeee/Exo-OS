@@ -276,12 +276,6 @@ pub fn service_class_of(pid: Pid) -> ServiceClass {
     class_of(pid)
 }
 
-/// Whether a process may take one more place of a table of `size` places that everybody shares, when `used` are taken. The
-/// last eighth is for the system: programs that take all that they can get do not stop it.
-pub fn may_take_a_place(used: usize, size: usize, pid: u32) -> bool {
-    used < size - size / 8 || (used < size && (pid <= 1 || class_of(Pid(pid)) != ServiceClass::Unknown))
-}
-
 /// Returns `true` if another live PID already holds `class` in `SERVICE_REGISTRY`.
 #[cfg_attr(test, allow(dead_code))]
 pub fn class_has_other_live_owner(class: ServiceClass, caller_pid: u32) -> bool {

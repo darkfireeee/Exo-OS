@@ -9,7 +9,7 @@ use crate::fs::exofs::syscall::object_fd::OBJECT_TABLE;
 use crate::syscall::fs_bridge::*;
 use crate::syscall::validation::{copy_from_user, copy_to_user, read_user_typed, write_user_typed};
 
-use super::super::waiting::{account_of, Account, Charge};
+use crate::security::shares::{account_of, Account, Charge};
 use super::dgram::{close_letter, dgram_queue_len, MAX_DGRAM_QUEUE_PACKETS};
 
 pub static SOCKET_PAYLOAD_LOCK: Mutex<()> = Mutex::new(());

@@ -16,6 +16,7 @@ pub mod exoveil;
 pub mod integrity_check;
 pub mod ipc_policy;
 mod lifecycle;
+pub mod shares;
 pub mod shield_feed;
 pub mod stack_protector;
 pub mod zero_trust;
@@ -45,6 +46,6 @@ pub use integrity_check::{
 
 pub use ipc_policy::{
     can_inject_src_pid, check_direct_ipc, console_user,
-    may_take_a_place, service_class_of, unregister_service, IpcPolicyResult, ServiceClass,
+    service_class_of, unregister_service, IpcPolicyResult, ServiceClass,
 };
 pub use lifecycle::security_init;

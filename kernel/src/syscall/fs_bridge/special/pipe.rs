@@ -7,7 +7,7 @@ use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
 use crate::syscall::fs_bridge::*;
 use crate::syscall::validation::write_user_typed;
 
-use super::waiting::account_of_process;
+use crate::security::shares::account_of_process;
 
 pub const PIPE_MAX_CAPACITY: usize = 65536;
 

@@ -1,5 +1,6 @@
 //! Files in memory, and their seals.
 
+use crate::security::shares::{Asker, Charge, Kind};
 use alloc::vec::Vec;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -22,32 +23,29 @@ pub const F_SEAL_GROW: u32 = 0x0004;
 pub const F_SEAL_WRITE: u32 = 0x0008;
 pub const F_SEAL_ALL: u32 = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE;
 
-/// As many as descriptors.
-pub const MAX_MEMFD_SEALS_ENTRIES: usize = 4096;
-
-#[derive(Clone, Copy)]
 pub struct MemfdSealRecord {
     pub blob_id: BlobId,
     pub seals: u32,
     pub allow_sealing: bool,
+    _place: Charge,
 }
 
 pub static MEMFD_SEALS: Mutex<Vec<MemfdSealRecord>> = Mutex::new(Vec::new());
 
 pub fn init_memfd_seals(blob_id: BlobId, allow_sealing: bool, pid: u32) -> Result<(), FsBridgeError> {
+    let asker = Asker::of(pid);
     let mut table = MEMFD_SEALS.lock();
     if let Some(rec) = table.iter_mut().find(|r| r.blob_id == blob_id) {
         rec.allow_sealing = allow_sealing;
         rec.seals = if allow_sealing { 0 } else { F_SEAL_SEAL };
         return Ok(());
     }
-    if !crate::security::may_take_a_place(table.len(), MAX_MEMFD_SEALS_ENTRIES, pid) || table.try_reserve(1).is_err() {
-        return Err(FsBridgeError::NoMemory);
-    }
+    let place = asker.place(Kind::Memfds, table.len()).filter(|_| table.try_reserve(1).is_ok()).ok_or(FsBridgeError::NoMemory)?;
     table.push(MemfdSealRecord {
         blob_id,
         seals: if allow_sealing { 0 } else { F_SEAL_SEAL },
         allow_sealing,
+        _place: place,
     });
     Ok(())
 }

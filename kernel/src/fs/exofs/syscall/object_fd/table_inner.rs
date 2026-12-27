@@ -1,126 +1,169 @@
-//! # fs/exofs/syscall/object_fd/table_inner.rs — Internal descriptor table data
+//! # fs/exofs/syscall/object_fd/table_inner.rs — Open files of all the programs
 //!
-//! Flat array of slots and elementary operations without dynamic allocation.
-//! Compliant with RECUR-01 (`while` loops only) and ARITH-02 (`saturating_*`/`wrapping_*`).
+//! The table grows by pages when it needs to. Each place is in one list: the free ones, or those of its file. Opening,
+//! closing and asking who else has a file open never go through the whole table.
 
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use super::entry::{ObjectFdEntry, FD_RESERVED, MAX_FDS};
+use super::flags as open_flags;
 use crate::fs::exofs::core::types::BlobId;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
-use super::entry::{ObjectFdEntry, FD_MAX, FD_RESERVED, MAX_FDS};
-use super::flags as open_flags;
 use crate::fs::exofs::posix_bridge::fcntl_lock::{lock_object, FLOCK_TABLE};
-use core::sync::atomic::{AtomicU64, Ordering};
+use crate::security::shares::{Asker, Charge, Kind};
 
 static NEXT_DESCRIPTION: AtomicU64 = AtomicU64::new(1);
 
+const PER_PAGE: usize = 32;
+const PAGES: usize = MAX_FDS / PER_PAGE;
+/// Lists of the files that are open, by a hash of their number.
+const LISTS: usize = 1024;
+/// The list of the free places.
+const FREE: usize = LISTS;
+const NONE: u32 = u32::MAX;
+
+struct Place {
+    entry: ObjectFdEntry,
+    /// What it costs to the user who has opened it, as long as it is open.
+    charge: Option<Charge>,
+    next: u32,
+    previous: u32,
+}
+
+const _: () = assert!(size_of::<Place>() * PER_PAGE <= 4096, "a page of the heap");
+const _: () = assert!(MAX_FDS == Kind::OpenFiles.size());
+
 pub struct ObjectFdTableInner {
-    /// Flat array of slots (replaces BTreeMap).
-    pub slots: [ObjectFdEntry; MAX_FDS],
-    /// Number of open fds.
-    pub open_count: u32,
-    /// No open fd from this slot on. The table is filled from its start: searches read a few slots, not all of them.
-    end: usize,
+    pages: [Vec<Place>; PAGES],
+    page_count: usize,
+    /// The first place of each list.
+    first: [u32; LISTS + 1],
+    open_count: u32,
+}
+
+fn list_of(blob: &BlobId) -> usize {
+    // Pipes and sockets only differ by a few bytes.
+    let hash = blob.0.chunks_exact(8).fold(0u64, |hash, word| {
+        let word = word.iter().fold(0, |word, &byte| word << 8 | u64::from(byte));
+        (hash.rotate_left(23) ^ word).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    });
+    (hash >> 32) as usize % LISTS
+}
+
+fn index_of(fd: u32) -> Option<usize> {
+    fd.checked_sub(FD_RESERVED).map(|index| index as usize)
 }
 
 impl ObjectFdTableInner {
     pub const fn new() -> Self {
-        Self {
-            slots: [const { ObjectFdEntry::empty() }; MAX_FDS],
-            open_count: 0,
-            end: 0,
+        Self { pages: [const { Vec::new() }; PAGES], page_count: 0, first: [NONE; LISTS + 1], open_count: 0 }
+    }
+
+    fn place(&self, index: usize) -> &Place {
+        &self.pages[index / PER_PAGE][index % PER_PAGE]
+    }
+
+    fn place_mut(&mut self, index: usize) -> &mut Place {
+        &mut self.pages[index / PER_PAGE][index % PER_PAGE]
+    }
+
+    pub fn entry_mut(&mut self, index: usize) -> &mut ObjectFdEntry {
+        &mut self.place_mut(index).entry
+    }
+
+    fn put_in(&mut self, list: usize, index: usize) {
+        let first = core::mem::replace(&mut self.first[list], index as u32);
+        (self.place_mut(index).next, self.place_mut(index).previous) = (first, NONE);
+        if first != NONE {
+            self.place_mut(first as usize).previous = index as u32;
         }
     }
 
-    /// All the slots that may be open.
-    pub fn used(&self) -> &[ObjectFdEntry] {
-        &self.slots[..self.end]
-    }
-
-    fn fill(&mut self, idx: usize, entry: ObjectFdEntry) {
-        self.slots[idx] = entry;
-        self.end = self.end.max(idx + 1);
-    }
-
-    fn empty(&mut self, idx: usize) {
-        self.slots[idx] = ObjectFdEntry::empty();
-        while self.end > 0 && self.slots[self.end - 1].is_free() {
-            self.end -= 1;
+    fn take_from(&mut self, list: usize, index: usize) {
+        let (next, previous) = (self.place(index).next, self.place(index).previous);
+        match previous {
+            NONE => self.first[list] = next,
+            previous => self.place_mut(previous as usize).next = next,
         }
+        if next != NONE {
+            self.place_mut(next as usize).previous = previous;
+        }
+    }
+
+    /// One more page of free places, the lowest ones first.
+    fn grow(&mut self) -> ExofsResult<()> {
+        let page = self.pages.get_mut(self.page_count).ok_or(ExofsError::NoSpace)?;
+        page.try_reserve_exact(PER_PAGE).map_err(|_| ExofsError::NoMemory)?;
+        page.resize_with(PER_PAGE, || Place { entry: ObjectFdEntry::empty(), charge: None, next: NONE, previous: NONE });
+        let start = self.page_count * PER_PAGE;
+        self.page_count += 1;
+        (start..start + PER_PAGE).rev().for_each(|index| self.put_in(FREE, index));
+        Ok(())
+    }
+
+    fn free_place(&mut self) -> ExofsResult<usize> {
+        if self.first[FREE] == NONE {
+            self.grow()?;
+        }
+        Ok(self.first[FREE] as usize)
+    }
+
+    fn charge(&self, asker: Asker) -> ExofsResult<Charge> {
+        asker.place(Kind::OpenFiles, self.open_count as usize).ok_or(ExofsError::NoSpace)
+    }
+
+    fn fill(&mut self, index: usize, entry: ObjectFdEntry, charge: Charge) {
+        self.take_from(FREE, index);
+        (self.place_mut(index).entry, self.place_mut(index).charge) = (entry, Some(charge));
+        self.put_in(list_of(&entry.blob_id), index);
+        self.open_count += 1;
+    }
+
+    fn empty(&mut self, index: usize) {
+        self.take_from(list_of(&self.place(index).entry.blob_id), index);
+        (self.place_mut(index).entry, self.place_mut(index).charge) = (ObjectFdEntry::empty(), None);
+        self.put_in(FREE, index);
+        self.open_count -= 1;
+    }
+
+    /// The descriptors that lead to a file, by their place.
+    fn places_of<'a>(&'a self, blob: &'a BlobId) -> impl Iterator<Item = usize> + 'a {
+        let some = |index: u32| (index != NONE).then_some(index as usize);
+        core::iter::successors(some(self.first[list_of(blob)]), move |&index| some(self.place(index).next)).filter(move |&index| self.place(index).entry.blob_id == *blob)
+    }
+
+    /// The descriptors that lead to a file.
+    pub fn of<'a>(&'a self, blob: &'a BlobId) -> impl Iterator<Item = &'a ObjectFdEntry> + 'a {
+        self.places_of(blob).map(|index| &self.place(index).entry)
+    }
+
+    pub fn all(&self) -> impl Iterator<Item = &ObjectFdEntry> {
+        self.pages[..self.page_count].iter().flatten().map(|place| &place.entry).filter(|entry| !entry.is_free())
     }
 
     #[cfg(test)]
     pub fn reset(&mut self) {
-        self.slots.fill(ObjectFdEntry::empty());
-        self.open_count = 0;
-        self.end = 0;
+        *self = Self::new();
     }
 
-    /// Finds a free slot (RECUR-01: while).
-    pub fn find_free_slot(&self) -> Option<usize> {
-        let mut i = 0usize;
-        while i < MAX_FDS {
-            if self.slots[i].is_free() {
-                return Some(i);
-            }
-            i = i.wrapping_add(1);
-        }
-        None
+    fn slot_of_fd(&self, fd: u32) -> Option<usize> {
+        let index = index_of(fd).filter(|&index| index < self.page_count * PER_PAGE)?;
+        (!self.place(index).entry.is_free()).then_some(index)
     }
 
-    /// Finds a free slot starting from a minimum fd.
-    pub fn find_free_slot_from(&self, min_fd: u32) -> Option<usize> {
-        let start_fd = min_fd.max(FD_RESERVED);
-        let mut idx = (start_fd - FD_RESERVED) as usize;
-        while idx < MAX_FDS {
-            if self.slots[idx].is_free() {
-                return Some(idx);
-            }
-            idx = idx.wrapping_add(1);
-        }
-        None
-    }
-
-    /// Finds the slot corresponding to an fd (RECUR-01: while).
-    pub fn slot_of_fd(&self, fd: u32) -> Option<usize> {
-        if fd < FD_RESERVED || fd > FD_MAX {
-            return None;
-        }
-        let idx = (fd - FD_RESERVED) as usize;
-        if idx < MAX_FDS && !self.slots[idx].is_free() {
-            Some(idx)
-        } else {
-            None
-        }
-    }
-
-    pub fn canonical_slot_of_index(&self, idx: usize) -> ExofsResult<usize> {
-        let entry = self.slots[idx];
-        if entry.is_free() {
-            return Err(ExofsError::ObjectNotFound);
-        }
-        if entry.is_canonical() {
-            return Ok(idx);
-        }
-        self.slot_of_fd(entry.shared_fd)
-            .ok_or(ExofsError::ObjectNotFound)
-    }
-
+    /// The place that keeps the cursor and the flags of the opened file, that `dup` and `fork` share.
     pub fn canonical_slot_of_fd(&self, fd: u32) -> ExofsResult<usize> {
-        let idx = self.slot_of_fd(fd).ok_or(ExofsError::ObjectNotFound)?;
-        self.canonical_slot_of_index(idx)
+        let index = self.slot_of_fd(fd).ok_or(ExofsError::ObjectNotFound)?;
+        let entry = &self.place(index).entry;
+        if entry.is_canonical() { Ok(index) } else { self.slot_of_fd(entry.shared_fd).ok_or(ExofsError::ObjectNotFound) }
     }
 
     /// Opens a new fd->BlobId mapping.
-    pub fn open_slot(
-        &mut self,
-        blob_id: BlobId,
-        flags: u32,
-        size: u64,
-        epoch_id: u64,
-        owner_uid: u64,
-        _next_fd: u32,
-    ) -> ExofsResult<u32> {
-        let idx = self.find_free_slot().ok_or(ExofsError::NoSpace)?;
-        let fd = FD_RESERVED.saturating_add(idx as u32);
+    pub fn open_slot(&mut self, blob_id: BlobId, flags: u32, size: u64, epoch_id: u64, owner_uid: u64, asker: Asker) -> ExofsResult<u32> {
+        let charge = self.charge(asker)?;
+        let index = self.free_place()?;
+        let fd = FD_RESERVED + index as u32;
         let entry = ObjectFdEntry {
             fd,
             shared_fd: fd,
@@ -136,103 +179,53 @@ impl ObjectFdTableInner {
             description: NEXT_DESCRIPTION.fetch_add(1, Ordering::Relaxed),
             is_flocked: false,
         };
-        self.fill(idx, entry);
-        self.open_count = self.open_count.saturating_add(1);
+        self.fill(index, entry, charge);
         Ok(fd)
     }
 
     /// Closes an fd (returns true if found and closed).
     pub fn close_slot(&mut self, fd: u32) -> bool {
-        let idx = match self.slot_of_fd(fd) {
-            Some(idx) => idx,
-            None => return false,
-        };
-
-        if !self.slots[idx].is_canonical() {
-            if let Some(canon_idx) = self.slot_of_fd(self.slots[idx].shared_fd) {
-                let rc = self.slots[canon_idx].ref_count;
-                self.slots[canon_idx].ref_count = rc.saturating_sub(1);
+        let Some(index) = self.slot_of_fd(fd) else { return false };
+        let gone = self.place(index).entry;
+        self.empty(index);
+        if !gone.is_canonical() {
+            if let Some(shared) = self.slot_of_fd(gone.shared_fd) {
+                let entry = self.entry_mut(shared);
+                entry.ref_count = entry.ref_count.saturating_sub(1);
             }
-            self.empty(idx);
-            self.open_count = self.open_count.saturating_sub(1);
             return true;
         }
-
-        let rc = self.slots[idx].ref_count;
-        if rc <= 1 {
-            self.empty(idx);
-            self.open_count = self.open_count.saturating_sub(1);
+        if gone.ref_count <= 1 {
             return true;
         }
-
-        let mut promote_idx = None;
-        let mut i = 0usize;
-        while i < self.end {
-            if i != idx && !self.slots[i].is_free() && self.slots[i].shared_fd == fd {
-                promote_idx = Some(i);
-                break;
+        // Another descriptor of the same opened file keeps its cursor and its flags from now on.
+        let others: Option<usize> = self.places_of(&gone.blob_id).find(|&index| self.place(index).entry.shared_fd == fd);
+        let Some(heir) = others else { return true };
+        let ObjectFdEntry { fd: new_fd, owner_uid, .. } = self.place(heir).entry;
+        *self.entry_mut(heir) = ObjectFdEntry { fd: new_fd, shared_fd: new_fd, ref_count: gone.ref_count - 1, owner_uid, ..gone };
+        let mut next = self.first[list_of(&gone.blob_id)];
+        while next != NONE {
+            let place = self.place_mut(next as usize);
+            if place.entry.shared_fd == fd {
+                place.entry.shared_fd = new_fd;
             }
-            i = i.wrapping_add(1);
+            next = place.next;
         }
-
-        if let Some(new_idx) = promote_idx {
-            let old_entry = self.slots[idx];
-            let new_fd = self.slots[new_idx].fd;
-            let new_owner = self.slots[new_idx].owner_uid;
-            let mut replacement = old_entry;
-            replacement.fd = new_fd;
-            replacement.shared_fd = new_fd;
-            replacement.ref_count = rc.saturating_sub(1);
-            replacement.owner_uid = new_owner;
-            self.slots[new_idx] = replacement;
-
-            let mut j = 0usize;
-            while j < self.end {
-                if j != idx
-                    && j != new_idx
-                    && !self.slots[j].is_free()
-                    && self.slots[j].shared_fd == fd
-                {
-                    self.slots[j].shared_fd = new_fd;
-                }
-                j = j.wrapping_add(1);
-            }
-
-            self.empty(idx);
-            self.open_count = self.open_count.saturating_sub(1);
-            return true;
-        }
-
-        self.slots[idx].ref_count = rc.saturating_sub(1);
         true
     }
 
     /// Reads an fd entry (cloned).
     pub fn get_entry(&self, fd: u32) -> ExofsResult<ObjectFdEntry> {
-        let idx = self.slot_of_fd(fd).ok_or(ExofsError::ObjectNotFound)?;
-        let canon_idx = self.canonical_slot_of_index(idx)?;
-        let mut entry = self.slots[canon_idx];
-        entry.fd = fd;
-        entry.owner_uid = self.slots[idx].owner_uid;
+        let index = self.slot_of_fd(fd).ok_or(ExofsError::ObjectNotFound)?;
+        let mut entry = self.place(self.canonical_slot_of_fd(fd)?).entry;
+        (entry.fd, entry.owner_uid) = (fd, self.place(index).entry.owner_uid);
         Ok(entry)
     }
 
-    /// Updates the cursor of an fd.
-    pub fn set_cursor(&mut self, fd: u32, cursor: u64) -> ExofsResult<()> {
-        let idx = self.canonical_slot_of_fd(fd)?;
-        self.slots[idx].cursor = cursor;
-        Ok(())
-    }
-
-    pub fn set_was(&mut self, fd: u32, was: u16) -> ExofsResult<()> {
-        let idx = self.canonical_slot_of_fd(fd)?;
-        self.slots[idx].was = Some(was);
-        Ok(())
-    }
-
-    pub fn set_flocked(&mut self, fd: u32) -> ExofsResult<()> {
-        let idx = self.canonical_slot_of_fd(fd)?;
-        self.slots[idx].is_flocked = true;
+    /// Changes what all the descriptors of an opened file share.
+    pub fn change(&mut self, fd: u32, change: impl FnOnce(&mut ObjectFdEntry)) -> ExofsResult<()> {
+        let index = self.canonical_slot_of_fd(fd)?;
+        change(self.entry_mut(index));
         Ok(())
     }
 
@@ -243,110 +236,62 @@ impl ObjectFdTableInner {
             return false;
         }
         if let Ok(gone) = entry {
-            if gone.is_flocked && !self.slots[..self.end].iter().any(|slot| !slot.is_free() && slot.description == gone.description) {
+            if gone.is_flocked && !self.of(&gone.blob_id).any(|other| other.description == gone.description) {
                 FLOCK_TABLE.release_holder(lock_object(&gone.blob_id), gone.description);
             }
         }
         true
     }
 
-    pub fn set_folder(&mut self, fd: u32) -> ExofsResult<()> {
-        let idx = self.canonical_slot_of_fd(fd)?;
-        self.slots[idx].is_folder = true;
-        Ok(())
-    }
-
-    /// Updates the known size of an fd.
-    pub fn set_size(&mut self, fd: u32, size: u64) -> ExofsResult<()> {
-        let idx = self.canonical_slot_of_fd(fd)?;
-        self.slots[idx].size = size;
-        Ok(())
-    }
-
     /// Updates the status flags of a canonical fd.
     pub fn set_status_flags(&mut self, fd: u32, flags: u32) -> ExofsResult<u32> {
-        let idx = self.canonical_slot_of_fd(fd)?;
-        let access_mode = self.slots[idx].flags & 0x0003;
-        let mutable_mask = open_flags::O_APPEND | open_flags::O_NONBLOCK;
-        let retained = self.slots[idx].flags & !(mutable_mask | 0x0003);
-        let updated = retained | access_mode | (flags & mutable_mask);
-        self.slots[idx].flags = updated;
-        Ok(updated)
+        const MUTABLE: u32 = open_flags::O_APPEND | open_flags::O_NONBLOCK;
+        let index = self.canonical_slot_of_fd(fd)?;
+        let entry = self.entry_mut(index);
+        entry.flags = entry.flags & !MUTABLE | flags & MUTABLE;
+        Ok(entry.flags)
     }
 
-    /// Duplicates an fd (new descriptor sharing the same state).
-    pub fn dup_fd(&mut self, fd: u32) -> ExofsResult<u32> {
-        let idx = self.slot_of_fd(fd).ok_or(ExofsError::ObjectNotFound)?;
-        let slot_owner = self.slots[idx].owner_uid;
-        self.dup_fd_with_owner(fd, slot_owner)
-    }
-
-    /// Duplicates an fd while explicitly assigning `owner_uid` to the new slot.
-    pub fn dup_fd_with_owner(&mut self, fd: u32, owner_uid: u64) -> ExofsResult<u32> {
-        let canon_idx = self.canonical_slot_of_fd(fd)?;
-        let new_idx = self.find_free_slot().ok_or(ExofsError::NoSpace)?;
-        let new_fd = FD_RESERVED.saturating_add(new_idx as u32);
-
-        let mut duplicate = self.slots[canon_idx];
-        duplicate.fd = new_fd;
-        duplicate.shared_fd = self.slots[canon_idx].fd;
-        duplicate.ref_count = 0;
-        duplicate.owner_uid = owner_uid;
-        self.fill(new_idx, duplicate);
-        self.slots[canon_idx].ref_count = self.slots[canon_idx].ref_count.saturating_add(1);
-        self.open_count = self.open_count.saturating_add(1);
+    /// Another descriptor of the same opened file, for `owner_uid`.
+    pub fn dup_fd_with_owner(&mut self, fd: u32, owner_uid: u64, asker: Asker) -> ExofsResult<u32> {
+        let shared = self.canonical_slot_of_fd(fd)?;
+        let charge = self.charge(asker)?;
+        let index = self.free_place()?;
+        let new_fd = FD_RESERVED + index as u32;
+        self.add_descriptor(shared, index, owner_uid, charge);
         Ok(new_fd)
     }
 
-    /// Duplicates an fd into a specific descriptor number.
-    pub fn dup2_fd(&mut self, oldfd: u32, newfd: u32) -> ExofsResult<u32> {
-        if newfd < FD_RESERVED || newfd > FD_MAX {
-            return Err(ExofsError::InvalidArgument);
-        }
-        if oldfd == newfd {
-            self.canonical_slot_of_fd(oldfd)?;
-            return Ok(newfd);
-        }
-
-        let old_idx = self.slot_of_fd(oldfd).ok_or(ExofsError::ObjectNotFound)?;
-        let slot_owner = self.slots[old_idx].owner_uid;
-        let canon_idx = self.canonical_slot_of_index(old_idx)?;
-        if let Some(existing_idx) = self.slot_of_fd(newfd) {
-            let existing_canon = self.canonical_slot_of_index(existing_idx)?;
-            if existing_canon == canon_idx {
-                return Ok(newfd);
-            }
-            let _ = self.close_slot(newfd);
-        }
-
-        let new_idx = (newfd - FD_RESERVED) as usize;
-        if !self.slots[new_idx].is_free() {
-            return Err(ExofsError::NoSpace);
-        }
-
-        let mut duplicate = self.slots[canon_idx];
-        duplicate.fd = newfd;
-        duplicate.shared_fd = self.slots[canon_idx].fd;
-        duplicate.ref_count = 0;
-        duplicate.owner_uid = slot_owner;
-        self.fill(new_idx, duplicate);
-        self.slots[canon_idx].ref_count = self.slots[canon_idx].ref_count.saturating_add(1);
-        self.open_count = self.open_count.saturating_add(1);
-        Ok(newfd)
+    fn add_descriptor(&mut self, shared: usize, index: usize, owner_uid: u64, charge: Charge) {
+        let entry = self.entry_mut(shared);
+        entry.ref_count = entry.ref_count.saturating_add(1);
+        let entry = ObjectFdEntry { fd: FD_RESERVED + index as u32, ref_count: 0, owner_uid, ..*entry };
+        self.fill(index, entry, charge);
     }
 
-    /// Duplicates an fd choosing the first descriptor number >= `min_fd`.
-    pub fn dup_from_fd(&mut self, fd: u32, min_fd: u32) -> ExofsResult<u32> {
-        let slot = self
-            .find_free_slot_from(min_fd)
-            .ok_or(ExofsError::NoSpace)?;
-        self.dup2_fd(fd, FD_RESERVED.saturating_add(slot as u32))
-    }
-
-    /// Returns the number of open fds.
     #[cfg(test)]
-    #[inline]
     pub fn open_count(&self) -> u32 {
         self.open_count
+    }
+
+    /// Checks the lists against the places themselves.
+    #[cfg(test)]
+    pub fn is_sound(&self) -> bool {
+        let count = self.page_count * PER_PAGE;
+        let mut seen = alloc::vec![0u8; count];
+        for (list, &first) in self.first.iter().enumerate() {
+            let (mut index, mut previous) = (first, NONE);
+            while index != NONE {
+                let place = self.place(index as usize);
+                let is_right = if place.entry.is_free() { list == FREE } else { list_of(&place.entry.blob_id) == list && place.entry.fd == FD_RESERVED + index };
+                if !is_right || place.previous != previous || place.entry.is_free() != place.charge.is_none() {
+                    return false;
+                }
+                seen[index as usize] += 1;
+                (previous, index) = (index, place.next);
+            }
+        }
+        let shares = |entry: &ObjectFdEntry| self.all().filter(|other| other.shared_fd == entry.fd).count() as u32;
+        seen.iter().all(|&times| times == 1) && self.all().count() == self.open_count as usize && self.all().all(|entry| !entry.is_canonical() || entry.ref_count == shares(entry))
     }
 }

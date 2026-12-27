@@ -269,11 +269,16 @@ pub fn file_of(pid: u32, fd: u32) -> Option<crate::fs::exofs::core::types::BlobI
 /// Close an `OBJECT_TABLE` handle and clean up any pseudo-blob when its last reference drops.
 #[inline]
 pub fn close_object_handle_with_cleanup(obj_fd: u32) -> bool {
-    if let Some(ObjectFdEntry { blob_id, was, owner_uid, .. }) = OBJECT_TABLE.close_for_cleanup(obj_fd) {
+    if let Some(entry) = OBJECT_TABLE.close_for_cleanup(obj_fd) {
+        use crate::security::activity::{closed, files, shape::Shape};
+        let ObjectFdEntry { blob_id, was, owner_uid, .. } = entry;
         if let Some(was) = was {
-            use crate::security::activity::{closed, shape::Shape};
             let number = removable::number_of(&blob_id).unwrap_or(blob_id);
-            closed(&number, Shape::from_number(was), owner_uid as u32);
+            // One that came with `fork` or in a message has nobody's name on it: it is that of whoever closes it.
+            let who = if owner_uid == 0 { crate::syscall::fast_path::syscall_current_pid() } else { owner_uid as u32 };
+            closed(&number, Shape::from_number(was), who);
+        } else if entry.can_write() && !blob_id.is_volatile() {
+            files::closed(&blob_id);
         }
         if OBJECT_TABLE.open_count_for(&blob_id) == 0 {
             cleanup_closed_blob(blob_id);
@@ -379,21 +384,14 @@ pub fn fs_dup2(oldfd: u32, newfd: u32, pid: u32) -> Result<i64, FsBridgeError> {
         }
         return Err(FsBridgeError::NoMemory);
     }
-    if process_has_fd_table(pid) {
-        let handle = OBJECT_TABLE
-            .dup(resolved.handle)
-            .map_err(exofs_to_bridge_error)?;
-        if install_process_fd_at(pid, newfd, handle as u64, dup_flags) {
-            Ok(newfd as i64)
-        } else {
-            let _ = close_object_handle_with_cleanup(handle);
-            Err(FsBridgeError::NoMemory)
-        }
+    let handle = OBJECT_TABLE
+        .dup(resolved.handle)
+        .map_err(exofs_to_bridge_error)?;
+    if install_process_fd_at(pid, newfd, handle as u64, dup_flags) {
+        Ok(newfd as i64)
     } else {
-        OBJECT_TABLE
-            .dup2(resolved.handle, newfd)
-            .map(|fd| fd as i64)
-            .map_err(exofs_to_bridge_error)
+        close_object_handle_with_cleanup(handle);
+        Err(FsBridgeError::NoMemory)
     }
 }
 
@@ -455,10 +453,8 @@ pub fn fs_fcntl(fd: u32, cmd: u32, arg: u64, pid: u32) -> Result<i64, FsBridgeEr
                 let _ = OBJECT_TABLE.close(handle);
                 Err(FsBridgeError::NoSpace)
             } else {
-                OBJECT_TABLE
-                    .dup_from(resolved.handle, arg as u32)
-                    .map(|new_fd| new_fd as i64)
-                    .map_err(exofs_to_bridge_error)
+                OBJECT_TABLE.close(handle);
+                Err(FsBridgeError::BadFd)
             }
         }
         F_GETFD => {

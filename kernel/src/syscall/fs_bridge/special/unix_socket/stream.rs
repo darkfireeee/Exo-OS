@@ -8,7 +8,7 @@ use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
 use crate::syscall::fs_bridge::*;
 use crate::syscall::validation::write_user_typed;
 
-use super::super::waiting::account_of_process;
+use crate::security::shares::account_of_process;
 use super::dgram::{dgram_read_to_user, dgram_send_to_blob};
 use super::state::{
     Patience,

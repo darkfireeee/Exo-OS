@@ -134,20 +134,6 @@ fn test_dup_creates_distinct_fd_with_shared_cursor() {
 }
 
 #[test]
-fn test_dup2_retargets_requested_fd() {
-    let t = fresh_table();
-    let fd = ok(t.open(make_blob(15), open_flags::O_RDWR, 0, 0, 0));
-    let target_fd = fd.saturating_add(7);
-    let dup_fd = ok(t.dup2(fd, target_fd));
-    assert_eq!(dup_fd, target_fd);
-    ok(t.set_cursor(fd, 64));
-    assert_eq!(ok(t.get(target_fd)).cursor, 64);
-    t.close(fd);
-    assert_eq!(ok(t.get(target_fd)).cursor, 64);
-    t.close(target_fd);
-}
-
-#[test]
 fn test_set_status_flags_updates_shared_description() {
     let t = fresh_table();
     let fd = ok(t.open(make_blob(16), open_flags::O_RDWR, 0, 0, 0));
@@ -194,16 +180,6 @@ fn test_dup_promotion_stress() {
     }
 
     assert_eq!(t.open_count(), 0);
-}
-
-#[test]
-fn test_stats_tracking() {
-    let t = fresh_table();
-    let fd = ok(t.open(make_blob(12), open_flags::O_RDWR, 0, 0, 0));
-    t.close(fd);
-    let (o, c, _) = t.stats();
-    assert_eq!(o, 1);
-    assert_eq!(c, 1);
 }
 
 #[test]
@@ -261,31 +237,67 @@ fn test_scm_rights_owner_transfer_and_close_promotion() {
     assert_eq!(t.open_count(), 0);
 }
 
-/// Descriptors come and go in every way there is: what the short searches find is what the whole table holds.
+/// Descriptors come and go in every way there is: the lists say what a plain list of them says.
 #[test]
 fn no_descriptor_is_out_of_sight() {
+    use crate::security::shares::Asker;
     let mut table = alloc::boxed::Box::new(table_inner::ObjectFdTableInner::new());
+    let asker = Asker::of(0);
+    // Each descriptor with its file, and the opened file that it shares.
+    let mut model: alloc::vec::Vec<(u32, u8, u64)> = alloc::vec::Vec::new();
     let mut random = 0x9E37_79B9_7F4A_7C15u64;
-    let (mut most, mut least) = (0, usize::MAX);
-    for turn in 0..60_000u32 {
+    let mut most = 0;
+    for turn in 0..40_000u64 {
         random = random.wrapping_mul(0xD1B5_4A32_D192_ED03).rotate_left(23);
-        let any = |bits: u64| FD_RESERVED + (random >> bits) as u32 % (table.used().len() as u32 + 3);
-        let (fd, other) = (any(8), any(20));
-        // Mostly opens, then only closes, three times longer.
-        let closes = if turn / 200 % 4 == 0 { 3 } else { 12 };
+        let any = (random >> 8) as usize % model.len().max(1);
+        // Mostly opens, then mostly closes.
+        let closes = if turn / 400 % 4 == 0 { 3 } else { 9 };
         match (random >> 40) % 12 {
-            n if n < closes => drop(table.close_slot(fd)),
-            9 => drop(table.dup_fd(fd)),
-            10 => drop(table.dup2_fd(fd, other)),
-            _ => drop(table.open_slot(make_blob(random as u8 % 5), open_flags::O_RDWR, 0, 0, 0, 0)),
+            n if n < closes => {
+                if !model.is_empty() {
+                    let (fd, ..) = model.swap_remove(any);
+                    assert!(table.close_slot(fd) && !table.close_slot(fd));
+                }
+            }
+            9..=10 if !model.is_empty() => {
+                let (fd, blob, cursor) = model[any];
+                model.push((ok(table.dup_fd_with_owner(fd, 7, asker)), blob, cursor));
+            }
+            _ => {
+                let blob = random as u8 % 5;
+                let fd = ok(table.open_slot(make_blob(blob), open_flags::O_RDWR, 0, 0, 7, asker));
+                ok(table.change(fd, |entry| entry.cursor = turn));
+                model.push((fd, blob, turn));
+            }
         }
-        let used = table.used().len();
-        assert!(table.slots[used..].iter().all(|slot| slot.is_free()));
-        assert!(used == 0 || !table.slots[used - 1].is_free());
-        assert_eq!(table.open_count() as usize, table.slots.iter().filter(|slot| !slot.is_free()).count());
-        (most, least) = (most.max(used), least.min(used));
+        most = most.max(model.len());
+        if turn % 64 == 0 {
+            assert!(table.is_sound(), "turn {turn}");
+            for &(fd, blob, cursor) in &model {
+                let entry = ok(table.get_entry(fd));
+                assert_eq!((entry.fd, entry.blob_id, entry.cursor), (fd, make_blob(blob), cursor));
+            }
+            for blob in 0..5 {
+                assert_eq!(table.of(&make_blob(blob)).count(), model.iter().filter(|(_, other, _)| *other == blob).count());
+            }
+        }
     }
-    assert!(most > 40 && least == 0, "{least}..{most}");
-    table.reset();
-    assert!(table.used().is_empty() && table.slots.iter().all(|slot| slot.is_free()));
+    assert!(most > 200, "{most}");
+    model.iter().for_each(|&(fd, ..)| assert!(table.close_slot(fd)));
+    assert!(table.is_sound() && table.open_count() == 0);
+}
+
+/// As many as the table can hold, and one more.
+#[test]
+fn the_table_has_an_end() {
+    use crate::security::shares::Asker;
+    let mut table = alloc::boxed::Box::new(table_inner::ObjectFdTableInner::new());
+    let asker = Asker::of(0);
+    let blob = |i: usize| BlobId(*blake3::hash(&i.to_le_bytes()).as_bytes());
+    let all: alloc::vec::Vec<u32> = (0..entry::MAX_FDS).map_while(|i| table.open_slot(blob(i), open_flags::O_RDONLY, 0, 0, 7, asker).ok()).collect();
+    assert_eq!(all.len(), entry::MAX_FDS);
+    assert!(table.open_slot(blob(0), open_flags::O_RDONLY, 0, 0, 7, asker).is_err());
+    assert!(table.close_slot(all[500]));
+    assert_eq!(table.open_slot(blob(1), open_flags::O_RDONLY, 0, 0, 7, asker).ok(), Some(all[500]));
+    assert!(table.get_entry(u32::MAX).is_err() && table.get_entry(entry::MAX_FDS as u32 + entry::FD_RESERVED).is_err());
 }
