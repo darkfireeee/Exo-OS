@@ -316,6 +316,12 @@ impl PageTableWalker {
         Ok(())
     }
 
+    /// An entry that says something of its page, and goes where the page goes: present, closed with its content
+    /// (`PROT_NONE`), or closed before anything was there (a guard).
+    fn holds_something(entry: PageTableEntry) -> bool {
+        entry.is_present() || entry.is_prot_none() || crate::memory::integrity::guard_pages::is_guard_pte(entry.raw())
+    }
+
     /// Moves a 4 KiB leaf PTE from `src` to `dst` without copying the frame.
     ///
     /// Destination intermediate levels are allocated before modifying
@@ -336,11 +342,12 @@ impl PageTableWalker {
         };
         // SAFETY: the pointer comes from leaf_entry_ptr() and points to a 4 KiB PTE.
         let old_entry = unsafe { *src_entry_ptr };
-        if !old_entry.is_present() {
+        if !Self::holds_something(old_entry) {
             return Ok(false);
         }
 
-        let page_flags = old_entry.to_page_flags();
+        // A closed entry may not say that it is for the program: the tables on the way are.
+        let page_flags = old_entry.to_page_flags() | PageFlags::USER | PageFlags::WRITABLE;
 
         // SAFETY: pml4_phys is a valid PML4.
         let pml4 = unsafe { phys_to_table_mut(self.pml4_phys) };
@@ -358,7 +365,7 @@ impl PageTableWalker {
         let pt = unsafe { phys_to_table_mut(l1_phys) };
 
         let dst_entry = &mut pt[dst.p1_index()];
-        if dst_entry.is_present() {
+        if dst_entry.is_present() || dst_entry.is_prot_none() {
             return Err(AllocError::InvalidParams);
         }
 
@@ -484,5 +491,22 @@ impl PageTableWalker {
         if leaf_flags.contains(PageFlags::USER) {
             entry.set_flag(PageTableEntry::FLAG_USER);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `mremap` of closed pages left their content behind.
+    #[test]
+    fn closed_pages_move_with_what_they_hold() {
+        let frame = Frame::containing(PhysAddr::new(0x20_000));
+        let user = PageFlags::USER | PageFlags::NO_EXECUTE;
+        let holds = PageTableWalker::holds_something;
+        assert!(holds(PageTableEntry::from_page_flags(frame, user | PageFlags::PRESENT)));
+        assert!(holds(PageTableEntry::from_page_flags(frame, user | PageFlags::PROT_NONE)));
+        assert!(holds(PageTableEntry::from_raw(crate::memory::integrity::guard_pages::GUARD_PTE_VALUE)));
+        assert!(!holds(PageTableEntry::from_raw(0)));
     }
 }
