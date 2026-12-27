@@ -16,7 +16,6 @@ use crate::fs::exofs::test_support::TestUnwrapExt;
 use super::cache::BlobCache;
 
 impl BlobCache {
-
     // ── Statistics ────────────────────────────────────────────────────────────
 
     pub fn used_bytes(&self) -> u64 {

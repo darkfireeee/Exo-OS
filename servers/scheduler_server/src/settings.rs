@@ -7,7 +7,6 @@ use super::ops::{SchedulerOps, is_rt_privileged, is_target_confined};
 use super::service::SchedulerService;
 
 impl SchedulerService {
-
     pub(super) fn handle_set_priority<O: SchedulerOps>(
         &mut self,
         ops: &mut O,

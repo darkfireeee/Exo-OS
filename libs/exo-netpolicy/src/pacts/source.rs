@@ -12,7 +12,6 @@ use exo_wire::netpolicy::{
 use super::model::{CLASS_NAMES, Pact, PactKind, Policy, Resolver, Subject, TimeServer, Transport};
 
 impl Policy {
-
     // ── Text source ──────────────────────────────────────────────────────────
 
     /// Compile the text source. Returns the line number (1-based) and reason of

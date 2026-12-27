@@ -8,7 +8,6 @@ use super::surface::ShmPixelEncoding;
 use super::table::SurfaceTable;
 
 impl SurfaceTable {
-
     pub fn commit_surface_damage_with<O: SurfaceOps>(
         &mut self,
         ops: &mut O,

@@ -7,7 +7,6 @@ use super::record::{SocketRecord, SocketSnapshot};
 use super::table::{SocketTable, local_for, mix};
 
 impl SocketTable {
-
     pub fn update_endpoints(
         &mut self,
         owner_pid: u32,

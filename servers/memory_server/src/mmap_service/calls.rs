@@ -8,7 +8,6 @@ use super::regions::{MAX_SHM_ATTACHMENTS, RegionEntry, RegionKind, SharedAttachm
 use super::service::{MAX_REGIONS, MemoryService};
 
 impl MemoryService {
-
     pub fn handle_alloc_with<O: MemoryOps>(
         &mut self,
         ops: &mut O,

@@ -15,7 +15,6 @@ use super::cache::BlobCache;
 use super::snapshot::BlobSnapshot;
 
 impl BlobCache {
-
     /// Marks an entry as dirty (unsynchronized).
     pub fn mark_dirty(&self, id: &BlobId) -> ExofsResult<()> {
         let mut inner = self.inner.lock();

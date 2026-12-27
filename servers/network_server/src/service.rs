@@ -1,36 +1,28 @@
 //! The server: its start, its turn, what it hands out.
 
 use core::cell::UnsafeCell;
-use core::panic::PanicInfo;
 
-use spin::Mutex;
-
-use buf_pool::{NetBufPool, PACKET_OFFSET};
-use dhcp::DhcpAction;
+use super::buf_pool::{NetBufPool, PACKET_OFFSET};
+use super::dhcp::DhcpAction;
 use super::driver_link::DriverLink;
 use super::transient_drain::IsolationState;
-use protocol::{
-    parse_driver_ctrl, parse_net_msg, parse_policy_ctrl, parse_raw_call, recv_raw, register_endpoint, send_rpc_reply,
-    send_rpc_reply_with_data, DriverCtrlMsg, MacReplyMsg, NetMsg, NetReply, PacketsMsg,
-    NET_CTRL_MAC_REPLY, NET_CTRL_RX_READY,
-    NET_DATA_WINDOW_SIZE, NET_FLAG_USE_DATA_WINDOW, NET_INLINE_DATA_MAX, NET_OP_ACCEPT,
-    NET_OP_BIND, NET_OP_CLOSE, NET_OP_CONNECT, NET_OP_GETPEERNAME, NET_OP_GETSOCKNAME,
-    NET_OP_GETSOCKOPT, NET_OP_HANDSHAKE, NET_OP_LISTEN, NET_OP_OPEN, NET_OP_POLL, NET_OP_RECVFROM,
-    NET_OP_RECVMSG, NET_OP_SENDMSG, NET_OP_SENDTO, NET_OP_SETSOCKOPT, NET_OP_SHUTDOWN,
-    NET_OP_SOCKETPAIR, RAW_MSG_SIZE,
+use super::protocol::{
+    parse_net_msg, DriverCtrlMsg, MacReplyMsg, NetMsg, NetReply, PacketsMsg, NET_CTRL_MAC_REPLY,
+    NET_CTRL_RX_READY, NET_DATA_WINDOW_SIZE, NET_INLINE_DATA_MAX, NET_OP_ACCEPT, NET_OP_BIND,
+    NET_OP_CLOSE, NET_OP_CONNECT, NET_OP_GETPEERNAME, NET_OP_GETSOCKNAME, NET_OP_GETSOCKOPT,
+    NET_OP_HANDSHAKE, NET_OP_LISTEN, NET_OP_OPEN, NET_OP_POLL, NET_OP_RECVFROM, NET_OP_RECVMSG,
+    NET_OP_SENDMSG, NET_OP_SENDTO, NET_OP_SETSOCKOPT, NET_OP_SHUTDOWN, NET_OP_SOCKETPAIR,
 };
-use policy_gate::{PolicyGate, Verdict};
-use routing::RouteTable;
+use super::policy_gate::PolicyGate;
+use super::routing::RouteTable;
 use exo_syscall_abi::Ip;
 use super::smoltcp_iface::{SmoltcpIface, TcpConnectStatus};
-use socket_table::{
-    report_no_answer, SocketKind, SocketSnapshot, SocketState, SocketTable, MAX_SOCKETS,
-};
-use stats::NetStats;
-use tcp_store::TcpStateStore;
+use super::socket_table::{SocketSnapshot, SocketTable, MAX_SOCKETS};
+use super::stats::NetStats;
+use super::tcp_store::TcpStateStore;
 use super::virtio_device::ExoNetDevice;
-use super::{dhcp, monotonic_ms, ndp, routing, smoltcp_iface, stats, tcp_store, watched};
-use super::calls::{ECONNREFUSED, EINPROGRESS};
+use super::{dhcp, monotonic_ms, ndp, routing, smoltcp_iface, watched};
+use super::calls::ECONNREFUSED;
 use super::log::{debug_errno, debug_write, log_line};
 use super::policy::POLICY_LOG_BURST;
 use super::settings::{

@@ -6,7 +6,6 @@ use super::record::SocketSnapshot;
 use super::table::SocketTable;
 
 impl SocketTable {
-
     pub fn set_option(
         &mut self,
         owner_pid: u32,

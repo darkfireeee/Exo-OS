@@ -17,7 +17,6 @@ use super::model::{
 };
 
 impl Policy {
-
     // ── Binary format ────────────────────────────────────────────────────────
 
     /// Serialise to an `EXOPACT1` body (to be signed).

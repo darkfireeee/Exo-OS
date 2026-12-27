@@ -7,7 +7,6 @@ use super::surface::{PointerEventRecord, UiAction};
 use super::table::SurfaceTable;
 
 impl SurfaceTable {
-
     pub fn handle_pointer_press_with<O: SurfaceOps>(
         &mut self,
         ops: &mut O,

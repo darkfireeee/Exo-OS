@@ -6,7 +6,6 @@ use super::ops::MAX_SHM_SURFACES;
 use super::table::SurfaceTable;
 
 impl SurfaceTable {
-
     pub fn ensure_terminal_bounds(&mut self, fb: Framebuffer) {
         if !fb.is_present() {
             return;

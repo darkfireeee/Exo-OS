@@ -1,34 +1,9 @@
 //! Who may reach what: the question to the arbiter, and its answer.
 
-use core::cell::UnsafeCell;
-use core::panic::PanicInfo;
-
-use spin::Mutex;
-
-use buf_pool::{NetBufPool, PACKET_OFFSET};
-use dhcp::DhcpAction;
-use super::driver_link::DriverLink;
-use super::transient_drain::IsolationState;
-use protocol::{
-    parse_driver_ctrl, parse_net_msg, parse_policy_ctrl, parse_raw_call, recv_raw, register_endpoint, send_rpc_reply,
-    send_rpc_reply_with_data, DriverCtrlMsg, MacReplyMsg, NetMsg, NetReply, PacketsMsg,
-    NET_CTRL_MAC_REPLY, NET_CTRL_RX_READY,
-    NET_DATA_WINDOW_SIZE, NET_FLAG_USE_DATA_WINDOW, NET_INLINE_DATA_MAX, NET_OP_ACCEPT,
-    NET_OP_BIND, NET_OP_CLOSE, NET_OP_CONNECT, NET_OP_GETPEERNAME, NET_OP_GETSOCKNAME,
-    NET_OP_GETSOCKOPT, NET_OP_HANDSHAKE, NET_OP_LISTEN, NET_OP_OPEN, NET_OP_POLL, NET_OP_RECVFROM,
-    NET_OP_RECVMSG, NET_OP_SENDMSG, NET_OP_SENDTO, NET_OP_SETSOCKOPT, NET_OP_SHUTDOWN,
-    NET_OP_SOCKETPAIR, RAW_MSG_SIZE,
-};
-use policy_gate::{PolicyGate, Verdict};
-use routing::RouteTable;
+use super::protocol::{DriverCtrlMsg, NetMsg};
+use super::policy_gate::Verdict;
 use exo_syscall_abi::Ip;
-use super::smoltcp_iface::{SmoltcpIface, TcpConnectStatus};
-use socket_table::{
-    report_no_answer, SocketKind, SocketSnapshot, SocketState, SocketTable, MAX_SOCKETS,
-};
-use stats::NetStats;
-use tcp_store::TcpStateStore;
-use super::virtio_device::ExoNetDevice;
+use super::socket_table::report_no_answer;
 use super::monotonic_ms;
 use super::log::{debug_write, log_line};
 use super::service::NetworkService;
@@ -37,7 +12,6 @@ use super::service::NetworkService;
 pub(super) const POLICY_LOG_BURST: u32 = 8;
 
 impl NetworkService {
-
     #[inline]
     pub(super) fn is_sender_inet_blocked(sender_pid: u32) -> bool {
         if sender_pid <= 1 {

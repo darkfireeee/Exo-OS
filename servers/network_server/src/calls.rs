@@ -1,34 +1,11 @@
 //! The calls of programs, one method each.
 
-use core::cell::UnsafeCell;
-use core::panic::PanicInfo;
-
-use spin::Mutex;
-
-use buf_pool::{NetBufPool, PACKET_OFFSET};
-use dhcp::DhcpAction;
-use super::driver_link::DriverLink;
-use super::transient_drain::IsolationState;
-use protocol::{
-    parse_driver_ctrl, parse_net_msg, parse_policy_ctrl, parse_raw_call, recv_raw, register_endpoint, send_rpc_reply,
-    send_rpc_reply_with_data, DriverCtrlMsg, MacReplyMsg, NetMsg, NetReply, PacketsMsg,
-    NET_CTRL_MAC_REPLY, NET_CTRL_RX_READY,
-    NET_DATA_WINDOW_SIZE, NET_FLAG_USE_DATA_WINDOW, NET_INLINE_DATA_MAX, NET_OP_ACCEPT,
-    NET_OP_BIND, NET_OP_CLOSE, NET_OP_CONNECT, NET_OP_GETPEERNAME, NET_OP_GETSOCKNAME,
-    NET_OP_GETSOCKOPT, NET_OP_HANDSHAKE, NET_OP_LISTEN, NET_OP_OPEN, NET_OP_POLL, NET_OP_RECVFROM,
-    NET_OP_RECVMSG, NET_OP_SENDMSG, NET_OP_SENDTO, NET_OP_SETSOCKOPT, NET_OP_SHUTDOWN,
-    NET_OP_SOCKETPAIR, RAW_MSG_SIZE,
+use super::protocol::{
+    NetMsg, NetReply, NET_DATA_WINDOW_SIZE, NET_FLAG_USE_DATA_WINDOW, NET_INLINE_DATA_MAX,
 };
-use policy_gate::{PolicyGate, Verdict};
-use routing::RouteTable;
 use exo_syscall_abi::Ip;
-use super::smoltcp_iface::{SmoltcpIface, TcpConnectStatus};
-use socket_table::{
-    report_no_answer, SocketKind, SocketSnapshot, SocketState, SocketTable, MAX_SOCKETS,
-};
-use stats::NetStats;
-use tcp_store::TcpStateStore;
-use super::virtio_device::ExoNetDevice;
+use super::smoltcp_iface::TcpConnectStatus;
+use super::socket_table::{SocketKind, SocketSnapshot, SocketState};
 use super::{monotonic_ms, policy_gate, smoltcp_iface};
 use super::log::debug_write;
 use super::service::{NET_DATA_WINDOW, NetworkService, PACKETS_AT_ONCE};
@@ -38,7 +15,6 @@ pub(super) const EINPROGRESS: i64 = -115;
 const MSG_PEEK: u32 = 0x02;
 
 impl NetworkService {
-
     pub(super) fn handle_handshake(&self) -> NetReply {
         let my_pid = unsafe { exo_syscall_abi::syscall0(exo_syscall_abi::SYS_GETPID) }.max(0) as u32;
         let window_va = NET_DATA_WINDOW.buf.get() as u64;

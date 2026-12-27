@@ -8,7 +8,6 @@ use super::regions::{MAX_SHM_ATTACHMENTS, RegionEntry, RegionKind, SharedAttachm
 use super::service::MemoryService;
 
 impl MemoryService {
-
     /// Unmaps all active attachments of a shared region one by one, updating `attachments`
     /// and `share_count` immediately after each successful unmap to avoid state drift on
     /// partial errors.

@@ -7,7 +7,6 @@ use super::ops::{SchedulerOps, is_rt_privileged, is_supervisor, is_target_confin
 use super::service::SchedulerService;
 
 impl SchedulerService {
-
     pub(super) fn handle_realtime_admit<O: SchedulerOps>(
         &mut self,
         ops: &O,
