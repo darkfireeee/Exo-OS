@@ -240,10 +240,7 @@ impl VmaDescriptor {
 
     /// True if `mprotect` may give this VMA the permissions `perm`.
     pub fn may_get(&self, perm: VmaFlags, by: ProtectBy) -> bool {
-        // The registers of a device are not cached, and its memory is pinned: new rights would forget that.
-        if matches!(self.backing, VmaBacking::Device | VmaBacking::Direct) {
-            return false;
-        }
+        // Device and DMA memory is only ever mapped writable, for its driver.
         // S2: only code that was verified, and not writable since, is executable.
         let exec = !perm.contains(VmaFlags::EXEC)
             || (self.flags | perm).contains(VmaFlags::EXEC_VERIFIED);

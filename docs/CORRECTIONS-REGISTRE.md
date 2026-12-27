@@ -582,7 +582,7 @@ attaques sont `VAR-51` (vies des programmes), `VAR-52` (mémoire), `VAR-53` (mes
 - [x] **MEM-29 · MAJOR · Exécuté — `setrlimit` répondait oui et ne faisait rien.** *Corrigé :* fichiers ouverts, programmes, mémoire et tas sont tenus ; le reste est refusé. Attaque : `VAR-51 limits`.
 - [x] **MEM-30 · MAJOR · Lu — `mremap` perdait le contenu des pages fermées, et `brk` ne rendait rien.** *Corrigé.*
 - [x] **MEM-31 · MAJOR · Lu — Après un `fork`, un verrou en mémoire privée ne réveillait plus celui qui l'attendait.** *Corrigé.* Attaque : `VAR-52 word`.
-- [x] **MEM-32 · MINOR · Lu — `mprotect` sur les registres d'une carte les rendait ordinaires**, donc mis en cache. *Corrigé :* refusé.
+- [x] **MEM-32 · MINOR · Lu — `mprotect` sur les registres d'une carte les rendait ordinaires**, donc mis en cache. *Corrigé :* ils restent hors du cache, quels que soient les droits.
 - [x] **MEM-33 · MINOR — Mémoire d'échange, NUMA, AMD-Vi, clés de protection : 2 000 lignes qui ne tournaient jamais.** *Retirées.* Les documents disent qu'une machine AMD n'enferme pas ses cartes.
 
 **Sécurité : ce qui était écrit et n'existait pas**

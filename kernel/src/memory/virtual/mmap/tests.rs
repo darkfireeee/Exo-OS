@@ -332,12 +332,16 @@ fn the_size_of_the_memory_of_a_program_is_counted() {
 
 /// The registers of a device are never cached: `mprotect`, there and back, made them ordinary memory.
 #[test]
-fn nobody_changes_the_rights_of_the_memory_of_a_device() {
-    let area = |backing| VmaDescriptor::new(VirtAddr::new(0x10_000), VirtAddr::new(0x20_000), VmaFlags::READ | VmaFlags::WRITE, PageFlags::USER_DATA, backing);
-    for by in [ProtectBy::Process, ProtectBy::MemoryServer] {
-        for perm in [VmaFlags::NONE, VmaFlags::READ, VmaFlags::READ | VmaFlags::WRITE] {
-            assert!(!area(VmaBacking::Device).may_get(perm, by) && !area(VmaBacking::Direct).may_get(perm, by), "{perm:?} {by:?}");
-            assert!(area(VmaBacking::Anonymous).may_get(perm, by));
+fn the_registers_of_a_device_stay_out_of_the_cache() {
+    for caching in [PageFlags::NO_CACHE, PageFlags::WRITE_COMBINING] {
+        let space = UserAddressSpace::new(PhysAddr::new(0), 1);
+        let flags = PageFlags::USER_DATA | PageFlags::PINNED | caching;
+        let area = VmaDescriptor::new(at(0), at(4), RW | VmaFlags::IO, flags, VmaBacking::Device);
+        // SAFETY: a new descriptor, that the tree takes.
+        assert!(unsafe { space.insert_vma(Box::into_raw(Box::new(area))) });
+        for perm in [VmaFlags::NONE, READ, RW] {
+            assert_eq!(change(&space, 1, 3, perm, ProtectBy::Process), Ok(true));
+            assert!(space.every_vma_in(at(0), at(4), |area| area.page_flags.contains(caching | PageFlags::PINNED)), "{perm:?}");
         }
     }
 }

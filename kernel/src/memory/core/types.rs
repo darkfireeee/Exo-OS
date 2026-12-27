@@ -380,6 +380,9 @@ impl PageFlags {
     /// Empty page (not present).
     pub const EMPTY: PageFlags = PageFlags(0);
 
+    /// How a page is cached: this comes with what it shows, not with who may use it.
+    pub const CACHING: PageFlags = PageFlags(Self::WRITE_THROUGH.0 | Self::NO_CACHE.0 | Self::WRITE_COMBINING.0);
+
     // ── Boolean operations ─────────────────────────────────────────────────
 
     #[inline(always)]
@@ -390,6 +393,12 @@ impl PageFlags {
     #[inline(always)]
     pub const fn set(self, flag: PageFlags) -> Self {
         PageFlags(self.0 | flag.0)
+    }
+
+    /// Those that are in `mask` too.
+    #[inline(always)]
+    pub const fn only(self, mask: PageFlags) -> Self {
+        PageFlags(self.0 & mask.0)
     }
 
     #[inline(always)]

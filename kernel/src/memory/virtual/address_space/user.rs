@@ -481,10 +481,12 @@ impl UserAddressSpace {
         let sub_start = cursor;
         let sub_end = VirtAddr::new(v_end.as_u64().min(range_end.as_u64()));
         let preserve_pinned = is_shared || v_page_flags.contains(PageFlags::PINNED);
+        // The registers of a device stay out of the cache, whatever the rights.
+        let kept = v_page_flags.only(PageFlags::CACHING);
         let effective_page_flags = if preserve_pinned {
-            base_page_flags.set(PageFlags::PINNED)
+            base_page_flags.set(PageFlags::PINNED).set(kept)
         } else {
-            base_page_flags
+            base_page_flags.set(kept)
         };
 
         let has_before = sub_start.as_u64() > v_start.as_u64();
