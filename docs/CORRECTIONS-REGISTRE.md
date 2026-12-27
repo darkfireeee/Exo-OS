@@ -598,6 +598,8 @@ attaques sont `VAR-51` (vies des programmes), `VAR-52` (mémoire), `VAR-53` (mes
 **Sécurité : ce qui était écrit et n'existait pas**
 
 - [x] **SEC-77 · MAJOR · Lu — `access_control` était vide, alors que la documentation disait que tout accès passait par lui.** Le moteur Zero Trust ne jugeait qu'une sorte de ressource sur neuf, et ExoKairos annonçait des budgets et une signature absents. *Corrigé :* le code qui décide est gardé, le reste est retiré, et les documents disent où chaque chose est vraiment jugée.
+- [x] **SEC-78 · MAJOR · Lu — Le noyau notait chaque appel système deux fois dans un journal de 2,6 Mio que personne ne lisait**, sous un verrou commun à tous les processeurs. *Corrigé :* retiré. Les refus vont à ExoShield, les moments graves au registre chaîné (`exoledger.rs`), qui sont lus. `ptrace` reste refusé à tous. Avec lui partent 44 compteurs que rien ne lisait, dont sept sur le chemin de chaque appel.
+- [ ] **SEC-79 · MINOR — Un fichier mis en quarantaine à tort ne peut qu'être effacé** : aucune commande ne le rend à la personne.
 
 ---
 

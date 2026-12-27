@@ -15,7 +15,6 @@
 use super::super::idt::{
     VEC_IPI_PANIC, VEC_IPI_RESCHEDULE, VEC_IPI_WAKEUP,
 };
-use core::sync::atomic::{AtomicU64, Ordering};
 
 // ── Generic IPI Send ──────────────────────────────────────────────────────────
 
@@ -55,7 +54,6 @@ fn broadcast_ipi_except_self(vector: u8) {
 ///
 /// Used by `scheduler::smp::wakeup::wake_cpu()`.
 pub fn send_ipi_wakeup(dest_apic_id: u32) {
-    IPI_WAKEUP_SENT.fetch_add(1, Ordering::Relaxed);
     send_ipi_to(dest_apic_id, VEC_IPI_WAKEUP);
 }
 
@@ -63,7 +61,6 @@ pub fn send_ipi_wakeup(dest_apic_id: u32) {
 ///
 /// Used by `scheduler::smp::preempt::kick_cpu()`.
 pub fn send_ipi_reschedule(dest_apic_id: u32) {
-    IPI_RESCHEDULE_SENT.fetch_add(1, Ordering::Relaxed);
     send_ipi_to(dest_apic_id, VEC_IPI_RESCHEDULE);
 }
 
@@ -72,7 +69,6 @@ pub fn send_ipi_reschedule(dest_apic_id: u32) {
 /// Called during a kernel panic to stop all APs immediately.
 /// **Do NOT call from an IPI handler.**
 pub fn broadcast_ipi_panic() {
-    IPI_PANIC_SENT.fetch_add(1, Ordering::Relaxed);
     broadcast_ipi_except_self(VEC_IPI_PANIC);
 }
 
@@ -93,6 +89,3 @@ pub fn send_startup_ipi(dest_apic_id: u8, trampoline_page: u8) {
 
 // ── Instrumentation ───────────────────────────────────────────────────────────
 
-static IPI_WAKEUP_SENT: AtomicU64 = AtomicU64::new(0);
-static IPI_RESCHEDULE_SENT: AtomicU64 = AtomicU64::new(0);
-static IPI_PANIC_SENT: AtomicU64 = AtomicU64::new(0);

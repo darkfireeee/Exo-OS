@@ -693,27 +693,10 @@ pub fn do_fork(ctx: &ForkContext<'_>) -> Result<ForkResult, ForkError> {
     // path and publish immediate effects (init/service bookkeeping, setpgid,
     // explicit vfork wait) before forced preemption. Scheduler tick and cooperative
     // blocking points will then take over without imposing a fragile child-first policy.
-    // Noted in the journal.
-    {
-        use crate::security::audit::logger::{log_event, AuditCategory, AuditOutcome};
-        log_event(
-            AuditCategory::Process,
-            child_pid.0,
-            0u32,
-            0u16,
-            crate::syscall::numbers::SYS_CLONE as u32,
-            0i32,
-            AuditOutcome::Allow,
-            [0u8; 8],
-        );
-        // ExoLedger: immutable trace in addition to audit ring buffer.
-        crate::security::exoledger::exo_ledger_append(
-            crate::security::exoledger::ActionTag::Custom {
-                tag: 0x666F_726B, // b"fork"
-                data: child_pid.0 as u64,
-            },
-        );
-    }
+    crate::security::exoledger::exo_ledger_append(crate::security::exoledger::ActionTag::Custom {
+        tag: 0x666F_726B, // b"fork"
+        data: child_pid.0 as u64,
+    });
     fork_trace(b"fork: enqueue\n");
     #[cfg(all(target_arch = "x86_64", debug_assertions, exo_kernel_trace))]
     fork_debug_parent(b"fork_dbg: before_return", parent, parent_pcb);

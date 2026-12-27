@@ -24,7 +24,6 @@
 
 use core::fmt;
 use core::mem;
-use core::sync::atomic::{AtomicU64, Ordering};
 
 use alloc::vec::Vec;
 
@@ -50,11 +49,6 @@ pub const IO_BUF_MAX: usize = 256 * 1024 * 1024;
 // ─────────────────────────────────────────────────────────────────────────────
 // Instrumentation counters
 // ─────────────────────────────────────────────────────────────────────────────
-
-static VALIDATION_COUNT: AtomicU64 = AtomicU64::new(0);
-static VALIDATION_FAULT_COUNT: AtomicU64 = AtomicU64::new(0);
-static COPY_FROM_USER_BYTES: AtomicU64 = AtomicU64::new(0);
-static COPY_TO_USER_BYTES: AtomicU64 = AtomicU64::new(0);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // UserPtr<T> — typed pointer from user space
@@ -102,7 +96,6 @@ impl<T> UserPtr<T> {
     /// - Aligned to `align_of::<T>()`
     /// - Range `[addr, addr + size_of::<T>())` does not exceed `USER_ADDR_MAX`
     pub fn validate(&self) -> Result<ValidatedUserPtr<T>, SyscallError> {
-        VALIDATION_COUNT.fetch_add(1, Ordering::Relaxed);
         validate_user_range(self.addr, mem::size_of::<T>(), mem::align_of::<T>())?;
         Ok(ValidatedUserPtr {
             addr: self.addr,
@@ -158,7 +151,6 @@ impl<T: Copy> ValidatedUserPtr<T> {
 
 /// A buffer of a program, from a system call: at most `max` bytes, all of them in the memory of the program.
 pub fn check_user_buffer(ptr: u64, len: usize, max: usize) -> Result<(), SyscallError> {
-    VALIDATION_COUNT.fetch_add(1, Ordering::Relaxed);
     if len > max {
         record_fault();
         return Err(SyscallError::TooBig);
@@ -192,7 +184,6 @@ impl UserStr {
     /// - [`SyscallError::TooBig`]  if no '\0' before `max` bytes
     /// - [`SyscallError::Invalid`] if string contains invalid bytes
     pub fn from_user(ptr: u64, max: usize) -> Result<Self, SyscallError> {
-        VALIDATION_COUNT.fetch_add(1, Ordering::Relaxed);
         if ptr == 0 || ptr >= USER_ADDR_MAX {
             record_fault();
             return Err(SyscallError::Fault);
@@ -222,7 +213,6 @@ impl UserStr {
                 };
                 if let Some(nul_pos) = kernel_slice.iter().position(|&b| b == 0) {
                     buf.extend_from_slice(&kernel_slice[..nul_pos]);
-                    COPY_FROM_USER_BYTES.fetch_add((offset + nul_pos + 1) as u64, Ordering::Relaxed);
                     return Ok(Self { buf });
                 }
                 buf.extend_from_slice(kernel_slice);
@@ -534,7 +524,6 @@ pub fn copy_from_user(dst: *mut u8, src: *const u8, len: usize) -> Result<(), Sy
             core::ptr::write(dst.add(i), byte);
         }
     }
-    COPY_FROM_USER_BYTES.fetch_add(len as u64, Ordering::Relaxed);
     Ok(())
 }
 
@@ -558,14 +547,12 @@ pub fn copy_to_user(dst: *mut u8, src: *const u8, len: usize) -> Result<(), Sysc
             core::ptr::write_volatile(dst.add(i), byte);
         }
     }
-    COPY_TO_USER_BYTES.fetch_add(len as u64, Ordering::Relaxed);
     Ok(())
 }
 
 /// Internal increment of validation fault counter.
 #[inline(always)]
 fn record_fault() {
-    VALIDATION_FAULT_COUNT.fetch_add(1, Ordering::Relaxed);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -621,7 +608,6 @@ pub fn resolve_user_read_u32_and_phys(uaddr: u64) -> Result<(u32, u64), SyscallE
         // SAFETY: `uaddr` is 4-byte aligned (verified above, so within a single 4K page)
         // and `resolve_user_page` resolved its present user mapping into the physmap alias.
         let val = unsafe { core::ptr::read_volatile(kernel_src) };
-        COPY_FROM_USER_BYTES.fetch_add(4, Ordering::Relaxed);
         Ok((val, phys.as_u64()))
     }
     #[cfg(not(target_os = "none"))]

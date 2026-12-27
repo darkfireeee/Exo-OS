@@ -30,7 +30,7 @@
 //   ExoShield_v1_Production.md — MODULE 3: ExoCage
 // ═══════════════════════════════════════════════════════════════════════════════
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::arch::x86_64::cpu::msr;
 use crate::memory::core::{AllocFlags, Frame, PhysAddr};
@@ -96,12 +96,6 @@ static EXOCAGE_GLOBAL_ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// IBT enabled globally (ExoSeal step 0).
 static EXOCAGE_IBT_ENABLED: AtomicBool = AtomicBool::new(false);
-
-/// #CP violation counter (cumulative).
-static CP_VIOLATION_COUNT: AtomicU64 = AtomicU64::new(0);
-
-/// Counter of threads with active CET.
-static CET_THREAD_COUNT: AtomicU64 = AtomicU64::new(0);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // ExoCage errors
@@ -367,8 +361,6 @@ pub unsafe fn enable_cet_for_thread(tcb: &mut ThreadControlBlock) -> Result<(), 
     // ExoArgos when LBR is configured (Phase 3.2+ per ExoShield spec).
     tcb_write_cold_u64(tcb, OFF_PT_BUFFER_PHYS, 0);
 
-    CET_THREAD_COUNT.fetch_add(1, Ordering::Relaxed);
-
     Ok(())
 }
 
@@ -405,7 +397,6 @@ pub unsafe fn disable_cet_for_thread(tcb: &mut ThreadControlBlock) {
     tcb_write_cold_u8(tcb, OFF_THREAT_SCORE, 0);
     tcb_write_cold_u64(tcb, OFF_PT_BUFFER_PHYS, 0);
 
-    CET_THREAD_COUNT.fetch_sub(1, Ordering::Relaxed);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -433,7 +424,6 @@ pub unsafe fn disable_cet_for_thread(tcb: &mut ThreadControlBlock) {
 /// normally. It triggers a HANDOFF to Kernel B.
 pub extern "C" fn cp_handler(_frame: usize, error_code: u64) {
     // 1. Increment global violation counter
-    CP_VIOLATION_COUNT.fetch_add(1, Ordering::Relaxed);
 
     // 2. Log in ExoLedger P0 zone (non-overwritable)
     //    Note: exo_ledger_append_p0() is ISR-safe (lock-free, zero allocation)

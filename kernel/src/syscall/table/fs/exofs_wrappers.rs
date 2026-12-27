@@ -161,6 +161,12 @@ pub fn sys_disk_check(flags: u64, buffer: u64, length: u64, _a4: u64, _a5: u64, 
 #[cfg(test)]
 mod tests {
     #[test]
+    fn nobody_traces_another_program() {
+        use crate::syscall::numbers::{EPERM, SYS_PTRACE};
+        assert_eq!(crate::syscall::table::get_handler(SYS_PTRACE)(0, 1, 0, 0, 0, 0), EPERM);
+    }
+
+    #[test]
     fn the_native_calls_of_exofs_that_are_gone_answer_enosys() {
         for nr in (501..=505).chain(507..=518).chain([520]) {
             assert_eq!(crate::syscall::table::get_handler(nr)(0, 0, 0, 0, 0, 0), crate::syscall::numbers::ENOSYS, "{nr}");

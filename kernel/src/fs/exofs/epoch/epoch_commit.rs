@@ -203,8 +203,6 @@ pub fn commit_epoch(input: CommitInput<'_>) -> ExofsResult<CommitResult> {
     // ── Statistics ─────────────────────────────────────────────────────────
     let t_end = (input.callbacks.get_tsc)();
     let duration = t_end.saturating_sub(t_start);
-    if input.root.flags.contains(EpochFlags::HAS_DELETIONS) {
-    }
 
     Ok(CommitResult {
         epoch_id: next_epoch,

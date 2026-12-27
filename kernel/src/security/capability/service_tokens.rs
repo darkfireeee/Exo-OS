@@ -106,6 +106,7 @@ fn issue(
 }
 
 /// Makes a token that only ends with its owner, or with the process that it lets speak to.
+#[cfg(feature = "phoenix-fault-injection")]
 fn issue_without_term(
     owner_pid: u32,
     target_pid: u32,

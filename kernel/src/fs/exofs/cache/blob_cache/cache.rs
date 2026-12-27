@@ -266,7 +266,6 @@ impl BlobCache {
         entry: BlobEntry,
     ) -> ExofsResult<()> {
         let size = entry.len();
-        let dirty = entry.dirty;
         let now = entry.last_accessed;
 
         // If already present, update.
@@ -279,8 +278,6 @@ impl BlobCache {
             existing.touch(now);
             inner.used = inner.used.saturating_add(size);
             inner.eviction.insert(id, size)?;
-            if dirty {
-            }
             return Ok(());
         }
 
@@ -290,8 +287,6 @@ impl BlobCache {
         inner.map.insert(id, entry);
         inner.eviction.insert(id, size)?;
         inner.used = inner.used.saturating_add(size);
-        if dirty {
-        }
         Ok(())
     }
 
@@ -348,10 +343,8 @@ impl BlobCache {
             inner.evict_to_fit_except(growth, max, Some(id))?;
         }
 
-        let was_dirty;
         {
             let entry = inner.map.get_mut(&id).ok_or(ExofsError::InternalError)?;
-            was_dirty = entry.dirty;
             entry.install(offset, end, changed)?;
             entry.dirty = true;
             entry.touch(now);
@@ -368,13 +361,6 @@ impl BlobCache {
             .saturating_sub(old_size)
             .saturating_add(final_size);
         inner.eviction.insert(id, final_size)?;
-        let dirty_delta = if was_dirty {
-            final_size.saturating_sub(old_size)
-        } else {
-            final_size
-        };
-        if dirty_delta > 0 {
-        }
         Ok(Some(bytes.len()))
     }
 
@@ -395,10 +381,8 @@ impl BlobCache {
             inner.evict_to_fit_except(growth, max, Some(id))?;
         }
 
-        let was_dirty;
         {
             let entry = inner.map.get_mut(&id).ok_or(ExofsError::BlobNotFound)?;
-            was_dirty = entry.dirty;
             entry.resize(new_len)?;
             entry.dirty = true;
             entry.touch(now);
@@ -407,13 +391,6 @@ impl BlobCache {
 
         inner.used = inner.used.saturating_sub(old_size).saturating_add(new_size);
         inner.eviction.insert(id, new_size)?;
-        let dirty_delta = if was_dirty {
-            new_size.saturating_sub(old_size)
-        } else {
-            new_size
-        };
-        if dirty_delta > 0 {
-        }
         Ok(())
     }
 

@@ -4,7 +4,7 @@
 //! Extracted from `security/mod.rs` so the module root stays a thin wiring facade.
 
 use super::{
-    audit_init, capability, crypto_init,
+    capability, crypto_init,
     exoargos, exocage, exoledger, exonmi, exoseal, integrity_check, integrity_init,
     stack_protector};
 
@@ -85,7 +85,6 @@ fn exoargos_context_switch_snapshot(tcb: &crate::scheduler::core::task::ThreadCo
 /// 2. **capability** — Capability tables, init of revocation mechanism.
 /// 3. **crypto** — the random generator starts: a machine without one in its processor is told.
 /// 4. **stack_protector** — checks that the guard of the stacks was drawn.
-/// 5. **audit** — Ring-buffer logger, installs default rules.
 pub fn security_init() {
     #[inline(always)]
     fn probe(byte: u8) {
@@ -120,7 +119,6 @@ pub fn security_init() {
     assert!(stack_protector::is_drawn());
     probe(b'q');
 
-    audit_init();
     probe(b'r');
 
     probe(b's');

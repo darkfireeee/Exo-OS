@@ -379,12 +379,3 @@ pub fn kernel_panic_exception(msg: &str, frame: &mut ExceptionFrame) {
 
 // ── Instrumentation ──────────────────────────────────────────────────────────
 
-/// Per-vector counters (vectors 0–31 only here)
-pub static EXC_COUNTERS: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
-
-pub static NMI_COUNT: AtomicU64 = AtomicU64::new(0);
-pub static MC_COUNT: AtomicU64 = AtomicU64::new(0);
-pub static GP_FAULT_COUNT: AtomicU64 = AtomicU64::new(0);
-pub static TIMER_IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
-pub static SPURIOUS_IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
-pub static FPU_DEVICE_NOT_AVAIL_COUNT: AtomicU64 = AtomicU64::new(0);

@@ -18,6 +18,7 @@ mod telemetry;
 mod tests;
 
 pub use freeze::{FREEZE_TIMEOUT_MS, count_acked_peer_cores};
+#[cfg(feature = "phoenix-fault-injection")]
 pub(crate) use keys::{WakeError, find_crypto_server_runtime_pid, renew_keys};
 pub use switch::{force_phoenix_switch_cycle, force_phoenix_switch_cycle_with_mode};
 

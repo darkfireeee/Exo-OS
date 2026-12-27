@@ -508,19 +508,19 @@ mod tests {
 
         // 2. exo_shield quarantines the PID.
         assert!(quarantine_process(P_VAR08));
-        assert_eq!(verify_syscall(P_VAR08, P_VAR08, numbers::SYS_EXO_IPC_SEND), Err(Refused));
-        assert_eq!(verify_syscall(P_VAR08, P_VAR08, numbers::SYS_MMAP), Err(Refused));
-        assert_eq!(verify_syscall(P_VAR08, P_VAR08, numbers::SYS_KILL), Err(Refused));
-        assert_eq!(verify_syscall(P_VAR08, P_VAR08, numbers::SYS_PRCTL), Err(Refused));
-        assert_eq!(verify_syscall(P_VAR08, P_VAR08, numbers::SYS_PTRACE), Err(Refused));
-        assert_eq!(verify_syscall(P_VAR08, P_VAR08, numbers::SYS_DMA_ALLOC), Err(Refused));
+        assert_eq!(verify_syscall(P_VAR08, numbers::SYS_EXO_IPC_SEND), Err(Refused));
+        assert_eq!(verify_syscall(P_VAR08, numbers::SYS_MMAP), Err(Refused));
+        assert_eq!(verify_syscall(P_VAR08, numbers::SYS_KILL), Err(Refused));
+        assert_eq!(verify_syscall(P_VAR08, numbers::SYS_PRCTL), Err(Refused));
+        assert_eq!(verify_syscall(P_VAR08, numbers::SYS_PTRACE), Err(Refused));
+        assert_eq!(verify_syscall(P_VAR08, numbers::SYS_DMA_ALLOC), Err(Refused));
 
         // It can still end: nothing else frees what it holds, nor wakes its parent.
-        assert!(verify_syscall(P_VAR08, P_VAR08, numbers::SYS_EXIT).is_ok());
-        assert!(verify_syscall(P_VAR08, P_VAR08, numbers::SYS_EXIT_GROUP).is_ok());
+        assert!(verify_syscall(P_VAR08, numbers::SYS_EXIT).is_ok());
+        assert!(verify_syscall(P_VAR08, numbers::SYS_EXIT_GROUP).is_ok());
         // Nothing more: neither writing, nor ending someone else.
-        assert_eq!(verify_syscall(P_VAR08, P_VAR08, numbers::SYS_WRITE), Err(Refused));
-        assert_eq!(verify_syscall(P_VAR08, P_VAR08, numbers::SYS_TGKILL), Err(Refused));
+        assert_eq!(verify_syscall(P_VAR08, numbers::SYS_WRITE), Err(Refused));
+        assert_eq!(verify_syscall(P_VAR08, numbers::SYS_TGKILL), Err(Refused));
 
         // 3. Release quarantine -> SANDBOX_FULL lifted, but prior pledge MUST survive!
         assert!(release_process_quarantine(P_VAR08));
@@ -528,9 +528,9 @@ mod tests {
         assert_eq!(r_after & SANDBOX_FULL, 0, "quarantine bit lifted");
         assert_ne!(r_after & NO_NETWORK, 0, "PLEDGE-01: NO_NETWORK must survive release");
         assert_ne!(r_after & NO_EXEC, 0, "PLEDGE-01: NO_EXEC must survive release");
-        assert_eq!(verify_syscall(P_VAR08, P_VAR08, numbers::SYS_SOCKET), Err(Refused));
-        assert_eq!(verify_syscall(P_VAR08, P_VAR08, numbers::SYS_EXECVE), Err(Refused));
-        assert!(verify_syscall(P_VAR08, P_VAR08, numbers::SYS_MMAP).is_ok());
+        assert_eq!(verify_syscall(P_VAR08, numbers::SYS_SOCKET), Err(Refused));
+        assert_eq!(verify_syscall(P_VAR08, numbers::SYS_EXECVE), Err(Refused));
+        assert!(verify_syscall(P_VAR08, numbers::SYS_MMAP).is_ok());
 
         reset(&[P_VAR08]);
     }

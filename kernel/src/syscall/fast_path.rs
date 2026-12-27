@@ -22,8 +22,6 @@
 //! ## UNSAFE CONTRACT RULE (regle_bonus.md)
 //! Every `unsafe {}` block is preceded by a `// SAFETY:` comment.
 
-use core::sync::atomic::{AtomicU64, Ordering};
-
 use crate::arch::x86_64::smp::percpu::current_cpu_id;
 use crate::scheduler::core::task::{ProcessId, ThreadControlBlock, ThreadId};
 use crate::scheduler::timer::clock::monotonic_ns;
@@ -45,15 +43,6 @@ pub const CLOCK_BOOTTIME: u32 = 7;
 // ─────────────────────────────────────────────────────────────────────────────
 // Fast-path instrumentation
 // ─────────────────────────────────────────────────────────────────────────────
-
-static FP_GETPID_COUNT: AtomicU64 = AtomicU64::new(0);
-static FP_GETTID_COUNT: AtomicU64 = AtomicU64::new(0);
-static FP_GETUID_COUNT: AtomicU64 = AtomicU64::new(0);
-static FP_GETGID_COUNT: AtomicU64 = AtomicU64::new(0);
-static FP_GETPPID_COUNT: AtomicU64 = AtomicU64::new(0);
-static FP_GETCPU_COUNT: AtomicU64 = AtomicU64::new(0);
-static FP_CLOCKGET_COUNT: AtomicU64 = AtomicU64::new(0);
-static FP_YIELD_COUNT: AtomicU64 = AtomicU64::new(0);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Access to current thread TCB via GS:[0x20]
@@ -221,7 +210,6 @@ pub fn syscall_current_pid() -> u32 {
 /// NO-ALLOC zone: reads static/atomic memory only.
 #[inline]
 pub fn sys_getpid() -> i64 {
-    FP_GETPID_COUNT.fetch_add(1, Ordering::Relaxed);
     // SAFETY: Called from syscall_rust_handler, GS is the kernel GS.
     let pid = unsafe { current_pid() };
     pid.0 as i64
@@ -232,7 +220,6 @@ pub fn sys_getpid() -> i64 {
 /// Performance: ~40–60 cycles.
 #[inline]
 pub fn sys_gettid() -> i64 {
-    FP_GETTID_COUNT.fetch_add(1, Ordering::Relaxed);
     // SAFETY: Active kernel GS since syscall entry.
     let tid = unsafe { current_tid() };
     tid.0 as i64
@@ -243,35 +230,30 @@ pub fn sys_gettid() -> i64 {
 /// Performance: ~70–90 cycles (PCB read via registry).
 #[inline]
 pub fn sys_getuid() -> i64 {
-    FP_GETUID_COUNT.fetch_add(1, Ordering::Relaxed);
     current_creds().uid as i64
 }
 
 /// `geteuid()` — returns the effective UID.
 #[inline]
 pub fn sys_geteuid() -> i64 {
-    FP_GETUID_COUNT.fetch_add(1, Ordering::Relaxed);
     current_creds().euid as i64
 }
 
 /// `getgid()` — returns the real GID.
 #[inline]
 pub fn sys_getgid() -> i64 {
-    FP_GETGID_COUNT.fetch_add(1, Ordering::Relaxed);
     current_creds().gid as i64
 }
 
 /// `getegid()` — returns the effective GID.
 #[inline]
 pub fn sys_getegid() -> i64 {
-    FP_GETGID_COUNT.fetch_add(1, Ordering::Relaxed);
     current_creds().egid as i64
 }
 
 /// `getppid()` — returns the parent PID.
 #[inline]
 pub fn sys_getppid() -> i64 {
-    FP_GETPPID_COUNT.fetch_add(1, Ordering::Relaxed);
     current_creds().ppid as i64
 }
 
@@ -284,7 +266,6 @@ pub fn sys_getppid() -> i64 {
 ///
 /// Performance: ~50 cycles.
 pub fn sys_getcpu(cpu_ptr: u64, node_ptr: u64, _tcache: u64) -> i64 {
-    FP_GETCPU_COUNT.fetch_add(1, Ordering::Relaxed);
 
     let cpu_id = current_cpu_id();
     // NUMA node: currently 0 (future NUMA architecture will enrich this).
@@ -315,7 +296,6 @@ pub fn sys_getcpu(cpu_ptr: u64, node_ptr: u64, _tcache: u64) -> i64 {
 ///
 /// Performance: ~120–150 cycles (RDTSC + multiply + write_user).
 pub fn sys_clock_gettime(clkid: u64, ts_ptr: u64) -> i64 {
-    FP_CLOCKGET_COUNT.fetch_add(1, Ordering::Relaxed);
     if ts_ptr == 0 {
         return super::numbers::EFAULT;
     }
@@ -392,7 +372,6 @@ pub fn sys_gettimeofday(tv_ptr: u64, tz_ptr: u64) -> i64 {
 ///
 /// Performance: ~500–800 cycles (identical to normal context switch).
 pub fn sys_sched_yield() -> i64 {
-    FP_YIELD_COUNT.fetch_add(1, Ordering::Relaxed);
     // SAFETY: GS:[0x20] is the current thread's TCB pointer, percpu invariant.
     // Non-null as soon as scheduler is initialized and a thread is running.
     // run_queue() returns a valid static reference (percpu arena).
@@ -452,14 +431,12 @@ pub fn try_without_lock(nr: u64, arg1: u64, arg2: u64) -> Option<i64> {
             bytes[..8].copy_from_slice(&now.tv_sec.to_ne_bytes());
             bytes[8..].copy_from_slice(&now.tv_nsec.to_ne_bytes());
             store(arg2, &bytes).then(|| {
-                FP_CLOCKGET_COUNT.fetch_add(1, Ordering::Relaxed);
                 0
             })
         }
         SYS_GETCPU => {
             let is_given = |to: u64, number: u32| to == 0 || store(to, &number.to_ne_bytes());
             (is_given(arg1, current_cpu_id()) && is_given(arg2, 0)).then(|| {
-                FP_GETCPU_COUNT.fetch_add(1, Ordering::Relaxed);
                 0
             })
         }

@@ -26,14 +26,9 @@
 //! Activated via `linux_compat` feature (default ON for Exo-OS).
 //! Can be disabled for a minimal kernel (test or embedded).
 
-use core::sync::atomic::{AtomicU64, Ordering};
-
 // ─────────────────────────────────────────────────────────────────────────────
 // Counters
 // ─────────────────────────────────────────────────────────────────────────────
-
-static COMPAT_TRANSLATED: AtomicU64 = AtomicU64::new(0);
-static COMPAT_BLOCKED: AtomicU64 = AtomicU64::new(0);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Linux numbers that do not exist (or no longer exist) in Exo-OS
@@ -79,7 +74,6 @@ fn is_removed(nr: u64) -> bool {
 pub fn translate_linux_nr(nr: u64) -> Option<u64> {
     // ── Removed syscalls → ENOSYS ───────────────────────────────────────
     if is_removed(nr) {
-        COMPAT_BLOCKED.fetch_add(1, Ordering::Relaxed);
         return Some(u64::MAX); // ENOSYS sentinel
     }
 
@@ -105,6 +99,5 @@ pub fn translate_linux_nr(nr: u64) -> Option<u64> {
         _ => return None,
     };
 
-    COMPAT_TRANSLATED.fetch_add(1, Ordering::Relaxed);
     Some(_translated)
 }

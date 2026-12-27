@@ -16,7 +16,6 @@ pub mod idt;
 pub mod irq;
 mod irqs_off;
 pub mod memory_iface;
-pub mod paging;
 pub mod power;
 pub mod sched_iface; // FFI bridge arch → scheduler (C ABI exports)
 pub mod smp;

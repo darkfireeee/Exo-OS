@@ -8,7 +8,7 @@
 // RULE EPOCH-02: FORBIDDEN to omit an NVMe barrier — reordering = corruption.
 // The 3 barriers correspond to the 3 phases of the commit protocol.
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Mutex;
 
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
@@ -36,15 +36,11 @@ static FLUSH_REGISTERED: AtomicBool = AtomicBool::new(false);
 /// not initialized). Writes remain in volatile memory — no durability.
 fn default_flush_stub() -> ExofsResult<()> {
     // Unhooked call counter (diagnostics).
-    UNHOOK_FLUSH_COUNT.fetch_add(1, Ordering::Relaxed);
     // Return Ok() to avoid blocking boot, though durability is not
     // guaranteed. In production, the NVMe WatchDog will detect the lack
     // of flushes via SMART or via EPOCH_STATS.
     Ok(())
 }
-
-/// Number of flushes called without a registered hook (must stay 0 in production).
-static UNHOOK_FLUSH_COUNT: AtomicU64 = AtomicU64::new(0);
 
 // =============================================================================
 // NVMe hook registration
@@ -65,8 +61,6 @@ pub fn register_nvme_flush_fn(flush_fn: NvmeFlushFn) {
     // In practice, called only from the init thread (single-path).
     *FLUSH_HOOK.lock() = flush_fn;
     FLUSH_REGISTERED.store(true, Ordering::Release);
-    // Reset the unhooked flush counter (we are now hooked).
-    UNHOOK_FLUSH_COUNT.store(0, Ordering::Relaxed);
 }
 
 /// Returns true if an NVMe hook has been registered (different from the stub).
@@ -76,58 +70,14 @@ pub fn is_nvme_flush_registered() -> bool {
 }
 
 // =============================================================================
-// Barrier diagnostic counters
-// =============================================================================
-
-/// Number of barriers issued per phase (indexed 0=data, 1=root, 2=record).
-static BARRIERS_ISSUED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
-
-/// Total number of failed barriers per phase.
-static BARRIERS_FAILED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
-
-/// Cumulative time (in TSC cycles) across the 3 barrier phases (for latency).
-static BARRIER_CYCLES: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
-
-// =============================================================================
 // Actual NVMe flush execution
 // =============================================================================
 
-/// Calls the registered NVMe flush hook.
-///
-/// This critical path must remain inlined — avoid any unnecessary
-/// indirection on the commit hot path.
+/// Asks the disk to keep what it was given: see [`register_nvme_flush_fn`].
 #[inline(always)]
-fn nvme_flush_impl(phase_idx: usize) -> ExofsResult<()> {
+fn flush() -> ExofsResult<()> {
     let flush: NvmeFlushFn = *FLUSH_HOOK.lock();
-
-    let t0 = read_tsc();
-    let result = flush();
-    let elapsed = read_tsc().wrapping_sub(t0);
-
-    BARRIERS_ISSUED[phase_idx].fetch_add(1, Ordering::Relaxed);
-    BARRIER_CYCLES[phase_idx].fetch_add(elapsed, Ordering::Relaxed);
-
-    if result.is_err() {
-        BARRIERS_FAILED[phase_idx].fetch_add(1, Ordering::Relaxed);
-    }
-
-    result
-}
-
-/// Reads the x86 TSC for latency measurement (or 0 on non-x86 architectures).
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-fn read_tsc() -> u64 {
-    // SAFETY: rdtsc instruction is available on all modern x86_64 CPUs.
-    // No memory dependency needed here (time measurement, not a barrier).
-    // SAFETY: safety invariant verified by the caller's preconditions.
-    unsafe { core::arch::x86_64::_rdtsc() }
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-#[inline(always)]
-fn read_tsc() -> u64 {
-    0u64
+    flush().map_err(|_| ExofsError::NvmeFlushFailed)
 }
 
 // =============================================================================
@@ -145,7 +95,7 @@ fn read_tsc() -> u64 {
 /// `write(payload)` → `nvme_barrier_after_data()` → Phase 2.
 #[inline]
 pub fn nvme_barrier_after_data() -> ExofsResult<()> {
-    nvme_flush_impl(0).map_err(|_| ExofsError::NvmeFlushFailed)
+    flush()
 }
 
 /// NVMe Barrier Phase 2: after writing the EpochRoot.
@@ -158,7 +108,7 @@ pub fn nvme_barrier_after_data() -> ExofsResult<()> {
 /// `write(EpochRoot)` → `nvme_barrier_after_root()` → Phase 3.
 #[inline]
 pub fn nvme_barrier_after_root() -> ExofsResult<()> {
-    nvme_flush_impl(1).map_err(|_| ExofsError::NvmeFlushFailed)
+    flush()
 }
 
 /// NVMe Barrier Phase 3: after writing the EpochRecord into the slot.
@@ -171,22 +121,5 @@ pub fn nvme_barrier_after_root() -> ExofsResult<()> {
 /// `write(EpochRecord→slot)` → `nvme_barrier_after_record()` → commit complete.
 #[inline]
 pub fn nvme_barrier_after_record() -> ExofsResult<()> {
-    nvme_flush_impl(2).map_err(|_| ExofsError::NvmeFlushFailed)
-}
-
-// =============================================================================
-// Reset for tests
-// =============================================================================
-
-/// Resets all barrier counters (for tests only).
-///
-/// In production: do not call (critical diagnostic data).
-#[cfg(test)]
-pub fn reset_barrier_stats() {
-    for i in 0..3 {
-        BARRIERS_ISSUED[i].store(0, Ordering::Relaxed);
-        BARRIERS_FAILED[i].store(0, Ordering::Relaxed);
-        BARRIER_CYCLES[i].store(0, Ordering::Relaxed);
-    }
-    UNHOOK_FLUSH_COUNT.store(0, Ordering::Relaxed);
+    flush()
 }

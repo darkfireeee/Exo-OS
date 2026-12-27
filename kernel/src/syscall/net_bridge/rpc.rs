@@ -154,7 +154,7 @@ pub(in crate::syscall::net_bridge) fn reply_u32(reply: &NetReply, offset: usize)
 pub(in crate::syscall::net_bridge) fn check_net_permission(syscall_no: u64) -> Result<(), i64> {
     let caller_pid = current_pid();
     if caller_pid != 0 {
-        if crate::security::zero_trust::verify_syscall(caller_pid, 0, syscall_no).is_err() {
+        if crate::security::zero_trust::verify_syscall(caller_pid, syscall_no).is_err() {
             return Err(-1);
         }
     }

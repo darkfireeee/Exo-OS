@@ -53,7 +53,7 @@ Phase 0: exoseal_boot_phase0()
   └─ verify_p0_fixes()                (fail → BootSealViolation + SSR handoff)
 
 Steps 1–17: Kernel A security subsystems initialize
-  └─ integrity, capability, crypto, mitigations, audit,
+  └─ integrity, capability, crypto, mitigations,
      exoledger, exoargos hook, exonmi, per-thread CET
 
 Phase 1: exoseal_boot_complete()

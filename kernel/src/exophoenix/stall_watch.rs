@@ -17,7 +17,7 @@ use crate::arch::x86_64::cpu::tsc;
 use crate::arch::x86_64::exceptions::ExceptionFrame;
 use crate::arch::x86_64::smp::{init::smp_cpu_count, kernel_lock, percpu};
 use crate::arch::x86_64::terminal::debug_write;
-use crate::arch::x86_64::{halt_cpu, syscall};
+use crate::arch::x86_64::halt_cpu;
 use crate::exophoenix::task_kill;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use spin::Mutex;
@@ -51,7 +51,7 @@ impl Progress {
         let task = task_kill::current_tcb()?;
         (!task.is_idle()).then(|| Self {
             task: core::ptr::from_ref(task) as u64,
-            syscalls: syscall::syscall_count(),
+            syscalls: crate::syscall::dispatch::stats::calls_here(),
             switches: task.switch_count,
         })
     }

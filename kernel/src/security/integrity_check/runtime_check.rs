@@ -16,7 +16,7 @@
 // ═══════════════════════════════════════════════════════════════════════════════
 
 use super::super::crypto::blake3::blake3_hash;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Linker script symbols (kernel/linker.ld)
@@ -79,8 +79,6 @@ impl RuntimeIntegrityState {
 static INTEGRITY_STATE: spin::Mutex<RuntimeIntegrityState> =
     spin::Mutex::new(RuntimeIntegrityState::new());
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
-static CHECKS_PERFORMED: AtomicU64 = AtomicU64::new(0);
-static VIOLATIONS_DETECTED: AtomicU64 = AtomicU64::new(0);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Utility functions for kernel sections
@@ -186,14 +184,10 @@ pub fn check_kernel_integrity() -> Result<(), IntegrityError> {
         rodata_diff |= current_rodata[i] ^ expected_rodata[i];
     }
 
-    CHECKS_PERFORMED.fetch_add(1, Ordering::Relaxed);
-
     if text_diff != 0 {
-        VIOLATIONS_DETECTED.fetch_add(1, Ordering::Relaxed);
         return Err(IntegrityError::TextSectionCorrupted);
     }
     if rodata_diff != 0 {
-        VIOLATIONS_DETECTED.fetch_add(1, Ordering::Relaxed);
         return Err(IntegrityError::RodataSectionCorrupted);
     }
 

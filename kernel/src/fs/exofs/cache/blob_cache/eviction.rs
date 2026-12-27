@@ -123,14 +123,6 @@ impl BlobCache {
     #[cfg(test)]
     pub fn flush_all_force(&self) {
         let mut inner = self.inner.lock();
-        let lost: u64 = inner
-            .map
-            .values()
-            .filter(|e| e.dirty)
-            .map(|e| e.len())
-            .sum();
-        if lost > 0 {
-        }
         inner.map.clear();
         inner.used = 0;
     }

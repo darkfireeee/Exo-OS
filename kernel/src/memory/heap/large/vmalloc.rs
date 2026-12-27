@@ -191,10 +191,6 @@ pub fn kalloc_aligned(
         .get(Frame::from_phys_addr(PhysAddr::new(header_phys)))
         .set_flag(FrameFlags::HEAP_HEADER);
 
-    // Update statistics.
-    if size > 1024 * 1024 {
-    }
-
     // Zero-fill if requested.
     if flags.contains(AllocFlags::ZEROED) {
         // SAFETY: Entire allocated region is valid; user_ptr + size < end of region.

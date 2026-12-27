@@ -46,9 +46,6 @@ use crate::arch::x86_64::cpu::msr;
 /// Each 2-bit pair (for 16 pkeys) encodes: 00=RWX, 01=none, 10=RO, 11=none.
 const MSR_IA32_PKRS: u32 = 0x6E1;
 
-/// Maximum number of PKS pkeys (pkey 0..15). Intel SDM: 4 bits in PTE bits [62:59].
-const MAX_PKS_KEYS: usize = 16;
-
 /// PKRS value with all revoked: all domains = 0b11 (Access Disabled + Write Disabled).
 /// In PKS, each pkey domain has 2 bits (AD=bit0, WD=bit1): 0b11 = 0xF per nibble.
 const PKRS_ALL_REVOKED: u64 = 0xFFFF_FFFF_FFFF_FFFF; // each pair = 0b11 (AUDIT-SEC1)
@@ -198,12 +195,6 @@ static PKS_AVAILABLE: AtomicBool = AtomicBool::new(false);
 /// ExoVeil initialized (ExoSeal step 0 completed).
 static EXOVEIL_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
-/// Revocation counter per domain (instrumentation).
-static REVOKE_COUNT: [AtomicU64; MAX_PKS_KEYS] = {
-    const INIT: AtomicU64 = AtomicU64::new(0);
-    [INIT; 16]
-};
-
 // ─────────────────────────────────────────────────────────────────────────────
 // Low-level MSR functions
 // ─────────────────────────────────────────────────────────────────────────────
@@ -287,7 +278,6 @@ pub unsafe fn revoke_domain(domain: PksDomain) {
     }
 
     // Instrumentation
-    REVOKE_COUNT[domain.pkey() as usize].fetch_add(1, Ordering::Relaxed);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

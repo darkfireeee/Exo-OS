@@ -102,10 +102,7 @@ pub fn give_first_page<A: FaultAllocator>(ctx: &FaultContext, vma: &VmaDescripto
     if let Err(refused) = check_rights(ctx, vma) {
         return refused;
     }
-    let result = super::demand_paging::handle_demand_paging(ctx, vma, alloc);
-    if result.is_handled() {
-    }
-    result
+    super::demand_paging::handle_demand_paging(ctx, vma, alloc)
 }
 
 /// Handles a page fault.
@@ -155,10 +152,7 @@ pub fn handle_page_fault<A: FaultAllocator>(ctx: &FaultContext, alloc: &A) -> Fa
         };
     }
 
-    let result = super::demand_paging::handle_demand_paging(ctx, vma, alloc);
-    if result.is_handled() {
-    }
-    result
+    super::demand_paging::handle_demand_paging(ctx, vma, alloc)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

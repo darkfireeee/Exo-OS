@@ -155,10 +155,6 @@ pub fn serialize_epoch_root_chain(root: &EpochRootInMemory) -> ExofsResult<Vec<V
         pages.push(page);
     }
 
-    // Statistics.
-    if page_count > 1 {
-    }
-
     Ok(pages)
 }
 

@@ -655,15 +655,3 @@ pub fn get_handler_addr(vector: u8) -> Option<u64> {
 pub fn idt_range() -> (u64, usize) {
     (idt_entries_ptr() as u64, core::mem::size_of::<InterruptDescriptorTable>())
 }
-
-// ── IDT Instrumentation ──────────────────────────────────────────────────────
-
-/// Interrupt counters per vector (256 entries)
-static IRQ_COUNTERS: [core::sync::atomic::AtomicU64; IDT_ENTRY_COUNT] =
-    [const { core::sync::atomic::AtomicU64::new(0) }; IDT_ENTRY_COUNT];
-
-/// Increments counter for the given vector (called from handlers)
-#[inline(always)]
-pub fn irq_counter_inc(vector: u8) {
-    IRQ_COUNTERS[vector as usize].fetch_add(1, Ordering::Relaxed);
-}

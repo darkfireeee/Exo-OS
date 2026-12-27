@@ -165,6 +165,7 @@ pub fn get_handler(nr: u64) -> SyscallHandler {
         SYS_CLONE => sys_clone,
         SYS_EXECVE => sys_execve,
         SYS_EXIT => sys_exit,
+        SYS_PTRACE => sys_ptrace,
         SYS_EXIT_GROUP => sys_exit_group,
         SYS_REBOOT => sys_reboot,
         SYS_WAIT4 => sys_wait4,

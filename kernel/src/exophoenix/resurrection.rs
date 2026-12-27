@@ -28,7 +28,6 @@ static RUNTIME_RECOVERY_COUNT: AtomicU64 = AtomicU64::new(0);
 static NMI_RECOVERY_ARMED: AtomicBool = AtomicBool::new(false);
 static NMI_DEADLOCK_BROKEN: AtomicBool = AtomicBool::new(false);
 static NMI_EXECUTED_ON_IST: AtomicBool = AtomicBool::new(false);
-static NMI_RECOVERY_COUNT: AtomicU64 = AtomicU64::new(0);
 #[cfg(exophoenix_resurrection_test)]
 static BOOT_TEST_STARTED: AtomicBool = AtomicBool::new(false);
 
@@ -234,7 +233,6 @@ pub fn handle_nmi(frame: &mut ExceptionFrame) -> bool {
         // Zero-lock NMI-safe recovery signaling: clear deadlock barrier so interrupted CPU
         // exits its `cli; pause` deadlock cleanly and completes full mirror heal + ExoLedger P0.
         NMI_DEADLOCK_BROKEN.store(true, Ordering::Release);
-        NMI_RECOVERY_COUNT.fetch_add(1, Ordering::AcqRel);
         set_handoff_flag(ssr::HANDOFF_B_ACTIVE);
         PHOENIX_STATE.store(PhoenixState::Restore as u8, Ordering::Release);
         return true;

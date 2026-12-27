@@ -246,8 +246,6 @@ pub fn select_best_mirror(results: &[MirrorReadResult; 3]) -> ExofsResult<Mirror
     match best {
         None => Err(ExofsError::CorruptFilesystem),
         Some(idx) => {
-            if corrupt_count > 0 {
-            }
             Ok(MirrorRecoveryResult {
                 superblock: results[idx].data,
                 corrupt_count,

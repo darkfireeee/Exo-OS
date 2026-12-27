@@ -37,15 +37,12 @@ pub use stats::dispatch_stats;
 use crate::arch::x86_64::smp::kernel_lock::{kernel_lock_enter, kernel_lock_leave};
 use crate::arch::x86_64::syscall::SyscallFrame;
 use crate::scheduler::core::switch::current_thread_raw;
-use crate::security::audit::syscall_audit::{
-    audit_syscall_entry, audit_syscall_exit, AuditVerdict,
-};
 use crate::syscall::compat::linux::translate_linux_nr;
 use crate::syscall::fast_path::{try_fast_path, try_without_lock};
 use crate::syscall::numbers::{is_valid_syscall, ENOSYS};
 use crate::syscall::table::get_handler;
 use crate::syscall::together::try_together;
-use finish::{finish, finish_audited_syscall};
+use finish::finish;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Main dispatch entry point
@@ -61,10 +58,9 @@ use finish::{finish, finish_audited_syscall};
 /// - Preemption is ACTIVE (not in an ISR).
 ///
 /// ## The lock of the kernel
-/// The numbers, the audit and the rights are checked before it is taken: these only use counters and locks of their
-/// own. Several processors do this at the same time. So do the calls that only look at the program itself
+/// The numbers and the rights are checked before it is taken: these only use counters of their own. Several processors do this at the same time. So do the calls that only look at the program itself
 /// ([`try_without_lock`]). Those of `syscall/together` share the lock. From then on, and as soon as something is refused, the lock is held; it is given back
-/// before the end of the call is noted, unless a signal or another program waits.
+/// at the end, unless a signal or another program waits.
 #[no_mangle]
 pub fn dispatch(frame: &mut SyscallFrame) {
     // ── [0] Start instrumentation ──────────────────────────────────────────
@@ -88,61 +84,8 @@ pub fn dispatch(frame: &mut SyscallFrame) {
         return;
     }
 
-    // ── [2b] Audit syscall entry (FIX-APP-02 — GAP-02) ────────────────────
-    // audit_syscall_entry() evaluates audit rules and can block the syscall
-    // even before its execution (AuditVerdict::DenyEperm / ::Kill).
-    // Only affects sensitive syscalls defined in audit/rules.rs.
-    // RULE SAU-01: triggers no recursive calls.
-    let (caller_pid, caller_tid, caller_uid) = {
-        let tcb_ptr = current_thread_raw();
-        if tcb_ptr.is_null() {
-            (0u32, 0u32, 0u16)
-        } else {
-            // SAFETY: current_thread_raw() returns a valid pointer or null.
-            // Lifetime is bounded to this stack frame (no scheduler swap possible here).
-            let tcb = unsafe { &*tcb_ptr };
-            let pid = tcb.pid.0;
-            let uid = if pid == 0 {
-                0
-            } else {
-                crate::process::core::registry::PROCESS_REGISTRY
-                    .find_by_pid(crate::process::core::pid::Pid(pid))
-                    // Never 0 for somebody who is not `root`.
-                    .map(|pcb| u16::try_from(pcb.euid_fast()).unwrap_or(u16::MAX))
-                    .unwrap_or(0)
-            };
-            (pid, tcb.tid as u32, uid)
-        }
-    };
-    let (verdict, call) = audit_syscall_entry(nr as u32, caller_pid, caller_tid, caller_uid);
-    if verdict != AuditVerdict::Allow {
-        kernel_lock_enter();
-    }
-    match verdict {
-        AuditVerdict::Allow => {}
-        AuditVerdict::DenyEperm => {
-            frame.rax = crate::syscall::numbers::EPERM as u64;
-            post_dispatch(frame);
-            return;
-        }
-        AuditVerdict::DenyEnosys => {
-            frame.rax = ENOSYS as u64;
-            post_dispatch(frame);
-            return;
-        }
-        AuditVerdict::Kill => {
-            // Thread marked for termination — immediate SIGKILL signal (RULE SAU-02).
-            if caller_pid != 0 {
-                let _ = crate::process::signal::delivery::send_signal_number_to_pid(
-                    crate::process::core::pid::Pid(caller_pid),
-                    9, // SIGKILL
-                );
-            }
-            frame.rax = crate::syscall::numbers::EPERM as u64;
-            post_dispatch(frame);
-            return;
-        }
-    }
+    // SAFETY: the current thread is alive, and there is none before the first one.
+    let caller_pid = unsafe { current_thread_raw().as_ref() }.map_or(0, |tcb| tcb.pid.0);
 
     // ── [2c] Zero-Trust verify_syscall (FIX-APP-01 — GAP-01) ───────────────
     // verify_syscall() is wired here for non-fast-path syscalls.
@@ -158,13 +101,12 @@ pub fn dispatch(frame: &mut SyscallFrame) {
                 crate::security::activity::wait_for_a_look(caller_pid);
                 kernel_lock_leave();
             }
-            verify_syscall(caller_pid, caller_tid, nr).is_ok()
+            verify_syscall(caller_pid, nr).is_ok()
         };
         if !zt_ok {
             // `verify_syscall` has told `exo_shield`.
             kernel_lock_enter();
             frame.rax = crate::syscall::numbers::EPERM as u64;
-            audit_syscall_exit(&call, crate::syscall::numbers::EPERM as i64);
             post_dispatch(frame);
             return;
         }
@@ -173,12 +115,12 @@ pub fn dispatch(frame: &mut SyscallFrame) {
     if let Some(result) = try_without_lock(nr, arg1, arg2) {
         stats::inc_fast_path();
         frame.rax = result as u64;
-        finish(frame, nr, &call, result);
+        finish(frame, nr);
         return;
     }
     if let Some(result) = try_together(nr, [arg1, arg2, arg3, arg4, arg5, arg6]) {
         frame.rax = result as u64;
-        finish(frame, nr, &call, result);
+        finish(frame, nr);
         return;
     }
     kernel_lock_enter();
@@ -188,7 +130,7 @@ pub fn dispatch(frame: &mut SyscallFrame) {
     if let Some(result) = try_fast_path(nr, arg1, arg2, arg3, arg4, arg5, arg6) {
         stats::inc_fast_path();
         frame.rax = result as u64;
-        finish(frame, nr, &call, result);
+        finish(frame, nr);
         return;
     }
 
@@ -198,7 +140,6 @@ pub fn dispatch(frame: &mut SyscallFrame) {
     // ── [5] Special case rt_sigreturn — needs access to arch frame ────────
     if effective_nr == crate::syscall::numbers::SYS_RT_SIGRETURN {
         handle_sigreturn_inplace(frame);
-        audit_syscall_exit(&call, frame.rax as i64);
         post_dispatch(frame);
         return;
     }
@@ -210,7 +151,6 @@ pub fn dispatch(frame: &mut SyscallFrame) {
             handle_fork_like_inplace(frame, crate::process::lifecycle::fork::ForkFlags::default());
         stats::syscall_trace(b"sys_fork: result\n");
         frame.rax = result as u64;
-        finish_audited_syscall(effective_nr, &call, result);
         post_dispatch_defer_resched(frame);
         stats::syscall_trace(b"sys_fork: post\n");
         return;
@@ -224,7 +164,6 @@ pub fn dispatch(frame: &mut SyscallFrame) {
             ),
         );
         frame.rax = result as u64;
-        finish_audited_syscall(effective_nr, &call, result);
         post_dispatch_defer_resched(frame);
         return;
     }
@@ -232,7 +171,6 @@ pub fn dispatch(frame: &mut SyscallFrame) {
     if effective_nr == crate::syscall::numbers::SYS_CLONE {
         let result = handle_clone_inplace(frame);
         frame.rax = result as u64;
-        finish_audited_syscall(effective_nr, &call, result);
         post_dispatch_defer_resched(frame);
         return;
     }
@@ -240,7 +178,6 @@ pub fn dispatch(frame: &mut SyscallFrame) {
     // ── [5c] Special case execve — modifies frame to jump to new binary ────
     if effective_nr == crate::syscall::numbers::SYS_EXECVE {
         handle_execve_inplace(frame);
-        finish_audited_syscall(effective_nr, &call, frame.rax as i64);
         // No post_dispatch after successful execve (new image). On
         // failure, the process continues in the old image and must deliver
         // its pending signals before returning to userspace.
@@ -273,8 +210,8 @@ pub fn dispatch(frame: &mut SyscallFrame) {
     // ── [8] Writing result ────────────────────────────────────────────────
     frame.rax = result as u64;
 
-    // ── [8b] + [9] Audit, signals, preemption, instrumentation ────────────
-    finish(frame, effective_nr, &call, result);
+    // ── [8b] + [9] Signals, preemption ────────────────────────────────────
+    finish(frame, effective_nr);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

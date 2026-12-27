@@ -30,17 +30,14 @@ use crate::process::core::registry::PROCESS_REGISTRY;
 use crate::syscall::fast_path::syscall_current_pid;
 use crate::syscall::numbers::*;
 use crate::syscall::validation::{read_user_typed, write_user_typed};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::Ordering;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Counter
 // ─────────────────────────────────────────────────────────────────────────────
 
-static POSIX_CALL_COUNT: AtomicU64 = AtomicU64::new(0);
-
 #[inline(always)]
 fn inc_posix() {
-    POSIX_CALL_COUNT.fetch_add(1, Ordering::Relaxed);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

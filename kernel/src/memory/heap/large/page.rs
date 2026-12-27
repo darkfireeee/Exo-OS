@@ -34,6 +34,6 @@ pub(crate) unsafe fn free_page(ptr: NonNull<u8>) {
     // Poison the page (helps detect UAF).
     // SAFETY: a whole page of the physmap, that the caller no longer uses.
     unsafe { core::ptr::write_bytes(ptr.as_ptr(), 0xAB, PAGE_SIZE) };
-    if free_pages(frame, 0).is_err() {
-    }
+    // Refused for a page that is free already: there is nothing to give back.
+    let _is_back = free_pages(frame, 0).is_ok();
 }

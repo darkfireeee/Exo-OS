@@ -69,7 +69,6 @@ kernel/src/security/
 ├── lifecycle.rs          # security_init(), periodic checks, ProductionSecurityStatus
 ├── ipc_policy.rs         # 102-route default-deny inter-service IPC allowlist
 ├── shield_feed.rs        # Non-blocking 256-entry ring buffer kernel → exo_shield
-├── audit/                # Operational ring-buffer audit logger + syscall audit
 ├── capability/           # CapTable, CapToken, delegation, revocation, service_tokens
 ├── crypto/               # Pure-Rust no_std cryptographic primitives
 ├── stack_protector.rs    # The guard of the kernel stacks
@@ -93,13 +92,12 @@ Security initialization is orchestrated by `security_init(entropy)` in strict or
 3. `capability::init_capability_subsystem()` — initializes capability tables and revocation tracking.
 4. `crypto_init()` — initializes the multi-source CSPRNG (`RDSEED`/`RDRAND` + TSC jitter + stack pointer, BLAKE3-conditioned).
 5. `mitigations_init()` — configures the global stack canary. The kernel has had its random address since its first instructions (`arch/x86_64/boot/high_half.rs`).
-6. `audit_init()` — initializes the operational audit ring buffer and default rules.
-7. `exoledger::exo_ledger_init()` — initializes the BLAKE3-chained audit ledger in SSR.
-8. `exoargos::exoargos_init()` — initializes PMC monitoring and installs `exoargos_context_switch_snapshot` on context switch out.
-9. `exonmi::exonmi_init()` — initializes the progressive NMI watchdog.
-10. `exocage::enable_cet_for_thread()` — enables per-thread CET on the current TCB if global CET is active (never, today).
-11. `exoseal::exoseal_boot_complete()` — restores operational PKS domains and publishes `SECURITY_READY`.
-12. `warn_if_not_production_hardened()` — emits a boot warning if any of the three production hardening flags is inactive.
+6. `exoledger::exo_ledger_init()` — initializes the BLAKE3-chained audit ledger in SSR.
+7. `exoargos::exoargos_init()` — initializes PMC monitoring and installs `exoargos_context_switch_snapshot` on context switch out.
+8. `exonmi::exonmi_init()` — initializes the progressive NMI watchdog.
+9. `exocage::enable_cet_for_thread()` — enables per-thread CET on the current TCB if global CET is active (never, today).
+10. `exoseal::exoseal_boot_complete()` — restores operational PKS domains and publishes `SECURITY_READY`.
+11. `warn_if_not_production_hardened()` — emits a boot warning if any of the three production hardening flags is inactive.
 
 ### Production Hardening Status (`ProductionSecurityStatus`)
 
@@ -125,7 +123,7 @@ Exo-OS enforces capabilities using two distinct, real tables:
 
 - `kernel/src/security/zero_trust/process_state.rs` maintains a lock-free `[AtomicU64; 1024]` per-PID restriction store (monotonic, inherited on `fork()`, cleared on PID recycle).
 - The dispatcher (`syscall/dispatch/`) calls `context_for_caller(pid, tid)` instead of using a static permissive context.
-- Enforced syscall restrictions map to `NO_FORK`, `NO_EXEC`, `NO_NETWORK`, and `NO_PROCESS_CREATE`, returning `DenyAndAudit` and logging to `security::audit`.
+- Enforced syscall restrictions map to `NO_FORK`, `NO_EXEC`, `NO_NETWORK`, and `NO_PROCESS_CREATE`, returning `EPERM`. `exo_shield` is told of each refusal. `ptrace` is refused to everybody.
 - `SYS_EXO_PLEDGE` (`324`) lets userspace processes monotonically drop `PROC`, `EXEC`, and `INET` promises.
 
 ### IPC Policy Allowlist (`kernel/src/security/ipc_policy.rs`)

@@ -38,7 +38,7 @@
 //   Intel SDM Vol.3 §18 (Performance Monitoring)
 // ═══════════════════════════════════════════════════════════════════════════════
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::arch::x86_64::cpu::msr;
 use crate::arch::x86_64::cpu::tsc;
@@ -170,8 +170,6 @@ const _: () = assert!(
 /// PMU initialized and functional.
 static PMU_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
-/// Total snapshots captured.
-static SNAPSHOT_COUNT: AtomicU64 = AtomicU64::new(0);
 const PMC_TCB_MISMATCH_TAG: u64 = 0x504d_435f_4d49_534d;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -311,8 +309,6 @@ pub fn pmc_snapshot(tcb: &ThreadControlBlock) -> PmcSnapshot {
         tsc: tsc_val,
         _reserved: [0u64; 3],
     };
-
-    SNAPSHOT_COUNT.fetch_add(1, Ordering::Relaxed);
 
     // Write the snapshot to the SSR per-CPU area
     write_snapshot_to_ssr(&snap);

@@ -73,9 +73,6 @@ const WATCHDOG_TIMEOUT_MAX_MS: u64 = 30_000;
 /// Strike counter (0 = OK, STRIKE_THRESHOLD = HANDOFF).
 static STRIKE_COUNT: AtomicU32 = AtomicU32::new(0);
 
-/// Total missed ticks (cumulative, for statistics).
-static MISSED_COUNT: AtomicU64 = AtomicU64::new(0);
-
 /// Last TSC at which ping() was called.
 static LAST_PING_TSC: AtomicU64 = AtomicU64::new(0);
 
@@ -163,7 +160,6 @@ pub fn exonmi_init() {
 
     // Reset all counters
     STRIKE_COUNT.store(0, Ordering::Release);
-    MISSED_COUNT.store(0, Ordering::Release);
     LAST_PING_TSC.store(tsc::read_tsc(), Ordering::Release);
     WATCHDOG_ARMED.store(false, Ordering::Release);
     CONFIGURED_TIMEOUT_MS.store(0, Ordering::Release);
@@ -199,7 +195,6 @@ pub fn ping() {
 /// ISR-SAFE: atomics only, no allocation, no blocking locks.
 pub fn tick() {
     let strikes = STRIKE_COUNT.fetch_add(1, Ordering::AcqRel) + 1;
-    MISSED_COUNT.fetch_add(1, Ordering::Relaxed);
 
     if strikes >= STRIKE_THRESHOLD {
         // ── HANDOFF to ExoPhoenix ──────────────────────────────────────

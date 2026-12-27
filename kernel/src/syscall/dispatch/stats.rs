@@ -1,39 +1,44 @@
-//! # syscall/dispatch/stats.rs — Syscall dispatch instrumentation and counters
-//!
-//! Measures and records syscall pipeline statistics:
-//! - Total requests processed
-//! - Breakdown fast-path vs slow-path table
-//! - ENOSYS errors
+//! # syscall/dispatch/stats.rs — How many calls, as `exo_perf_read` shows them
 
+use crate::arch::x86_64::smp::percpu::MAX_CPUS;
+use crate::arch::x86_64::smp::percpu::current_cpu_id;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Atomic instrumentation counters
-// ─────────────────────────────────────────────────────────────────────────────
+/// The calls of one processor. It is alone on its line of the cache: no call waits for another processor to be counted.
+#[repr(align(64))]
+struct Counts {
+    total: AtomicU64,
+    fast: AtomicU64,
+    slow: AtomicU64,
+    enosys: AtomicU64,
+}
 
-static DISPATCH_TOTAL: AtomicU64 = AtomicU64::new(0);
-static DISPATCH_FAST_PATH: AtomicU64 = AtomicU64::new(0);
-static DISPATCH_SLOW_PATH: AtomicU64 = AtomicU64::new(0);
-static DISPATCH_ENOSYS: AtomicU64 = AtomicU64::new(0);
+static COUNTS: [Counts; MAX_CPUS] =
+    [const { Counts { total: AtomicU64::new(0), fast: AtomicU64::new(0), slow: AtomicU64::new(0), enosys: AtomicU64::new(0) } }; MAX_CPUS];
+
+#[inline]
+fn mine() -> &'static Counts {
+    &COUNTS[current_cpu_id() as usize % MAX_CPUS]
+}
 
 #[inline]
 pub fn inc_total() {
-    DISPATCH_TOTAL.fetch_add(1, Ordering::Relaxed);
+    mine().total.fetch_add(1, Ordering::Relaxed);
 }
 
 #[inline]
 pub fn inc_fast_path() {
-    DISPATCH_FAST_PATH.fetch_add(1, Ordering::Relaxed);
+    mine().fast.fetch_add(1, Ordering::Relaxed);
 }
 
 #[inline]
 pub fn inc_slow_path() {
-    DISPATCH_SLOW_PATH.fetch_add(1, Ordering::Relaxed);
+    mine().slow.fetch_add(1, Ordering::Relaxed);
 }
 
 #[inline]
 pub fn inc_enosys() {
-    DISPATCH_ENOSYS.fetch_add(1, Ordering::Relaxed);
+    mine().enosys.fetch_add(1, Ordering::Relaxed);
 }
 
 #[cfg(all(target_arch = "x86_64", debug_assertions))]
@@ -54,7 +59,13 @@ pub fn exec_trace(message: &[u8]) {
 #[inline]
 pub fn exec_trace(_message: &[u8]) {}
 
-/// Snapshot of dispatch counters.
+/// The calls that this processor has begun.
+#[inline]
+pub fn calls_here() -> u64 {
+    mine().total.load(Ordering::Relaxed)
+}
+
+/// The calls of all the processors.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct DispatchStats {
     pub total: u64,
@@ -63,12 +74,7 @@ pub struct DispatchStats {
     pub enosys: u64,
 }
 
-/// Returns an instant snapshot of counters.
 pub fn dispatch_stats() -> DispatchStats {
-    DispatchStats {
-        total: DISPATCH_TOTAL.load(Ordering::Relaxed),
-        fast_path: DISPATCH_FAST_PATH.load(Ordering::Relaxed),
-        slow_path: DISPATCH_SLOW_PATH.load(Ordering::Relaxed),
-        enosys: DISPATCH_ENOSYS.load(Ordering::Relaxed),
-    }
+    let sum = |of: fn(&Counts) -> &AtomicU64| COUNTS.iter().map(|counts| of(counts).load(Ordering::Relaxed)).sum();
+    DispatchStats { total: sum(|c| &c.total), fast_path: sum(|c| &c.fast), slow_path: sum(|c| &c.slow), enosys: sum(|c| &c.enosys) }
 }

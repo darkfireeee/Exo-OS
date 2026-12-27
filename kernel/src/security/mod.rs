@@ -4,7 +4,6 @@
 //! RULE SEC-INIT-02: `integrity_check::integrity_init()` runs first before IRQs.
 
 pub mod activity;
-pub mod audit;
 pub mod capability;
 pub mod crypto;
 pub mod exoargos;
@@ -32,7 +31,6 @@ pub fn is_security_ready() -> bool {
     SECURITY_READY.load(Ordering::Acquire)
 }
 
-pub use audit::audit_init;
 pub use capability::{
     CapObjectType, CapToken, Rights,
     CAP_TOKEN_WIRE_SIZE,

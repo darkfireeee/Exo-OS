@@ -53,8 +53,6 @@ static PM_TIMER_OVF_32_COUNT: AtomicU64 = AtomicU64::new(0);
 /// Last 32-bit value (rollover guard).
 static PM_TIMER_LAST_32: AtomicU32 = AtomicU32::new(0);
 static PM_TIMER_INIT_DONE: AtomicBool = AtomicBool::new(false);
-/// Number of detected glitches (failed majority vote).
-static PM_TIMER_GLITCH_COUNT: AtomicU64 = AtomicU64::new(0);
 
 // ── Initialization ────────────────────────────────────────────────────────────
 
@@ -146,7 +144,6 @@ pub fn read_anti_glitch(port: u16) -> u32 {
 
     // Third read for majority vote.
     let c = read_raw_single(port);
-    PM_TIMER_GLITCH_COUNT.fetch_add(1, Ordering::Relaxed);
 
     // Return value appearing at least twice.
     if a == b {

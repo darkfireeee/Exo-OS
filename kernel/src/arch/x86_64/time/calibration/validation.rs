@@ -165,10 +165,6 @@ static HISTORY_IDX: AtomicU32 = AtomicU32::new(0);
 static HISTORY_COUNT: AtomicU32 = AtomicU32::new(0);
 /// Last validated and accepted value (for successive checks).
 static LAST_ACCEPTED_HZ: AtomicU64 = AtomicU64::new(0);
-/// Total number of validations performed since boot.
-static VALIDATION_COUNT: AtomicU64 = AtomicU64::new(0);
-/// Number of degraded validations (Degraded + Rejected).
-static DEGRADED_COUNT: AtomicU64 = AtomicU64::new(0);
 
 // ── Main API ──────────────────────────────────────────────────────────────────
 
@@ -182,13 +178,11 @@ static DEGRADED_COUNT: AtomicU64 = AtomicU64::new(0);
 ///
 /// Returns `None` if measurement is rejected (out-of-range or error).
 pub fn cross_check(measured_hz: u64) -> Option<u64> {
-    VALIDATION_COUNT.fetch_add(1, Ordering::Relaxed);
 
     let result = validate_full(measured_hz);
 
     // Log result to port 0xE9 if confidence is low.
     if result.confidence() < 70 {
-        DEGRADED_COUNT.fetch_add(1, Ordering::Relaxed);
         log_validation_result(measured_hz, &result);
     }
 

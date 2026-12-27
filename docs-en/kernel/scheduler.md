@@ -123,7 +123,7 @@ What keeps this safe:
 - It is taken by the entry stubs of interrupts and exceptions, from user mode or from `hlt`, and given back on the way out. Page faults take it themselves. The handlers of TLB shootdowns, of freeze requests of ExoPhoenix, of NMIs and of machine errors never take it.
 - A processor that waits has its interrupts off, so it answers TLB shootdowns and freeze requests of ExoPhoenix from the waiting loop.
 
-A system call takes the lock late, and gives it back early (`syscall/dispatch`). Its number, its audit and its rights are checked before: this only uses counters and locks of their own. The end of the call is noted after, unless a signal or another program waits. The calls that only look at their own program or at the clock never take it (`try_without_lock`): `getpid` and the like, `clock_gettime`, `getcpu`. They store their result at the address of the program itself (`arch/x86_64/user_store.rs`). If anything is wrong, they start again with the lock.
+A system call takes the lock late, and gives it back early (`syscall/dispatch`). Its number and its rights are checked before: this only uses counters and locks of their own. The end of the call is noted after, unless a signal or another program waits. The calls that only look at their own program or at the clock never take it (`try_without_lock`): `getpid` and the like, `clock_gettime`, `getcpu`. They store their result at the address of the program itself (`arch/x86_64/user_store.rs`). If anything is wrong, they start again with the lock.
 
 A thread goes where it waits the least (`scheduler/smp/placement.rs`), and only changes while it does not run:
 

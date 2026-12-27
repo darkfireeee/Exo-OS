@@ -548,9 +548,6 @@ impl UserAddressSpace {
             }
         }
 
-        if added > 0 {
-        }
-
         Ok(Some((sub_start, sub_end, effective_page_flags, is_shared)))
     }
 
