@@ -115,10 +115,18 @@ pub fn what_is_wanted(wanted: u32, is_all: bool) -> &'static str {
 }
 
 /// A program may ask for a word, and then for a file: what was typed for the first is no answer to the second.
-const TIME_TO_READ_MS: u64 = 700;
+///
+/// A delay is not enough: on a busy machine, keys arrive late. Nobody touches the keyboard for that long before the answer.
+const SILENCE: std::time::Duration = std::time::Duration::from_millis(700);
 
-fn forget_what_was_typed() {
-    while read_shell_key_poll().is_some() {}
+fn wait_for_silence() {
+    let mut last = std::time::Instant::now();
+    while last.elapsed() < SILENCE {
+        match read_shell_key_poll() {
+            Some(_) => last = std::time::Instant::now(),
+            None => std::thread::sleep(std::time::Duration::from_millis(10)),
+        }
+    }
 }
 
 fn ask(question: &Question) -> u8 {
@@ -139,11 +147,9 @@ fn ask(question: &Question) -> u8 {
         text += &format!("  [a] always, all of {folder}");
     }
     set_tty_echo(false);
-    forget_what_was_typed();
     write_all(format!("{text}  [N] no: ").as_bytes());
-    // Whoever was typing something else has not read it yet.
-    std::thread::sleep(std::time::Duration::from_millis(TIME_TO_READ_MS));
-    forget_what_was_typed();
+    // Whoever is typing something else has not read it yet.
+    wait_for_silence();
     let answer = loop {
         match read_shell_key_poll() {
             Some(ShellKey::Char(b'y' | b'Y')) => break syscall::ANSWER_YES,

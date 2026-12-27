@@ -18,7 +18,7 @@ from pathlib import Path
 
 from guest import PROMPT, REPO, GuestError, Machine
 
-TIME_TO_READ = 1.0
+SILENCE = 1.0
 QUESTION = re.compile(rb"\n(\S+) wants to ([^\r\n]+)\r?\n  \[y\] yes[^\n]*\[N\] no: ")
 
 
@@ -46,8 +46,12 @@ def main() -> int:
                 asked.append((question[1] + b" wants to " + question[2]).decode("utf-8", "replace"))
                 at = question.end()
                 # What is typed before a person can have read the question is no answer.
-                time.sleep(TIME_TO_READ)
-                vm.type(answers[0] if answers else "n")
+                for _ in range(5):
+                    time.sleep(SILENCE)
+                    vm.type(answers[0] if answers else "n")
+                    # It says what it has understood. On a busy host, a key may come too early.
+                    if vm.wait(b"\n", 3, at):
+                        break
                 answers = answers[1:]
             elif PROMPT.search(seen[at:]):
                 return asked, seen[start:].decode("utf-8", "replace")
@@ -112,9 +116,12 @@ def main() -> int:
         vm.wait(b"type yyyy", 30, start)
         while not QUESTION.search(vm.log(), start) and vm.log()[start:].count(b"$") < 2:
             vm.type("ya")
-        time.sleep(3)
+        # The last ones may come late.
+        for _ in range(10):
+            vm.type("ya")
+        time.sleep(4)
         seen = vm.log()[start:]
-        check("what was typed before the question is no answer", QUESTION.search(seen) and b"hidden" not in seen and not seen.rstrip().endswith(b"$"), seen[-300:])
+        check("what was typed before the question is no answer", QUESTION.search(seen) and b"hidden" not in seen and seen.endswith(b"no: "), seen[-300:])
         vm.type("n")
         check("and the person still says no", vm.wait(b"errno -13", 20, start) and b"hidden" not in vm.log()[start:], vm.log()[start:][-300:])
         vm.run("rm ahead.sh")

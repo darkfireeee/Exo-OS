@@ -20,8 +20,8 @@ pub enum ActiveDialog {
     },
 }
 
-/// A question is not answered before a person can have read it.
-const TIME_TO_READ_NS: u64 = 700_000_000;
+/// A question is not answered before a person can have read it: nobody clicks for that long before the answer.
+const SILENCE_NS: u64 = 700_000_000;
 
 /// A long name on several lines, each one as long as `fits` says.
 fn in_lines(text: &str, fits: impl Fn(&str) -> bool) -> Vec<String> {
@@ -350,8 +350,11 @@ impl DesktopShell {
                 self.dirty = true;
                 true
             }
-            // A click that was on its way to something else is no answer.
-            ActiveDialog::Asked(_) if crate::bench::now_ns().saturating_sub(self.asked_at_ns) < TIME_TO_READ_NS => true,
+            // A click that was on its way to something else is no answer, nor is one of a series.
+            ActiveDialog::Asked(_) if crate::bench::now_ns().saturating_sub(self.asked_at_ns) < SILENCE_NS => {
+                self.asked_at_ns = crate::bench::now_ns();
+                true
+            }
             ActiveDialog::Asked(asked) => {
                 let chosen = self.asked_buttons(&asked).into_iter().flatten().find(|(button, ..)| button.contains(mx, my));
                 if let Some((.., answer)) = chosen {

@@ -86,7 +86,7 @@ pub struct DesktopShell {
     pub locked: bool,
     pub(crate) lock: Option<Lock>,
     pub dialog: Option<ActiveDialog>,
-    /// When a program has asked for a file.
+    /// When a program has asked for a file, or somebody has clicked too early.
     pub(crate) asked_at_ns: u64,
     /// Programs that are held, and that the person knows of.
     pub(crate) told: Vec<u32>,

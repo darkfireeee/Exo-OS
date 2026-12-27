@@ -48,7 +48,7 @@ The rights are `READ`, `CHANGE` (the content, the name and the rights) and `MAKE
 
 Of a folder, yes gives the names that are in it, and not the files. The next answer gives all of them.
 
-What was typed before the question, or in the first 0.7 second, is no answer to it: a program may have asked for a word just before.
+An answer only counts after 0.7 second without any key: whoever is typing a word that a program has asked for has not read the question.
 
 After three times no, a program is not heard any more: everything else is refused at once. What the administrator starts never asks, since nobody would see it. The native calls of ExoFS do not ask either: they are refused.
 
