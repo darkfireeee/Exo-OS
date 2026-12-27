@@ -1,7 +1,6 @@
 //! Icons, made of lines and circles.
 
 use crate::framebuffer::Framebuffer;
-#[cfg(target_os = "none")]
 use super::draw::{draw_circle_ring, draw_line_shadow, draw_text_micro, fill_circle_shadow};
 
 pub(super) fn draw_launcher_emblem(fb: Framebuffer, x: u32, y: u32) {

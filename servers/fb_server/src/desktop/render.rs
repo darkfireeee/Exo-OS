@@ -2,7 +2,6 @@
 
 use crate::framebuffer::Framebuffer;
 use crate::surface_table::{SurfaceTable as WaylandState, MAX_SHM_SURFACES};
-#[cfg(target_os = "none")]
 use super::clock::{format_clock_hm, format_date_line, rtc_now_utc};
 use super::draw::{
     blend_rect_shadow, draw_circle_ring, draw_line_shadow, draw_text_alpha, draw_text_alpha_7px,

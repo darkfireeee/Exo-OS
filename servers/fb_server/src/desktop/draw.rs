@@ -2,7 +2,6 @@
 
 use crate::framebuffer::Framebuffer;
 use crate::shared_font::{glyph_for, FONT_GLYPH_HEIGHT, FONT_GLYPH_WIDTH};
-#[cfg(target_os = "none")]
 use super::sizes::{MICRO_ADV, MICRO_H, MICRO_W};
 
 #[inline]
