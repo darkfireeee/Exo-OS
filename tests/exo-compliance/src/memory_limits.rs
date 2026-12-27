@@ -210,12 +210,57 @@ fn a_word_after_a_fork() -> Answer {
     })
 }
 
+/// A file mapped further than its end: its pages come when they are touched, also those of a file that has grown
+/// since, or that is too large to be taken at once. Past the end, the program may not touch.
+fn a_file_that_grows_under_its_mapping() -> Answer {
+    const SIZE: u64 = 32 << 20;
+    let file = call(SYS_MEMFD_CREATE, c"grows".as_ptr() as u64, 0, 0) as u64;
+    call(SYS_FTRUNCATE, file, PAGE, 0);
+    let (one, two) = (map(SIZE, MAP_SHARED, file), map(SIZE, MAP_SHARED, file));
+    if one < 0 || two < 0 {
+        return Err(format!("mapping further than the end: {one}, {two}"));
+    }
+    let word = |at: i64, offset: u64| (at as u64 + offset) as *mut u64;
+    let status = wait(child(|| {
+        // SAFETY: inside the mapping; past the end of the file, which the kernel refuses.
+        unsafe { word(one, 4 * PAGE).write_volatile(1) };
+        0
+    })?);
+    if status == 0 {
+        return Err("a page past the end of a file can be written".into());
+    }
+    call(SYS_FTRUNCATE, file, SIZE, 0);
+    in_a_child("the new pages", || {
+        // SAFETY: inside both mappings, and now inside the file.
+        unsafe {
+            for offset in [0, 4 * PAGE, SIZE / 2 + PAGE, SIZE - PAGE] {
+                word(one, offset).write_volatile(offset + 7);
+                if word(two, offset).read_volatile() != offset + 7 {
+                    return 1;
+                }
+            }
+        }
+        0
+    })?;
+    // SAFETY: the mappings are still there; the child has ended.
+    let seen = unsafe { word(two, SIZE - PAGE).read_volatile() };
+    let large = map(SIZE, MAP_SHARED, file);
+    // SAFETY: a mapping of the whole file: its last page is not one of those taken at once.
+    let again = if large < 0 { 0 } else { unsafe { word(large, SIZE - PAGE).read_volatile() } };
+    for at in [one, two, large] {
+        call(SYS_MUNMAP, at as u64, SIZE, 0);
+    }
+    call(SYS_CLOSE, file, 0, 0);
+    if seen == SIZE - PAGE + 7 && again == seen { Ok(()) } else { Err(format!("a page that came late: {seen:#x}, {again:#x}")) }
+}
+
 const PARTS: &[(&str, fn() -> Answer)] = &[
     ("file", a_shared_file_larger_than_the_machine),
     ("shared", shared_memory_until_the_end),
     ("closed", closed_pages_move_with_their_content),
     ("heap", a_heap_that_shrinks),
     ("word", a_word_after_a_fork),
+    ("grows", a_file_that_grows_under_its_mapping),
 ];
 
 pub fn run() -> Answer {
