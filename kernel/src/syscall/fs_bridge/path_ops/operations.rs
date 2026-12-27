@@ -84,6 +84,12 @@ pub(crate) fn check_fs_mutation_access(normalized_path: &[u8], pid: u32) -> Resu
 /// `open(path, flags, mode)` → fd.
 #[inline]
 pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBridgeError> {
+    // `O_CREAT | O_EXCL`: a new file, or none. Whatever has the name, a link included, has it.
+    let only_new = flags & (open_flags::O_CREAT | open_flags::O_EXCL) == open_flags::O_CREAT | open_flags::O_EXCL;
+    let follow = !only_new && flags & open_flags::O_NOFOLLOW == 0;
+    if only_new && (is_tty_path(path) || stat_device(path).is_some()) {
+        return Err(FsBridgeError::Exists);
+    }
     if is_tty_path(path) {
         let fd_flags = fd_table_flags(flags, open_flags::O_RDWR);
         if let Some(logical_fd) = install_process_fd(pid, TTY_PTS0_HANDLE as u64, fd_flags) {
@@ -97,7 +103,7 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
     if !is_fs_ready() {
         return Err(FsBridgeError::NotReady);
     }
-    if let Some(place) = removable::find(path, flags & open_flags::O_NOFOLLOW == 0) {
+    if let Some(place) = removable::find(path, follow) {
         return removable::open(place, flags, pid);
     }
     let fd_flags = flags & !O_CLOEXEC;
@@ -111,9 +117,12 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
     let names = blob_names::lock_names();
     // FIX-10: Honor POSIX O_NOFOLLOW — do not dereference terminal symlink, return -ELOOP.
     let nofollow = (fd_flags & open_flags::O_NOFOLLOW) != 0;
-    let normalized_path =
-        resolve_path_with_symlinks(path, !nofollow, fd_flags & open_flags::O_CREAT != 0)?;
+    let normalized_path = resolve_path_with_symlinks(path, follow, fd_flags & open_flags::O_CREAT != 0)?;
     let existing_entry = path_entry(&normalized_path).ok();
+    // Said under the lock of the names: two programs that ask at once do not both get it.
+    if only_new && existing_entry.is_some() {
+        return Err(FsBridgeError::Exists);
+    }
     if nofollow
         && existing_entry
             .map(|(_, kind)| kind == PATH_INDEX_KIND_SYMLINK)
@@ -173,9 +182,6 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
         let file = exists.then_some(&blob_id);
         crate::security::activity::opening(&normalized_path, file, open_flags::can_read(fd_flags), will_write, pid)
     };
-    if exists && (fd_flags & open_flags::O_CREAT != 0) && (fd_flags & open_flags::O_EXCL != 0) {
-        return Err(FsBridgeError::Exists);
-    }
     if !exists {
         let effective_mode = S_IFREG | apply_umask(mode, 0o666, pid);
         let (parent_path, leaf) = split_parent_and_leaf(&normalized_path)?;

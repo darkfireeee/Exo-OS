@@ -4,5 +4,6 @@ mod channels;
 mod false_folders;
 mod files;
 mod folders;
+mod new_names;
 mod support;
 
