@@ -103,7 +103,7 @@ impl ObjectFdTable {
         let owner = current_owner_pid();
         let inner = unsafe { &mut *self.inner.get() };
         let found = match inner.get_entry(fd) {
-            Ok(entry) if owner_matches(entry, owner) => inner.close_slot(fd),
+            Ok(entry) if owner_matches(entry, owner) => inner.close_and_unlock(fd),
             _ => false,
         };
         self.release();
@@ -121,7 +121,7 @@ impl ObjectFdTable {
         let inner = unsafe { &mut *self.inner.get() };
         let entry = inner.get_entry(fd).ok();
         let found = if entry.is_some() {
-            inner.close_slot(fd)
+            inner.close_and_unlock(fd)
         } else {
             false
         };
@@ -180,6 +180,23 @@ impl ObjectFdTable {
         self.acquire();
         // SAFETY: nothing else uses the table until `release`.
         let r = unsafe { &mut *self.inner.get() }.set_was(fd, was);
+        self.release();
+        r
+    }
+
+    pub fn set_flocked(&self, fd: u32) -> ExofsResult<()> {
+        self.acquire();
+        // SAFETY: nothing else uses the table until `release`.
+        let r = unsafe { &mut *self.inner.get() }.set_flocked(fd);
+        self.release();
+        r
+    }
+
+    /// What was opened is a folder.
+    pub fn set_folder(&self, fd: u32) -> ExofsResult<()> {
+        self.acquire();
+        // SAFETY: nothing else uses the table until `release`.
+        let r = unsafe { &mut *self.inner.get() }.set_folder(fd);
         self.release();
         r
     }

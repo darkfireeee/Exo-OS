@@ -288,7 +288,7 @@ pub fn check(pid: u32, path: &[u8], file: Option<&BlobId>, wanted: Rights) -> Re
     if file.is_none() && (is_scratch(path) || is_in_own_folder(&files, path)) {
         return Ok(());
     }
-    if files.may_ask(path) && questions::ask(pid, &files, path, file.is_some_and(is_a_folder), missing) {
+    if files.may_ask(path) && questions::ask(pid, &files, path, file.is_some() && is_a_folder_at(path), missing) {
         return Err(FsBridgeError::Errno(questions::ASKED as i16));
     }
     crate::security::shield_feed::file_refused(pid, crate::security::shield_feed::file_refusal::PRIVATE, crate::security::shield_feed::severity::LOW);
@@ -306,8 +306,8 @@ pub fn may_change_opened(pid: u32, file: &BlobId, can_write: bool) -> bool {
     can_write || files_of(pid).is_none_or(|files| files.has_made(file))
 }
 
-fn is_a_folder(file: &BlobId) -> bool {
-    fs_bridge::blob_is_directory_by_id(file)
+fn is_a_folder_at(path: &[u8]) -> bool {
+    fs_bridge::path_entry(path).is_ok_and(|(_, kind)| kind == fs_bridge::PATH_INDEX_KIND_DIR)
 }
 
 /// Where every program leaves what it only needs for a while. What others have left there is not for it.
@@ -384,7 +384,7 @@ pub fn add(pcb: &ProcessControlBlock, path: &[u8], is_folder: bool, rights: Righ
         return false;
     }
     let there = fs_bridge::path_entry(path).ok().map(|(file, _)| file);
-    let is_folder = is_folder && there.as_ref().is_some_and(is_a_folder);
+    let is_folder = is_folder && is_a_folder_at(path);
     let may_give = files.from.as_ref().is_none_or(|from| match (&there, is_folder) {
         (Some(folder), true) => from.has_folder(path, folder, rights),
         _ => from.has(path, there.as_ref(), rights),

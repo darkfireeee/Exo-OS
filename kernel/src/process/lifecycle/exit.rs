@@ -115,7 +115,7 @@ fn mark_exit(thread: &mut ProcessThread, pcb: &ProcessControlBlock, exit_status:
             .fetch_or(process_flags::VFORK_DONE, Ordering::Release);
 
         if alloc::sync::Arc::strong_count(&pcb.files) == 1 {
-            crate::process::core::pcb::close_all_files(&pcb.files);
+            crate::process::core::pcb::close_all_files(pcb.pid.0, &pcb.files);
         }
         crate::process::alarms::forget(pcb.pid.0, true);
         drivers::driver_do_exit(pcb.pid.0);

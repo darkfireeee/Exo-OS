@@ -42,7 +42,7 @@ pub fn give_back(
             let new = allocate_fresh_file_blob(path)?;
             put(new, rights, bytes)?;
             name_new_blob(&parent, &leaf, new, PATH_INDEX_KIND_FILE)?;
-            name_removed(blob, kind, 0)?;
+            name_removed(blob, 0)?;
             Ok(true)
         }
         Ok(_) => Err(FsBridgeError::Exists),

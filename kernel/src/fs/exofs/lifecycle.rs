@@ -1,5 +1,5 @@
 //! ExoFS lifecycle orchestration: mount, encrypted volume unlock, background
-//! GC/writeback kthreads, VFS registration, and clean shutdown.
+//! writeback kthread, VFS registration, and clean shutdown.
 //!
 //! Extracted from `exofs/mod.rs` so the module root stays a pure wiring facade.
 
@@ -90,19 +90,10 @@ pub fn exofs_init() -> Result<(), ExofsError> {
         crate::syscall::fs_bridge::dup_handle_for_fork,
     );
     crate::process::core::pcb::file_table::register_close_handle_hook(
-        crate::syscall::fs_bridge::close_handle_on_exit,
+        crate::syscall::fs_bridge::close_handle_of,
     );
 
-    // Phase 4: Background GC/writeback threads
-    let gc_params = KthreadParams {
-        entry: exofs_gc_kthread,
-        arg: 0,
-        target_cpu: 0,
-        priority: Priority(130),
-    };
-    let _ = create_kthread(&gc_params);
-    fsdbg(b'5');
-
+    // Phase 4: the thread that saves what has changed
     let writeback_params = KthreadParams {
         entry: exofs_writeback_kthread,
         arg: 0,
@@ -123,22 +114,6 @@ pub fn exofs_init() -> Result<(), ExofsError> {
 /// Files changed through shared mappings: nothing else tells that they changed.
 fn collect_mapped_changes() -> Result<(), ExofsError> {
     crate::syscall::fs_bridge::sync_all_shared_frames().map_err(|_| ExofsError::IoError)
-}
-
-fn exofs_gc_kthread(_arg: usize) -> ! {
-    gc_backoff();
-
-    loop {
-        let current_epoch = crate::fs::exofs::syscall::epoch_commit::current_epoch();
-        if current_epoch > 2 {
-            let epoch_threshold = current_epoch - 2;
-            let _ = crate::fs::exofs::syscall::gc_trigger::run_gc_two_phase(epoch_threshold);
-        }
-
-        if !crate::scheduler::timer::sleep_ns(EXOFS_WRITEBACK_INTERVAL_NS) {
-            gc_backoff();
-        }
-    }
 }
 
 fn exofs_writeback_kthread(_arg: usize) -> ! {

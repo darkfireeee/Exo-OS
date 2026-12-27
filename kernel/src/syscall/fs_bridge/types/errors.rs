@@ -170,7 +170,7 @@ pub fn errno_to_fs_error(errno: i64) -> FsBridgeError {
 #[inline]
 pub fn exofs_to_bridge_error(err: ExofsError) -> FsBridgeError {
     match err {
-        ExofsError::ObjectNotFound | ExofsError::BlobNotFound | ExofsError::NotFound => {
+        ExofsError::ObjectNotFound | ExofsError::BlobNotFound => {
             FsBridgeError::NotFound
         }
         ExofsError::PermissionDenied => FsBridgeError::PermDenied,
@@ -180,19 +180,15 @@ pub fn exofs_to_bridge_error(err: ExofsError) -> FsBridgeError {
         | ExofsError::InvalidSize
         | ExofsError::PathTooLong
         | ExofsError::OffsetOverflow
-        | ExofsError::Overflow
-        | ExofsError::Underflow => FsBridgeError::Invalid,
+ => FsBridgeError::Invalid,
         ExofsError::NoMemory => FsBridgeError::NoMemory,
         ExofsError::NoSpace => FsBridgeError::NoSpace,
-        ExofsError::ObjectAlreadyExists | ExofsError::AlreadyExists => FsBridgeError::Exists,
-        ExofsError::NotADirectory => FsBridgeError::NotDir,
-        ExofsError::DirectoryNotEmpty => FsBridgeError::NotEmpty,
+        ExofsError::ObjectAlreadyExists => FsBridgeError::Exists,
         ExofsError::TooManySymlinks => FsBridgeError::Loop,
         ExofsError::IoError
-        | ExofsError::IoFailed
         | ExofsError::NvmeFlushFailed
         | ExofsError::PartialWrite
-        | ExofsError::ShortWrite => FsBridgeError::Io,
+ => FsBridgeError::Io,
         _ => FsBridgeError::Io,
     }
 }

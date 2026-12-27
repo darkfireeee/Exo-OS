@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 
 use super::epoch_commit::commit_and_wait;
 use super::object_store;
-use crate::fs::exofs::cache::blob_cache::{BlobSnapshot, BLOB_CACHE};
+use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
 use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult};
 use crate::fs::exofs::storage::virtio_adapter::has_global_disk;
 
@@ -33,22 +33,10 @@ pub(crate) fn load_into_cache(blob_id: &BlobId) -> ExofsResult<bool> {
 }
 
 /// Content of a blob in one piece, `None` if it does not exist. `NoMemory` for a large file:
-/// only for small objects, such as directories. See `read_at` and `freeze`.
+/// only for small objects, such as directories. See `read_at`.
 pub(crate) fn content(blob_id: &BlobId) -> ExofsResult<Option<Arc<[u8]>>> {
     loop {
         if let Some(content) = BLOB_CACHE.get_checked(blob_id)? {
-            return Ok(Some(content));
-        }
-        if !load_into_cache(blob_id)? {
-            return Ok(None);
-        }
-    }
-}
-
-/// Content of a blob at this instant, whatever its size, `None` if it does not exist.
-pub(crate) fn freeze(blob_id: &BlobId) -> ExofsResult<Option<BlobSnapshot>> {
-    loop {
-        if let Some(content) = BLOB_CACHE.freeze(blob_id)? {
             return Ok(Some(content));
         }
         if !load_into_cache(blob_id)? {
@@ -73,6 +61,23 @@ pub(crate) fn write_at(blob_id: BlobId, offset: usize, bytes: &[u8]) -> ExofsRes
         match BLOB_CACHE.write_at(blob_id, offset, bytes) {
             Err(ExofsError::BlobNotFound) => load_or_create(blob_id)?,
             result => return result,
+        }
+    }
+}
+
+/// Adds `bytes` at the end of a blob, and returns where they are. The end is read and the bytes are put in one step of
+/// the cache: of two programs that add at once, the second one finds the other end.
+pub(crate) fn append(blob_id: BlobId, bytes: &[u8]) -> ExofsResult<usize> {
+    load_or_create(blob_id)?;
+    loop {
+        let start = BLOB_CACHE.len(&blob_id).unwrap_or(0);
+        let size = start.saturating_add(bytes.len());
+        let added = with_room(blob_id, size, || BLOB_CACHE.write_at_if(blob_id, start, bytes, |len| len == start));
+        match added {
+            Ok(Some(_)) => return Ok(start),
+            Ok(None) => {}
+            Err(ExofsError::BlobNotFound) => load_or_create(blob_id)?,
+            Err(error) => return Err(error),
         }
     }
 }

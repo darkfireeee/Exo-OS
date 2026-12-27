@@ -52,7 +52,6 @@ fn syscall_contract_standard_exofs_and_core_numbers() {
 #[test]
 fn syscall_contract_standard_exofs_layouts_and_rights() {
     assert_eq!(core::mem::size_of::<abi::ExofsPathResolveResult>(), 104);
-    assert_eq!(core::mem::size_of::<abi::ExofsOpenArgs>(), 48);
     assert_eq!(core::mem::size_of::<abi::ExoProcessInfo>(), 48);
     assert!(core::mem::size_of::<abi::InputRequest>() <= abi::IPC_KERNEL_MAX_MSG_SIZE);
     assert!(core::mem::size_of::<abi::InputReply>() <= abi::IPC_KERNEL_MAX_MSG_SIZE);

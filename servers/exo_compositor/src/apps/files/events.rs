@@ -56,7 +56,7 @@ impl FilesApp {
         clip: &Clipboard,
         fonts: &FontSet,
     ) -> AppAction {
-        let (toolbar, sidebar, viewport, inspector, _) = Self::layout(body);
+        let (toolbar, sidebar, viewport, _, _) = Self::layout(body);
 
         if right_button && viewport.contains(mx, my) {
             let content_vp = if self.section == FilesSection::Trash {
@@ -128,25 +128,10 @@ impl FilesApp {
                 self.open_trash();
                 return AppAction::Redraw;
             }
-            sy += 30;
-            if Rect::new(sidebar.x + 8, sy, sidebar.w - 16, 28).contains(mx, my) {
-                self.section = FilesSection::Snapshots;
-                return AppAction::Redraw;
-            }
             return AppAction::None;
         }
 
-        if inspector.w > 0 && Rect::new(inspector.x + 14, inspector.bottom() - 44, inspector.w - 28, 30).contains(mx, my) {
-            return AppAction::CreateSnapshot(self.cwd.clone());
-        }
-
         if viewport.contains(mx, my) {
-            if self.section == FilesSection::Snapshots {
-                if Rect::new(viewport.right() - 178, viewport.y + 12, 162, 30).contains(mx, my) {
-                    return AppAction::CreateSnapshot(String::from("exofs-ui"));
-                }
-                return AppAction::None;
-            }
             let mut content_vp = viewport;
             if self.section == FilesSection::Trash {
                 let banner = Rect::new(viewport.x + 10, viewport.y + 8, viewport.w - 20, 38);
@@ -341,7 +326,6 @@ impl FilesApp {
                 };
                 AppAction::OpenTerminalAt(target)
             }
-            ctx_cmd::FILES_SNAPSHOT => AppAction::CreateSnapshot(self.cwd.clone()),
             ctx_cmd::FILES_REFRESH => { self.reload(); AppAction::Redraw }
             _ => AppAction::None,
         }

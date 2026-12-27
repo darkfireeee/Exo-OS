@@ -206,7 +206,7 @@ pub(super) fn collect(pid: Pid, parent: Pid) -> bool {
     }
     let addr_space_ptr = pcb.address_space.load(Ordering::Acquire);
     if alloc::sync::Arc::strong_count(&pcb.files) == 1 {
-        crate::process::core::pcb::close_all_files(&pcb.files);
+        crate::process::core::pcb::close_all_files(pcb.pid.0, &pcb.files);
     }
     if let Some(parent) = PROCESS_REGISTRY.find_by_pid(parent) {
         parent.children_ns.fetch_add(pcb.time_used_ns() + pcb.children_ns.load(Ordering::Acquire), Ordering::AcqRel);

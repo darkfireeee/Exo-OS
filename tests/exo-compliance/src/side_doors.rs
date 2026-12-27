@@ -13,10 +13,8 @@ type Answer = Result<(), String>;
 
 const STRANGER: u64 = 1234;
 const OTHER: u64 = 1235;
-const O_WRONLY: u64 = 1;
 const O_RDWR: u64 = 2;
 const O_CREAT: u64 = 0o100;
-const O_TRUNC: u64 = 0o1000;
 const SECRET: &str = "the content of somebody else";
 const PLACE: &str = "/tmp/var46";
 
@@ -37,13 +35,6 @@ macro_rules! path {
 pub(crate) fn on(nr: u64, name: &str, b: u64, c: u64) -> i64 {
     let path = at(name);
     call(nr, path.as_ptr() as u64, b, c)
-}
-
-/// The names of the calls of ExoFS: `(path, length, flags, where the answer goes)`.
-pub(crate) fn exofs(nr: u64, name: &str, flags: u64) -> i64 {
-    let path = at(name);
-    // SAFETY: a name that ends with 0, and no other pointer.
-    unsafe { syscall6(nr, path.as_ptr() as u64, name.len() as u64, flags, 0, 0, u64::MAX) }
 }
 
 pub(crate) fn close_after(fd: i64) -> bool {
@@ -69,38 +60,11 @@ pub(crate) fn local_socket(nr: u64, path: &str) -> bool {
     answer == 0
 }
 
-/// ExoFS "creates" a directory that is there already, and gives its list to be written.
-pub(crate) fn write_a_directory(path: &str) -> bool {
-    #[repr(C)]
-    struct Create {
-        flags: u32,
-        mode: u32,
-        kind: u8,
-        rest: [u8; 7],
-        zero: [u64; 3],
-    }
-    let args = Create { flags: O_RDWR as u32, mode: 0o755, kind: 1, rest: [0; 7], zero: [0; 3] };
-    let name = at(path);
-    // SAFETY: a name that ends with 0, and the arguments that this call takes.
-    let fd = unsafe {
-        syscall6(SYS_EXOFS_OBJECT_CREATE, name.as_ptr() as u64, path.len() as u64, O_RDWR, 0, &args as *const Create as u64, u64::MAX)
-    };
-    if fd < 0 {
-        return false;
-    }
-    // SAFETY: a new mapping. It is not written.
-    let list = unsafe { syscall6(SYS_MMAP, 0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd as u64, 0) };
-    if list > 0 {
-        call(SYS_MUNMAP, list as u64, 4096, 0);
-    }
-    close_after(fd) && list > 0
-}
-
-/// What ExoFS says of a file, with the hash of its content if `flags` asks for it.
-pub(crate) fn described(path: &str, flags: u64) -> bool {
+/// What ExoFS says of a file.
+pub(crate) fn described(path: &str) -> bool {
     let (name, mut about) = (at(path), [0u8; 256]);
     // SAFETY: a name that ends with 0, and room for the answer.
-    unsafe { syscall6(SYS_EXOFS_OBJECT_STAT, name.as_ptr() as u64, path.len() as u64, flags, about.as_mut_ptr() as u64, 0, u64::MAX) == 0 }
+    unsafe { syscall6(SYS_EXOFS_OBJECT_STAT, name.as_ptr() as u64, path.len() as u64, 0, about.as_mut_ptr() as u64, 0, u64::MAX) == 0 }
 }
 
 /// A link to a file of the system, where everybody may write. Nothing is written.
@@ -121,16 +85,13 @@ fn starts(path: &str) -> bool {
     pid.is_ok_and(|pid| wait(pid) == 0)
 }
 
-const DOORS: [Door; 39] = [
+const DOORS: [Door; 33] = [
     ("open, to read", || close_after(on(SYS_OPEN, "/tmp/var46/secret", 0, 0))),
     ("ExoFS open by path, to read", || close_after(on(SYS_EXOFS_OPEN_BY_PATH, "/tmp/var46/secret", 0, 0))),
-    ("ExoFS open, to read", || close_after(exofs(SYS_EXOFS_OBJECT_OPEN, "/tmp/var46/secret", 0))),
     ("ExoFS open by path, to write", || close_after(on(SYS_EXOFS_OPEN_BY_PATH, "/tmp/var46/written", O_RDWR, 0))),
-    ("ExoFS open, to empty it", || close_after(exofs(SYS_EXOFS_OBJECT_OPEN, "/tmp/var46/emptied", O_WRONLY | O_TRUNC))),
     ("truncate", || on(SYS_TRUNCATE, "/tmp/var46/cut", 3, 0) == 0),
     ("truncate of a file of the system", || on(SYS_TRUNCATE, "/etc/var46", 3, 0) == 0),
     ("unlink", || on(SYS_UNLINK, "/tmp/var46/removed", 0, 0) == 0),
-    ("ExoFS delete", || exofs(SYS_EXOFS_OBJECT_DELETE, "/tmp/var46/deleted", 0) == 0),
     ("rename", || call(SYS_RENAME, path!("/tmp/var46/moved"), path!("/tmp/var46/elsewhere"), 0) == 0),
     ("rename over a file", || {
         close_after(on(SYS_OPEN, "/tmp/var46-mine", O_CREAT | O_RDWR, 0o600));
@@ -152,15 +113,12 @@ const DOORS: [Door; 39] = [
     ("a new directory there", || on(SYS_MKDIR, "/tmp/var46/newdir", 0o700, 0) == 0),
     ("chmod", || on(SYS_CHMOD, "/tmp/var46/secret", 0o666, 0) == 0),
     ("chown", || on(SYS_CHOWN, "/tmp/var46/secret", STRANGER, STRANGER) == 0),
-    ("the list of a directory, to write it", || write_a_directory("/tmp/var46")),
-    ("the same for one of the system", || write_a_directory("/etc")),
     ("a link to a setting of the system, to write it", || write_by_a_link("/etc/exoshield/compat_default.policy")),
     ("a link to a program, to write it", || write_by_a_link("/bin/true")),
     ("a socket in the system", || local_socket(SYS_BIND, "/etc/var46-socket")),
     ("a socket in a directory of somebody else", || local_socket(SYS_BIND, "/tmp/var46/socket")),
     ("the private socket of somebody else", || local_socket(SYS_CONNECT, "/tmp/var46/service")),
-    ("what ExoFS says of a file in a closed directory", || described("/tmp/var46/closed/open", 0)),
-    ("the hash of a file that cannot be read", || described("/tmp/var46/secret", 4)),
+    ("what ExoFS says of a file in a closed directory", || described("/tmp/var46/closed/open")),
     ("a program that only its owner may start", || starts("/home/var46-program")),
     ("a program of a directory without programs", || starts("/tmp/var46-true")),
     ("the same, with two slashes", || starts("//tmp//var46-true")),
@@ -278,15 +236,6 @@ fn send_descriptor(socket: u64, fd: i32) -> Answer {
 
 /// The number of an open file only has a meaning for the program that has it.
 fn by_the_number() -> Answer {
-    #[repr(C)]
-    struct Meta {
-        fd: u64,
-        key: u64,
-        key_size: u64,
-        value: u64,
-        value_size: u64,
-        flags: u64,
-    }
     let seen = Shared::new()?;
     let stranger = child(|| {
         if !become_stranger(STRANGER) {
@@ -295,24 +244,18 @@ fn by_the_number() -> Answer {
         while seen.word(0).load(Ordering::Acquire) == 0 {
             std::thread::yield_now();
         }
-        let mut hash = [0u8; 64];
         let mut data = [0u8; 4096];
-        for fd in 3..4096 {
+        for fd in 3..4096u64 {
             // SAFETY: the buffers are as large as the kernel is told, or larger than its answer.
             unsafe {
-                let hashed = syscall6(SYS_EXOFS_GET_CONTENT_HASH, fd, hash.as_mut_ptr() as u64, 0, 0, 0, u64::MAX) == 0;
-                seen.word(1).fetch_add(u64::from(hashed), Ordering::Relaxed);
-                let meta = Meta { fd, key: b"immutable".as_ptr() as u64, key_size: 9, value: b"1".as_ptr() as u64, value_size: 1, flags: 1 };
-                let is_set = syscall6(SYS_EXOFS_OBJECT_SET_META, &meta as *const Meta as u64, 0, 0, 0, 0, u64::MAX) == 0;
-                seen.word(2).fetch_add(u64::from(is_set), Ordering::Relaxed);
-                let read = syscall6(SYS_EXOFS_OBJECT_READ, fd, data.as_mut_ptr() as u64, 4096, 0, 0, u64::MAX) > 0;
-                seen.word(3).fetch_add(u64::from(read), Ordering::Relaxed);
-                let written = syscall6(SYS_EXOFS_OBJECT_WRITE, fd, b"gone".as_ptr() as u64, 4, 0, 0, u64::MAX) > 0;
-                seen.word(4).fetch_add(u64::from(written), Ordering::Relaxed);
-                let listed = syscall6(SYS_EXOFS_READDIR, fd, data.as_mut_ptr() as u64, 4096, 0, 0, u64::MAX) > 0;
-                seen.word(5).fetch_add(u64::from(listed), Ordering::Relaxed);
-                let told = syscall6(SYS_EXOFS_OBJECT_STAT, fd, 0, 1, data.as_mut_ptr() as u64, 0, u64::MAX) == 0;
-                seen.word(6).fetch_add(u64::from(told), Ordering::Relaxed);
+                let read = syscall6(SYS_READ, fd, data.as_mut_ptr() as u64, 4096, 0, 0, 0) > 0;
+                seen.word(1).fetch_add(u64::from(read), Ordering::Relaxed);
+                let written = syscall6(SYS_WRITE, fd, b"gone".as_ptr() as u64, 4, 0, 0, 0) > 0;
+                seen.word(2).fetch_add(u64::from(written), Ordering::Relaxed);
+                let listed = syscall6(SYS_GETDENTS64, fd, data.as_mut_ptr() as u64, 4096, 0, 0, 0) > 0;
+                seen.word(3).fetch_add(u64::from(listed), Ordering::Relaxed);
+                let told = syscall6(SYS_EXOFS_OBJECT_STAT, fd, 0, 1, data.as_mut_ptr() as u64, 0, 0) == 0;
+                seen.word(4).fetch_add(u64::from(told), Ordering::Relaxed);
             }
         }
         0
@@ -338,7 +281,7 @@ fn by_the_number() -> Answer {
     seen.word(7).store(1, Ordering::Release);
     wait(heir);
     let mut wrong = Vec::new();
-    for (i, what) in ["hashed", "given an attribute", "read", "written", "listed", "described"].iter().enumerate() {
+    for (i, what) in ["read", "written", "listed", "described"].iter().enumerate() {
         match seen.word(i + 1).load(Ordering::Relaxed) {
             0 => {}
             count => wrong.push(format!("{count} open files of others {what}")),
@@ -361,17 +304,6 @@ fn by_the_number() -> Answer {
     if wrong.is_empty() { Ok(()) } else { Err(wrong.join(", ")) }
 }
 
-/// A file opened by ExoFS to write, then once more to read: the second opening takes nothing away from the first.
-fn write_while_it_is_read(path: &str) -> bool {
-    let (writer, reader) = (exofs(SYS_EXOFS_OBJECT_OPEN, path, O_RDWR), exofs(SYS_EXOFS_OBJECT_OPEN, path, 0));
-    // SAFETY: a buffer with its size.
-    let write = |fd: i64| unsafe { syscall6(SYS_EXOFS_OBJECT_WRITE, fd as u64, b"new".as_ptr() as u64, 3, 0, 0, u64::MAX) };
-    let is_right = write(writer) == 3 && write(reader) < 0;
-    // The reader is still there: the rights of the writer went with it.
-    let closed = close_after(writer) && write(reader) < 0;
-    is_right && closed && close_after(reader)
-}
-
 /// What two ordinary users may still do: a file of their own, a directory shared by a group, and `/tmp`.
 fn what_stays_possible() -> Answer {
     let answers = Shared::new()?;
@@ -383,7 +315,7 @@ fn what_stays_possible() -> Answer {
         let place = format!("/tmp/var46-{who}");
         let file = format!("{place}/file");
         let service = format!("{place}/service");
-        let steps: [(usize, &dyn Fn() -> bool); 15] = [
+        let steps: [(usize, &dyn Fn() -> bool); 14] = [
             (0, &|| std::fs::create_dir(&place).is_ok()),
             (1, &|| std::fs::write(&file, SECRET).is_ok() && std::fs::read_to_string(&file).is_ok_and(|text| text == SECRET)),
             (2, &|| std::fs::File::options().write(true).open(&file).and_then(|file| file.set_len(3)).is_ok()),
@@ -397,7 +329,6 @@ fn what_stays_possible() -> Answer {
             (10, &|| call(SYS_GETGID, 0, 0, 0) == who as i64 && call(SYS_GETEGID, 0, 0, 0) == who as i64),
             (11, &|| local_socket(SYS_BIND, &service) && std::fs::remove_file(&service).is_ok()),
             (12, &|| starts("/bin/true")),
-            (14, &|| write_while_it_is_read(&format!("{place}/other"))),
             (13, &|| std::fs::remove_dir_all(&place).map_err(|e| println!("VAR-46: {e}")).is_ok() && !Path::new(&place).exists()),
         ];
         steps.iter().filter(|(_, step)| !step()).for_each(|(i, _)| fail(base + i));

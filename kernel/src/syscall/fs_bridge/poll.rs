@@ -590,34 +590,6 @@ pub fn fs_epoll_wait_ns(
     }
 }
 
-/// `inotify_init1(flags)`; event production is a higher layer concern.
-#[inline]
-pub fn fs_inotify_init1(flags: u32, pid: u32) -> Result<i64, FsBridgeError> {
-    if !is_fs_ready() {
-        return Err(FsBridgeError::NotReady);
-    }
-    if flags & !(O_CLOEXEC | O_NONBLOCK) != 0 {
-        return Err(FsBridgeError::Invalid);
-    }
-    let blob_id = next_pseudo_blob(PSEUDO_INOTIFY_TAG);
-    ensure_blob_exists(blob_id)?;
-    let fd = OBJECT_TABLE
-        .open(blob_id, open_flags::O_RDONLY, 0, 0, pid as u64)
-        .map_err(exofs_to_bridge_error)?;
-    if process_has_fd_table(pid) {
-        if let Some(logical_fd) =
-            install_process_fd(pid, fd as u64, fd_table_flags(flags, open_flags::O_RDONLY))
-        {
-            Ok(logical_fd as i64)
-        } else {
-            let _ = OBJECT_TABLE.close(fd);
-            Err(FsBridgeError::NoMemory)
-        }
-    } else {
-        Ok(fd as i64)
-    }
-}
-
 /// `poll(fds, nfds, timeout)`.
 #[inline]
 pub fn fs_poll(fds_ptr: u64, nfds: usize, timeout: i32, pid: u32) -> Result<i64, FsBridgeError> {

@@ -7,4 +7,3 @@ pub mod epoch_commit_lock;
 pub mod epoch_record;
 pub mod epoch_root;
 pub mod epoch_root_chain;
-pub mod epoch_stats;

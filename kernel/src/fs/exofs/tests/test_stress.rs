@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 
 use super::support::{
     close_fd, install_mock_disk, open_dir, open_rdwr, parse_dirents, read_at, readdir_fd,
-    reset_state, write_at,
+    reset_state, save, write_at,
 };
 use crate::fs::exofs::cache::blob_cache::BlobCache;
 use crate::fs::exofs::core::BlobId;
@@ -474,6 +474,7 @@ fn stress_persistence_100_files_survive_cache_flush() {
 
     // Complete cache flush
     use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
+    save();
     BLOB_CACHE.flush_all_force();
     OBJECT_TABLE.reset_all();
 

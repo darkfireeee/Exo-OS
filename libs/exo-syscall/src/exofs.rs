@@ -3,7 +3,7 @@
 use crate::{abi, decode_ret, SysError, SysResult};
 
 pub use abi::{
-    CapTokenUser, ExoCapTokenWire, ExofsOpenArgs, ExofsPathResolveResult, EXOFS_RIGHT_ADMIN,
+    CapTokenUser, ExoCapTokenWire, ExofsPathResolveResult, EXOFS_RIGHT_ADMIN,
     EXOFS_RIGHT_ALL, EXOFS_RIGHT_CREATE, EXOFS_RIGHT_DELETE, EXOFS_RIGHT_EXEC, EXOFS_RIGHT_LIST,
     EXOFS_RIGHT_READ, EXOFS_RIGHT_READ_ONLY, EXOFS_RIGHT_READ_WRITE, EXOFS_RIGHT_SETMETA,
     EXOFS_RIGHT_STAT, EXOFS_RIGHT_WRITE,
@@ -59,7 +59,7 @@ impl Default for ExoFsFileStat {
     }
 }
 
-/// ExoFS directory entry returned by `SYS_EXOFS_READDIR (520)`.
+/// A name of a folder, as [`exofs_readdir`] gives it.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct ExoDirEntry {
@@ -161,32 +161,8 @@ pub fn exofs_open(path_cstr: &[u8], flags: u32, mode: u32) -> SysResult<i32> {
     if path_cstr.is_empty() {
         return Err(SysError::ENOENT);
     }
-    let cap_rights = if (flags & (EXOFS_OPEN_WRONLY | EXOFS_OPEN_RDWR | EXOFS_OPEN_CREATE)) != 0 {
-        EXOFS_RIGHT_READ_WRITE
-    } else {
-        EXOFS_RIGHT_READ_ONLY
-    };
-    let ret = unsafe {
-        abi::exofs_open_by_path_raw(
-            path_cstr.as_ptr() as u64,
-            flags as u64,
-            mode as u64,
-            cap_rights as u64,
-        )
-    };
-    if ret >= 0 {
-        return Ok(ret as i32);
-    }
-    // Fallback to SYS_OPEN (2) which dispatches to the kernel VFS/ExoFS bridge
-    let ret2 = unsafe {
-        abi::syscall3(
-            abi::SYS_OPEN,
-            path_cstr.as_ptr() as u64,
-            flags as u64,
-            mode as u64,
-        )
-    };
-    decode_ret(ret2).map(|fd| fd as i32)
+    let ret = unsafe { abi::syscall3(abi::SYS_OPEN, path_cstr.as_ptr() as u64, flags as u64, mode as u64) };
+    decode_ret(ret).map(|fd| fd as i32)
 }
 
 #[inline]
@@ -227,7 +203,7 @@ pub fn exofs_stat(path_cstr: &[u8]) -> SysResult<ExoFsFileStat> {
         object_id: resolved.object_id,
         content_hash: resolved.blob_id,
         size: resolved.size_bytes,
-        mode: if resolved.object_kind == 2 {
+        mode: if resolved.object_kind == 1 {
             EXOFS_MODE_DIR
         } else {
             EXOFS_MODE_FILE
@@ -295,18 +271,39 @@ pub fn exofs_rename(old_cstr: &[u8], new_cstr: &[u8]) -> SysResult<()> {
     decode_ret(ret).map(|_| ())
 }
 
+/// The next names of a folder, by `getdents64`. The position of the folder stays after the last name given.
 #[inline]
 pub fn exofs_readdir(fd: i32, entries: &mut [ExoDirEntry]) -> SysResult<usize> {
-    let byte_len = core::mem::size_of_val(entries);
-    let ret = unsafe {
-        abi::exofs_readdir_raw(
-            fd as u64,
-            entries.as_mut_ptr() as u64,
-            byte_len as u64,
-            EXOFS_RIGHT_LIST as u64,
-        )
-    };
-    decode_ret(ret)
+    const HEADER: usize = 19;
+    let mut buf = [0u8; 4096];
+    let ret = unsafe { abi::syscall3(abi::SYS_GETDENTS64, fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64) };
+    let used = decode_ret(ret)?.min(buf.len());
+    let (mut count, mut offset, mut position) = (0, 0, 0);
+    while count < entries.len() && offset + HEADER <= used {
+        let reclen = usize::from(u16::from_ne_bytes([buf[offset + 16], buf[offset + 17]]));
+        if reclen < HEADER || offset + reclen > used {
+            break;
+        }
+        let mut word = [0u8; 8];
+        word.copy_from_slice(&buf[offset..offset + 8]);
+        let entry = &mut entries[count];
+        *entry = ExoDirEntry::default();
+        entry.inode = u64::from_ne_bytes(word);
+        entry.file_type = buf[offset + 18];
+        let name = &buf[offset + HEADER..offset + reclen];
+        let len = name.iter().position(|&byte| byte == 0).unwrap_or(name.len()).min(entry.name.len() - 1);
+        entry.name_len = len as u8;
+        entry.name[..len].copy_from_slice(&name[..len]);
+        word.copy_from_slice(&buf[offset + 8..offset + 16]);
+        position = u64::from_ne_bytes(word);
+        count += 1;
+        offset += reclen;
+    }
+    // What did not fit is asked for again.
+    if offset < used {
+        exofs_lseek(fd, position as i64, EXOFS_SEEK_SET)?;
+    }
+    Ok(count)
 }
 
 #[inline]

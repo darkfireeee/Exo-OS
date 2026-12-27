@@ -153,8 +153,6 @@ pub struct PathParser<'a> {
     src: &'a [u8],
     /// Current position in `src`.
     pos: usize,
-    /// Indicates whether the path was absolute (started with `/`).
-    is_abs: bool,
     /// Remaining components to yield.
     done: bool,
 }
@@ -172,21 +170,12 @@ impl<'a> PathParser<'a> {
         if path.len() > 4096 {
             return Err(ExofsError::PathTooLong);
         }
-        let is_abs = path.first() == Some(&b'/');
-        let start = if is_abs { 1 } else { 0 };
+        let start = usize::from(path.first() == Some(&b'/'));
         Ok(PathParser {
             src: path,
             pos: start,
-            is_abs,
             done: false,
         })
-    }
-
-    /// `true` if the path is absolute (starts with `/`).
-    #[cfg(test)]
-    #[inline]
-    pub fn is_absolute(&self) -> bool {
-        self.is_abs
     }
 
     /// Returns the next validated component, or `None` at the end of the path.
@@ -462,7 +451,6 @@ mod tests {
     #[test]
     fn test_parser_absolute() {
         let mut p = PathParser::new(b"/home/user/file.txt").test_unwrap();
-        assert!(p.is_absolute());
         assert_eq!(
             p.next_component().test_unwrap().test_unwrap().as_bytes(),
             b"home"
@@ -480,7 +468,6 @@ mod tests {
     #[test]
     fn test_parser_relative() {
         let mut p = PathParser::new(b"a/b").test_unwrap();
-        assert!(!p.is_absolute());
         assert_eq!(
             p.next_component().test_unwrap().test_unwrap().as_bytes(),
             b"a"

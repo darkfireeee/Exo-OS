@@ -8,6 +8,7 @@ use spin::Mutex;
 
 use crate::fs::exofs::core::ExofsError;
 use crate::fs::exofs::syscall::object_fd::{open_flags, ObjectFdEntry, OBJECT_TABLE};
+use crate::fs::exofs::posix_bridge::fcntl_lock::{lock_object, FCNTL_LOCK_TABLE};
 use crate::syscall::validation::{read_user_typed, write_user_typed};
 
 #[derive(Clone, Copy)]
@@ -165,10 +166,6 @@ pub fn fd_readiness_mask(fd: u32, pid: u32) -> Result<u32, FsBridgeError> {
         return Ok(mask);
     }
 
-    if is_pseudo_blob(&entry.blob_id, PSEUDO_INOTIFY_TAG) {
-        return Ok(0);
-    }
-
     if let Some(ready) = event_fd_ready(&entry.blob_id, pid) {
         return Ok(if ready { EPOLLIN } else { 0 });
     }
@@ -265,7 +262,7 @@ fn wait_for_lock_event(observed_gen: u64) -> Result<(), FsBridgeError> {
 /// The file that a process has open under this number, if it may read it.
 pub fn file_of(pid: u32, fd: u32) -> Option<crate::fs::exofs::core::types::BlobId> {
     let entry = OBJECT_TABLE.get_for(resolve_fd(pid, fd).ok()?.handle, pid.into())?;
-    let is_file = !blob_is_directory_by_id(&entry.blob_id) && blob_len(&entry.blob_id).is_ok() && removable::opened(&entry.blob_id).is_none();
+    let is_file = !entry.is_folder && blob_len(&entry.blob_id).is_ok() && removable::opened(&entry.blob_id).is_none();
     (is_file && entry.can_read()).then_some(entry.blob_id)
 }
 
@@ -288,14 +285,20 @@ pub fn close_object_handle_with_cleanup(obj_fd: u32) -> bool {
     }
 }
 
-/// Closes what a process does not have in its table any more: another file takes the place, or another program.
+/// Closes what a process does not have in its table any more: `dup2` onto it, `exec`, or its end.
 pub fn close_handle_of(pid: u32, handle: u64) {
     let Some(handle) = u32::try_from(handle).ok().filter(|_| !is_tty_handle_u64(handle)) else { return };
     let blob = OBJECT_TABLE.blob_id_of(handle);
     close_object_handle_with_cleanup(handle);
     if let Ok(blob) = blob {
-        crate::fs::exofs::syscall::captable::object_closed(pid, &blob);
+        drop_record_locks(pid, &blob);
     }
+}
+
+/// POSIX: when a program closes any descriptor of a file, its locks of `fcntl` on that file go.
+fn drop_record_locks(pid: u32, blob: &crate::fs::exofs::core::types::BlobId) {
+    FCNTL_LOCK_TABLE.release_holder(lock_object(blob), u64::from(pid));
+    notify_lock_waiters();
 }
 
 /// `close(fd)`.
@@ -321,17 +324,7 @@ pub fn fs_close(fd: u32, pid: u32) -> Result<i64, FsBridgeError> {
     }
     let closed_blob = entry.blob_id;
     if close_object_handle_with_cleanup(obj_fd) {
-        crate::fs::exofs::syscall::captable::object_closed(pid, &closed_blob);
-        // POSIX: closing any fd referencing an inode releases the process's fcntl/flock locks on it.
-        let object_id = inode_from_blob_id(&closed_blob);
-        let _ = crate::fs::exofs::posix_bridge::fcntl_lock::FCNTL_LOCK_TABLE.release(
-            object_id,
-            pid as u64,
-            0,
-            0,
-            u64::MAX,
-        );
-        notify_lock_waiters();
+        drop_record_locks(pid, &closed_blob);
         notify_io_event(Some(closed_blob));
         Ok(0)
     } else {
@@ -533,9 +526,7 @@ pub fn fs_fcntl(fd: u32, cmd: u32, arg: u64, pid: u32) -> Result<i64, FsBridgeEr
                 .map_err(exofs_to_bridge_error)?;
             let (start, length) = flock_range_from_abi(fl)?;
             let object_id = inode_from_blob_id(&entry.blob_id);
-            use crate::fs::exofs::posix_bridge::fcntl_lock::{
-                make_lock, validate_lock, LockKind, FCNTL_LOCK_TABLE,
-            };
+            use crate::fs::exofs::posix_bridge::fcntl_lock::{make_lock, validate_lock, LockKind};
             let kind = match fl.l_type {
                 F_RDLCK => LockKind::Read,
                 F_WRLCK => LockKind::Write,
@@ -582,9 +573,7 @@ pub fn fs_fcntl(fd: u32, cmd: u32, arg: u64, pid: u32) -> Result<i64, FsBridgeEr
                 .map_err(exofs_to_bridge_error)?;
             let (start, length) = flock_range_from_abi(fl)?;
             let object_id = inode_from_blob_id(&entry.blob_id);
-            use crate::fs::exofs::posix_bridge::fcntl_lock::{
-                make_lock, LockKind, FCNTL_LOCK_TABLE,
-            };
+            use crate::fs::exofs::posix_bridge::fcntl_lock::{make_lock, LockKind};
             let kind = match fl.l_type {
                 F_RDLCK => LockKind::Read,
                 F_WRLCK => LockKind::Write,
@@ -604,7 +593,7 @@ pub fn fs_fcntl(fd: u32, cmd: u32, arg: u64, pid: u32) -> Result<i64, FsBridgeEr
                     };
                     fl.l_whence = SEEK_SET as i16;
                     fl.l_start = info.start as i64;
-                    fl.l_len = if info.length == u64::MAX {
+                    fl.l_len = if info.start.saturating_add(info.length) == u64::MAX {
                         0
                     } else {
                         info.length as i64
@@ -666,29 +655,28 @@ pub fn fs_flock(fd: u32, operation: u32, pid: u32) -> Result<i64, FsBridgeError>
         return Err(FsBridgeError::NotReady);
     }
     let clean = operation & !LOCK_NB;
-    let entry = OBJECT_TABLE
-        .get(resolve_fd(pid, fd)?.handle)
-        .map_err(exofs_to_bridge_error)?;
+    let obj_fd = resolve_fd(pid, fd)?.handle;
+    let entry = OBJECT_TABLE.get(obj_fd).map_err(exofs_to_bridge_error)?;
     let kind = match clean {
         LOCK_SH => crate::fs::exofs::posix_bridge::fcntl_lock::LockKind::Read,
         LOCK_EX => crate::fs::exofs::posix_bridge::fcntl_lock::LockKind::Write,
         LOCK_UN => crate::fs::exofs::posix_bridge::fcntl_lock::LockKind::Unlock,
         _ => return Err(FsBridgeError::Invalid),
     };
-    let object_id = inode_from_blob_id(&entry.blob_id);
     let nonblock = (operation & LOCK_NB) != 0;
-    use crate::fs::exofs::posix_bridge::fcntl_lock::{
-        make_lock, validate_lock, LockKind, FCNTL_LOCK_TABLE,
-    };
-    let lock = make_lock(object_id, pid as u64, 0, 0, u64::MAX, kind);
+    use crate::fs::exofs::posix_bridge::fcntl_lock::{make_lock, validate_lock, LockKind, FLOCK_TABLE};
+    // The holder is the open file, not the program.
+    let lock = make_lock(lock_object(&entry.blob_id), entry.description, 0, 0, u64::MAX, kind);
     if kind != LockKind::Unlock {
         validate_lock(&lock).map_err(exofs_to_bridge_error)?;
     }
     loop {
         let gen = LOCK_WAIT_GEN.load(Ordering::Acquire);
-        match FCNTL_LOCK_TABLE.acquire(lock) {
+        match FLOCK_TABLE.acquire(lock) {
             Ok(()) => {
-                if kind == LockKind::Unlock {
+                if kind != LockKind::Unlock {
+                    OBJECT_TABLE.set_flocked(obj_fd).map_err(exofs_to_bridge_error)?;
+                } else {
                     notify_lock_waiters();
                 }
                 return Ok(0);

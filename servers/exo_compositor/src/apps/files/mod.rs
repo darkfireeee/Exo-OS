@@ -74,7 +74,7 @@ pub enum ViewMode { Grid, List }
 pub enum SortBy { Name, Size, Kind }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum FilesSection { Directory, Trash, Snapshots }
+pub enum FilesSection { Directory, Trash }
 
 #[derive(Clone, Debug)]
 pub struct FsEntry {

@@ -100,7 +100,7 @@ impl SettingsCategory {
             Self::Locale => "date heure langue francais english fuseau abidjan paris utc",
             Self::Network => "reseau ethernet exonet pare-feu netcap dns ip",
             Self::Accounts => "compte utilisateur exoauth verrouillage admin mot de passe",
-            Self::SecurityStorage => "securite exoshield exoledger stockage exofs instantane",
+            Self::SecurityStorage => "securite exoshield exoledger stockage exofs",
             Self::PowerDev => "alimentation eteindre redemarrer exophoenix developpeur dev",
         }
     }

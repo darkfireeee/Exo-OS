@@ -281,7 +281,9 @@ impl Check {
         let mut folders: BTreeSet<BlobId> = BTreeSet::new();
         for blob in &lost {
             let list = object_store::load_damaged(blob)?;
-            if is_directory_list(&list) {
+            // Nothing else tells what a content without a name was. A program's file has rights that say it is a
+            // file; a folder of the image has none.
+            if is_directory_list(&list) && !attributes::get(blob).is_some_and(|a| a.mode & crate::syscall::fs_bridge::S_IFMT == attributes::S_IFREG) {
                 folders.insert(*blob);
                 let _ = for_each_raw_name(&list, |_, object, _| {
                     if let Some(child) = content_of(&object).filter(|child| child != blob) {
@@ -637,6 +639,29 @@ mod tests {
         let bytes = disk.snapshot_storage();
         restart(&disk, &bytes).unwrap();
         assert_eq!(check(false).0.problems(), 0);
+        reset_state();
+    }
+
+    /// A file that a program has made look like a list of names comes back as a file.
+    #[test]
+    fn a_lost_file_that_looks_like_a_list_is_not_a_folder() {
+        let disk = disk();
+        let mut list = PathIndex::new(ObjectId([0; 32]));
+        let target = path_entry(b"/d0/e0/file0").unwrap().0;
+        list.insert(&validate_component(b"door").unwrap(), ObjectId(target.0), 1).unwrap();
+        let fake = list.serialize().unwrap();
+        write("/d2/fake", &fake);
+        commit_and_wait().unwrap();
+        let mut bytes = disk.snapshot_storage();
+        let at = place("/d2");
+        bytes[at..at + BLOCK].fill(0xA5);
+        restart(&disk, &bytes).unwrap();
+        let (totals, text) = check(true);
+        assert_eq!(totals.lost, 3, "the two directories and the file: {text}");
+        let found = text.lines().filter_map(|line| line.strip_prefix("without a name, now: ")).filter(|path| {
+            path_entry(alloc::format!("{path}/door").as_bytes()).is_ok()
+        });
+        assert_eq!(found.count(), 0, "{text}");
         reset_state();
     }
 

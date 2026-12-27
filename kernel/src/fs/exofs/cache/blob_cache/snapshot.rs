@@ -3,7 +3,6 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::fs::exofs::core::blob_id::BlobIdHasher;
 use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult};
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -106,20 +105,6 @@ impl BlobSnapshot {
 
     pub fn len(&self) -> usize {
         self.len
-    }
-
-    /// BLAKE3 of the content (rule HASH-01: raw data).
-    pub fn content_hash(&self) -> BlobId {
-        let mut hasher = BlobIdHasher::new();
-        for i in 0..self.pages.len() {
-            let start = i * BLOB_PAGE_SIZE;
-            let n = self.len.saturating_sub(start).min(BLOB_PAGE_SIZE);
-            hasher.update(match &self.pages[i] {
-                Some(page) => &page[..n],
-                None => &[0u8; BLOB_PAGE_SIZE][..n],
-            });
-        }
-        hasher.finalize()
     }
 
     pub fn to_vec(&self) -> ExofsResult<Vec<u8>> {

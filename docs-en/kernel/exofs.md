@@ -39,7 +39,7 @@ Everything here is reached by the running kernel: what was not has been removed.
 | `exofs_hal/` | Disks: `virtio_adapter.rs` (and the registry of the root disk), `nvme.rs`, `ahci.rs`, `ata_pio.rs`, `ramdisk.rs`, `encrypted_disk.rs`, `root_disk.rs` |
 | `exofs/lifecycle.rs` | Mount, background threads |
 | `exofs/core/` | Types, errors, flags, rights, identifiers, constants |
-| `exofs/syscall/` | Native calls, table of open objects, **disk store** (`object_store/`), **epoch commit** (`epoch_commit/`), rights and levels of files (`attributes.rs`), names (`blob_names.rs`), garbage collector (`gc_trigger.rs`) |
+| `exofs/syscall/` | Table of open objects, **disk store** (`object_store/`), **epoch commit** (`epoch_commit/`), rights and levels of files (`attributes.rs`), names (`blob_names.rs`), garbage collector (`gc_trigger.rs`) |
 | `exofs/posix_bridge/` | Locks of `fcntl` |
 | `exofs/recovery/` | Start (`boot_recovery.rs`) and check of the disk (`check.rs`) |
 | `exofs/cache/` | Contents in memory (`blob_cache/`) |
@@ -140,7 +140,6 @@ The whole file is loaded from disk into `BLOB_CACHE`, page by page (no single al
 ### Writing
 
 - **POSIX writes** (`syscall/fs_bridge/`) change the cached copy and mark it dirty. The `exofs-writeback` thread commits every 5 seconds, including what programs changed through shared mappings; `fsync`, `fdatasync`, `sync`, `msync(MS_SYNC)`, and a clean shutdown commit at once and return only when the data is durable. If a commit is already running, they wait for it and then run their own.
-- **Native `SYS_EXOFS_OBJECT_WRITE`** also writes the file to disk immediately, without a final flush (`sync = false`), while still flushing data before writing the inactive catalog copy.
 - **Creating, renaming, or deleting an entry** rewrites the list of names of its directory.
 - In every case the **entire file** is rewritten, even for a one-byte change.
 - **Nothing is rewritten in place.** Each save goes to new blocks, published only once they are written; the catalog update flushes data before writing the inactive copy, and the old blocks enter `deferred_free` and are not reused until a catalog without them is durably flushed. A rewritten file therefore needs free space for both versions during the save.
@@ -201,9 +200,9 @@ The TLA+ model listed in [`CLAIMS.md`](../../CLAIMS.md) proves properties of a m
 
 ---
 
-## Garbage Collection
+## Freeing Blocks
 
-The live collector is `syscall/gc_trigger.rs` (`run_gc_two_phase`), run by the `exofs-gc` thread every 5 seconds and by `SYS_EXOFS_GC_TRIGGER`. It deletes only blobs that are explicitly marked as deleted (tombstones), are not open, have no name left, and are older than two epochs, at most `4096` per run. The mark is the first four bytes of the content, so any user file may have it: every directory is therefore searched, on disk if needed, and nothing is deleted if one cannot be read. Nothing in the kernel writes this mark today; removed files are freed by the commit (see above). A dry run comes first.
+There is no collector. A file whose last name is gone and that nobody has open is handed to `blob_names::request_removal()`; the next save checks the names and gives its blocks back.
 
 ---
 
@@ -226,29 +225,17 @@ python3 scripts/qemu/run_verified_boot.py --case encrypted --case enc-no-key --c
 
 ---
 
-## Snapshots and Relations
+## Native Syscalls
 
-- `SYS_EXOFS_SNAPSHOT_CREATE` copies the contents of **one open file** into a new cached blob. It is not a volume snapshot, and it is not copy-on-write.
-- The copy is never marked dirty, so it is **not written to disk**: it disappears at reboot and may be evicted earlier. The source must already be in the cache.
-- Object relations are stored the same way and have the same limit.
+There is one door to files: the POSIX calls of `kernel/src/syscall/fs_bridge/`. Three native numbers remain and go through the same functions (same rights, file tokens, links, volumes and devices).
 
----
+| Number | Name | What it is |
+|---|---|---|
+| `500` | `PATH_RESOLVE` | identifier, kind and size of what a path leads to |
+| `506` | `OBJECT_STAT` | `stat`/`fstat` in the form of ExoFS |
+| `519` | `OPEN_BY_PATH` | `open` |
 
-## Native Syscalls (`500..=520`)
-
-| Number | Name | Number | Name |
-|---|---|---|---|
-| `500` | `PATH_RESOLVE` | `509` | `SNAPSHOT_CREATE` |
-| `501` | `OBJECT_OPEN` | `511` | `SNAPSHOT_MOUNT` |
-| `502` | `OBJECT_READ` | `512` | `RELATION_CREATE` |
-| `503` | `OBJECT_WRITE` | `513` | `RELATION_QUERY` |
-| `504` | `OBJECT_CREATE` | `514` | `GC_TRIGGER` |
-| `505` | `OBJECT_DELETE` | `518` | `EPOCH_COMMIT` |
-| `506` | `OBJECT_STAT` | `519` | `OPEN_BY_PATH` |
-| `507` | `OBJECT_SET_META` | `520` | `READDIR` |
-| `508` | `GET_CONTENT_HASH` | | |
-
-`510` (snapshot list), `515` (quota), `516` (export), and `517` (import) are retired, return `ENOSYS`, and must not be reused. Ordinary programs use the POSIX calls in `kernel/src/syscall/fs_bridge/`.
+The other numbers of `501..=520` are retired, return `ENOSYS`, and must not be reused.
 
 ---
 
@@ -260,7 +247,7 @@ python3 scripts/qemu/run_verified_boot.py --case encrypted --case enc-no-key --c
 - **`BLOB_CACHE.insert()` leaves the entry clean.** Use `insert_dirty()`, or the data never reaches the disk.
 - **Never `insert()` what was just read from the disk.** Another task may have changed the blob meanwhile. Go through `syscall/blob_load.rs`, which never replaces content already in the cache.
 - **Call `maybe_yield_io()` between two blocks of every transfer.** A system call runs with interrupts off; after 10 s without a clock tick, the ExoPhoenix stall watch halts the machine.
-- **Native and POSIX calls share one tree of names.** The native calls look paths up through `syscall/named_path.rs`; hashing a path is only valid before the POSIX layer starts.
+- **Only the entry of the parent says that something is a folder** (the root excepted). Never decide it from the content.
 - **Changing names needs `blob_names::lock_names()`**, taken before `OBJECT_LIFECYCLE_LOCK` and held from the lookup to the change. Tasks waiting for it sleep, so never take it with a spinlock held. A commit does not need it.
 - **Never free the blocks of a file directly.** Call `blob_names::request_removal()`; the commit checks the names.
 - **Format changes** must be made in `syscall/object_store/` and `tools/exofs_mkroot/src/main.rs` together.

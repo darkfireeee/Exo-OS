@@ -10,9 +10,9 @@ use crate::fs::exofs::cache::BLOB_CACHE;
 use crate::fs::exofs::core::{BlobId, ExofsError, ObjectId};
 use crate::fs::exofs::syscall::object_fd::OBJECT_TABLE;
 use crate::ipc::core::types::IpcError;
-use crate::syscall::validation::{copy_from_user, read_user_typed};
+use crate::syscall::validation::{IO_BUF_MAX, copy_from_user, read_user_typed};
 use super::super::{
-    TtyInputBuffer, blob_is_directory_by_id, check_name_change, check_open, close_handle_of,
+    TtyInputBuffer, check_name_change, check_open, close_handle_of,
     close_object_handle_with_cleanup, ensure_directory_exists, is_fs_ready, is_tty_handle_u64,
     may_change_rights, note_hard_link, path_entry, removable, resolve_path_with_symlinks,
     split_parent_and_leaf, upsert_parent_entry,
@@ -55,7 +55,13 @@ where
             if iov.iov_len > isize::MAX as u64 {
                 return Err(FsBridgeError::Invalid);
             }
-            let n = op(iov.iov_base, iov.iov_len as usize)?;
+            // One call moves `IO_BUF_MAX` bytes at most, in all: the kernel may hold them at once. A shorter count
+            // than asked for is what POSIX allows.
+            let room = IO_BUF_MAX - total as usize;
+            if room == 0 {
+                break;
+            }
+            let n = op(iov.iov_base, (iov.iov_len as usize).min(room))?;
             total = total.checked_add(n).ok_or(FsBridgeError::Invalid)?;
             if n == 0 || n < iov.iov_len as i64 {
                 break;
@@ -73,16 +79,6 @@ pub fn dup_handle_for_fork(handle: u64) -> Option<u64> {
         return Some(handle);
     }
     OBJECT_TABLE.dup_checked_for_owner(u32::try_from(handle).ok()?, 0).ok().map(u64::from)
-}
-
-/// Close a single opaque handle removed on process exit or execve(O_CLOEXEC).
-pub fn close_handle_on_exit(handle: u64) {
-    if is_tty_handle_u64(handle) {
-        return;
-    }
-    if handle <= u32::MAX as u64 {
-        let _ = close_object_handle_with_cleanup(handle as u32);
-    }
 }
 
 /// Close the opaque handles removed from a PCB by execve(O_CLOEXEC).
@@ -117,7 +113,7 @@ pub fn fs_link_with_follow(
     }
 
     let (src_blob_id, src_kind) = path_entry(&old_normalized)?;
-    if src_kind == PATH_INDEX_KIND_DIR || blob_is_directory_by_id(&src_blob_id) {
+    if src_kind == PATH_INDEX_KIND_DIR {
         return Err(FsBridgeError::PermDenied);
     }
 

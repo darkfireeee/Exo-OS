@@ -16,7 +16,6 @@ use crate::fs::exofs::core::blob_id::blake3_hash;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 #[cfg(test)]
 use crate::fs::exofs::storage::layout::{BLOCK_SIZE, HEAP_START_OFFSET};
-use crate::fs::exofs::storage::storage_stats::STORAGE_STATS;
 
 // ─────────────────────────────────────────────────────────────
 // Constants
@@ -173,14 +172,12 @@ impl ExoSuperblockDisk {
             diff |= expected[i] ^ self.checksum[i];
         }
         if diff != 0 {
-            STORAGE_STATS.inc_checksum_error();
             return Err(ExofsError::ChecksumMismatch);
         }
         let missing_required = incompat_flags::REQUIRED & !self.incompat_flags;
         if missing_required != 0 {
             return Err(ExofsError::IncompatibleVersion);
         }
-        STORAGE_STATS.inc_checksum_ok();
         Ok(())
     }
 

@@ -99,16 +99,7 @@ pub const SYS_EXO_PLEDGE: u64 = 324;
 pub const SYS_EXO_LOG: u64 = 350;
 
 pub const SYS_EXOFS_PATH_RESOLVE: u64 = 500;
-pub const SYS_EXOFS_OBJECT_OPEN: u64 = 501;
-pub const SYS_EXOFS_OBJECT_READ: u64 = 502;
-pub const SYS_EXOFS_OBJECT_WRITE: u64 = 503;
-pub const SYS_EXOFS_OBJECT_CREATE: u64 = 504;
-pub const SYS_EXOFS_OBJECT_DELETE: u64 = 505;
 pub const SYS_EXOFS_OBJECT_STAT: u64 = 506;
-pub const SYS_EXOFS_OBJECT_SET_META: u64 = 507;
-pub const SYS_EXOFS_GET_CONTENT_HASH: u64 = 508;
-pub const SYS_EXOFS_OPEN_BY_PATH: u64 = 519;
-pub const SYS_EXOFS_READDIR: u64 = 520;
 pub const SYS_EXO_RESURRECT: u64 = 523;
 pub const SYS_EXOPHOENIX_TEST: u64 = 524;
 
@@ -413,43 +404,6 @@ pub struct ExofsPathResolveResult {
 }
 
 const _: () = assert!(core::mem::size_of::<ExofsPathResolveResult>() == 104);
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct ExoDirEntry {
-    pub inode: u64,
-    pub file_type: u8,
-    pub name_len: u8,
-    pub name: [u8; 246],
-}
-
-impl Default for ExoDirEntry {
-    fn default() -> Self {
-        Self {
-            inode: 0,
-            file_type: 0,
-            name_len: 0,
-            name: [0u8; 246],
-        }
-    }
-}
-
-impl ExoDirEntry {
-    #[inline]
-    pub fn name_bytes(&self) -> &[u8] {
-        let len = (self.name_len as usize).min(self.name.len());
-        let actual_len = self.name[..len]
-            .iter()
-            .position(|&b| b == 0)
-            .unwrap_or(len);
-        &self.name[..actual_len]
-    }
-
-    #[inline]
-    pub fn name_str(&self) -> &str {
-        core::str::from_utf8(self.name_bytes()).unwrap_or("")
-    }
-}
 
 /// `sockaddr_in` or `sockaddr_in6`, with its size.
 #[repr(C)]
@@ -892,58 +846,6 @@ pub fn getdents64(fd: i32, buf: &mut [u8]) -> SysResult<usize> {
         )
     };
     decode_ret(ret)
-}
-
-#[inline]
-pub fn exofs_readdir_raw(fd: i32, buf: &mut [u8]) -> SysResult<usize> {
-    let ret = unsafe {
-        syscall6(
-            SYS_EXOFS_READDIR,
-            fd as u64,
-            buf.as_mut_ptr() as u64,
-            buf.len() as u64,
-            0,
-            0,
-            EXOFS_RIGHT_LIST as u64,
-        )
-    };
-    decode_ret(ret)
-}
-
-#[inline]
-pub fn exofs_readdir(fd: i32, entries: &mut [ExoDirEntry]) -> SysResult<usize> {
-    let mut buf = [0u8; 4096];
-    let n = match getdents64(fd, &mut buf) {
-        Ok(n) => n,
-        Err(SysError::ENOSYS) => exofs_readdir_raw(fd, &mut buf)?,
-        Err(e) => return Err(e),
-    };
-    let mut count = 0usize;
-    let mut offset = 0usize;
-    while offset < n && count < entries.len() {
-        if offset + 19 > n {
-            break;
-        }
-        let ino = u64::from_ne_bytes(buf[offset..offset + 8].try_into().unwrap());
-        let reclen = u16::from_ne_bytes(buf[offset + 16..offset + 18].try_into().unwrap()) as usize;
-        if reclen < 19 || offset + reclen > n {
-            break;
-        }
-        let d_type = buf[offset + 18];
-        let name_bytes = &buf[offset + 19..offset + reclen];
-        let name_len = name_bytes.iter().position(|&b| b == 0).unwrap_or(name_bytes.len()).min(245);
-        let mut entry = ExoDirEntry {
-            inode: ino,
-            file_type: d_type,
-            name_len: name_len as u8,
-            name: [0u8; 246],
-        };
-        entry.name[..name_len].copy_from_slice(&name_bytes[..name_len]);
-        entries[count] = entry;
-        count += 1;
-        offset += reclen;
-    }
-    Ok(count)
 }
 
 #[inline]

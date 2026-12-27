@@ -144,7 +144,7 @@ fn heap_bound_fill_free_commit_reboot() {
     // All 3 superblock mirrors must be valid with epoch 4 and original UUID.
     let mirrors = read_all_sb_mirrors(DISK_SIZE_16_MIB, false);
     for m in &mirrors {
-        assert_eq!(m.status, MirrorStatus::Valid, "mirror {:?} invalid", m.index);
+        assert_eq!(m.status, MirrorStatus::Valid, "a mirror is invalid");
         assert_eq!(m.data.epoch_current, 4);
         assert_eq!(m.data.uuid, uuid);
     }

@@ -227,20 +227,6 @@ pub fn create_init_process_from_elf(elf: ElfLoadResult) -> Result<ProcessHandle,
     }
     pcb.set_state(ProcessState::Running);
 
-    // FIX-SEC-T0.2/E: init (PID 1) = FS trust root. Grant an admin
-    // capability on the root ExoFS object (FS_ROOT_OBJECT_ID) -> authorizes
-    // global operations (gc/quota/snapshot/import) and admin. Servers
-    // obtain their caps by inheritance at fork (inherit_from) or delegation.
-    {
-        use crate::fs::exofs::core::rights::{ALL_RIGHTS, RIGHT_ADMIN};
-        use crate::security::capability::{CapObjectType, ObjectId, Rights};
-        let _ = pcb.cap_table.grant(
-            ObjectId::from_raw(crate::fs::exofs::syscall::captable::FS_ROOT_OBJECT_ID),
-            Rights::from_bits_truncate(ALL_RIGHTS | RIGHT_ADMIN),
-            CapObjectType::FileInode,
-        );
-    }
-
     PROCESS_REGISTRY.insert(pcb).map_err(|_| {
         unsafe {
             drop(Box::from_raw(thread_ptr));

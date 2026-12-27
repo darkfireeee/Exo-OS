@@ -11,10 +11,10 @@ use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
 use crate::fs::exofs::syscall::{blob_load, blob_names, object_store};
 use crate::syscall::validation::{copy_from_user, copy_to_user, read_user_typed, write_user_typed};
 use super::super::{
-    FALLOC_FL_KEEP_SIZE, FsBridgeError, KernelFdKind, PSEUDO_EVENTFD_TAG, PSEUDO_INOTIFY_TAG,
+    FALLOC_FL_KEEP_SIZE, FsBridgeError, KernelFdKind, PSEUDO_EVENTFD_TAG, 
     PSEUDO_NET_SOCKET_TAG, PSEUDO_PIPE_TAG, PSEUDO_SOCKET_TAG, blob_to_change, check_content_change,
     exofs_to_bridge_error, fd, is_fs_ready, is_pseudo_blob, path_entry, read_signed_offset,
-    removable, resolve_fd, resolve_path_with_symlinks, save_now,
+    removable, resolve_fd, resolve_path_with_symlinks, save_now, PATH_INDEX_KIND_DIR,
 };
 use super::blobs::{
     blob_len, ensure_blob_exists, read_blob_bytes_at, refuse_stream, resize_regular_blob,
@@ -32,8 +32,11 @@ pub fn fs_truncate(path: &[u8], length: u64, pid: u32) -> Result<i64, FsBridgeEr
     }
     let _names = blob_names::lock_names();
     let normalized_path = resolve_path_with_symlinks(path, true, false)?;
-    let existing = path_entry(&normalized_path)?.0;
+    let (existing, kind) = path_entry(&normalized_path)?;
     check_content_change(&normalized_path, &existing, pid)?;
+    if kind == PATH_INDEX_KIND_DIR {
+        return Err(FsBridgeError::IsDir);
+    }
     let was = crate::security::activity::opening(&normalized_path, Some(&existing), false, true, pid);
     let blob_id = blob_to_change(&normalized_path, true, pid)?;
     let done = resize_regular_blob(blob_id, length);
@@ -64,7 +67,6 @@ pub fn fs_ftruncate(fd: u32, length: u64, pid: u32) -> Result<i64, FsBridgeError
         || is_pseudo_blob(&entry.blob_id, PSEUDO_SOCKET_TAG)
         || is_pseudo_blob(&entry.blob_id, PSEUDO_NET_SOCKET_TAG)
         || is_pseudo_blob(&entry.blob_id, PSEUDO_EVENTFD_TAG)
-        || is_pseudo_blob(&entry.blob_id, PSEUDO_INOTIFY_TAG)
     {
         return Err(FsBridgeError::Invalid);
     }

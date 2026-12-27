@@ -44,14 +44,6 @@ pub fn commit_in_progress() -> bool {
 // ─────────────────────────────────────────────────────────────────────────────
 // Additional helpers
 // ─────────────────────────────────────────────────────────────────────────────
-
-/// Forces advancing the epoch without a full commit (unsafe admin).
-#[cfg(test)]
-pub fn force_advance_epoch() -> u64 {
-    let cur = CURRENT_EPOCH.fetch_add(1, Ordering::Release);
-    cur.wrapping_add(1)
-}
-
 /// Resets the epoch to 1 (useful in tests).
 #[cfg(test)]
 pub fn reset_epoch_counter() {

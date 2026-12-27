@@ -8,8 +8,8 @@ use crate::memory::{VirtAddr, PAGE_SIZE};
 use crate::process::lifecycle::exec::ElfLoadError;
 
 use super::parser::{
-    elf_page_flags, elf_u16, elf_u32, elf_u64, elf_vma_flags, phdr_at, phdr_span,
-    validate_load_segment_flags, validate_user_segment_range, PT_DYNAMIC, PT_LOAD, PT_PHDR, PT_TLS,
+    elf_page_flags, elf_u32, elf_u64, elf_vma_flags, phdr_at, phdr_span,
+    validate_load_segment_flags, validate_user_segment_range, PT_LOAD, PT_PHDR, PT_TLS,
 };
 use super::cache::{ProgramPart, StartedProgram};
 use super::registry::LoadedElfImage;
@@ -21,12 +21,9 @@ pub fn install_elf_image(
 ) -> Result<LoadedElfImage, ElfLoadError> {
     let elf_data = &program.image.bytes[..];
     let entry_point = elf_u64(elf_data, 24).wrapping_add(load_bias);
-    let phent = elf_u16(elf_data, 54) as u64;
     let (e_phoff, e_phnum, e_phentsize) = phdr_span(elf_data)?;
     let mut brk_end = 0u64;
     let mut phdr_vaddr = 0u64;
-    let mut dynamic_vaddr = 0u64;
-    let mut dynamic_count = 0u64;
     let mut tls_vaddr = 0u64;
     let mut tls_offset = 0u64;
     let mut tls_filesz = 0u64;
@@ -46,9 +43,6 @@ pub fn install_elf_image(
 
         if p_type == PT_PHDR {
             phdr_vaddr = p_vaddr;
-        } else if p_type == PT_DYNAMIC {
-            dynamic_vaddr = p_vaddr;
-            dynamic_count = (p_filesz / 16) as u64;
         } else if p_type == PT_TLS {
             // They have a small place of their own: see `loader.rs`.
             if p_filesz > p_memsz
@@ -107,9 +101,6 @@ pub fn install_elf_image(
         base: load_bias,
         phdr_vaddr,
         phnum: e_phnum as u64,
-        phent,
-        dynamic_vaddr,
-        dynamic_count,
         brk_end,
         tls_vaddr,
         tls_offset,

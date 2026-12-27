@@ -4,7 +4,6 @@
 //! `boot_recovery_sequence` entry point invoked during ExoFS initialization.
 
 use crate::fs::exofs::core::{DiskOffset, ExofsError, ExofsResult};
-use crate::fs::exofs::epoch::epoch_stats::EPOCH_STATS;
 use crate::fs::exofs::storage::{superblock, superblock_backup, virtio_adapter};
 use crate::fs::exofs::syscall::epoch_commit::{self, SlotReadOutcome};
 use crate::fs::exofs::syscall::{attributes, blob_names, object_store};
@@ -70,7 +69,14 @@ fn read_superblock_epoch(disk_size: u64) -> u64 {
     };
     let skip_mirror_end = object_store::is_sb_mirror_end_occupied();
     match superblock_backup::recover_superblock(disk_size, skip_mirror_end, &read_fn) {
-        Ok(result) => result.superblock.epoch_current,
+        Ok(result) => {
+            // The next save writes every copy again: this start is the only time somebody can learn of it.
+            if result.corrupt_count != 0 {
+                let text = alloc::format!("exofs: {} of the 3 copies of the superblock are damaged\n", result.corrupt_count);
+                crate::arch::x86_64::terminal::debug_write(text.as_bytes());
+            }
+            result.superblock.epoch_current
+        }
         // Virgin disk or corrupted/unreadable superblock mirrors: fall back to
         // the epoch slots alone (0 means no valid superblock epoch).
         Err(_) => 0,
@@ -151,13 +157,10 @@ fn restore_epoch_at_boot() -> ExofsResult<()> {
             }
             SlotReadOutcome::Empty | SlotReadOutcome::Absent => {}
             SlotReadOutcome::InvalidMagic => {
-                EPOCH_STATS.inc_recovery_slot_magic_errors();
             }
             SlotReadOutcome::BadChecksum => {
-                EPOCH_STATS.inc_recovery_checksum_errors();
             }
             SlotReadOutcome::IoError => {
-                EPOCH_STATS.inc_recovery_slot_io_errors();
             }
         }
         i = i.wrapping_add(1);

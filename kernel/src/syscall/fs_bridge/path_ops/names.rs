@@ -11,7 +11,7 @@ use spin::Mutex;
 
 use super::super::*;
 use super::resolution::{
-    allocate_fresh_file_blob, blob_id_to_object_id, path_entry, split_parent_and_leaf,
+    allocate_fresh_file_blob, path_entry, split_parent_and_leaf,
     upsert_parent_entry,
 };
 
@@ -20,7 +20,6 @@ use crate::fs::elf_loader_impl::cache as elf_cache;
 use crate::fs::exofs::cache::BLOB_CACHE;
 use crate::fs::exofs::core::BlobId;
 use crate::fs::exofs::path::path_component::PathComponent;
-use crate::fs::exofs::path::symlink::invalidate_symlink;
 use crate::fs::exofs::syscall::object_fd::OBJECT_TABLE;
 use crate::fs::exofs::syscall::{attributes, blob_names, object_store};
 
@@ -85,7 +84,7 @@ pub fn blob_to_change(path: &[u8], keep_content: bool, pid: u32) -> Result<BlobI
     if files::may_change_opened(pid, &blob, false) {
         files::made(pid, &new);
     }
-    name_removed(blob, kind, pid)?;
+    name_removed(blob, pid)?;
     Ok(new)
 }
 
@@ -123,15 +122,12 @@ fn may_have_another_name(blob: &BlobId) -> bool {
 
 /// Called once a name of `blob` is gone and nobody has it open: forgets the content if
 /// that was the last name. The names must be locked.
-fn drop_unnamed_blob(blob: BlobId, is_symlink: bool) {
+fn drop_unnamed_blob(blob: BlobId) {
     if may_have_another_name(&blob) {
         return;
     }
     LINKED_BLOBS.lock().remove(&blob);
     files::gone(&blob);
-    if is_symlink {
-        invalidate_symlink(&blob_id_to_object_id(blob));
-    }
     forget_content(&blob);
     // The blocks are given back by the next save, together with the removal of the name.
     blob_names::request_removal(blob);
@@ -139,9 +135,9 @@ fn drop_unnamed_blob(blob: BlobId, is_symlink: bool) {
 
 /// Called when a removed file is closed for the last time. A task may be closing its
 /// files with locks held: it never waits here.
-pub fn removed_blob_closed(blob: BlobId, is_symlink: bool) {
+pub fn removed_blob_closed(blob: BlobId) {
     match blob_names::try_lock_names() {
-        Some(_names) => drop_unnamed_blob(blob, is_symlink),
+        Some(_names) => drop_unnamed_blob(blob),
         // Names are changing: the next saves check them, then free the file.
         None => {
             files::gone(&blob);
@@ -152,14 +148,13 @@ pub fn removed_blob_closed(blob: BlobId, is_symlink: bool) {
 
 /// Called right after a name of `blob` was removed from its directory. An open file
 /// keeps its content until it is closed.
-pub fn name_removed(blob: BlobId, kind: u8, pid: u32) -> Result<(), FsBridgeError> {
-    let is_symlink = kind == PATH_INDEX_KIND_SYMLINK;
+pub fn name_removed(blob: BlobId, pid: u32) -> Result<(), FsBridgeError> {
     if OBJECT_TABLE.open_count_for(&blob) != 0 {
         // The saves wait until it is closed, even if the system restarts meanwhile or if
         // the list just below is full.
         blob_names::request_removal(blob);
-        return mark_deferred_unlink_for_pid(blob, is_symlink, pid);
+        return mark_deferred_unlink_for_pid(blob, pid);
     }
-    drop_unnamed_blob(blob, is_symlink);
+    drop_unnamed_blob(blob);
     Ok(())
 }

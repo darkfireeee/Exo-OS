@@ -5,7 +5,7 @@ use crate::fs::exofs::syscall::object_fd::open_flags;
 use super::super::{
     FIONBIO, F_GETFL, F_SETFL, FsBridgeError, LinuxPollFd, LinuxStat, O_CLOEXEC, O_NONBLOCK, POLLIN,
     SEEK_SET, STAT_MODE_DIR, STAT_MODE_FILE, STAT_MODE_MASK, STAT_MODE_SYMLINK, current_cwd_for_pid,
-    fs_chdir, fs_close, fs_fcntl, fs_getdents64, fs_inotify_init1, fs_ioctl, fs_link, fs_lseek,
+    fs_chdir, fs_close, fs_fcntl, fs_getdents64, fs_ioctl, fs_link, fs_lseek,
     fs_lstat, fs_mkdir, fs_open, fs_openat, fs_poll, fs_read, fs_readlink, fs_rename, fs_rmdir,
     fs_stat, fs_symlink, fs_unlink, fs_write,
 };
@@ -369,7 +369,7 @@ fn test_fs_symlink_stress_many_relative_links() {
 }
 
 #[test]
-fn test_fs_link_and_inotify_compat_descriptors() {
+fn test_fs_link_compat_descriptors() {
     init_bridge();
     assert_eq!(fs_mkdir(b"/links", 0o755, 83).unwrap(), 0);
 
@@ -396,15 +396,6 @@ fn test_fs_link_and_inotify_compat_descriptors() {
     let n = fs_read(alias_fd, out.as_mut_ptr() as u64, out.len(), 83).unwrap() as usize;
     assert_eq!(&out[..n], &payload);
     assert_eq!(fs_close(alias_fd, 83).unwrap(), 0);
-
-    let inotify_fd = fs_inotify_init1(O_NONBLOCK | O_CLOEXEC, 83).unwrap() as u32;
-    let mut pollfd = LinuxPollFd {
-        fd: inotify_fd as i32,
-        events: POLLIN,
-        revents: 0,
-    };
-    assert_eq!(fs_poll(&mut pollfd as *mut _ as u64, 1, 0, 83).unwrap(), 0);
-    assert_eq!(fs_close(inotify_fd, 83).unwrap(), 0);
 }
 
 #[test]

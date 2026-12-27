@@ -138,32 +138,17 @@ impl CapTable {
         }
     }
 
-    /// FIX-SEC-T1.0: fork inheritance with **least privilege**. Like `inherit_from`,
-    /// but strips `strip_rights` bits from rights of any cap where
-    /// `type_tag == strip_type`. Prevents automatic propagation of privileged FS
-    /// rights (gc/import/snapshot/admin) to children: only an explicit `grant` or
-    /// delegation re-establishes them. Operational rights (read/write/…)
-    /// are preserved. Other types of caps are copied as is.
-    pub fn inherit_from_masked(
-        parent: &CapTable,
-        strip_rights: Rights,
-        strip_type: CapObjectType,
-    ) -> Self {
+    /// The table of a child at `fork`: the same tokens, at the same generations.
+    pub fn inherit_from(parent: &CapTable) -> Self {
         let child = Self::new();
         let _guard = parent.write_lock.lock();
         let mut inherited = 0u32;
-        let strip = strip_rights.bits();
-        let strip_tt = strip_type as u32;
         for i in 0..CAP_TABLE_CAPACITY {
             let oid = parent.entries[i].object_id.load(Ordering::Acquire);
             if oid != SLOT_FREE {
                 let tt = parent.entries[i].type_tag.load(Ordering::Relaxed);
-                let mut r = parent.entries[i].rights.load(Ordering::Relaxed);
-                if tt == strip_tt {
-                    r &= !strip;
-                }
                 child.entries[i].object_id.store(oid, Ordering::Relaxed);
-                child.entries[i].rights.store(r, Ordering::Relaxed);
+                child.entries[i].rights.store(parent.entries[i].rights.load(Ordering::Relaxed), Ordering::Relaxed);
                 child.entries[i].generation.store(
                     parent.entries[i].generation.load(Ordering::Relaxed),
                     Ordering::Relaxed,
@@ -175,6 +160,7 @@ impl CapTable {
         child.count.store(inherited, Ordering::Release);
         child
     }
+
 
     // ── Hashing ObjectId → index ─────────────────────────────────────────────
 
@@ -237,13 +223,6 @@ impl CapTable {
     ) -> Result<CapToken, CapError> {
         let _guard = self.write_lock.lock();
         self.write(object_id, rights, type_tag)
-    }
-
-    /// For an object that the process has already opened, and opens once more: what the first file may do is kept.
-    pub fn grant_more(&self, object_id: ObjectId, rights: Rights, type_tag: CapObjectType) -> Result<(), CapError> {
-        let _guard = self.write_lock.lock();
-        let held = self.get(object_id).filter(|held| held.type_tag == type_tag).map_or(0, |held| held.rights.bits());
-        self.write(object_id, Rights::from_bits_truncate(held | rights.bits()), type_tag).map(|_| ())
     }
 
     /// With `write_lock`.
@@ -320,7 +299,7 @@ impl CapTable {
     /// FIX-SEC-T0: PUBLIC enforcement entry point — verifies (atomic read)
     /// that a capability exists for `object_id`, of type `ty`, covering **at least**
     /// the `required` rights. Avoids exposing `get()` (reserved for the module). Used by
-    /// ExoFS enforcement ([fs/exofs/syscall/captable.rs]).
+    /// Who holds a token is decided here.
     #[inline]
     pub fn check_object(&self, object_id: ObjectId, required: Rights, ty: CapObjectType) -> bool {
         match self.get(object_id) {
@@ -359,32 +338,14 @@ pub struct CapEntryView {
 mod tier_sec_tests {
     use super::*;
 
-    // Local ExoFS bits (avoids dependency on fs/exofs crate in test).
     const R_READ: u32 = 1 << 0;
     const R_WRITE: u32 = 1 << 1;
-    const R_GC: u32 = 1 << 13; // RIGHT_GC_TRIGGER (privileged)
-    const R_ADMIN: u32 = 1 << 16; // RIGHT_ADMIN (privileged)
-    const PRIV: u32 = R_GC | R_ADMIN;
 
     fn oid(v: u64) -> ObjectId {
         ObjectId::from_raw(v)
     }
     fn r(bits: u32) -> Rights {
         Rights::from_bits_truncate(bits)
-    }
-
-    /// A file opened to write, then once more to read: the second one takes nothing away from the first.
-    #[test]
-    fn a_second_file_on_the_same_object_adds_its_rights() {
-        let table = CapTable::new();
-        table.grant_more(oid(7), r(R_READ | R_WRITE), CapObjectType::FileInode).unwrap();
-        table.grant_more(oid(7), r(R_READ), CapObjectType::FileInode).unwrap();
-        assert!(table.check_object(oid(7), r(R_READ | R_WRITE), CapObjectType::FileInode));
-        assert_eq!(table.len(), 1);
-        // The rights of another kind of object, at the same number, are not mixed with these.
-        table.grant_more(oid(7), r(R_READ), CapObjectType::IpcEndpoint).unwrap();
-        assert!(!table.check_object(oid(7), r(R_WRITE), CapObjectType::IpcEndpoint));
-        assert!(!table.check_object(oid(7), r(0), CapObjectType::FileInode));
     }
 
     /// FIX-SEC-T0: `check_object` really enforces rights + type (not a self-declared
@@ -411,24 +372,12 @@ mod tier_sec_tests {
         assert!(!t.check_object(oid(7), r(R_READ), CapObjectType::FileInode));
     }
 
-    /// FIX-SEC-T1.0: least-privilege fork inheritance strips privileged FS rights
-    /// (gc/admin) from child but preserves read/write; parent (init)
-    /// keeps everything.
     #[test]
-    fn fork_inherit_masked_strips_privileged_fs_rights() {
+    fn a_child_has_the_tokens_of_its_parent() {
         let parent = CapTable::new();
-        parent
-            .grant(
-                oid(0),
-                r(R_READ | R_WRITE | R_GC | R_ADMIN),
-                CapObjectType::FileInode,
-            )
-            .unwrap();
-        let child = CapTable::inherit_from_masked(&parent, r(PRIV), CapObjectType::FileInode);
+        parent.grant(oid(0), r(R_READ | R_WRITE), CapObjectType::FileInode).unwrap();
+        let child = CapTable::inherit_from(&parent);
         assert!(child.check_object(oid(0), r(R_READ | R_WRITE), CapObjectType::FileInode));
-        assert!(!child.check_object(oid(0), r(R_GC), CapObjectType::FileInode));
-        assert!(!child.check_object(oid(0), r(R_ADMIN), CapObjectType::FileInode));
-        // init keeps all its rights.
-        assert!(parent.check_object(oid(0), r(R_ADMIN), CapObjectType::FileInode));
+        assert_eq!(child.len(), 1);
     }
 }

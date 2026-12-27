@@ -25,20 +25,7 @@ use core::mem::{size_of, MaybeUninit};
 use crate::fs::exofs::core::{DiskOffset, ExofsError, ExofsResult};
 use crate::fs::exofs::storage::layout::superblock_mirror_offsets;
 
-use crate::fs::exofs::storage::storage_stats::STORAGE_STATS;
 use crate::fs::exofs::storage::superblock::{ExoSuperblockDisk, SUPERBLOCK_DISK_SIZE};
-
-// ─────────────────────────────────────────────────────────────────────────────
-// MirrorIndex — identifier of a mirror
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Identifier of one of the 3 superblock mirrors.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum MirrorIndex {
-    Primary = 0,
-    Mirror12k = 1,
-    MirrorEnd = 2,
-}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // MirrorStatus — state of a mirror after read/verification
@@ -75,8 +62,6 @@ impl MirrorStatus {
 /// Result of reading a SuperBlock mirror.
 #[derive(Clone)]
 pub struct MirrorReadResult {
-    pub index: MirrorIndex,
-    pub offset: DiskOffset,
     pub status: MirrorStatus,
     /// Superblock contents (valid only if status == Valid).
     pub data: ExoSuperblockDisk,
@@ -115,17 +100,12 @@ pub fn write_superblock_mirrors(
         match write_fn(&bytes, *offset) {
             Ok(n) if n == sb_size => {
                 ok_count += 1;
-                STORAGE_STATS.inc_sb_commit();
             }
             Ok(n) => {
                 // RULE WRITE-02: partial write = error.
                 let _ = n; // partial write
-                STORAGE_STATS.inc_sb_commit_error();
-                STORAGE_STATS.inc_io_error();
             }
             Err(_) => {
-                STORAGE_STATS.inc_sb_commit_error();
-                STORAGE_STATS.inc_io_error();
             }
         }
         let _ = idx; // for future logging
@@ -147,7 +127,6 @@ pub fn write_superblock_mirrors(
 /// # Rule HDR-03
 /// verify() is called before any access to superblock fields.
 pub fn read_superblock_mirror(
-    index: MirrorIndex,
     offset: DiskOffset,
     read_fn: &dyn Fn(DiskOffset, &mut [u8]) -> ExofsResult<usize>,
 ) -> MirrorReadResult {
@@ -158,10 +137,7 @@ pub fn read_superblock_mirror(
     let n = match read_fn(offset, &mut buf[..sb_size]) {
         Ok(n) => n,
         Err(_) => {
-            STORAGE_STATS.inc_io_error();
             return MirrorReadResult {
-                index,
-                offset,
                 status: MirrorStatus::IoError,
                 data: zeroed_superblock_disk(),
             };
@@ -169,10 +145,7 @@ pub fn read_superblock_mirror(
     };
 
     if n != sb_size {
-        STORAGE_STATS.inc_io_error();
         return MirrorReadResult {
-            index,
-            offset,
             status: MirrorStatus::IoError,
             data: zeroed_superblock_disk(),
         };
@@ -186,26 +159,20 @@ pub fn read_superblock_mirror(
     // RULE HDR-03: verify before accessing fields.
     let status = match sb.verify() {
         Ok(()) => {
-            STORAGE_STATS.inc_checksum_ok();
             MirrorStatus::Valid
         }
         Err(ExofsError::InvalidMagic) | Err(ExofsError::BadMagic) => {
-            STORAGE_STATS.inc_checksum_error();
             MirrorStatus::BadMagic
         }
         Err(ExofsError::ChecksumMismatch) => {
-            STORAGE_STATS.inc_checksum_error();
             MirrorStatus::BadChecksum
         }
         Err(_) => {
-            STORAGE_STATS.inc_checksum_error();
             MirrorStatus::IncompatibleVersion
         }
     };
 
     MirrorReadResult {
-        index,
-        offset,
         status,
         data: sb,
     }
@@ -221,17 +188,15 @@ pub fn read_all_mirrors(
 ) -> ExofsResult<[MirrorReadResult; 3]> {
     let offsets = superblock_mirror_offsets(disk_size)?;
 
-    let r0 = read_superblock_mirror(MirrorIndex::Primary, offsets[0], read_fn);
-    let r1 = read_superblock_mirror(MirrorIndex::Mirror12k, offsets[1], read_fn);
+    let r0 = read_superblock_mirror(offsets[0], read_fn);
+    let r1 = read_superblock_mirror(offsets[1], read_fn);
     let r2 = if skip_mirror_end {
         MirrorReadResult {
-            index: MirrorIndex::MirrorEnd,
-            offset: offsets[2],
             status: MirrorStatus::Skipped,
             data: zeroed_superblock_disk(),
         }
     } else {
-        read_superblock_mirror(MirrorIndex::MirrorEnd, offsets[2], read_fn)
+        read_superblock_mirror(offsets[2], read_fn)
     };
 
     Ok([r0, r1, r2])
@@ -243,12 +208,8 @@ pub fn read_all_mirrors(
 
 /// Result of selecting the best mirror.
 pub struct MirrorRecoveryResult {
-    /// Index of the selected mirror (most recent valid).
-    pub selected: MirrorIndex,
     /// Recovered superblock.
     pub superblock: ExoSuperblockDisk,
-    /// Number of valid mirrors.
-    pub valid_count: u8,
     /// Number of corrupted mirrors.
     pub corrupt_count: u8,
 }
@@ -259,13 +220,11 @@ pub struct MirrorRecoveryResult {
 /// - Among valid mirrors, chooses the one with the highest `epoch_current`.
 /// - If no mirror is valid, returns `Err(CorruptFilesystem)`.
 pub fn select_best_mirror(results: &[MirrorReadResult; 3]) -> ExofsResult<MirrorRecoveryResult> {
-    let mut valid_count: u8 = 0;
     let mut corrupt_count: u8 = 0;
     let mut best: Option<usize> = None;
 
     for (i, r) in results.iter().enumerate() {
         if r.status.is_valid() {
-            valid_count += 1;
             // Pick the mirror with the highest epoch.
             match best {
                 None => {
@@ -288,12 +247,9 @@ pub fn select_best_mirror(results: &[MirrorReadResult; 3]) -> ExofsResult<Mirror
         None => Err(ExofsError::CorruptFilesystem),
         Some(idx) => {
             if corrupt_count > 0 {
-                STORAGE_STATS.inc_sb_mirror_restore();
             }
             Ok(MirrorRecoveryResult {
-                selected: results[idx].index,
                 superblock: results[idx].data,
-                valid_count,
                 corrupt_count,
             })
         }
@@ -359,32 +315,28 @@ mod tests {
 
     #[test]
     fn test_select_best_mirror_all_invalid() {
-        let mk = |idx, status| MirrorReadResult {
-            index: idx,
-            offset: DiskOffset(0),
+        let mk = |status| MirrorReadResult {
             status,
             data: zeroed_superblock_disk(),
         };
         let results = [
-            mk(MirrorIndex::Primary, MirrorStatus::BadMagic),
-            mk(MirrorIndex::Mirror12k, MirrorStatus::BadChecksum),
-            mk(MirrorIndex::MirrorEnd, MirrorStatus::IoError),
+            mk(MirrorStatus::BadMagic),
+            mk(MirrorStatus::BadChecksum),
+            mk(MirrorStatus::IoError),
         ];
         assert!(select_best_mirror(&results).is_err());
     }
 
     #[test]
     fn test_count_valid_mirrors() {
-        let mk = |idx, status| MirrorReadResult {
-            index: idx,
-            offset: DiskOffset(0),
+        let mk = |status| MirrorReadResult {
             status,
             data: zeroed_superblock_disk(),
         };
         let results = [
-            mk(MirrorIndex::Primary, MirrorStatus::Valid),
-            mk(MirrorIndex::Mirror12k, MirrorStatus::BadChecksum),
-            mk(MirrorIndex::MirrorEnd, MirrorStatus::Valid),
+            mk(MirrorStatus::Valid),
+            mk(MirrorStatus::BadChecksum),
+            mk(MirrorStatus::Valid),
         ];
         assert_eq!(count_valid_mirrors(&results), 2);
     }

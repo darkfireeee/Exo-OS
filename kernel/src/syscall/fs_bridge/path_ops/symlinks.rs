@@ -4,7 +4,7 @@ use super::super::*;
 use super::resolution::*;
 
 use crate::fs::exofs::cache::BLOB_CACHE;
-use crate::fs::exofs::path::symlink::{is_valid_symlink_target, register_symlink};
+use crate::fs::exofs::path::symlink::is_valid_symlink_target;
 use crate::fs::exofs::syscall::blob_names;
 use crate::syscall::validation::copy_to_user;
 
@@ -42,7 +42,6 @@ pub fn fs_symlink(target: &[u8], linkpath: &[u8], pid: u32) -> Result<i64, FsBri
         .insert_dirty(blob_id, target.to_vec())
         .map_err(exofs_to_bridge_error)?;
     set_up_new_file(blob_id, S_IFLNK | 0o777, pid, &normalized_link);
-    register_symlink(&blob_id_to_object_id(blob_id), target).map_err(exofs_to_bridge_error)?;
     name_new_blob(&parent_path, &leaf, blob_id, PATH_INDEX_KIND_SYMLINK)?;
     Ok(0)
 }

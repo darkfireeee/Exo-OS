@@ -3,7 +3,7 @@
 use crate::fs::exofs::core::{DiskOffset, EpochFlags, EpochId, ExofsError, ExofsResult, ObjectId};
 use crate::fs::exofs::epoch::epoch_record::EpochRecord;
 use crate::fs::exofs::storage::superblock::ExoSuperblockDisk;
-use crate::fs::exofs::storage::superblock_backup::{self, MirrorIndex, MirrorStatus};
+use crate::fs::exofs::storage::superblock_backup::{self, MirrorStatus};
 use crate::fs::exofs::storage::{layout, virtio_adapter};
 use crate::fs::exofs::syscall::epoch_commit::{self, commit_current_epoch, current_epoch};
 use crate::fs::exofs::syscall::object_store::{self, PersistedBlobMapping, OBJECT_STORE};
@@ -133,7 +133,7 @@ fn heap_bound_legacy_blob_in_reserved_zone() {
 
     let mirrors = read_all_sb_mirrors(DISK_SIZE_16_MIB, false);
     for m in &mirrors {
-        assert_eq!(m.status, MirrorStatus::Valid, "mirror {:?} must be valid", m.index);
+        assert_eq!(m.status, MirrorStatus::Valid, "every mirror must be valid");
         assert_eq!(m.data.epoch_current, 8);
         assert_eq!(m.data.uuid, uuid);
     }
@@ -274,7 +274,7 @@ fn heap_bound_fake_superblock_in_reserved_blob() {
     };
     let sb_end_off = layout::superblock_mirror_end(DISK_SIZE_16_MIB).expect("sb end offset");
     let raw_mirror_end =
-        superblock_backup::read_superblock_mirror(MirrorIndex::MirrorEnd, sb_end_off, &read_fn);
+        superblock_backup::read_superblock_mirror(sb_end_off, &read_fn);
     assert_eq!(raw_mirror_end.status, MirrorStatus::Valid);
     assert_eq!(raw_mirror_end.data.epoch_current, u64::MAX);
     assert_eq!(raw_mirror_end.data.uuid, fake_uuid);

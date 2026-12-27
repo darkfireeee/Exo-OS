@@ -287,13 +287,8 @@ pub fn syscall_restriction_mask(nr: u64) -> u64 {
         | numbers::SYS_GETDENTS
         | numbers::SYS_GETDENTS64
         | numbers::SYS_EXOFS_PATH_RESOLVE
-        | numbers::SYS_EXOFS_OBJECT_OPEN
-        | numbers::SYS_EXOFS_OBJECT_READ
         | numbers::SYS_EXOFS_OBJECT_STAT
-        | numbers::SYS_EXOFS_GET_CONTENT_HASH
-        | numbers::SYS_EXOFS_RELATION_QUERY
-        | numbers::SYS_EXOFS_OPEN_BY_PATH
-        | numbers::SYS_EXOFS_READDIR => NO_FS,
+        | numbers::SYS_EXOFS_OPEN_BY_PATH => NO_FS,
         numbers::SYS_CREAT
         | numbers::SYS_UNLINK
         | numbers::SYS_UNLINKAT
@@ -322,16 +317,7 @@ pub fn syscall_restriction_mask(nr: u64) -> u64 {
         | numbers::SYS_FUTIMESAT
         | numbers::SYS_UTIMENSAT
         | numbers::SYS_MKNOD
-        | numbers::SYS_MKNODAT
-        | numbers::SYS_EXOFS_OBJECT_WRITE
-        | numbers::SYS_EXOFS_OBJECT_CREATE
-        | numbers::SYS_EXOFS_OBJECT_DELETE
-        | numbers::SYS_EXOFS_OBJECT_SET_META
-        | numbers::SYS_EXOFS_SNAPSHOT_CREATE
-        | numbers::SYS_EXOFS_SNAPSHOT_MOUNT
-        | numbers::SYS_EXOFS_RELATION_CREATE
-        | numbers::SYS_EXOFS_GC_TRIGGER
-        | numbers::SYS_EXOFS_EPOCH_COMMIT => NO_FS | FS_READONLY,
+        | numbers::SYS_MKNODAT => NO_FS | FS_READONLY,
         _ => 0,
     }
 }

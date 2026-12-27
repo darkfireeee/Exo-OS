@@ -119,7 +119,7 @@ fn lock_natively(path: &Path) -> Answer {
     // SAFETY: a name that ends with 0, then bytes with their size.
     let done = unsafe {
         let file = syscall6(SYS_EXOFS_OPEN_BY_PATH, name.as_ptr() as u64, READ_WRITE, 0, 0, 0, u64::MAX);
-        let done = if file < 0 { file } else { syscall6(SYS_EXOFS_OBJECT_WRITE, file as u64, bytes.as_ptr() as u64, bytes.len() as u64, 0, 0, u64::MAX) };
+        let done = if file < 0 { file } else { syscall6(SYS_WRITE, file as u64, bytes.as_ptr() as u64, bytes.len() as u64, 0, 0, 0) };
         syscall1(SYS_CLOSE, file as u64);
         done
     };

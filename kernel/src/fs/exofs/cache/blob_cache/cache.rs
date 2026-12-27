@@ -6,8 +6,7 @@ use alloc::vec::Vec;
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use super::super::cache_eviction::{EvictionAlgorithm, EvictionPolicy};
-use super::super::cache_stats::CACHE_STATS;
+use super::super::cache_eviction::EvictionPolicy;
 use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult};
 use crate::scheduler::sync::spinlock::SpinLock;
 
@@ -34,7 +33,7 @@ impl BlobCacheInner {
     pub(super) const fn new() -> Self {
         Self {
             map: BTreeMap::new(),
-            eviction: EvictionPolicy::new(EvictionAlgorithm::Arc),
+            eviction: EvictionPolicy::new(),
             used: 0,
         }
     }
@@ -65,7 +64,6 @@ impl BlobCacheInner {
                 let sz = e.len();
                 self.eviction.remove(&id);
                 self.used = self.used.saturating_sub(sz);
-                CACHE_STATS.record_eviction(sz);
             }
             if self.used.saturating_add(needed) <= max_bytes {
                 return Ok(());
@@ -116,7 +114,6 @@ impl BlobCache {
                 Some(entry) => entry,
                 None => {
                     self.misses.fetch_add(1, Ordering::Relaxed);
-                    CACHE_STATS.record_miss();
                     return Ok(None);
                 }
             };
@@ -126,13 +123,7 @@ impl BlobCache {
 
         inner.eviction.touch(id);
         self.hits.fetch_add(1, Ordering::Relaxed);
-        CACHE_STATS.record_hit();
         Ok(Some(snapshot))
-    }
-
-    /// Frozen content of a blob, without copying it; `None` if absent.
-    pub fn freeze(&self, id: &BlobId) -> ExofsResult<Option<BlobSnapshot>> {
-        self.inner.lock().map.get(id).map(|entry| BlobSnapshot::of(*id, entry)).transpose()
     }
 
     /// The bytes that follow `offset`, `count` at most, or fewer than that: see [`BlobPieces::SIZE`]. `None` if the
@@ -145,7 +136,6 @@ impl BlobCache {
         inner.eviction.touch(id);
         drop(inner);
         self.hits.fetch_add(1, Ordering::Relaxed);
-        CACHE_STATS.record_hit();
         Some(pieces)
     }
 
@@ -177,7 +167,6 @@ impl BlobCache {
                 Some(entry) => entry,
                 None => {
                     self.misses.fetch_add(1, Ordering::Relaxed);
-                    CACHE_STATS.record_miss();
                     return Err(ExofsError::BlobNotFound);
                 }
             };
@@ -188,7 +177,6 @@ impl BlobCache {
 
         inner.eviction.touch(id);
         self.hits.fetch_add(1, Ordering::Relaxed);
-        CACHE_STATS.record_hit();
         Ok(out)
     }
 
@@ -291,9 +279,7 @@ impl BlobCache {
             existing.touch(now);
             inner.used = inner.used.saturating_add(size);
             inner.eviction.insert(id, size)?;
-            CACHE_STATS.record_insert(size);
             if dirty {
-                CACHE_STATS.record_dirty_add(size);
             }
             return Ok(());
         }
@@ -304,9 +290,7 @@ impl BlobCache {
         inner.map.insert(id, entry);
         inner.eviction.insert(id, size)?;
         inner.used = inner.used.saturating_add(size);
-        CACHE_STATS.record_insert(size);
         if dirty {
-            CACHE_STATS.record_dirty_add(size);
         }
         Ok(())
     }
@@ -390,9 +374,7 @@ impl BlobCache {
             final_size
         };
         if dirty_delta > 0 {
-            CACHE_STATS.record_dirty_add(dirty_delta);
         }
-        CACHE_STATS.record_insert(final_size);
         Ok(Some(bytes.len()))
     }
 
@@ -431,9 +413,7 @@ impl BlobCache {
             new_size
         };
         if dirty_delta > 0 {
-            CACHE_STATS.record_dirty_add(dirty_delta);
         }
-        CACHE_STATS.record_insert(new_size);
         Ok(())
     }
 
@@ -444,7 +424,6 @@ impl BlobCache {
             let sz = e.len();
             inner.eviction.remove(id);
             inner.used = inner.used.saturating_sub(sz);
-            CACHE_STATS.record_invalidation(sz);
         }
     }
 

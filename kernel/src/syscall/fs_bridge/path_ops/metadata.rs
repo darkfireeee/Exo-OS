@@ -33,7 +33,7 @@ pub fn fs_getdents64(fd: u32, dirp: u64, count: usize, pid: u32) -> Result<i64, 
         Some(_) => return Err(FsBridgeError::NotDir),
         None => {}
     }
-    if !blob_is_directory_by_id(&entry.blob_id) {
+    if !entry.is_folder {
         return Err(FsBridgeError::NotDir);
     }
     let data = snapshot_blob(&entry.blob_id)?;
@@ -225,7 +225,7 @@ pub fn fs_fchmod(fd: u32, mode: u32, pid: u32) -> Result<i64, FsBridgeError> {
         .map(|m| m & S_IFMT)
         .filter(|&t| t != 0)
         .unwrap_or_else(|| {
-            if blob_is_directory_by_id(&entry.blob_id) {
+            if entry.is_folder {
                 S_IFDIR
             } else {
                 S_IFREG
@@ -414,7 +414,7 @@ pub fn fs_statx(
                 write_user_typed(statx_ptr, linux_statx_from_stat(stat)).map_err(|_| FsBridgeError::Fault)?;
                 return Ok(0);
             }
-            let is_dir = blob_is_directory_by_id(&entry.blob_id);
+            let is_dir = entry.is_folder;
             let kind = if is_dir {
                 PATH_INDEX_KIND_DIR
             } else {

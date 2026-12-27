@@ -159,7 +159,6 @@ pub const PSEUDO_SIGNALFD_TAG: u8 = 0xE3;
 
 pub const PSEUDO_PIDFD_TAG: u8 = 0xE5;
 
-pub const PSEUDO_INOTIFY_TAG: u8 = 0x1D;
 
 pub const PSEUDO_SOCKET_TAG: u8 = 0x5C;
 

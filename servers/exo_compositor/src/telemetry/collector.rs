@@ -84,7 +84,6 @@ pub struct TelemetryState {
     pub last_phoenix_msg: String,
     pub exofs_used_kb: u64,
     pub exofs_total_kb: u64,
-    pub exofs_snapshots: Vec<String>,
     pub services: Vec<ServiceProbe>,
     pub processes: Vec<ProcessEntry>,
     pub shield: super::shield::Shield,
@@ -149,7 +148,6 @@ impl TelemetryState {
             last_phoenix_msg: String::from("Noyau de secours prêt — image vérifiée"),
             exofs_used_kb: 22_400,
             exofs_total_kb: 524_288,
-            exofs_snapshots: vec![String::from("boot-root • vérifié BLAKE3")],
             services: MONITORED_SERVICES
                 .iter()
                 .map(|&(name, critical)| ServiceProbe { name, critical, online: false })
@@ -303,33 +301,6 @@ impl TelemetryState {
             );
             true
         }
-    }
-
-    pub fn create_exofs_snapshot(&mut self, tag: &str) -> String {
-        let label = format!(
-            "snap-{:02}{:02}{:02} ({})",
-            self.clock.hour, self.clock.minute, self.clock.second, tag
-        );
-        #[cfg(target_os = "exo")]
-        {
-            let cname = format!("{}\0", tag);
-            let rc = unsafe {
-                syscall::syscall3(
-                    syscall::SYS_EXOFS_SNAPSHOT_CREATE,
-                    cname.as_ptr() as u64,
-                    tag.len() as u64,
-                    0,
-                )
-            };
-            if rc >= 0 {
-                let s = format!("{} [id={}]", label, rc);
-                self.exofs_snapshots.insert(0, s.clone());
-                return s;
-            }
-        }
-        self.exofs_snapshots.insert(0, label.clone());
-        self.exofs_snapshots.truncate(16);
-        label
     }
 
     pub fn system_report_text(&self, hostname: &str) -> String {

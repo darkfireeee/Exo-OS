@@ -2,6 +2,5 @@
 
 pub mod blob_cache;
 pub mod cache_eviction;
-pub mod cache_stats;
 
 pub use blob_cache::BLOB_CACHE;

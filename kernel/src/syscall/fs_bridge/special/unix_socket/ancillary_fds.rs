@@ -80,7 +80,6 @@ fn check_scm_rights_allowed(
     }
 
     if is_pseudo_blob(&src_entry.blob_id, PSEUDO_EPOLL_TAG)
-        || is_pseudo_blob(&src_entry.blob_id, PSEUDO_INOTIFY_TAG)
     {
         push_alert(0x5C04);
         return Err(FsBridgeError::OpNotPermitted);

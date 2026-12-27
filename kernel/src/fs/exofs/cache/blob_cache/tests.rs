@@ -49,7 +49,6 @@ fn test_page_writer_same_as_one_buffer() {
             assert_eq!(entry.pages, BlobEntry::new(data.clone(), 0).test_unwrap().pages);
             assert!(!entry.dirty);
             let frozen = BlobSnapshot::of(blob(1), &entry).test_unwrap();
-            assert_eq!(frozen.content_hash(), BlobId::from_bytes_blake3(&data));
             assert_eq!(frozen.to_vec().test_unwrap(), data);
         }
     }

@@ -11,14 +11,13 @@ use alloc::vec::Vec;
 
 use super::support::{
     close_fd, install_mock_disk, open_dir, open_path_atomic, open_rdwr, parse_dirents, read_at,
-    readdir_fd, reset_state, write_at,
+    readdir_fd, reset_state, save, write_at,
 };
 use crate::fs::exofs::cache::{BLOB_CACHE};
 use crate::fs::exofs::core::{BlobId, ExofsError};
 
 use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
-use crate::fs::exofs::syscall::object_stat::object_size;
-use crate::fs::exofs::syscall::readdir::HEADER_SIZE;
+use crate::syscall::fs_bridge::DIRENT64_HEADER_SIZE as HEADER_SIZE;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
@@ -355,7 +354,7 @@ fn object_stat_reflects_write_size() {
     let data = payload(0x60, 333);
     write_at(fd, &data, 0);
     let entry = ok(OBJECT_TABLE.get(fd));
-    let sz = ok(object_size(&entry.blob_id));
+    let sz = BLOB_CACHE.len(&entry.blob_id).expect("the file is in the cache");
     assert_eq!(sz, 333, "stat.size doit refléter les octets écrits");
     close_fd(fd);
     reset_state();
@@ -432,7 +431,7 @@ fn path_atomic_open_by_path() {
     reset_state();
     let _disk = install_mock_disk(512, 8192);
 
-    let fd = open_path_atomic("/std/path/atomic", open_flags::O_RDWR);
+    let fd = open_path_atomic("/std/path/atomic", open_flags::O_RDWR | open_flags::O_CREAT);
     let data = payload(0xCA, 16);
     write_at(fd, &data, 0);
     let got = read_at(fd, 16, 0);
@@ -547,6 +546,7 @@ fn persistence_reload_after_cache_eviction() {
     close_fd(fd);
 
     // Clear cache completely (simulate reboot)
+    save();
     BLOB_CACHE.flush_all_force();
     OBJECT_TABLE.reset_all();
 
@@ -573,6 +573,7 @@ fn persistence_multiple_writes_survive_cache_flush() {
     }
     close_fd(fd);
 
+    save();
     BLOB_CACHE.flush_all_force();
     OBJECT_TABLE.reset_all();
 

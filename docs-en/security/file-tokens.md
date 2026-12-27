@@ -50,7 +50,7 @@ Of a folder, yes gives the names that are in it, and not the files. The next ans
 
 An answer only counts after 0.7 second without any key: whoever is typing a word that a program has asked for has not read the question.
 
-After three times no, a program is not heard any more: everything else is refused at once. What the administrator starts never asks, since nobody would see it. The native calls of ExoFS do not ask either: they are refused.
+After three times no, a program is not heard any more: everything else is refused at once. What the administrator starts never asks, since nobody would see it.
 
 **For ever** is for one content: the hash of the program or of the script, and of what has started it. Another script with the same name asks again, and so does a program that somebody has put in the place of one that a script starts. The answers are in `/var/lib/shield/decisions`, that only `exo_shield` reads and writes.
 

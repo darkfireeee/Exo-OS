@@ -229,42 +229,6 @@ fn replacing_a_file_by_rename_frees_the_old_one() {
 }
 
 #[test]
-fn the_garbage_collector_never_removes_a_file_that_has_a_name() {
-    use crate::fs::exofs::syscall::gc_trigger::{run_gc_two_phase, GC_TOMBSTONE_MAGIC};
-    let dev = start();
-    mkdir("/d");
-    // A user file may start with any bytes, including the mark of a deleted object.
-    let mut data = GC_TOMBSTONE_MAGIC.to_le_bytes().to_vec();
-    data.extend_from_slice(&bytes(1, 3000));
-    write_file("/d/photo", &data);
-    commit();
-    commit();
-    commit();
-    let blob = blob_of("/d/photo");
-    let directory = blob_of("/d");
-    let list = first_block_of("/d");
-    // The file is in the cache, the list of its directory is not any more.
-    fs_close(open_rw("/d/photo"), PID).expect("close");
-    BLOB_CACHE.invalidate(&directory);
-    run_gc_two_phase(current_epoch() - 2).expect("collector");
-    assert_eq!(read("/d/photo"), Some(data.clone()));
-    // The list cannot be read: the name may be there, nothing is removed.
-    BLOB_CACHE.invalidate(&directory);
-    dev.inject_failure(list, 1, super::super::support::FailMode::FailRead);
-    let _ = run_gc_two_phase(current_epoch() - 2);
-    dev.clear_failures();
-    assert_eq!(read("/d/photo"), Some(data.clone()));
-    // Without a name, it is really garbage.
-    let nameless = BlobId([0x77; 32]);
-    BLOB_CACHE.insert_dirty(nameless, data).expect("insert");
-    commit();
-    run_gc_two_phase(current_epoch() - 2).expect("collector");
-    assert!(object_store::lookup_mapping(&nameless).unwrap().is_none());
-    assert!(object_store::lookup_mapping(&blob).unwrap().is_some());
-    teardown();
-}
-
-#[test]
 fn an_unreadable_directory_blocks_every_removal() {
     // A name may hide in the directory nobody can read: free nothing.
     let dev = start();

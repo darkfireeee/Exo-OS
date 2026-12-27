@@ -115,13 +115,13 @@ pub fn resolve_program(path: &[u8]) -> Result<(Vec<u8>, BlobId), ElfLoadError> {
     use fs_bridge::{is_fs_ready, path_entry, resolve_path_with_symlinks, FsBridgeError};
 
     if is_fs_ready() {
+        // What the tree answers is the answer. One exception: a signed system whose directory cannot be read still
+        // starts the programs of its image, that are found by their path and checked against the signed list.
         match resolve_path_with_symlinks(path, true, false).and_then(|path| path_entry(&path).map(|(blob, _)| (path, blob))) {
             Ok(found) => return Ok(found),
-            Err(FsBridgeError::NotFound) => return Err(ElfLoadError::NotFound),
+            Err(FsBridgeError::Io) if system_files::are_checked() => {}
             Err(FsBridgeError::PermDenied) => return Err(ElfLoadError::PermissionDenied),
-            // A directory on the way cannot be read. The programs of the system image
-            // still have the blob derived from their path: let the system start.
-            Err(_) => {}
+            Err(_) => return Err(ElfLoadError::NotFound),
         }
     }
     blob_from_path_alone(path).map(|blob| (path.to_vec(), blob)).map_err(|_| {
