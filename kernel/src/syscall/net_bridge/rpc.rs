@@ -45,6 +45,7 @@ pub(in crate::syscall::net_bridge) fn ipc_errno(err: IpcError) -> i64 {
             ENETDOWN
         }
         IpcError::Timeout => ETIMEDOUT,
+        IpcError::Interrupted => exo_abi::errno::EINTR,
         IpcError::NullEndpoint
         | IpcError::InvalidEndpoint
         | IpcError::InvalidParam

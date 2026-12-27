@@ -9,7 +9,7 @@ use crate::syscall::validation::copy_to_user;
 
 use super::super::waiting::{Account, Charge};
 use super::state::{
-    check_and_scope_abstract_unix_addr, check_may_talk, is_abstract_unix_addr, parse_sockaddr_un_path,
+    Patience,    check_and_scope_abstract_unix_addr, check_may_talk, is_abstract_unix_addr, parse_sockaddr_un_path,
     write_sockaddr_un,
 };
 
@@ -135,6 +135,7 @@ pub(super) fn send_letter(
         .find(|m| m.blob_id == self_blob)
         .map(|m| (m.bound_path.clone(), m.account))
         .unwrap_or_default();
+    let mut patience = Patience::sending(self_blob);
     loop {
         let gen = io_wait_gen();
         match drop_letter(target_blob, account, &sender_path, data, fds, pid) {
@@ -157,7 +158,7 @@ pub(super) fn send_letter(
         if nonblock {
             return Err(FsBridgeError::WouldBlock);
         }
-        let _ = wait_for_io_event(gen, None, 1_000_000_000)?;
+        patience.wait(None, gen)?;
     }
 }
 
@@ -174,6 +175,7 @@ pub(super) fn dgram_read_to_user(
     if count != 0 && buf_ptr == 0 {
         return Err(FsBridgeError::Fault);
     }
+    let mut patience = Patience::receiving(blob_id);
     loop {
         let gen = io_wait_gen();
         if let Some(pkt) = take_letter(blob_id, consume)? {
@@ -204,7 +206,7 @@ pub(super) fn dgram_read_to_user(
         if nonblock {
             return Err(FsBridgeError::WouldBlock);
         }
-        let _ = wait_for_io_event(gen, None, 1_000_000_000)?;
+        patience.wait(None, gen)?;
     }
 }
 

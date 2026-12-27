@@ -284,7 +284,14 @@ pub fn net_socketpair(
     let b_h = reply_u32(&reply, 4);
     let clean_ty = ty & !((fs_bridge::O_NONBLOCK | fs_bridge::O_CLOEXEC) as i32);
     let open_flags_raw = (ty as u32) & (fs_bridge::O_NONBLOCK | fs_bridge::O_CLOEXEC);
-    let fd_a = install_net_socket_fd(a_h, run, pid, clean_ty, false, open_flags_raw)? as i32;
+    let fd_a = match install_net_socket_fd(a_h, run, pid, clean_ty, false, open_flags_raw) {
+        Ok(f) => f as i32,
+        Err(e) => {
+            // The first one is closed already; nothing will ever close the second.
+            let _ = dispatch_for(pid, NET_OP_CLOSE, b_h, 0, 0, 0, 0);
+            return Err(e);
+        }
+    };
     let fd_b = match install_net_socket_fd(b_h, run, pid, clean_ty, false, open_flags_raw) {
         Ok(f) => f as i32,
         Err(e) => {

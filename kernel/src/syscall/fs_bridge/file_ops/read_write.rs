@@ -15,7 +15,7 @@ use super::super::{
     PSEUDO_NET_SOCKET_TAG, PSEUDO_PIPE_TAG, PSEUDO_SOCKET_TAG, SEEK_CUR, SEEK_END, SEEK_SET,
     blob_is_directory_by_id, errno_to_fs_error, exofs_to_bridge_error, fd, fd_can_read_flags,
     fd_can_write_flags, is_fs_ready, is_pseudo_blob, is_tty_handle, note_write, read_device,
-    read_event_fd, read_eventfd_to_user, read_pipe_to_user, read_user_bytes, removable, resolve_fd,
+    io_wait_gen, wait_for_io_event_of, read_event_fd, read_eventfd_to_user, read_pipe_to_user, read_user_bytes, removable, resolve_fd,
     socket_read_to_user, tty_read_bytes, tty_write_from_user, vectored_io, write_device,
     write_eventfd_from_user, write_pipe_bytes, write_unix_socket_bytes,
 };
@@ -67,7 +67,15 @@ pub fn fs_read(fd: u32, buf_ptr: u64, count: usize, pid: u32) -> Result<i64, FsB
         if count < size_of::<u64>() {
             return Err(FsBridgeError::Invalid);
         }
-        return read_eventfd_to_user(entry.blob_id, buf_ptr);
+        let nonblock = ((resolved.flags | entry.flags) & O_NONBLOCK) != 0;
+        loop {
+            let gen = io_wait_gen();
+            match read_eventfd_to_user(entry.blob_id, buf_ptr) {
+                // Nothing has happened yet: a program that may wait does.
+                Err(FsBridgeError::WouldBlock) if !nonblock => wait_for_io_event_of(entry.blob_id, gen)?,
+                result => return result,
+            };
+        }
     }
 
     if is_pseudo_blob(&entry.blob_id, PSEUDO_INOTIFY_TAG) {

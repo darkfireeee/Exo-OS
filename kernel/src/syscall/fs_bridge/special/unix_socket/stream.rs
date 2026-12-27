@@ -11,6 +11,7 @@ use crate::syscall::validation::write_user_typed;
 use super::super::waiting::account_of_process;
 use super::dgram::{dgram_read_to_user, dgram_send_to_blob};
 use super::state::{
+    Patience,
     check_and_scope_abstract_unix_addr, check_may_talk, note_peer, is_abstract_unix_addr, parse_sockaddr_un_path,
     process_uid_gid, register_unix_socket_meta, write_sockaddr_un,
 };
@@ -32,6 +33,7 @@ pub fn socket_read_to_user(
     if buf_ptr == 0 {
         return Err(FsBridgeError::Fault);
     }
+    let mut patience = Patience::receiving(blob_id);
     loop {
         let gen = io_wait_gen();
         let guard = SOCKET_PAYLOAD_LOCK.lock();
@@ -51,7 +53,7 @@ pub fn socket_read_to_user(
         if nonblock {
             return Err(FsBridgeError::WouldBlock);
         }
-        let _ = wait_for_io_event_of(blob_id, gen)?;
+        patience.wait(Some(blob_id), gen)?;
     }
 }
 
@@ -84,6 +86,7 @@ pub fn write_unix_socket_bytes(
     if input.is_empty() {
         return append_socket_payload(peer, &[]);
     }
+    let mut patience = Patience::sending(self_blob);
     loop {
         let gen = io_wait_gen();
         if socket_is_write_shutdown(self_blob) || is_socket_closed(peer) {
@@ -107,7 +110,7 @@ pub fn write_unix_socket_bytes(
                 return Err(FsBridgeError::BrokenPipe);
             }
             Err(FsBridgeError::WouldBlock) if !nonblock => {
-                let _ = wait_for_io_event_of(self_blob, gen)?;
+                patience.wait(Some(self_blob), gen)?;
             }
             Err(e) => return Err(e),
         }
@@ -438,8 +441,14 @@ pub fn fs_unix_connect(
     // Each queue is counted for the one that writes into it: the caller, and whoever listens.
     let host = UNIX_SOCKET_META.lock().iter().find(|m| m.blob_id == listener.listener_blob).map(|m| m.account);
     let caller = account_of_process(pid);
+    // What the caller asked for before there was anybody at the other end.
+    let asked = UNIX_SOCKET_META.lock().iter().find(|m| m.blob_id == entry.blob_id).map(|m| (m.sndbuf, m.rcvbuf));
     byte_queue::connect(&server_blob, entry.blob_id, caller)?;
     byte_queue::connect(&entry.blob_id, server_blob, host.unwrap_or(caller)).inspect_err(|_| byte_queue::remove(&server_blob))?;
+    if let Some((sndbuf, rcvbuf)) = asked {
+        byte_queue::set_room(&server_blob, sndbuf as usize);
+        byte_queue::set_room(&entry.blob_id, rcvbuf as usize);
+    }
     let listener_blob = listener.listener_blob;
     listener.pending.push(server_blob);
     drop(listeners);
@@ -501,6 +510,7 @@ pub fn fs_unix_accept(
         return Err(FsBridgeError::OpNotSupp);
     }
     let nonblock = ((resolved.flags | entry.flags) & O_NONBLOCK) != 0;
+    let mut patience = Patience::receiving(entry.blob_id);
     let server_blob = loop {
         let gen = io_wait_gen();
         {
@@ -521,7 +531,7 @@ pub fn fs_unix_accept(
         if nonblock {
             return Err(FsBridgeError::WouldBlock);
         }
-        let _ = wait_for_io_event(gen, None, 1_000_000_000)?;
+        patience.wait(None, gen)?;
     };
     let_in(server_blob, addr_ptr, addr_len_ptr, pid).inspect_err(|_| {
         // Nobody else will ever hold this end: whoever is at the other one learns that now.

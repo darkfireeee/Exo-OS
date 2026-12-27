@@ -10,7 +10,7 @@ use crate::syscall::numbers::*;
 use crate::syscall::validation::{copy_to_user, UserBuf};
 
 /// `exo_log(buf_ptr, len, level)` — direct log to kernel ring buffer in 256-byte chunks.
-pub fn sys_exo_log(buf_ptr: u64, len: u64, level: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
+pub fn sys_exo_log(buf_ptr: u64, len: u64, _level: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     stat_inc(SYS_EXO_LOG);
     let caller_pid = crate::syscall::fast_path::syscall_current_pid();
     let class = crate::security::service_class_of(Pid(caller_pid));
@@ -53,7 +53,6 @@ pub fn sys_exo_log(buf_ptr: u64, len: u64, level: u64, _a4: u64, _a5: u64, _a6: 
         write(&kbuf[..chunk]);
         offset += chunk;
     }
-    let _ = level;
     0
 }
 

@@ -39,11 +39,12 @@ pub struct UnixSocketMeta {
     pub cred_gid: u32,
     /// Who was at the other end when they met: process, user, group.
     pub peer: Option<(u32, u32, u32)>,
-    pub last_error: i32,
-    pub passcred: bool,
     pub reuseaddr: bool,
     pub rcvbuf: u32,
     pub sndbuf: u32,
+    /// `SO_RCVTIMEO` and `SO_SNDTIMEO`, 0 for no limit.
+    pub rcv_timeout_ns: u64,
+    pub snd_timeout_ns: u64,
     /// Datagrams that wait here. They go when the socket goes.
     pub letters: VecDeque<UnixDgramPacket>,
     /// The share of its creator, that its letters are counted in.
@@ -65,13 +66,13 @@ impl UnixSocketMeta {
             cred_uid: uid,
             cred_gid: gid,
             peer: None,
-            last_error: 0,
-            passcred: false,
             reuseaddr: false,
             rcvbuf: SOCKET_MAX_CAPACITY as u32,
             sndbuf: SOCKET_MAX_CAPACITY as u32,
             letters: VecDeque::new(),
             account: account_of(uid),
+            rcv_timeout_ns: 0,
+            snd_timeout_ns: 0,
         }
     }
 }
@@ -103,6 +104,36 @@ pub(super) fn check_may_talk(path: &[u8], pid: u32) -> Result<(), FsBridgeError>
     }
     let (file, _) = path_entry(path)?;
     check_open(&file, false, true, pid)
+}
+
+/// The wait of one call on a socket, that its `SO_RCVTIMEO` or `SO_SNDTIMEO` ends.
+pub(super) struct Patience {
+    blob_id: BlobId,
+    is_sending: bool,
+    /// Read when the call first has to wait: not on the way of one that finds what it wants.
+    deadline_ns: Option<Option<u64>>,
+}
+
+impl Patience {
+    pub(super) fn receiving(blob_id: BlobId) -> Self {
+        Self { blob_id, is_sending: false, deadline_ns: None }
+    }
+
+    pub(super) fn sending(blob_id: BlobId) -> Self {
+        Self { blob_id, is_sending: true, deadline_ns: None }
+    }
+
+    /// Sleeps until something changes for `wanted`. `WouldBlock` once the time of the socket is up.
+    pub(super) fn wait(&mut self, wanted: Option<BlobId>, seen: u64) -> Result<(), FsBridgeError> {
+        let (blob_id, is_sending) = (self.blob_id, self.is_sending);
+        let deadline = *self.deadline_ns.get_or_insert_with(|| {
+            let table = UNIX_SOCKET_META.lock();
+            let socket = table.iter().find(|m| m.blob_id == blob_id);
+            let limit = socket.map_or(0, |m| if is_sending { m.snd_timeout_ns } else { m.rcv_timeout_ns });
+            (limit != 0).then(|| crate::scheduler::timer::clock::monotonic_ns().saturating_add(limit))
+        });
+        if wait_for_event(wanted, seen, deadline, 1_000_000_000)? { Ok(()) } else { Err(FsBridgeError::WouldBlock) }
+    }
 }
 
 pub(super) fn register_unix_socket_meta(blob_id: BlobId, sock_type: i32, pid: u32) {
@@ -323,7 +354,7 @@ pub fn socket_readiness_mask(blob_id: BlobId) -> u32 {
         }
     }
 
-    let (sock_type, shut_rd, shut_wr, peer_shut_wr, last_err) = {
+    let (sock_type, shut_rd, shut_wr, peer_shut_wr) = {
         let meta = UNIX_SOCKET_META.lock();
         meta.iter()
             .find(|m| m.blob_id == blob_id)
@@ -333,15 +364,10 @@ pub fn socket_readiness_mask(blob_id: BlobId) -> u32 {
                     m.shutdown_rd,
                     m.shutdown_wr,
                     m.peer_shutdown_wr,
-                    m.last_error,
                 )
             })
-            .unwrap_or((1, false, false, false, 0))
+            .unwrap_or((1, false, false, false))
     };
-
-    if last_err != 0 {
-        mask |= EPOLLERR;
-    }
 
     if sock_type == 2 {
         if dgram_queue_len(blob_id) > 0 || shut_rd {

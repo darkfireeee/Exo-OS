@@ -27,6 +27,8 @@ struct Queue {
     bytes: VecDeque<u8>,
     /// Who the waiting bytes are counted for: the user that writes them.
     account: Account,
+    /// What this queue may hold, if a program has asked for less than usual.
+    room: usize,
 }
 
 impl Drop for Queue {
@@ -62,21 +64,21 @@ impl Queues {
         let number = number_of(id).ok_or(FsBridgeError::Invalid)?;
         match self.0.binary_search_by_key(&number, |queue| queue.number) {
             // What waited goes with the former queue.
-            Ok(place) => self.0[place] = Queue { number, peer, bytes: VecDeque::new(), account },
+            Ok(place) => self.0[place] = Queue { number, peer, bytes: VecDeque::new(), account, room: usize::MAX },
             Err(place) => {
                 self.0.try_reserve(1).map_err(|_| FsBridgeError::NoMemory)?;
-                self.0.insert(place, Queue { number, peer, bytes: VecDeque::new(), account });
+                self.0.insert(place, Queue { number, peer, bytes: VecDeque::new(), account, room: usize::MAX });
             }
         }
         Ok(())
     }
 
     fn append(&mut self, id: &BlobId, bytes: &[u8], capacity: usize) -> Result<usize, FsBridgeError> {
-        let Queue { bytes: queue, account, .. } = self.get(id)?;
+        let Queue { bytes: queue, account, room, .. } = self.get(id)?;
         if bytes.is_empty() {
             return Ok(0);
         }
-        let room = capacity.saturating_sub(queue.len());
+        let room = capacity.min(*room).saturating_sub(queue.len());
         if room == 0 || (bytes.len() <= ATOMIC && bytes.len() > room) {
             return Err(FsBridgeError::WouldBlock);
         }
@@ -142,7 +144,14 @@ pub fn len(id: &BlobId) -> usize {
 
 /// True if a message of any size can go, at least in part.
 pub fn has_room(id: &BlobId, capacity: usize) -> bool {
-    len(id) + ATOMIC <= capacity
+    QUEUES.lock().get(id).map_or(true, |queue| queue.bytes.len() + ATOMIC <= capacity.min(queue.room))
+}
+
+/// The queue holds `room` bytes at most from now on, and never less than one small message.
+pub fn set_room(id: &BlobId, room: usize) {
+    if let Ok(queue) = QUEUES.lock().get(id) {
+        queue.room = room.max(ATOMIC);
+    }
 }
 
 /// Adds `bytes`, or their beginning if there is no room for all. `WouldBlock` if nothing goes.

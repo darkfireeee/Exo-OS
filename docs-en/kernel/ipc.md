@@ -79,6 +79,10 @@ The table has 128 mailboxes for the whole machine, and each synchronous call nee
 
 The datagrams that wait are part of their socket and go with it: writing to a socket that has closed gives `ECONNREFUSED`. `sendto`/`write`/`sendmsg` and `recvfrom`/`read`/`recvmsg` use the same letters, with `msg_name`, `MSG_TRUNC`, `MSG_CTRUNC` and descriptors; a descriptor that the reader has no room for is closed. An `accept` that fails closes the connection, so the caller sees its end.
 
+`SO_RCVTIMEO` and `SO_SNDTIMEO` end a wait with `EAGAIN` (also for `accept`). `SO_SNDBUF`/`SO_RCVBUF` bound the queue of a stream and are refused on a datagram socket; `SO_PASSCRED` is refused, as the credentials do not travel with the bytes (`SO_PEERCRED` gives those of the peer). A blocking `eventfd` read waits for the event.
+
+A call to a server ends with `EINTR` five seconds after the caller has been killed, if the server has not answered. When a server ends, the owner of its fixed endpoint number is forgotten; the next one starts with an empty mailbox. A message other than a reply has at least the four bytes where the kernel writes the sender.
+
 ### Memory that waits
 
 Bytes of pipes, streams and datagrams that nobody has read are counted by user (`special/waiting.rs`): 64 MiB each. A server runs under a user of its own, so a program of the person cannot use up its share. Over the share, writing waits or gives `EAGAIN`; an empty channel still passes one piece of at most 4 KiB.

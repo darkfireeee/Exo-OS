@@ -208,6 +208,29 @@ fn yield_to_peer() {
     std::thread::yield_now();
 }
 
+#[cfg(test)]
+static CALLER_IS_ENDING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// What a server has to answer to somebody who is being killed. It may still be working on the request, with the
+/// memory that goes with it, so the caller does not leave at once.
+#[cfg(not(test))]
+const KILLED_GRACE_NS: u64 = 5_000_000_000;
+#[cfg(test)]
+const KILLED_GRACE_NS: u64 = 10_000_000;
+
+#[cfg(not(test))]
+fn caller_is_ending() -> bool {
+    let pid = Pid(crate::syscall::fast_path::syscall_current_pid());
+    crate::process::core::registry::PROCESS_REGISTRY
+        .find_by_pid(pid)
+        .is_some_and(|pcb| crate::process::signal::delivery::is_ending(&pcb))
+}
+
+#[cfg(test)]
+fn caller_is_ending() -> bool {
+    CALLER_IS_ENDING.load(Ordering::Acquire)
+}
+
 /// A server that has ended does not answer any more. One that starts again in its place has not got
 /// the request.
 fn server_has_ended(server_pid: u32) -> bool {
@@ -246,8 +269,9 @@ fn recv_reply(
     reply_ep: EndpointId,
     server_pid: u32,
     raw_reply: &mut [u8; MAX_MSG_SIZE],
-    deadline_ns: u64,
+    mut deadline_ns: u64,
 ) -> Result<usize, IpcError> {
+    let mut is_killed = false;
     #[cfg(not(test))]
     let current_tcb = crate::scheduler::core::switch::current_thread_raw();
     #[cfg(test)]
@@ -259,12 +283,17 @@ fn recv_reply(
             Ok(None) => {
                 let now = monotonic_ns();
                 let ended = server_has_ended(server_pid);
+                if !is_killed && caller_is_ending() {
+                    is_killed = true;
+                    deadline_ns = deadline_ns.min(now.saturating_add(KILLED_GRACE_NS));
+                }
                 if ended || now >= deadline_ns {
                     channel_raw::clear_waiter(reply_ep, current_tcb);
                     // It may have answered just before its end.
                     return match channel_raw::recv_raw(reply_ep, raw_reply, RAW_NOWAIT) {
                         Ok(n) => Ok(n),
                         Err(_) if ended => Err(IpcError::Closed),
+                        Err(_) if is_killed => Err(IpcError::Interrupted),
                         Err(_) => Err(IpcError::Timeout),
                     };
                 }
@@ -599,6 +628,20 @@ mod tests {
         assert_eq!(recv_reply(reply_ep, ENDED, &mut raw, deadline), Ok(4));
         assert!(start.elapsed().as_secs() < 5);
         channel_raw::mailbox_close(reply_ep);
+        channel_raw::mailbox_close(server_ep);
+    }
+
+    #[test]
+    fn a_caller_that_is_killed_does_not_wait_for_a_silent_server() {
+        let server_ep = EndpointId::new(0x4545).unwrap();
+        assert!(channel_raw::mailbox_open(server_ep));
+        CALLER_IS_ENDING.store(true, Ordering::Release);
+        let mut reply = [0u8; 8];
+        let got = call_raw_with_timeout(server_ep, 0, 0, b"exo", &mut reply, 2_000_000_000);
+        CALLER_IS_ENDING.store(false, Ordering::Release);
+        assert_eq!(got, Err(IpcError::Interrupted));
+        // The request had left: the server still gets it.
+        assert!(channel_raw::is_message_waiting(server_ep));
         channel_raw::mailbox_close(server_ep);
     }
 

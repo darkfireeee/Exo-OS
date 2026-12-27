@@ -95,6 +95,8 @@ mod ipc_service_endpoint_class_tests {
         assert_eq!(crate::ipc::endpoint::lookup_endpoint(b"left_1"), None);
         assert_eq!(crate::ipc::endpoint::lookup_endpoint(b"left_2"), Some(of(alive, 1)));
         assert_eq!(crate::ipc::endpoint::lookup_endpoint(b"left_3"), Some(fixed));
+        // Its number will serve again: whoever gets it does not get the box.
+        assert_eq!(ipc_endpoint_owner_pid(fixed.get()), Some(u32::MAX));
     }
 
     #[test]
@@ -252,14 +254,22 @@ pub(crate) fn force_release_named_endpoint(ep_name: &[u8]) {
     let _ = crate::ipc::endpoint::unregister_endpoint(ep_name);
 }
 
-/// Gives back what a process that has ended had here: nobody else can answer in its place. The next server takes over the
-/// endpoints that have a fixed number, with the messages that wait there.
+/// The owner of a fixed number whose server has ended: nobody has this number, while the one of the server will
+/// serve again.
+const GONE: u32 = u32::MAX;
+
+/// Gives back what a process that has ended had here: nobody else can answer in its place. An endpoint with a fixed
+/// number keeps its name and its box for the next server, that starts with an empty one.
 pub(crate) fn forget_process(pid: u32) {
     let mut own = [0u64; IPC_ENDPOINT_OWNER_SLOTS];
     for (entry, own) in IPC_ENDPOINT_OWNERS.lock().iter_mut().zip(&mut own) {
-        if entry.owner_pid == pid && entry.endpoint >> 32 != 0 {
-            *own = entry.endpoint;
-            *entry = IpcEndpointOwner::EMPTY;
+        if entry.owner_pid == pid {
+            if entry.endpoint >> 32 != 0 {
+                *own = entry.endpoint;
+                *entry = IpcEndpointOwner::EMPTY;
+            } else {
+                entry.owner_pid = GONE;
+            }
         }
     }
     for endpoint in own.into_iter().filter_map(EndpointId::new) {

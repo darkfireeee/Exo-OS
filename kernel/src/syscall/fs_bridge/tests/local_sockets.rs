@@ -2,7 +2,7 @@
 
 use super::super::{
     FsBridgeError, LinuxIovec, fs_close, fs_eventfd2, fs_read, fs_socketpair, fs_unix_accept, fs_unix_bind,
-    fs_unix_connect, fs_unix_listen, fs_unix_recvfrom, fs_unix_recvmsg, fs_unix_sendmsg, fs_unix_sendto, fs_unix_socket,
+    fs_unix_connect, fs_unix_listen, fs_unix_getsockopt, fs_unix_recvfrom, fs_unix_recvmsg, fs_unix_setsockopt, fs_unix_sendmsg, fs_unix_sendto, fs_unix_socket,
 };
 use super::support::init_bridge;
 
@@ -210,4 +210,29 @@ fn a_letter_too_long_for_any_box_is_refused_before_it_is_copied() {
     let got = fs_unix_sendto(from, &raw const byte as u64, 1 << 40, DONTWAIT | QUIET, 0, 0, 126);
     assert_eq!(got, Err(FsBridgeError::MsgSize));
     fs_close(to, 126).unwrap();
+}
+
+#[test]
+fn an_option_that_is_accepted_holds() {
+    init_bridge();
+    const SOCKET_LEVEL: i32 = 1;
+    let (passcred, sndbuf, rcvtimeo) = (16, 7, 20);
+    let mut ends = [0i32; 2];
+    fs_socketpair(1, STREAM | NONBLOCK, 0, ends.as_mut_ptr() as u64, 127).unwrap();
+    let [from, to] = ends.map(|end| end as u32);
+    let set = |name: i32, value: &[u64; 2], size: u32| fs_unix_setsockopt(from, SOCKET_LEVEL, name, value.as_ptr() as u64, size, 127);
+    // Nothing sends the credentials with the bytes: saying yes would be a lie.
+    assert_eq!(set(passcred, &[1, 0], 4), Err(FsBridgeError::NoProtoOpt));
+    // A time that is no time.
+    assert_eq!(set(rcvtimeo, &[0, 2_000_000], 16), Err(FsBridgeError::Invalid));
+    assert_eq!(set(rcvtimeo, &[3, 500], 16), Ok(0));
+    let (mut time, mut size) = ([0u64; 2], 16u32);
+    assert_eq!(fs_unix_getsockopt(from, SOCKET_LEVEL, rcvtimeo, time.as_mut_ptr() as u64, &raw mut size as u64, 127), Ok(0));
+    assert_eq!(time, [3, 500]);
+    assert_eq!(set(sndbuf, &[8192, 0], 4), Ok(0));
+    let bytes = [1u8; 4096];
+    let sent: i64 = core::iter::from_fn(|| write(from, &bytes, 127).ok()).take(64).sum();
+    assert_eq!(sent, 8192);
+    fs_close(from, 127).unwrap();
+    fs_close(to, 127).unwrap();
 }

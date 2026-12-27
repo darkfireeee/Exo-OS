@@ -9,7 +9,7 @@ use crate::syscall::fs_bridge::*;
 use crate::syscall::validation::{copy_to_user, read_user_typed, write_user_typed};
 
 use super::state::{
-    append_socket_payload_locked, is_socket_peer_closed_locked, write_sockaddr_un, UnixDgramPacket,
+    append_socket_payload_locked, is_socket_peer_closed_locked, write_sockaddr_un, Patience, UnixDgramPacket,
 };
 use super::dgram::{close_letter, letter_target, put_letter_back, send_letter, take_letter, MAX_DGRAM_PACKET_SIZE};
 
@@ -300,6 +300,7 @@ pub fn fs_unix_sendmsg(
         return send_letter_with_rights(entry.blob_id, peer, &payload, &staged_fds, nonblock, nosignal, pid);
     }
 
+    let mut patience = Patience::sending(entry.blob_id);
     loop {
         let gen = io_wait_gen();
         let _guard = SOCKET_PAYLOAD_LOCK.lock();
@@ -352,7 +353,7 @@ pub fn fs_unix_sendmsg(
                 return Ok(written);
             }
             Err(FsBridgeError::WouldBlock) if !nonblock => {
-                if let Err(err) = wait_for_io_event_of(entry.blob_id, gen) {
+                if let Err(err) = patience.wait(Some(entry.blob_id), gen) {
                     rollback_staged_ancillary(&staged_fds);
                     return Err(err);
                 }
@@ -531,6 +532,7 @@ fn receive_letter(
     nonblock: bool,
 ) -> Result<i64, FsBridgeError> {
     let consume = (flags & 0x02) == 0;
+    let mut patience = Patience::receiving(blob);
     loop {
         let gen = io_wait_gen();
         if let Some(letter) = take_letter(blob, consume)? {
@@ -554,7 +556,7 @@ fn receive_letter(
         if nonblock {
             return Err(FsBridgeError::WouldBlock);
         }
-        let _ = wait_for_io_event(gen, None, 1_000_000_000)?;
+        patience.wait(None, gen)?;
     }
 }
 
@@ -595,6 +597,7 @@ pub fn fs_unix_recvmsg(
     if socket_is_dgram(entry.blob_id) {
         return receive_letter(entry.blob_id, pid, msg_ptr, msg, flags, nonblock);
     }
+    let mut patience = Patience::receiving(entry.blob_id);
     loop {
         let gen = io_wait_gen();
         let _guard = SOCKET_PAYLOAD_LOCK.lock();
@@ -619,7 +622,7 @@ pub fn fs_unix_recvmsg(
             if nonblock {
                 return Err(FsBridgeError::WouldBlock);
             }
-            let _ = wait_for_io_event_of(entry.blob_id, gen)?;
+            patience.wait(Some(entry.blob_id), gen)?;
             continue;
         }
 
