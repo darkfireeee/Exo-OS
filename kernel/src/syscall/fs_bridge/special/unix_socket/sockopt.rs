@@ -38,7 +38,7 @@ pub fn fs_unix_setsockopt(
         return Err(FsBridgeError::NoProtoOpt);
     }
     let mut meta = UNIX_SOCKET_META.lock();
-    let Some(m) = meta.iter_mut().find(|m| m.blob_id == entry.blob_id) else {
+    let Some(m) = meta.get_mut(&entry.blob_id) else {
         return Err(FsBridgeError::BadFd);
     };
     match optname {
@@ -137,7 +137,7 @@ pub fn fs_unix_getsockopt(
                 return Err(FsBridgeError::Invalid);
             }
             // Those of the moment when they met, even if it has gone since.
-            let known = UNIX_SOCKET_META.lock().iter().find(|meta| meta.blob_id == entry.blob_id).and_then(|meta| meta.peer);
+            let known = UNIX_SOCKET_META.lock().get(&entry.blob_id).and_then(|meta| meta.peer);
             let (peer, uid, gid) = known.unwrap_or((0, u32::MAX, u32::MAX));
             let cred = LinuxUcred { pid: peer as i32, uid, gid };
             write_user_typed(optval, cred).map_err(|_| FsBridgeError::Fault)?;
@@ -149,7 +149,7 @@ pub fn fs_unix_getsockopt(
             if user_len < size_of::<LinuxTimeval>() {
                 return Err(FsBridgeError::Invalid);
             }
-            let found = UNIX_SOCKET_META.lock().iter().find(|m| m.blob_id == entry.blob_id).map(|m| {
+            let found = UNIX_SOCKET_META.lock().get(&entry.blob_id).map(|m| {
                 if optname == SO_RCVTIMEO { m.rcv_timeout_ns } else { m.snd_timeout_ns }
             });
             let ns = found.ok_or(FsBridgeError::BadFd)?;
@@ -165,7 +165,7 @@ pub fn fs_unix_getsockopt(
             }
             let val: i32 = {
                 let mut meta = UNIX_SOCKET_META.lock();
-                let Some(m) = meta.iter_mut().find(|m| m.blob_id == entry.blob_id) else {
+                let Some(m) = meta.get_mut(&entry.blob_id) else {
                     return Err(FsBridgeError::BadFd);
                 };
                 match optname {

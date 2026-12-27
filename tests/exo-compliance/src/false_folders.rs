@@ -295,7 +295,7 @@ fn lines_of_many() -> Answer {
 }
 
 /// What the kernel keeps for everybody: files that are open, memory files, watches, locks, files without a name.
-const TABLES: [(&str, usize, fn(&str) -> bool); 5] = [
+const TABLES: [(&str, usize, fn(&str) -> bool); 6] = [
     ("open files", 40, |_| open("/dev/null", O_RDONLY, 0) >= 0),
     ("memory files", 6, |_| call(SYS_MEMFD_CREATE, c"greedy".as_ptr() as u64, 0, 0) >= 0),
     ("watches", 20, |_| {
@@ -306,6 +306,11 @@ const TABLES: [(&str, usize, fn(&str) -> bool); 5] = [
         let other = call(SYS_DUP, bell as u64, 0, 0);
         // SAFETY: `event` lives through the call.
         other >= 0 && unsafe { syscall6(SYS_EPOLL_CTL, watcher as u64, 1, other as u64, event.as_ptr() as u64, 0, 0) } == 0
+    }),
+    ("pairs of local sockets", 10, |_| {
+        let mut ends = [0i32; 2];
+        // SAFETY: the kernel writes two numbers.
+        unsafe { syscall4(SYS_SOCKETPAIR, 1, 1, 0, ends.as_mut_ptr() as u64) == 0 }
     }),
     ("locks", 4, |name| {
         const LOCK_EX_NB: u64 = 2 | 4;

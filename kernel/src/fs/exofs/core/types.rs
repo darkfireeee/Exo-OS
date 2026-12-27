@@ -93,6 +93,13 @@ impl BlobId {
         &self.0
     }
 
+    /// A number to spread them in lists: pipes and sockets only differ by a few bytes.
+    pub fn spread(&self) -> u64 {
+        let words = self.0.chunks_exact(8).map(|word| word.iter().fold(0, |word, &byte| word << 8 | u64::from(byte)));
+        let hash = words.fold(0u64, |hash, word| (hash.rotate_left(23) ^ word).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        hash ^ hash >> 32
+    }
+
     /// True for kernel objects that only live in RAM (pipes, sockets, eventfd,
     /// epoll, memfd): `[tag, "EXO", sequence: u64, zeros]`.
     ///

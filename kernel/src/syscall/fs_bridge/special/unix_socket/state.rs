@@ -1,6 +1,6 @@
 //! # syscall/fs_bridge/special/unix_socket/state.rs — `AF_UNIX` tables, readiness & abstract namespace
 
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 use spin::Mutex;
 
@@ -9,7 +9,7 @@ use crate::fs::exofs::syscall::object_fd::OBJECT_TABLE;
 use crate::syscall::fs_bridge::*;
 use crate::syscall::validation::{copy_from_user, copy_to_user, read_user_typed, write_user_typed};
 
-use crate::security::shares::{account_of, Account, Charge};
+use crate::security::shares::{account_of, Account, Asker, Charge, Kind};
 use super::dgram::{close_letter, dgram_queue_len, MAX_DGRAM_QUEUE_PACKETS};
 
 pub static SOCKET_PAYLOAD_LOCK: Mutex<()> = Mutex::new(());
@@ -49,10 +49,11 @@ pub struct UnixSocketMeta {
     pub letters: VecDeque<UnixDgramPacket>,
     /// The share of its creator, that its letters are counted in.
     pub account: Account,
+    _place: Charge,
 }
 
 impl UnixSocketMeta {
-    fn new(blob_id: BlobId, sock_type: i32, pid: u32) -> Self {
+    fn new(blob_id: BlobId, sock_type: i32, pid: u32, place: Charge) -> Self {
         let (uid, gid) = process_uid_gid(pid);
         Self {
             blob_id,
@@ -71,13 +72,14 @@ impl UnixSocketMeta {
             sndbuf: SOCKET_MAX_CAPACITY as u32,
             letters: VecDeque::new(),
             account: account_of(uid),
+            _place: place,
             rcv_timeout_ns: 0,
             snd_timeout_ns: 0,
         }
     }
 }
 
-pub static UNIX_SOCKET_META: Mutex<Vec<UnixSocketMeta>> = Mutex::new(Vec::new());
+pub static UNIX_SOCKET_META: Mutex<BTreeMap<BlobId, UnixSocketMeta>> = Mutex::new(BTreeMap::new());
 
 pub(in crate::syscall::fs_bridge) fn process_uid_gid(pid: u32) -> (u32, u32) {
     crate::process::core::registry::PROCESS_REGISTRY
@@ -92,7 +94,7 @@ pub(in crate::syscall::fs_bridge) fn process_uid_gid(pid: u32) -> (u32, u32) {
 
 /// Remembers who is at the other end: it may end at any time, and a service still has to know.
 pub(super) fn note_peer(blob_id: BlobId, peer: (u32, u32, u32)) {
-    if let Some(meta) = UNIX_SOCKET_META.lock().iter_mut().find(|meta| meta.blob_id == blob_id) {
+    if let Some(meta) = UNIX_SOCKET_META.lock().get_mut(&blob_id) {
         meta.peer = Some(peer);
     }
 }
@@ -128,7 +130,7 @@ impl Patience {
         let (blob_id, is_sending) = (self.blob_id, self.is_sending);
         let deadline = *self.deadline_ns.get_or_insert_with(|| {
             let table = UNIX_SOCKET_META.lock();
-            let socket = table.iter().find(|m| m.blob_id == blob_id);
+            let socket = table.get(&blob_id);
             let limit = socket.map_or(0, |m| if is_sending { m.snd_timeout_ns } else { m.rcv_timeout_ns });
             (limit != 0).then(|| crate::scheduler::timer::clock::monotonic_ns().saturating_add(limit))
         });
@@ -136,34 +138,25 @@ impl Patience {
     }
 }
 
-pub(super) fn register_unix_socket_meta(blob_id: BlobId, sock_type: i32, pid: u32) {
+/// A new socket, that is counted for the user of `pid`. Refused if they have enough of them.
+pub(super) fn register_unix_socket_meta(blob_id: BlobId, sock_type: i32, pid: u32) -> Result<(), FsBridgeError> {
+    let asker = Asker::of(pid);
     let mut table = UNIX_SOCKET_META.lock();
-    if let Some(m) = table.iter_mut().find(|m| m.blob_id == blob_id) {
-        m.sock_type = sock_type;
-        m.cred_pid = pid;
-        let (uid, gid) = process_uid_gid(pid);
-        m.cred_uid = uid;
-        m.cred_gid = gid;
-        return;
-    }
-    if table.try_reserve(1).is_ok() {
-        table.push(UnixSocketMeta::new(blob_id, sock_type, pid));
-    }
+    let place = asker.place(Kind::LocalSockets, table.len()).ok_or(FsBridgeError::NoMemory)?;
+    table.insert(blob_id, UnixSocketMeta::new(blob_id, sock_type, pid, place));
+    Ok(())
 }
 
 /// Forgets the socket, and gives back the letters that nobody will read: their descriptors have to be closed.
 pub(super) fn remove_unix_socket_meta(blob_id: BlobId) -> VecDeque<UnixDgramPacket> {
-    let mut table = UNIX_SOCKET_META.lock();
-    let place = table.iter().position(|m| m.blob_id == blob_id);
-    place.map(|pos| table.swap_remove(pos).letters).unwrap_or_default()
+    UNIX_SOCKET_META.lock().remove(&blob_id).map(|socket| socket.letters).unwrap_or_default()
 }
 
 #[inline]
 pub fn socket_is_read_shutdown(blob_id: BlobId) -> bool {
     UNIX_SOCKET_META
         .lock()
-        .iter()
-        .find(|m| m.blob_id == blob_id)
+        .get(&blob_id)
         .map(|m| m.shutdown_rd || m.peer_shutdown_wr)
         .unwrap_or(false)
 }
@@ -172,8 +165,7 @@ pub fn socket_is_read_shutdown(blob_id: BlobId) -> bool {
 pub fn socket_is_write_shutdown(blob_id: BlobId) -> bool {
     UNIX_SOCKET_META
         .lock()
-        .iter()
-        .find(|m| m.blob_id == blob_id)
+        .get(&blob_id)
         .map(|m| m.shutdown_wr)
         .unwrap_or(false)
 }
@@ -205,8 +197,7 @@ pub static SOCKET_ANCILLARY_FDS: Mutex<Vec<(BlobId, u32, u32, u32)>> = Mutex::ne
 pub fn socket_is_dgram(blob_id: BlobId) -> bool {
     UNIX_SOCKET_META
         .lock()
-        .iter()
-        .find(|m| m.blob_id == blob_id)
+        .get(&blob_id)
         .map(|m| m.sock_type == 2)
         .unwrap_or(false)
 }
@@ -356,8 +347,7 @@ pub fn socket_readiness_mask(blob_id: BlobId) -> u32 {
 
     let (sock_type, shut_rd, shut_wr, peer_shut_wr) = {
         let meta = UNIX_SOCKET_META.lock();
-        meta.iter()
-            .find(|m| m.blob_id == blob_id)
+        meta.get(&blob_id)
             .map(|m| {
                 (
                     m.sock_type,

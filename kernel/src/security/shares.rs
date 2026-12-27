@@ -19,11 +19,12 @@ pub enum Kind {
     Memfds,
     EpollWatches,
     LockedFiles,
+    LocalSockets,
     /// Files without a name, that somebody still has open.
     LostNames,
 }
 
-const KINDS: usize = 6;
+const KINDS: usize = 7;
 
 impl Kind {
     /// How many there are for everybody.
@@ -33,7 +34,7 @@ impl Kind {
             Self::WaitingBytes => usize::MAX,
             Self::OpenFiles => 65_536,
             Self::Memfds | Self::LostNames => 4096,
-            Self::EpollWatches => 8192,
+            Self::EpollWatches | Self::LocalSockets => 8192,
             Self::LockedFiles => 1024,
         }
     }

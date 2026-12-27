@@ -19,13 +19,13 @@ pub(super) const MAX_DGRAM_PACKET_SIZE: usize = 65536;
 
 #[inline]
 pub(super) fn dgram_queue_len(blob_id: BlobId) -> usize {
-    UNIX_SOCKET_META.lock().iter().find(|m| m.blob_id == blob_id).map_or(0, |m| m.letters.len())
+    UNIX_SOCKET_META.lock().get(&blob_id).map_or(0, |m| m.letters.len())
 }
 
 #[inline]
 pub fn dgram_next_packet_len(blob_id: BlobId) -> usize {
     let table = UNIX_SOCKET_META.lock();
-    let first = table.iter().find(|m| m.blob_id == blob_id).and_then(|m| m.letters.front());
+    let first = table.get(&blob_id).and_then(|m| m.letters.front());
     first.map_or(0, |letter| letter.data.len())
 }
 
@@ -41,7 +41,7 @@ pub(super) fn close_letter(letter: UnixDgramPacket) {
 /// without, what comes is a copy that carries none.
 pub(super) fn take_letter(blob_id: BlobId, consume: bool) -> Result<Option<UnixDgramPacket>, FsBridgeError> {
     let mut table = UNIX_SOCKET_META.lock();
-    let Some(socket) = table.iter_mut().find(|m| m.blob_id == blob_id) else {
+    let Some(socket) = table.get_mut(&blob_id) else {
         return Ok(None);
     };
     if consume {
@@ -59,7 +59,7 @@ pub(super) fn take_letter(blob_id: BlobId, consume: bool) -> Result<Option<UnixD
 /// The program could not be given this letter: it is the next one again.
 pub(super) fn put_letter_back(blob_id: BlobId, letter: UnixDgramPacket) {
     let mut table = UNIX_SOCKET_META.lock();
-    let socket = table.iter_mut().find(|m| m.blob_id == blob_id);
+    let socket = table.get_mut(&blob_id);
     if let Some(socket) = socket {
         if socket.letters.try_reserve(1).is_ok() {
             socket.letters.push_front(letter);
@@ -86,7 +86,7 @@ fn drop_letter(
     letter.sender_path.try_reserve_exact(sender_path.len()).map_err(|_| FsBridgeError::NoMemory)?;
     letter.sender_path.extend_from_slice(sender_path);
     let mut table = UNIX_SOCKET_META.lock();
-    let socket = table.iter_mut().find(|m| m.blob_id == target && m.sock_type == 2);
+    let socket = table.get_mut(&target).filter(|m| m.sock_type == 2);
     let Some(socket) = socket else {
         return Err(FsBridgeError::ConnRefused);
     };
@@ -130,8 +130,7 @@ pub(super) fn send_letter(
     }
     let (sender_path, account) = UNIX_SOCKET_META
         .lock()
-        .iter()
-        .find(|m| m.blob_id == self_blob)
+        .get(&self_blob)
         .map(|m| (m.bound_path.clone(), m.account))
         .unwrap_or_default();
     let mut patience = Patience::sending(self_blob);
@@ -309,8 +308,7 @@ pub fn fs_unix_recvfrom(
     if addr_ptr != 0 && addr_len_ptr != 0 {
         let peer_path = UNIX_SOCKET_META
             .lock()
-            .iter()
-            .find(|m| m.blob_id == entry.blob_id)
+            .get(&entry.blob_id)
             .map(|m| m.peer_path.clone())
             .unwrap_or_default();
         write_sockaddr_un(addr_ptr, addr_len_ptr, &peer_path)?;

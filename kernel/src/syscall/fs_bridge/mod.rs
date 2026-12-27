@@ -8,6 +8,7 @@
 //! - `file_ops`  : Direct blob access primitives and I/O operations (read, write, lseek...)
 //! - `path_ops`  : Tree path resolution, indexing, symlinks and metadata
 //! - `removable` : Files of USB sticks, through `usb_server`
+//! - `events`    : Threads that wait for a pipe, a socket or a file, and those who tell them
 //! - `poll`      : Synchronous and asynchronous I/O multiplexing (poll, select, epoll)
 //! - `tests`     : Unit and integration test suite
 
@@ -20,6 +21,7 @@ pub mod special;
 pub mod file_ops;
 pub mod path_ops;
 pub mod journal_file;
+pub mod events;
 pub mod poll;
 pub mod removable;
 pub mod rights;
@@ -33,6 +35,7 @@ pub use fd::*;
 pub use special::*;
 pub use file_ops::*;
 pub use path_ops::*;
+pub use events::*;
 pub use poll::*;
 pub use rights::*;
 

@@ -11,7 +11,7 @@ use crate::fs::exofs::cache::BLOB_CACHE;
 use crate::fs::exofs::core::BlobId;
 use crate::fs::exofs::syscall::object_fd::OBJECT_TABLE;
 use crate::syscall::fs_bridge::{
-    on_socket_blob_closed, remove_blob_edge, remove_epoll_watches_for_blob, remove_memfd_seals,
+    on_socket_blob_closed, remove_epoll_watches_for_blob, remove_memfd_seals,
     removed_blob_closed, take_deferred_unlink, NEXT_PSEUDO_ID,
     PSEUDO_EPOLL_TAG, PSEUDO_EVENTFD_TAG, PSEUDO_MEMFD_TAG,
     PSEUDO_DEVICE_TAG, PSEUDO_PIDFD_TAG, PSEUDO_SIGNALFD_TAG, PSEUDO_TIMERFD_TAG,
@@ -110,7 +110,6 @@ pub fn cleanup_closed_blob(blob_id: BlobId) {
     if OBJECT_TABLE.open_count_for(&blob_id) != 0 {
         return;
     }
-    remove_blob_edge(&blob_id);
     match KernelFdKind::classify(blob_id) {
         KernelFdKind::UnixSocket(_) => on_socket_blob_closed(blob_id),
         KernelFdKind::NetSocket(_) => {

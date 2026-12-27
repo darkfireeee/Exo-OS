@@ -43,12 +43,7 @@ pub struct ObjectFdTableInner {
 }
 
 fn list_of(blob: &BlobId) -> usize {
-    // Pipes and sockets only differ by a few bytes.
-    let hash = blob.0.chunks_exact(8).fold(0u64, |hash, word| {
-        let word = word.iter().fold(0, |word, &byte| word << 8 | u64::from(byte));
-        (hash.rotate_left(23) ^ word).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-    });
-    (hash >> 32) as usize % LISTS
+    blob.spread() as usize % LISTS
 }
 
 fn index_of(fd: u32) -> Option<usize> {

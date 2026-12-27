@@ -87,8 +87,7 @@ fn check_scm_rights_allowed(
 
     let receiver_pid = UNIX_SOCKET_META
         .lock()
-        .iter()
-        .find(|m| m.blob_id == peer_blob)
+        .get(&peer_blob)
         .map(|m| m.cred_pid)
         .unwrap_or(sender_pid);
 
@@ -368,7 +367,7 @@ pub fn fs_unix_sendmsg(
 /// Descriptors that wait in letters: in the box of `target`, and from `pid` anywhere.
 fn inflight_in_letters(target: BlobId, pid: u32) -> (usize, usize) {
     let table = UNIX_SOCKET_META.lock();
-    table.iter().fold((0, 0), |(here, from), socket| {
+    table.values().fold((0, 0), |(here, from), socket| {
         let in_box = |letter: &UnixDgramPacket| if socket.blob_id == target { letter.fds.len() } else { 0 };
         let of_pid = |letter: &UnixDgramPacket| if letter.sender_pid == pid { letter.fds.len() } else { 0 };
         (here + socket.letters.iter().map(in_box).sum::<usize>(), from + socket.letters.iter().map(of_pid).sum::<usize>())

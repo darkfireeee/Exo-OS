@@ -13,7 +13,7 @@ use super::dgram::{dgram_read_to_user, dgram_send_to_blob};
 use super::state::{
     Patience,
     check_and_scope_abstract_unix_addr, check_may_talk, note_peer, is_abstract_unix_addr, parse_sockaddr_un_path,
-    process_uid_gid, register_unix_socket_meta, write_sockaddr_un,
+    process_uid_gid, register_unix_socket_meta, remove_unix_socket_meta, write_sockaddr_un,
 };
 
 /// Read up to `count` bytes from socket `blob_id` into user `buf_ptr`, consuming only after copy succeeds.
@@ -143,14 +143,14 @@ pub fn fs_socketpair(
     let a_blob = next_pseudo_blob(PSEUDO_SOCKET_TAG);
     let b_blob = next_pseudo_blob(PSEUDO_SOCKET_TAG);
     let account = account_of_process(pid);
-    byte_queue::connect(&a_blob, b_blob, account)?;
-    byte_queue::connect(&b_blob, a_blob, account).inspect_err(|_| byte_queue::remove(&a_blob))?;
     let (uid, gid) = process_uid_gid(pid);
-    for blob in [a_blob, b_blob] {
-        register_unix_socket_meta(blob, clean_ty, pid);
+    let make = |blob, other| {
+        register_unix_socket_meta(blob, clean_ty, pid)?;
         note_peer(blob, (pid, uid, gid));
-    }
-    open_socketpair(a_blob, b_blob, ty, sv_ptr, pid).inspect_err(|_| {
+        byte_queue::connect(&blob, other, account)
+    };
+    let made = make(a_blob, b_blob).and_then(|()| make(b_blob, a_blob));
+    made.and_then(|()| open_socketpair(a_blob, b_blob, ty, sv_ptr, pid)).inspect_err(|_| {
         cleanup_closed_blob(a_blob);
         cleanup_closed_blob(b_blob);
     })
@@ -208,9 +208,9 @@ pub fn fs_unix_socket(domain: i32, ty: i32, protocol: i32, pid: u32) -> Result<i
         return Err(FsBridgeError::Invalid);
     }
     let blob_id = next_pseudo_blob(PSEUDO_SOCKET_TAG);
-    byte_queue::connect(&blob_id, BlobId([0u8; 32]), account_of_process(pid))?;
-    register_unix_socket_meta(blob_id, clean_ty, pid);
-    open_unix_socket(blob_id, ty, pid).inspect_err(|_| cleanup_closed_blob(blob_id))
+    register_unix_socket_meta(blob_id, clean_ty, pid)?;
+    let made = byte_queue::connect(&blob_id, BlobId([0u8; 32]), account_of_process(pid));
+    made.and_then(|()| open_unix_socket(blob_id, ty, pid)).inspect_err(|_| cleanup_closed_blob(blob_id))
 }
 
 fn open_unix_socket(blob_id: BlobId, ty: i32, pid: u32) -> Result<i64, FsBridgeError> {
@@ -257,7 +257,7 @@ pub fn fs_unix_bind(
 
     {
         let meta = UNIX_SOCKET_META.lock();
-        if let Some(m) = meta.iter().find(|m| m.blob_id == entry.blob_id) {
+        if let Some(m) = meta.get(&entry.blob_id) {
             if !m.bound_path.is_empty() {
                 return Err(FsBridgeError::Invalid);
             }
@@ -291,7 +291,7 @@ pub fn fs_unix_bind(
 
     {
         let mut meta = UNIX_SOCKET_META.lock();
-        if let Some(m) = meta.iter_mut().find(|m| m.blob_id == entry.blob_id) {
+        if let Some(m) = meta.get_mut(&entry.blob_id) {
             m.bound_path = normalized.clone();
         }
     }
@@ -394,7 +394,7 @@ pub fn fs_unix_connect(
         byte_queue::connect(&entry.blob_id, target_blob, account_of_process(pid))?;
         drop(_guard);
         let mut meta = UNIX_SOCKET_META.lock();
-        if let Some(m) = meta.iter_mut().find(|m| m.blob_id == entry.blob_id) {
+        if let Some(m) = meta.get_mut(&entry.blob_id) {
             m.peer_path = normalized;
             let (uid, gid) = process_uid_gid(pid);
             m.cred_pid = pid;
@@ -439,12 +439,17 @@ pub fn fs_unix_connect(
         .map_err(|_| FsBridgeError::NoMemory)?;
 
     // Each queue is counted for the one that writes into it: the caller, and whoever listens.
-    let host = UNIX_SOCKET_META.lock().iter().find(|m| m.blob_id == listener.listener_blob).map(|m| m.account);
+    let host = UNIX_SOCKET_META.lock().get(&listener.listener_blob).map(|m| m.account);
     let caller = account_of_process(pid);
     // What the caller asked for before there was anybody at the other end.
-    let asked = UNIX_SOCKET_META.lock().iter().find(|m| m.blob_id == entry.blob_id).map(|m| (m.sndbuf, m.rcvbuf));
-    byte_queue::connect(&server_blob, entry.blob_id, caller)?;
-    byte_queue::connect(&entry.blob_id, server_blob, host.unwrap_or(caller)).inspect_err(|_| byte_queue::remove(&server_blob))?;
+    let asked = UNIX_SOCKET_META.lock().get(&entry.blob_id).map(|m| (m.sndbuf, m.rcvbuf));
+    // The end that nobody has accepted yet is one more of the caller, and not of whoever listens.
+    register_unix_socket_meta(server_blob, 1, pid)?;
+    let connected = byte_queue::connect(&server_blob, entry.blob_id, caller).and_then(|()| byte_queue::connect(&entry.blob_id, server_blob, host.unwrap_or(caller)));
+    connected.inspect_err(|_| {
+        byte_queue::remove(&server_blob);
+        remove_unix_socket_meta(server_blob);
+    })?;
     if let Some((sndbuf, rcvbuf)) = asked {
         byte_queue::set_room(&server_blob, sndbuf as usize);
         byte_queue::set_room(&entry.blob_id, rcvbuf as usize);
@@ -457,13 +462,11 @@ pub fn fs_unix_connect(
     let (client_uid, client_gid) = process_uid_gid(pid);
     let (client_bound_path, server_cred) = {
         let mut meta = UNIX_SOCKET_META.lock();
-        let l_cred = meta
-            .iter()
-            .find(|m| m.blob_id == listener_blob)
+        let l_cred = meta.get(&listener_blob)
             .map(|m| (m.cred_pid, m.cred_uid, m.cred_gid, m.sock_type))
             .unwrap_or((pid, client_uid, client_gid, 1));
         let mut c_bound = Vec::new();
-        if let Some(cm) = meta.iter_mut().find(|m| m.blob_id == entry.blob_id) {
+        if let Some(cm) = meta.get_mut(&entry.blob_id) {
             cm.peer_path = normalized.clone();
             cm.cred_pid = pid;
             cm.cred_uid = client_uid;
@@ -472,10 +475,10 @@ pub fn fs_unix_connect(
         }
         (c_bound, l_cred)
     };
-    register_unix_socket_meta(server_blob, server_cred.3, server_cred.0);
     {
         let mut meta = UNIX_SOCKET_META.lock();
-        if let Some(sm) = meta.iter_mut().find(|m| m.blob_id == server_blob) {
+        if let Some(sm) = meta.get_mut(&server_blob) {
+            sm.sock_type = server_cred.3;
             sm.cred_pid = server_cred.0;
             sm.cred_uid = server_cred.1;
             sm.cred_gid = server_cred.2;
@@ -544,8 +547,7 @@ fn let_in(server_blob: BlobId, addr_ptr: u64, addr_len_ptr: u64, pid: u32) -> Re
     if addr_ptr != 0 && addr_len_ptr != 0 {
         let peer_path = UNIX_SOCKET_META
             .lock()
-            .iter()
-            .find(|m| m.blob_id == server_blob)
+            .get(&server_blob)
             .map(|m| m.peer_path.clone())
             .unwrap_or_default();
         write_sockaddr_un(addr_ptr, addr_len_ptr, &peer_path)?;
@@ -587,7 +589,7 @@ pub fn fs_unix_shutdown(fd: u32, how: i32, pid: u32) -> Result<i64, FsBridgeErro
     let shut_wr = how == 1 || how == 2;
     {
         let mut meta = UNIX_SOCKET_META.lock();
-        if let Some(m) = meta.iter_mut().find(|m| m.blob_id == entry.blob_id) {
+        if let Some(m) = meta.get_mut(&entry.blob_id) {
             if shut_rd {
                 m.shutdown_rd = true;
             }
@@ -596,7 +598,7 @@ pub fn fs_unix_shutdown(fd: u32, how: i32, pid: u32) -> Result<i64, FsBridgeErro
             }
         }
         if shut_wr && peer != BlobId([0u8; 32]) {
-            if let Some(pm) = meta.iter_mut().find(|m| m.blob_id == peer) {
+            if let Some(pm) = meta.get_mut(&peer) {
                 pm.peer_shutdown_wr = true;
             }
         }
@@ -627,8 +629,7 @@ pub fn fs_unix_getsockname(
     }
     let path = UNIX_SOCKET_META
         .lock()
-        .iter()
-        .find(|m| m.blob_id == entry.blob_id)
+        .get(&entry.blob_id)
         .map(|m| m.bound_path.clone())
         .unwrap_or_default();
     write_sockaddr_un(addr_ptr, addr_len_ptr, &path)?;
@@ -658,12 +659,10 @@ pub fn fs_unix_getpeername(
     }
     let path = {
         let meta = UNIX_SOCKET_META.lock();
-        meta.iter()
-            .find(|m| m.blob_id == peer)
+        meta.get(&peer)
             .map(|m| m.bound_path.clone())
             .or_else(|| {
-                meta.iter()
-                    .find(|m| m.blob_id == entry.blob_id)
+                meta.get(&entry.blob_id)
                     .map(|m| m.peer_path.clone())
             })
             .unwrap_or_default()
