@@ -111,6 +111,11 @@ pub fn peer(id: &BlobId) -> Result<BlobId, FsBridgeError> {
     QUEUES.lock().get(id).map(|queue| queue.peer)
 }
 
+/// Whether this pipe or socket is still there.
+pub fn exists(id: &BlobId) -> bool {
+    QUEUES.lock().place(id).is_some()
+}
+
 /// Bytes that wait to be read.
 pub fn len(id: &BlobId) -> usize {
     QUEUES.lock().get(id).map_or(0, |queue| queue.bytes.len())

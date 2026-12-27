@@ -1,5 +1,6 @@
 //! # syscall/fs_bridge/special/unix_socket/state.rs — `AF_UNIX` tables, readiness & abstract namespace
 
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use spin::Mutex;
 
@@ -8,16 +9,15 @@ use crate::fs::exofs::syscall::object_fd::OBJECT_TABLE;
 use crate::syscall::fs_bridge::*;
 use crate::syscall::validation::{copy_from_user, copy_to_user, read_user_typed, write_user_typed};
 
-use super::dgram::{dgram_queue_len, MAX_DGRAM_QUEUE_PACKETS};
+use super::dgram::{close_letter, dgram_queue_len, MAX_DGRAM_QUEUE_PACKETS};
 
 pub static SOCKET_PAYLOAD_LOCK: Mutex<()> = Mutex::new(());
-pub static CLOSED_SOCKETS: Mutex<Vec<BlobId>> = Mutex::new(Vec::new());
-
 pub const SOCKET_MAX_CAPACITY: usize = 131072;
 
+/// A socket that had this number is gone: its queue went with it.
 #[inline]
 pub fn is_socket_closed(blob_id: BlobId) -> bool {
-    CLOSED_SOCKETS.lock().iter().any(|b| *b == blob_id)
+    blob_id != BlobId([0u8; 32]) && !byte_queue::exists(&blob_id)
 }
 
 #[inline]
@@ -43,6 +43,8 @@ pub struct UnixSocketMeta {
     pub reuseaddr: bool,
     pub rcvbuf: u32,
     pub sndbuf: u32,
+    /// Datagrams that wait here. They go when the socket goes.
+    pub letters: VecDeque<UnixDgramPacket>,
 }
 
 impl UnixSocketMeta {
@@ -65,6 +67,7 @@ impl UnixSocketMeta {
             reuseaddr: false,
             rcvbuf: SOCKET_MAX_CAPACITY as u32,
             sndbuf: SOCKET_MAX_CAPACITY as u32,
+            letters: VecDeque::new(),
         }
     }
 }
@@ -113,11 +116,11 @@ pub(super) fn register_unix_socket_meta(blob_id: BlobId, sock_type: i32, pid: u3
     }
 }
 
-pub(super) fn remove_unix_socket_meta(blob_id: BlobId) {
+/// Forgets the socket, and gives back the letters that nobody will read: their descriptors have to be closed.
+pub(super) fn remove_unix_socket_meta(blob_id: BlobId) -> VecDeque<UnixDgramPacket> {
     let mut table = UNIX_SOCKET_META.lock();
-    if let Some(pos) = table.iter().position(|m| m.blob_id == blob_id) {
-        table.swap_remove(pos);
-    }
+    let place = table.iter().position(|m| m.blob_id == blob_id);
+    place.map(|pos| table.swap_remove(pos).letters).unwrap_or_default()
 }
 
 #[inline]
@@ -151,11 +154,13 @@ pub struct UnixListenerEntry {
 pub struct UnixDgramPacket {
     pub sender_path: Vec<u8>,
     pub data: Vec<u8>,
+    /// Descriptors that travel with it: `(object handle, flags)`, and who sent them.
+    pub fds: Vec<(u32, u32)>,
+    pub sender_pid: u32,
 }
 
 pub static UNIX_LISTENERS: Mutex<Vec<UnixListenerEntry>> = Mutex::new(Vec::new());
 pub static UNIX_DGRAM_ENDPOINTS: Mutex<Vec<(Vec<u8>, BlobId)>> = Mutex::new(Vec::new());
-pub static UNIX_DGRAM_QUEUES: Mutex<Vec<(BlobId, Vec<UnixDgramPacket>)>> = Mutex::new(Vec::new());
 /// Queued `SCM_RIGHTS` FDs: `(target_socket_blob, dup_obj_handle, fd_flags, sender_pid)`.
 pub static SOCKET_ANCILLARY_FDS: Mutex<Vec<(BlobId, u32, u32, u32)>> = Mutex::new(Vec::new());
 
@@ -200,44 +205,18 @@ pub fn on_socket_blob_closed(blob_id: BlobId) {
             }
         }
     }
-    {
-        let mut dgram_qs = UNIX_DGRAM_QUEUES.lock();
-        let mut i = 0;
-        while i < dgram_qs.len() {
-            if dgram_qs[i].0 == blob_id {
-                dgram_qs.swap_remove(i);
-            } else {
-                i += 1;
-            }
-        }
-    }
-
     let mut ancillary_handles = Vec::new();
     let mut peers_to_wake = Vec::new();
+    let mut letters = VecDeque::new();
     {
         let _guard = SOCKET_PAYLOAD_LOCK.lock();
         for &s_blob in &to_close {
             let peer = byte_queue::peer(&s_blob).unwrap_or(BlobId([0u8; 32]));
             byte_queue::remove(&s_blob);
-            remove_unix_socket_meta(s_blob);
+            letters.append(&mut remove_unix_socket_meta(s_blob));
 
-            {
-                let mut closed = CLOSED_SOCKETS.lock();
-                if let Some(pos) = closed.iter().position(|b| *b == s_blob) {
-                    closed.swap_remove(pos);
-                }
-                if peer != BlobId([0u8; 32]) {
-                    if let Some(peer_pos) = closed.iter().position(|b| *b == peer) {
-                        closed.swap_remove(peer_pos);
-                    } else {
-                        if closed.try_reserve(1).is_ok() {
-                            closed.push(s_blob);
-                        }
-                        if peers_to_wake.try_reserve(1).is_ok() {
-                            peers_to_wake.push(peer);
-                        }
-                    }
-                }
+            if peer != BlobId([0u8; 32]) && peers_to_wake.try_reserve(1).is_ok() {
+                peers_to_wake.push(peer);
             }
 
             {
@@ -267,6 +246,7 @@ pub fn on_socket_blob_closed(blob_id: BlobId) {
             }
         }
     }
+    letters.into_iter().for_each(close_letter);
     for peer in peers_to_wake {
         notify_io_event(Some(peer));
     }

@@ -9,8 +9,9 @@ use crate::syscall::fs_bridge::*;
 use crate::syscall::validation::{copy_to_user, read_user_typed, write_user_typed};
 
 use super::state::{
-    append_socket_payload_locked, is_socket_peer_closed_locked,
+    append_socket_payload_locked, is_socket_peer_closed_locked, write_sockaddr_un, UnixDgramPacket,
 };
+use super::dgram::{close_letter, letter_target, put_letter_back, send_letter, take_letter, MAX_DGRAM_PACKET_SIZE};
 
 /// S3 strict inflight ancillary FD quotas (anti-DoS / anti-FD-exhaustion).
 pub const MAX_INFLIGHT_FDS_PER_SOCKET: usize = 16;
@@ -183,11 +184,21 @@ pub fn fs_unix_sendmsg(
         }
         return Err(FsBridgeError::BrokenPipe);
     }
-    let peer = socket_peer_blob(entry.blob_id)?;
+    let msg = read_user_typed::<UnixMsghdr>(msg_ptr).map_err(|_| FsBridgeError::Fault)?;
+    if msg.msg_iovlen > 1024 {
+        return Err(FsBridgeError::Invalid);
+    }
+    let is_letter = socket_is_dgram(entry.blob_id);
+    // Only a letter names where it goes.
+    let peer = if is_letter {
+        letter_target(entry.blob_id, msg.msg_name, msg.msg_namelen.into(), pid)?
+    } else {
+        socket_peer_blob(entry.blob_id)?
+    };
     if peer == BlobId([0u8; 32]) {
         return Err(FsBridgeError::NotConnected);
     }
-    if is_socket_closed(peer) {
+    if is_socket_closed(peer) && !is_letter {
         if !nosignal {
             let _ = crate::process::signal::delivery::send_signal_to_pid(
                 crate::process::core::pid::Pid(pid),
@@ -195,10 +206,6 @@ pub fn fs_unix_sendmsg(
             );
         }
         return Err(FsBridgeError::BrokenPipe);
-    }
-    let msg = read_user_typed::<UnixMsghdr>(msg_ptr).map_err(|_| FsBridgeError::Fault)?;
-    if msg.msg_iovlen > 1024 {
-        return Err(FsBridgeError::Invalid);
     }
 
     let mut payload = Vec::new();
@@ -208,6 +215,10 @@ pub fn fs_unix_sendmsg(
             .checked_add(i.saturating_mul(size_of::<LinuxIovec>() as u64))
             .ok_or(FsBridgeError::Fault)?;
         let iov = read_user_typed::<LinuxIovec>(addr).map_err(|_| FsBridgeError::Fault)?;
+        // A letter goes whole: one that is too long is refused before anything is kept for it.
+        if is_letter && iov.iov_len > (MAX_DGRAM_PACKET_SIZE - payload.len()) as u64 {
+            return Err(FsBridgeError::MsgSize);
+        }
         if iov.iov_len != 0 {
             let chunk = read_user_bytes(iov.iov_base, iov.iov_len as usize)?;
             payload
@@ -283,6 +294,10 @@ pub fn fs_unix_sendmsg(
         }
     }
 
+    if is_letter {
+        return send_letter_with_rights(entry.blob_id, peer, &payload, &staged_fds, nonblock, nosignal, pid);
+    }
+
     loop {
         let gen = io_wait_gen();
         let _guard = SOCKET_PAYLOAD_LOCK.lock();
@@ -300,9 +315,10 @@ pub fn fs_unix_sendmsg(
         let result = if staged_fds.is_empty() {
             append_socket_payload_locked(peer, &payload)
         } else {
+            let in_letters = inflight_in_letters(peer, pid).1;
             let mut q = SOCKET_ANCILLARY_FDS.lock();
             let existing_sock = q.iter().filter(|(b, _, _, _)| *b == peer).count();
-            let existing_pid = q.iter().filter(|(_, _, _, sp)| *sp == pid).count();
+            let existing_pid = in_letters + q.iter().filter(|(_, _, _, sp)| *sp == pid).count();
             if existing_sock.saturating_add(staged_fds.len()) > MAX_INFLIGHT_FDS_PER_SOCKET
                 || existing_pid.saturating_add(staged_fds.len()) > MAX_INFLIGHT_FDS_PER_PID
             {
@@ -347,16 +363,197 @@ pub fn fs_unix_sendmsg(
     }
 }
 
-fn fail_recvmsg(
-    guard: spin::MutexGuard<'_, ()>,
+/// Descriptors that wait in letters: in the box of `target`, and from `pid` anywhere.
+fn inflight_in_letters(target: BlobId, pid: u32) -> (usize, usize) {
+    let table = UNIX_SOCKET_META.lock();
+    table.iter().fold((0, 0), |(here, from), socket| {
+        let in_box = |letter: &UnixDgramPacket| if socket.blob_id == target { letter.fds.len() } else { 0 };
+        let of_pid = |letter: &UnixDgramPacket| if letter.sender_pid == pid { letter.fds.len() } else { 0 };
+        (here + socket.letters.iter().map(in_box).sum::<usize>(), from + socket.letters.iter().map(of_pid).sum::<usize>())
+    })
+}
+
+/// The letter of a `sendmsg`, with the descriptors that are `staged` for it.
+fn send_letter_with_rights(
+    from: BlobId,
+    to: BlobId,
+    payload: &[u8],
+    staged: &[(BlobId, u32, u32, u32)],
+    nonblock: bool,
+    nosignal: bool,
     pid: u32,
-    received: &[(i32, u32)],
-    has_fd_table: bool,
-    err: FsBridgeError,
-) -> FsBridgeError {
-    drop(guard);
-    rollback_received_fds(pid, received, has_fd_table);
-    err
+) -> Result<i64, FsBridgeError> {
+    let mut fds = Vec::new();
+    if fds.try_reserve_exact(staged.len()).is_err() {
+        rollback_staged_ancillary(staged);
+        return Err(FsBridgeError::NoMemory);
+    }
+    fds.extend(staged.iter().map(|&(_, handle, flags, _)| (handle, flags)));
+    let (here, mine) = inflight_in_letters(to, pid);
+    let mine = mine + SOCKET_ANCILLARY_FDS.lock().iter().filter(|(_, _, _, sender)| *sender == pid).count();
+    let is_too_many = !fds.is_empty() && (here + fds.len() > MAX_INFLIGHT_FDS_PER_SOCKET || mine + fds.len() > MAX_INFLIGHT_FDS_PER_PID);
+    let sent = if is_too_many {
+        Err(FsBridgeError::TooManyFds)
+    } else {
+        send_letter(from, to, payload, &mut fds, nonblock, nosignal, pid)
+    };
+    if sent.is_err() {
+        rollback_staged_ancillary(staged);
+    }
+    sent
+}
+
+/// Copies the bytes to the places that a message names. Returns how many found one.
+fn scatter(msg: &UnixMsghdr, data: &[u8]) -> Result<usize, FsBridgeError> {
+    let mut copied = 0usize;
+    for i in 0..msg.msg_iovlen {
+        if copied >= data.len() {
+            break;
+        }
+        let addr = msg
+            .msg_iov
+            .checked_add(i.saturating_mul(size_of::<LinuxIovec>() as u64))
+            .ok_or(FsBridgeError::Fault)?;
+        let iov = read_user_typed::<LinuxIovec>(addr).map_err(|_| FsBridgeError::Fault)?;
+        let chunk = (data.len() - copied).min(iov.iov_len as usize);
+        if chunk != 0 {
+            copy_to_user(iov.iov_base as *mut u8, data[copied..copied + chunk].as_ptr(), chunk)
+                .map_err(|_| FsBridgeError::Fault)?;
+            copied += chunk;
+        }
+    }
+    Ok(copied)
+}
+
+/// How many descriptors the program has room for.
+fn room_for_descriptors(msg: &UnixMsghdr) -> usize {
+    if msg.msg_control != 0 && msg.msg_controllen >= 16 {
+        ((msg.msg_controllen as usize).saturating_sub(16)) / 4
+    } else {
+        0
+    }
+}
+
+/// Gives these descriptors to `pid`, and says so in the message. On an error none is left to the program; the
+/// ones of `handles` stay with the caller.
+fn give_rights(pid: u32, msg: &mut UnixMsghdr, handles: &[(u32, u32)], cloexec: bool) -> Result<Vec<(i32, u32)>, FsBridgeError> {
+    let has_fd_table = process_has_fd_table(pid);
+    let mut received: Vec<(i32, u32)> = Vec::new();
+    let room = msg.msg_controllen as usize;
+    msg.msg_controllen = 0;
+    if handles.is_empty() {
+        return Ok(received);
+    }
+    received.try_reserve_exact(handles.len()).map_err(|_| FsBridgeError::NoMemory)?;
+    for &(obj_handle, fd_flags) in handles {
+        let dup_handle = match OBJECT_TABLE.dup_transferred(obj_handle, pid as u64) {
+            Ok(handle) => handle,
+            Err(err) => {
+                rollback_received_fds(pid, &received, has_fd_table);
+                return Err(exofs_to_bridge_error(err));
+            }
+        };
+        let new_flags = if cloexec { fd_flags | O_CLOEXEC } else { fd_flags };
+        let new_fd = if has_fd_table {
+            let Some(installed) = install_process_fd(pid, dup_handle as u64, new_flags) else {
+                let _ = close_object_handle_with_cleanup(dup_handle);
+                rollback_received_fds(pid, &received, has_fd_table);
+                return Err(FsBridgeError::NoMemory);
+            };
+            installed
+        } else {
+            dup_handle as i32
+        };
+        received.push((new_fd, dup_handle));
+    }
+    let cmsg_len = 16 + received.len() * 4;
+    let aligned_len = ((cmsg_len + 7) & !7).min(room);
+    let mut cmsg_bytes = Vec::new();
+    if cmsg_bytes.try_reserve_exact(aligned_len).is_err() {
+        rollback_received_fds(pid, &received, has_fd_table);
+        return Err(FsBridgeError::NoMemory);
+    }
+    cmsg_bytes.resize(aligned_len, 0);
+    cmsg_bytes[0..8].copy_from_slice(&cmsg_len.to_ne_bytes());
+    cmsg_bytes[8..12].copy_from_slice(&1i32.to_ne_bytes());
+    cmsg_bytes[12..16].copy_from_slice(&1i32.to_ne_bytes());
+    for (idx, &(rfd, _)) in received.iter().enumerate() {
+        let off = 16 + idx * 4;
+        cmsg_bytes[off..off + 4].copy_from_slice(&rfd.to_ne_bytes());
+    }
+    if copy_to_user(msg.msg_control as *mut u8, cmsg_bytes.as_ptr(), aligned_len).is_err() {
+        rollback_received_fds(pid, &received, has_fd_table);
+        return Err(FsBridgeError::Fault);
+    }
+    msg.msg_controllen = aligned_len as u64;
+    Ok(received)
+}
+
+/// Fills a message with one letter: its bytes, the name of its sender, its descriptors.
+fn fill_message(
+    pid: u32,
+    msg_ptr: u64,
+    mut msg: UnixMsghdr,
+    letter: &UnixDgramPacket,
+    flags: u32,
+) -> Result<i64, FsBridgeError> {
+    const MSG_CTRUNC: i32 = 0x08;
+    const MSG_TRUNC: u32 = 0x20;
+    let copied = scatter(&msg, &letter.data)?;
+    msg.msg_flags = if copied < letter.data.len() { MSG_TRUNC as i32 } else { 0 };
+    if msg.msg_name != 0 {
+        // The size of the name is read and written where the program keeps it.
+        let length_at = msg_ptr.checked_add(8).ok_or(FsBridgeError::Fault)?;
+        write_sockaddr_un(msg.msg_name, length_at, &letter.sender_path)?;
+        msg.msg_namelen = read_user_typed::<u32>(length_at).map_err(|_| FsBridgeError::Fault)?;
+    }
+    let take = letter.fds.len().min(room_for_descriptors(&msg));
+    if letter.fds.len() > take {
+        msg.msg_flags |= MSG_CTRUNC;
+    }
+    let received = give_rights(pid, &mut msg, &letter.fds[..take], (flags & 0x4000_0000) != 0)?;
+    if write_user_typed(msg_ptr, msg).is_err() {
+        rollback_received_fds(pid, &received, process_has_fd_table(pid));
+        return Err(FsBridgeError::Fault);
+    }
+    Ok(if (flags & MSG_TRUNC) != 0 { letter.data.len() as i64 } else { copied as i64 })
+}
+
+/// `recvmsg` on a socket that takes letters.
+fn receive_letter(
+    blob: BlobId,
+    pid: u32,
+    msg_ptr: u64,
+    msg: UnixMsghdr,
+    flags: u32,
+    nonblock: bool,
+) -> Result<i64, FsBridgeError> {
+    let consume = (flags & 0x02) == 0;
+    loop {
+        let gen = io_wait_gen();
+        if let Some(letter) = take_letter(blob, consume)? {
+            let got = fill_message(pid, msg_ptr, msg, &letter, flags);
+            if consume {
+                if got.is_err() {
+                    put_letter_back(blob, letter);
+                } else {
+                    close_letter(letter);
+                    notify_io_event(Some(blob));
+                }
+            }
+            return got;
+        }
+        if socket_is_read_shutdown(blob) {
+            let mut msg = msg;
+            (msg.msg_controllen, msg.msg_flags) = (0, 0);
+            write_user_typed(msg_ptr, msg).map_err(|_| FsBridgeError::Fault)?;
+            return Ok(0);
+        }
+        if nonblock {
+            return Err(FsBridgeError::WouldBlock);
+        }
+        let _ = wait_for_io_event(gen, None, 1_000_000_000)?;
+    }
 }
 
 /// `recvmsg` on `AF_UNIX` socket with `SCM_RIGHTS` support.
@@ -393,6 +590,9 @@ pub fn fs_unix_recvmsg(
 
     let consume = (flags & 0x02) == 0;
     let nonblock = ((resolved.flags | entry.flags) & O_NONBLOCK) != 0 || (flags & 0x40) != 0;
+    if socket_is_dgram(entry.blob_id) {
+        return receive_letter(entry.blob_id, pid, msg_ptr, msg, flags, nonblock);
+    }
     loop {
         let gen = io_wait_gen();
         let _guard = SOCKET_PAYLOAD_LOCK.lock();
@@ -421,135 +621,25 @@ pub fn fs_unix_recvmsg(
             continue;
         }
 
-        let mut copied = 0usize;
-        for i in 0..msg.msg_iovlen {
-            if copied >= data.len() {
-                break;
-            }
-            let addr = msg
-                .msg_iov
-                .checked_add(i.saturating_mul(size_of::<LinuxIovec>() as u64))
-                .ok_or(FsBridgeError::Fault)?;
-            let iov = read_user_typed::<LinuxIovec>(addr).map_err(|_| FsBridgeError::Fault)?;
-            let chunk = (data.len() - copied).min(iov.iov_len as usize);
-            if chunk != 0 {
-                copy_to_user(
-                    iov.iov_base as *mut u8,
-                    data[copied..copied + chunk].as_ptr(),
-                    chunk,
-                )
-                .map_err(|_| FsBridgeError::Fault)?;
-                copied += chunk;
-            }
-        }
+        let copied = scatter(&msg, &data)?;
 
-        let has_fd_table = process_has_fd_table(pid);
-        let mut received_fds: Vec<(i32, u32)> = Vec::new();
         let mut out_msg_flags: i32 = 0;
-        let mut delivered_fd_count = 0usize;
+        let mut given: Vec<(u32, u32)> = Vec::new();
         if consume && !matching.is_empty() {
-            let max_fds = if msg.msg_control != 0 && msg.msg_controllen >= 16 {
-                ((msg.msg_controllen as usize).saturating_sub(16)) / 4
-            } else {
-                0
-            };
-            let take = matching.len().min(max_fds);
+            let take = matching.len().min(room_for_descriptors(&msg));
             if matching.len() > take {
                 out_msg_flags |= 0x08;
             }
-            for &(obj_handle, fd_flags) in matching.iter().take(take) {
-                let dup_handle = match OBJECT_TABLE.dup_transferred(obj_handle, pid as u64) {
-                    Ok(h) => h,
-                    Err(err) => {
-                        return Err(fail_recvmsg(
-                            _guard,
-                            pid,
-                            &received_fds,
-                            has_fd_table,
-                            exofs_to_bridge_error(err),
-                        ));
-                    }
-                };
-                let new_flags = if (flags & 0x4000_0000) != 0 {
-                    fd_flags | O_CLOEXEC
-                } else {
-                    fd_flags
-                };
-                let new_fd = if has_fd_table {
-                    let Some(installed) = install_process_fd(pid, dup_handle as u64, new_flags)
-                    else {
-                        drop(_guard);
-                        let _ = close_object_handle_with_cleanup(dup_handle);
-                        rollback_received_fds(pid, &received_fds, has_fd_table);
-                        return Err(FsBridgeError::NoMemory);
-                    };
-                    installed
-                } else {
-                    dup_handle as i32
-                };
-                if received_fds.try_reserve(1).is_err() {
-                    drop(_guard);
-                    rollback_received_fds(pid, &[(new_fd, dup_handle)], has_fd_table);
-                    rollback_received_fds(pid, &received_fds, has_fd_table);
-                    return Err(FsBridgeError::NoMemory);
-                }
-                received_fds.push((new_fd, dup_handle));
-            }
-            delivered_fd_count = received_fds.len();
-
-            if !received_fds.is_empty() {
-                let cmsg_len = 16 + received_fds.len() * 4;
-                let aligned_len = ((cmsg_len + 7) & !7).min(msg.msg_controllen as usize);
-                let mut cmsg_bytes = Vec::new();
-                if cmsg_bytes.try_reserve_exact(aligned_len).is_err() {
-                    return Err(fail_recvmsg(
-                        _guard,
-                        pid,
-                        &received_fds,
-                        has_fd_table,
-                        FsBridgeError::NoMemory,
-                    ));
-                }
-                cmsg_bytes.resize(aligned_len, 0);
-                cmsg_bytes[0..8].copy_from_slice(&cmsg_len.to_ne_bytes());
-                cmsg_bytes[8..12].copy_from_slice(&1i32.to_ne_bytes());
-                cmsg_bytes[12..16].copy_from_slice(&1i32.to_ne_bytes());
-                for (idx, &(rfd, _)) in received_fds.iter().enumerate() {
-                    let off = 16 + idx * 4;
-                    cmsg_bytes[off..off + 4].copy_from_slice(&rfd.to_ne_bytes());
-                }
-                if copy_to_user(
-                    msg.msg_control as *mut u8,
-                    cmsg_bytes.as_ptr(),
-                    aligned_len,
-                )
-                .is_err()
-                {
-                    return Err(fail_recvmsg(
-                        _guard,
-                        pid,
-                        &received_fds,
-                        has_fd_table,
-                        FsBridgeError::Fault,
-                    ));
-                }
-                msg.msg_controllen = aligned_len as u64;
-            } else {
-                msg.msg_controllen = 0;
-            }
-        } else {
-            msg.msg_controllen = 0;
+            given.extend_from_slice(&matching[..take]);
         }
+        let received = give_rights(pid, &mut msg, &given, (flags & 0x4000_0000) != 0)?;
+        let delivered_fd_count = received.len();
 
         msg.msg_flags = out_msg_flags;
         if write_user_typed(msg_ptr, msg).is_err() {
-            return Err(fail_recvmsg(
-                _guard,
-                pid,
-                &received_fds,
-                has_fd_table,
-                FsBridgeError::Fault,
-            ));
+            drop(_guard);
+            rollback_received_fds(pid, &received, process_has_fd_table(pid));
+            return Err(FsBridgeError::Fault);
         }
 
         let peer = byte_queue::peer(&entry.blob_id).unwrap_or(BlobId([0u8; 32]));

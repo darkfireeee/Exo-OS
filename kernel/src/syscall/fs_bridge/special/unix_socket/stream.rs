@@ -518,6 +518,14 @@ pub fn fs_unix_accept(
         }
         let _ = wait_for_io_event(gen, None, 1_000_000_000)?;
     };
+    let_in(server_blob, addr_ptr, addr_len_ptr, pid).inspect_err(|_| {
+        // Nobody else will ever hold this end: whoever is at the other one learns that now.
+        cleanup_closed_blob(server_blob)
+    })
+}
+
+/// Gives the program the end of a connection that it has accepted, and the name of who called.
+fn let_in(server_blob: BlobId, addr_ptr: u64, addr_len_ptr: u64, pid: u32) -> Result<i64, FsBridgeError> {
     if addr_ptr != 0 && addr_len_ptr != 0 {
         let peer_path = UNIX_SOCKET_META
             .lock()
