@@ -5,7 +5,7 @@
 // Layer 0 — no external dependency except `spin`.
 
 use super::shared::SharedPages;
-use crate::memory::core::{PageFlags, VirtAddr};
+use crate::memory::core::{Frame, PageFlags, VirtAddr};
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -78,10 +78,28 @@ impl core::fmt::Debug for VmaFlags {
     }
 }
 
+/// The answer for a page of a shared mapping of a file that was not there from the start.
+pub enum FilePage {
+    Here(Frame),
+    /// The file ends before: the program may not touch this.
+    PastTheEnd,
+    NoMemory,
+}
+
 /// What a file shows in memory. It is kept as long as an area shows it.
 pub trait FilePages: Send + Sync {
     /// Writes a whole page: what the file has at `offset`, and zeros after its end.
     fn fill(&self, offset: u64, page: &mut [u8; crate::memory::core::PAGE_SIZE]);
+
+    /// The page at `offset` that everybody who maps the file sees. `give` provides a page full of zeros.
+    fn shared_page(&self, _offset: u64, _give: &dyn Fn() -> Option<Frame>) -> FilePage {
+        FilePage::PastTheEnd
+    }
+
+    /// Pages that this mapping makes the machine keep.
+    fn held_pages(&self) -> u64 {
+        0
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

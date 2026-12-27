@@ -4,9 +4,10 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
 
-use crate::memory::core::{PageFlags, VirtAddr, PAGE_SIZE};
+use crate::memory::core::{AllocFlags, PageFlags, VirtAddr, PAGE_SIZE};
+use crate::memory::physical::allocator::buddy;
 use crate::memory::virt::address_space::UserAddressSpace;
-use crate::memory::virt::vma::{FilePages, VmaBacking, VmaDescriptor, VmaFlags};
+use crate::memory::virt::vma::{FilePage, FilePages, VmaBacking, VmaDescriptor, VmaFlags};
 
 use super::munmap_shootdown::do_munmap_range_in_as;
 use super::{
@@ -118,17 +119,30 @@ fn show_shared_pages(user_as: &UserAddressSpace, start: VirtAddr, end: VirtAddr)
         let (to, offset, page_flags, pages) = user_as
             .with_vma(cursor, |vma| (vma.end.min(end), vma.offset_of(cursor), vma.page_flags, vma.pages.clone()))
             .ok_or(MmapError::NotMapped)?;
-        // Those of a file are always there.
-        let Some(pages) = pages else {
-            cursor = to;
-            continue;
+        let file = user_as.with_vma(cursor, |vma| vma.file.clone()).flatten();
+        // The last pages belong to the kernel.
+        let give = || {
+            crate::process::oom::page_for_system_call()
+                .then(|| buddy::alloc_pages(0, AllocFlags::ZEROED).ok())
+                .flatten()
         };
         for page in 0..(to.as_u64() - cursor.as_u64()) / PAGE_SIZE as u64 {
             let at = VirtAddr::new(cursor.as_u64() + page * PAGE_SIZE as u64);
             if user_as.translate(at).is_some() {
                 continue;
             }
-            let frame = pages.page(offset / PAGE_SIZE as u64 + page).ok_or(MmapError::AllocFailed)?;
+            let in_object = offset + page * PAGE_SIZE as u64;
+            let frame = match (&pages, &file) {
+                (Some(pages), _) => pages.page(in_object / PAGE_SIZE as u64, give),
+                (None, Some(file)) => match file.shared_page(in_object, &give) {
+                    FilePage::Here(frame) => Some(frame),
+                    // Past the end of the file: there is nothing to show.
+                    FilePage::PastTheEnd => continue,
+                    FilePage::NoMemory => None,
+                },
+                (None, None) => continue,
+            };
+            let frame = frame.ok_or(MmapError::AllocFailed)?;
             // SAFETY: inside an area of this program, whose pages these are.
             unsafe { user_as.map_page(at, frame, page_flags, &PtAllocOnly) }.map_err(|_| MmapError::AllocFailed)?;
         }
@@ -187,8 +201,8 @@ fn do_mmap_in_as(
     Ok(start.as_u64() as usize)
 }
 
-/// Maps a slice of shared physical frames (e.g. file-backed or memfd `MAP_SHARED`)
-/// into the current user address space. `may_write`: the process may write to the object.
+/// Maps a file or a `memfd` shared into the current user address space. `frames`: its first pages; the others
+/// come from `file` when they are touched. `may_write`: the process may write to the object.
 pub fn do_mmap_shared_frames(
     addr: u64,
     len: usize,
@@ -198,7 +212,7 @@ pub fn do_mmap_shared_frames(
     file: Arc<dyn FilePages>,
     may_write: bool,
 ) -> Result<usize, MmapError> {
-    if len == 0 || frames.is_empty() {
+    if len == 0 {
         return Err(MmapError::InvalidLength);
     }
     if prot & PROT_WRITE != 0 && !may_write {
@@ -214,10 +228,6 @@ pub fn do_mmap_shared_frames(
         .ok_or(MmapError::InvalidLength)?
         & !(PAGE_SIZE - 1);
     let n_pages = len_aligned / PAGE_SIZE;
-    if frames.len() < n_pages {
-        return Err(MmapError::InvalidLength);
-    }
-
     let (start, end) = resolve_mmap_range(user_as, addr, len_aligned, flags)?;
 
     let page_flags = prot_to_page_flags(prot) | PageFlags::PINNED;

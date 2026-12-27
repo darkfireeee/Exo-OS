@@ -410,4 +410,22 @@ mod tests {
         let _ = handle_page_fault(&FaultContext::new(vaddr, FaultCause::Write, false).with_vma(&vma), &alloc);
         assert!(FAULT_STATS.cow_breaks.load(Ordering::Relaxed) > breaks);
     }
+
+    /// The page of shared memory comes from who checks what is left for the kernel, like any other.
+    #[test]
+    fn a_shared_page_is_asked_for_like_any_other() {
+        let start = VirtAddr::new(0x4000_0000);
+        let mut vma = VmaDescriptor::new(
+            start,
+            VirtAddr::new(0x4000_1000),
+            VmaFlags::SHARED | VmaFlags::ANONYMOUS | VmaFlags::READ | VmaFlags::WRITE,
+            PageFlags::PRESENT | PageFlags::USER | PageFlags::WRITABLE | PageFlags::NO_EXECUTE,
+            VmaBacking::Shared,
+        );
+        vma.pages = Some(Default::default());
+        let alloc = MockFaultAllocator::new(0);
+        let result = handle_page_fault(&FaultContext::new(start, FaultCause::Write, false).with_vma(&vma), &alloc);
+        assert!(result.is_handled(), "{result:?}");
+        assert_eq!(alloc.alloc_calls.load(Ordering::Relaxed), 1);
+    }
 }

@@ -428,7 +428,11 @@ impl UserAddressSpace {
     /// Pages shared with others that the end of this process would help to free.
     pub fn shared_pages(&self) -> u64 {
         let inner = self.inner.lock();
-        let share = |vma: &VmaDescriptor| vma.pages.as_ref().map_or(0, |pages| pages.used() / Arc::strong_count(pages) as u64);
+        let share = |vma: &VmaDescriptor| {
+            let anonymous = vma.pages.as_ref().map_or(0, |pages| pages.used() / Arc::strong_count(pages) as u64);
+            let of_files = vma.file.as_ref().map_or(0, |file| file.held_pages() / Arc::strong_count(file) as u64);
+            anonymous + of_files
+        };
         inner.vma_tree.iter().map(share).sum()
     }
 

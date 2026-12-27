@@ -38,6 +38,16 @@
 
 ---
 
+## The pages of the kernel, and shared mappings
+
+The last pages of the machine are kept for the kernel (`process/oom.rs`, `kernel_reserve_pages`). Every page that a
+program gets is checked against it, shared memory too: the page of `MAP_SHARED` comes from the same allocator of the
+fault handler as any other, and the program that holds the most dies when nothing is left.
+
+A shared mapping of a file takes at once only the pages that the file holds, 4096 at most; the others come when they
+are touched, and a page past the end of the file is a `SIGSEGV`. A copy that is too large for what is left
+(`MAP_PRIVATE` of a file, `mremap` by copy) is refused with `ENOMEM` before anything is done.
+
 ## Verified 48-bit x86_64 Virtual Memory Layout (`core/layout.rs`)
 
 All boundaries are verified at compile time with `const _: () = assert!(...)`.

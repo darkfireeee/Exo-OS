@@ -1,9 +1,12 @@
 //! Pages of files that several programs have in their memory.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use core::mem::size_of;
 use spin::Mutex;
+
+use crate::memory::core::Frame;
+use crate::memory::virt::vma::FilePage;
 
 use crate::fs::exofs::cache::BLOB_CACHE;
 use crate::fs::exofs::core::{BlobId, ExofsError};
@@ -28,7 +31,24 @@ pub struct SharedBlobPage {
 pub(super) struct PagesInUse {
     pub(super) blob: BlobId,
     pub(super) first: u64,
+    /// Pages from `first` on, taken when the file was mapped.
     pub(super) count: u64,
+    /// Those that were touched since.
+    pub(super) later: Mutex<BTreeSet<u64>>,
+    pub(super) mapper: u32,
+}
+
+impl PagesInUse {
+    /// Pages of the area that start at `first`, of a file of `len` bytes, that are taken at once: the others
+    /// come when they are touched, so that one call neither lasts long nor takes what the file does not have.
+    pub(super) fn at_once(area: u64, first: u64, len: u64) -> u64 {
+        const MOST: u64 = 4096;
+        area.min(len.div_ceil(4096).saturating_sub(first)).min(MOST)
+    }
+
+    fn holds(&self, index: u64) -> bool {
+        (self.first..self.first + self.count).contains(&index) || self.later.lock().contains(&index)
+    }
 }
 
 /// Pages that nobody uses any more: they are written in their file, then given back, by the next one who maps a file or saves.
@@ -51,22 +71,52 @@ impl Drop for Saving {
 impl Drop for PagesInUse {
     fn drop(&mut self) {
         let mut table = SHARED_BLOB_FRAMES.lock();
-        for (_, page) in table.0.range_mut((self.blob, self.first)..(self.blob, self.first + self.count)) {
+        let let_go = |page: &mut SharedBlobPage| {
             page.users = page.users.saturating_sub(1);
             if page.users == 0 {
                 UNUSED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            }
+        };
+        table.0.range_mut((self.blob, self.first)..(self.blob, self.first + self.count)).for_each(|(_, page)| let_go(page));
+        for &index in self.later.lock().iter() {
+            if let Some(page) = table.0.get_mut(&(self.blob, index)) {
+                let_go(page);
             }
         }
     }
 }
 
 impl crate::memory::virt::vma::FilePages for PagesInUse {
-    /// Never asked: an area that is shared has all its pages from the start.
+    /// Never asked: the pages of an area that is shared are those of the table, see `shared_page`.
     fn fill(&self, offset: u64, page: &mut [u8; 4096]) {
         page.fill(0);
         if let Ok(bytes) = read_with_memory(&self.blob, offset as usize, page.len()) {
             page[..bytes.len()].copy_from_slice(&bytes);
         }
+    }
+
+    fn shared_page(&self, offset: u64, give: &dyn Fn() -> Option<Frame>) -> FilePage {
+        let index = offset / 4096;
+        if blob_len(&self.blob).map_or(true, |len| offset >= len as u64) {
+            return FilePage::PastTheEnd;
+        }
+        if self.holds(index) {
+            return match SHARED_BLOB_FRAMES.lock().0.get(&(self.blob, index)) {
+                Some(page) => FilePage::Here(page.frame),
+                None => FilePage::PastTheEnd,
+            };
+        }
+        match get_or_alloc_shared_blob_frame(self.blob, index, self.mapper, give) {
+            Ok(frame) => {
+                self.later.lock().insert(index);
+                FilePage::Here(frame)
+            }
+            Err(_) => FilePage::NoMemory,
+        }
+    }
+
+    fn held_pages(&self) -> u64 {
+        self.count + self.later.lock().len() as u64
     }
 }
 
@@ -148,7 +198,8 @@ pub fn get_or_alloc_shared_blob_frame(
     blob_id: BlobId,
     page_idx: u64,
     mapper_pid: u32,
-) -> Result<crate::memory::core::Frame, crate::memory::virt::mmap::MmapError> {
+    give: &dyn Fn() -> Option<Frame>,
+) -> Result<Frame, crate::memory::virt::mmap::MmapError> {
     use crate::memory::virt::mmap::MmapError;
 
     let offset = (page_idx as usize).saturating_mul(4096);
@@ -176,11 +227,8 @@ pub fn get_or_alloc_shared_blob_frame(
         }
     };
 
-    let frame = crate::memory::physical::allocator::buddy::alloc_pages(
-        0,
-        crate::memory::AllocFlags::ZEROED,
-    )
-    .map_err(|_| crate::memory::virt::mmap::MmapError::AllocFailed)?;
+    // A page full of zeros. None when only those of the kernel are left.
+    let frame = give().ok_or(MmapError::AllocFailed)?;
 
     if !content.is_empty() {
         // SAFETY: `page_address` points to a freshly allocated 4 KiB frame in the physmap.
@@ -294,5 +342,21 @@ pub fn sync_blob_write_to_shared_frames(blob_id: &BlobId, start: usize, bytes: &
                 core::ptr::copy_nonoverlapping(bytes[src_off..].as_ptr(), dst, copy_len);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod at_once_tests {
+    use super::PagesInUse;
+
+    /// One call maps a file of one byte on 16 GiB: it takes one page, not the memory of the machine.
+    #[test]
+    fn a_mapping_takes_at_once_no_more_than_the_file_holds() {
+        const HUGE: u64 = 1 << 22;
+        assert_eq!(PagesInUse::at_once(HUGE, 0, 1), 1);
+        assert_eq!(PagesInUse::at_once(HUGE, 1, 4096), 0);
+        assert_eq!(PagesInUse::at_once(HUGE, 0, 0), 0);
+        assert_eq!(PagesInUse::at_once(2, 0, 1 << 30), 2);
+        assert_eq!(PagesInUse::at_once(HUGE, 0, 1 << 34), 4096);
     }
 }

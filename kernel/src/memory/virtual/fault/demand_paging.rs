@@ -13,7 +13,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use super::handler::FaultAllocator;
 use super::{FaultContext, FaultResult};
 use crate::memory::core::{phys_to_virt, PageFlags, VirtAddr, PAGE_SIZE};
-use crate::memory::virt::vma::{VmaBacking, VmaDescriptor};
+use crate::memory::virt::vma::{FilePage, VmaBacking, VmaDescriptor};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // DEMAND PAGING STATISTICS
@@ -144,14 +144,18 @@ pub fn handle_demand_paging<A: FaultAllocator>(
             DEMAND_PAGING_STATS
                 .shared_faults
                 .fetch_add(1, Ordering::Relaxed);
-            // An area of a file has all its pages from the start: this one is not there.
-            let Some(pages) = &vma.pages else {
-                return FaultResult::Segfault { addr: ctx.fault_addr };
+            let offset = vma.offset_of(page_addr);
+            let give = || alloc.alloc_zeroed().ok();
+            let frame = match (&vma.pages, &vma.file) {
+                (Some(pages), _) => pages.page(offset / PAGE_SIZE as u64, give),
+                (None, Some(file)) => match file.shared_page(offset, &give) {
+                    FilePage::Here(frame) => Some(frame),
+                    FilePage::PastTheEnd => return FaultResult::Segfault { addr: ctx.fault_addr },
+                    FilePage::NoMemory => None,
+                },
+                (None, None) => return FaultResult::Segfault { addr: ctx.fault_addr },
             };
-            let shown = pages
-                .page(vma.offset_of(page_addr) / PAGE_SIZE as u64)
-                .is_some_and(|frame| alloc.map_page(page_addr, frame, vma.page_flags).is_ok());
-            if shown {
+            if frame.is_some_and(|frame| alloc.map_page(page_addr, frame, vma.page_flags).is_ok()) {
                 vma.record_fault();
                 FaultResult::Handled
             } else {

@@ -3,25 +3,31 @@
 //! Each area that shows some of them keeps the whole object, and the last one gives the pages back. The entries of
 //! the tables that lead to them are pinned: they never free anything by themselves.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::btree_map::{BTreeMap, Entry};
 use spin::Mutex;
 
-use crate::memory::core::{AllocFlags, Frame};
+use crate::memory::core::Frame;
 use crate::memory::physical::allocator::buddy;
 
 #[derive(Default)]
 pub struct SharedPages(Mutex<BTreeMap<u64, Frame>>);
 
 impl SharedPages {
-    /// The page number `index`, full of zeros if nobody has used it yet. `None`: no memory.
-    pub fn page(&self, index: u64) -> Option<Frame> {
-        let mut pages = self.0.lock();
-        if let Some(frame) = pages.get(&index) {
+    /// The page number `index`. If nobody has used it yet, `give` provides it, full of zeros: it says no when
+    /// only the pages of the kernel are left. `None`: no memory.
+    pub fn page(&self, index: u64, give: impl FnOnce() -> Option<Frame>) -> Option<Frame> {
+        if let Some(frame) = self.0.lock().get(&index) {
             return Some(*frame);
         }
-        let frame = buddy::alloc_pages(0, AllocFlags::ZEROED).ok()?;
-        pages.insert(index, frame);
-        Some(frame)
+        // Not under the lock: to find a page, the kernel may count what each program holds, this one too.
+        let new = give()?;
+        match self.0.lock().entry(index) {
+            Entry::Vacant(place) => Some(*place.insert(new)),
+            Entry::Occupied(there) => {
+                let _is_back = buddy::free_pages(new, 0).is_ok();
+                Some(*there.get())
+            }
+        }
     }
 
     /// How many pages somebody has used.

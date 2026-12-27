@@ -41,6 +41,12 @@ pub fn user_page_available() -> bool {
     stats::free_pages() > kernel_reserve_pages()
 }
 
+/// True if a call may take `pages` pages at once: to be asked before anything is done. The tests of this computer
+/// have no memory of their own to count.
+pub fn has_room_for(pages: u64) -> bool {
+    cfg!(test) || pages == 0 || (stats::free_pages().saturating_sub(kernel_reserve_pages()) as u64) >= pages
+}
+
 /// Asks for a page to finish a system call. The call cannot wait for a victim to die: it may take
 /// half of the reserve, and memory is freed behind it.
 pub fn page_for_system_call() -> bool {
