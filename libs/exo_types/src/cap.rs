@@ -239,7 +239,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "SECURITY: CapToken invalide")]
     fn wrong_type_panics() {
-        let token = make_valid_token(CapabilityType::MemoryServer);
+        let token = make_valid_token(CapabilityType::CryptoServer);
         verify_cap_token(&token, CapabilityType::MemoryServer);
     }
 
@@ -258,10 +258,12 @@ mod tests {
 
     #[test]
     fn capability_type_roundtrip() {
-        for v in [1u16, 2, 3, 4, 5, 6, 7, 8, 9] {
-            assert!(CapabilityType::from_u16(v).is_some());
+        for v in 2u16..=9 {
+            assert_eq!(CapabilityType::from_u16(v).map(|kind| kind as u16), Some(v));
         }
-        assert!(CapabilityType::from_u16(0).is_none());
-        assert!(CapabilityType::from_u16(10).is_none());
+        // 1 was the message router.
+        for v in [0, 1, 10] {
+            assert!(CapabilityType::from_u16(v).is_none());
+        }
     }
 }
