@@ -98,6 +98,23 @@ mod ipc_service_endpoint_class_tests {
     }
 
     #[test]
+    fn only_a_server_gets_a_box_by_waiting_and_only_a_few() {
+        use crate::ipc::channel::raw::{has_mailbox, mailbox_close, MAILBOXES_PER_PROCESS};
+        let of = |pid: u32, number: u64| EndpointId::new(u64::from(pid) << 32 | number).expect("endpoint");
+        let (stranger, server) = (40_101, 40_102);
+        assert!(crate::security::ipc_policy::register_service_class(Pid(server), ServiceClass::InputServer));
+        assert_eq!(own_mailbox(of(stranger, 1), stranger), Err(ENOENT));
+        assert!(!has_mailbox(of(stranger, 1)));
+        let numbers = 1..=MAILBOXES_PER_PROCESS as u64;
+        assert!(numbers.clone().all(|number| own_mailbox(of(server, number), server) == Ok(())));
+        assert_eq!(own_mailbox(of(server, 99), server), Err(ENOMEM));
+        // One that it has stays its own.
+        assert_eq!(own_mailbox(of(server, 1), server), Ok(()));
+        numbers.for_each(|number| mailbox_close(of(server, number)));
+        assert!(crate::security::unregister_service(Pid(server)));
+    }
+
+    #[test]
     fn network_driver_service_endpoints_register_driver_class() {
         for name in [
             b"virtio_drivers".as_slice(),
@@ -309,6 +326,24 @@ pub(super) fn exo_ipc_endpoint_pid(endpoint: u64) -> u32 {
     }
 }
 
+/// Whether `pid` may have one more box.
+fn may_open_a_mailbox(pid: u32) -> bool {
+    crate::ipc::channel::raw::count_mailboxes_for_pid(pid) < crate::ipc::channel::raw::MAILBOXES_PER_PROCESS
+}
+
+/// Before `pid` waits on one of its endpoints: the box is there, or a server gets it now. Nobody can send to the
+/// others, and every box that one of them takes is one that a call of the machine does not get for its answer.
+pub(super) fn own_mailbox(endpoint: EndpointId, pid: u32) -> Result<(), i64> {
+    use crate::ipc::channel::raw::{has_mailbox, mailbox_open};
+    if has_mailbox(endpoint) {
+        return Ok(());
+    }
+    if crate::security::service_class_of(Pid(pid)) == crate::security::ServiceClass::Unknown {
+        return Err(ENOENT);
+    }
+    if may_open_a_mailbox(pid) && mailbox_open(endpoint) { Ok(()) } else { Err(ENOMEM) }
+}
+
 /// `exo_ipc_create(name_ptr, name_len, endpoint)` — opens server raw mailbox.
 pub fn sys_exo_ipc_create(
     name_ptr: u64,
@@ -359,6 +394,10 @@ pub fn sys_exo_ipc_create(
                 return EEXIST;
             }
         }
+    }
+
+    if !crate::ipc::channel::raw::has_mailbox(ep) && !may_open_a_mailbox(caller_pid) {
+        return ENOMEM;
     }
 
     let reserve_outcome = match reserve_ipc_endpoint_owner(endpoint, caller_pid, is_system) {

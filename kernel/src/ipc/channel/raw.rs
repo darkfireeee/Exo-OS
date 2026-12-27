@@ -26,6 +26,9 @@ use crate::scheduler::sync::spinlock::SpinLock;
 /// Maximum number of concurrent raw mailboxes.
 pub const MAX_RAW_SLOTS: usize = 128;
 
+/// Boxes that one process may have, out of [`MAX_RAW_SLOTS`].
+pub const MAILBOXES_PER_PROCESS: usize = 16;
+
 /// Ring depth per mailbox (power of 2).
 pub const RAW_RING_DEPTH: usize = 64;
 
@@ -566,6 +569,8 @@ pub fn is_message_waiting(ep_id: EndpointId) -> bool {
 
 /// Attempts to receive a message; if ring is empty and TCB is provided,
 /// atomically registers `waiter_tcb` as waiter under ring lock.
+///
+/// Waiting opens no box: there are few of them, and who may have one is decided before.
 pub fn recv_raw_or_register_waiter(
     ep_id: EndpointId,
     buf: &mut [u8],
@@ -574,9 +579,6 @@ pub fn recv_raw_or_register_waiter(
     let id = ep_id.get();
     if id == 0 {
         return Err(IpcError::NullEndpoint);
-    }
-    if find_slot(id).is_none() && !mailbox_open(ep_id) {
-        return Err(IpcError::OutOfResources);
     }
     let idx = find_slot(id).ok_or(IpcError::NotFound)?;
     let slot = &RAW_TABLE[idx];
@@ -822,6 +824,18 @@ mod tests {
         assert_eq!(&out[..n], &payload);
 
         mailbox_close(ep);
+    }
+
+    /// A program that only waits, on one number after another, used to take every box of the machine.
+    #[test]
+    fn waiting_opens_no_box() {
+        let mut out = [0u8; 32];
+        for number in 1u64..=MAX_RAW_SLOTS as u64 + 1 {
+            let id = EndpointId::new(5_000 << 32 | number).unwrap();
+            let got = super::recv_raw_or_register_waiter(id, &mut out, core::ptr::null_mut());
+            assert_eq!(got, Err(crate::ipc::core::types::IpcError::NotFound));
+            assert!(!super::has_mailbox(id));
+        }
     }
 
     #[test]

@@ -363,6 +363,9 @@ pub(super) fn recv_ipc_message(endpoint: u64, buf_ptr: u64, buf_len: u64, flags:
     if caller_pid == 0 || exo_ipc_endpoint_pid(endpoint) != caller_pid {
         return EACCES;
     }
+    if let Err(errno) = own_mailbox(endpoint_id, caller_pid) {
+        return errno;
+    }
 
     let recv_cap = len.min(crate::ipc::core::constants::MAX_MSG_SIZE);
     let mut payload = [0u8; crate::ipc::core::constants::MAX_MSG_SIZE];
@@ -596,7 +599,7 @@ pub fn sys_exo_ipc_send(
         let packed_pid = (endpoint >> 32) as u32;
         packed_pid != 0
             && crate::process::is_alive(packed_pid)
-            && crate::ipc::channel::raw::count_mailboxes_for_pid(packed_pid) < 8
+            && crate::ipc::channel::raw::count_mailboxes_for_pid(packed_pid) < crate::ipc::channel::raw::MAILBOXES_PER_PROCESS
     };
 
     let do_send = |send_flags: u32| {

@@ -71,6 +71,10 @@ Idempotent via `IPC_INIT_STATE: AtomicU8` (`IPC_INIT_DONE`, `IPC_SCHED_HOOKS_DON
 - `ipc_install_vmm_hooks(map_page_fn, unmap_page_fn)` — connects per-process page-table SHM mapping. Without it, `shm_map()` returns `MappingFailed` in production (simulated `virt=phys` exists only under feature `dev_no_vmm`).
 - State queries: `ipc_initialized()`, `ipc_scheduler_hooks_ready()`, `ipc_vmm_hooks_ready()`.
 
+### Who gets a mailbox
+
+The table has 128 mailboxes for the whole machine, and each synchronous call needs one for its answer. Waiting opens one only for a server that `init` has announced; a process has at most `MAILBOXES_PER_PROCESS` (16) under its own number. A quarantined process can neither send nor receive.
+
 ### IRQ Notification Helper
 
 `send_irq_notification(endpoint: &IpcEndpoint, irq: u8, wave_gen: u64) -> Result<(), IpcError>` sends a bounded, non-blocking 9-byte payload (`[irq, wave_gen_le_bytes..]`) via `channel::raw::try_send_raw_nowait`.
