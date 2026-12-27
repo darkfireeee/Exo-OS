@@ -75,8 +75,9 @@ fn ask(question: &str) -> Option<Secret> {
 fn ask_init(kind: u32, password: &Secret, rest: &[u8]) -> Result<u32, i64> {
     let own = std::process::id();
     let is_ready = syscall::wait_for_answers(own);
+    // Without a mailbox or without a token, nobody was asked anything: this is not a wrong password.
     if is_ready < 0 {
-        return Err(is_ready);
+        return Err(syscall::EPERM);
     }
     let mut content = [0u8; syscall::TOKEN_MESSAGE_SIZE];
     let start = 1 + password.size;
@@ -87,7 +88,6 @@ fn ask_init(kind: u32, password: &Secret, rest: &[u8]) -> Result<u32, i64> {
     let sent = syscall::send_with_token(INIT_ENDPOINT, kind, &content[..end], 1000);
     wipe(&mut content);
     if sent < 0 {
-        // Without a token, nobody was asked anything: this is not a wrong password.
         return Err(if sent == syscall::EACCES { syscall::EPERM } else { sent });
     }
     let flags = syscall::IPC_FLAG_TIMEOUT | 1000;
@@ -177,11 +177,14 @@ pub fn cmd_admin(rest: &[u8], state: &mut ShellState) {
     // An empty password only asks whether there is one.
     let mut password = Secret::EMPTY;
     let asked = ask_init(ADMIN_SET, &password, b"");
-    if asked == Err(syscall::EPERM) {
-        write_all(b"admin: only for the shell of the console\n");
-        return;
-    }
-    let is_new = asked == Err(syscall::EINVAL);
+    let is_new = match asked {
+        Err(syscall::EACCES) => false,
+        Err(syscall::EINVAL) => true,
+        Err(syscall::EPERM) => return write_all(b"admin: only for the shell of the console\n"),
+        // No password is asked for nothing.
+        Err(error) => return print_errno(b"admin", error),
+        Ok(_) => return print_errno(b"admin", syscall::EPROTO),
+    };
     if is_new {
         write_all(b"This machine has no administrator yet.\n");
         let Some(new) = choose(&password) else { return };
