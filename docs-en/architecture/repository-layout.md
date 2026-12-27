@@ -122,7 +122,7 @@ kernel/src/
 ├── drivers/            # GI-03 Ring 0 driver infra: IOMMU, DMA, PCI cfg/link/topology, device_claims, MSI
 ├── exophoenix/         # Dual-kernel Stage0, SSR, forge
 ├── fs/                 # ExoFS, block cache, ELF64 loader, VFS compat
-├── ipc/                # SpscRing, endpoints, SHM, mailboxes
+├── ipc/                # Mailboxes, endpoint names, calls
 ├── memory/             # physical, virtual, heap (SLUB/hybrid), CoW, DMA/IOMMU tables
 ├── process/            # PCB, lifecycle (fork/exec/exit), signals
 ├── scheduler/          # TCB, context switch, runqueues, policies, SMP
@@ -138,7 +138,7 @@ kernel/src/
 - `tools/check_abi_sync.py` — Checks ABI synchronization between Ring 0, logical Stratum 1, and Ring 3.
 - `tools/check_arch_asm_border.py` — Enforces architecture/assembly boundaries.
 - `tools/check_crate_dag.py` — Verifies crate dependency DAG.
-- `tools/check_ipc_policy_mirror.py` — Verifies `ServiceClass` mirror consistency (`101` routes).
+- `tools/check_ipc_policy_mirror.py` — Verifies `ServiceClass` mirror consistency (`102` routes).
 - `tools/check_module_hygiene.py` — Checks module size and structure hygiene.
 - `tools/check_phoenix_strata.py` — Validates ExoPhoenix Strata invariants.
 - `tools/check_service_order.py` — Verifies logical Stratum 1 DAG startup order.

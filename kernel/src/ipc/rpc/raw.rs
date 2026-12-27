@@ -21,6 +21,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::ipc::channel::raw as channel_raw;
 use crate::ipc::core::constants::MAX_MSG_SIZE;
 use crate::ipc::core::types::{EndpointId, IpcError};
+use crate::ipc::stats::counters::{StatEvent, IPC_STATS};
 use crate::process::core::pid::Pid;
 use crate::scheduler::sync::spinlock::SpinLock;
 use crate::security::{service_class_of, ServiceClass};
@@ -208,6 +209,29 @@ fn yield_to_peer() {
     std::thread::yield_now();
 }
 
+#[cfg(test)]
+static CALLER_IS_ENDING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// What a server has to answer to somebody who is being killed. It may still be working on the request, with the
+/// memory that goes with it, so the caller does not leave at once.
+#[cfg(not(test))]
+const KILLED_GRACE_NS: u64 = 5_000_000_000;
+#[cfg(test)]
+const KILLED_GRACE_NS: u64 = 10_000_000;
+
+#[cfg(not(test))]
+fn caller_is_ending() -> bool {
+    let pid = Pid(crate::syscall::fast_path::syscall_current_pid());
+    crate::process::core::registry::PROCESS_REGISTRY
+        .find_by_pid(pid)
+        .is_some_and(|pcb| crate::process::signal::delivery::is_ending(&pcb))
+}
+
+#[cfg(test)]
+fn caller_is_ending() -> bool {
+    CALLER_IS_ENDING.load(Ordering::Acquire)
+}
+
 /// A server that has ended does not answer any more. One that starts again in its place has not got
 /// the request.
 fn server_has_ended(server_pid: u32) -> bool {
@@ -231,7 +255,7 @@ fn send_request(
         }
         match channel_raw::send_raw(server_ep, data, flags) {
             Ok(_) => return Ok(()),
-            Err(IpcError::WouldBlock) | Err(IpcError::QueueFull) | Err(IpcError::Full) => {
+            Err(IpcError::WouldBlock) | Err(IpcError::QueueFull) => {
                 if monotonic_ns() >= deadline_ns {
                     return Err(IpcError::Timeout);
                 }
@@ -246,8 +270,9 @@ fn recv_reply(
     reply_ep: EndpointId,
     server_pid: u32,
     raw_reply: &mut [u8; MAX_MSG_SIZE],
-    deadline_ns: u64,
+    mut deadline_ns: u64,
 ) -> Result<usize, IpcError> {
+    let mut is_killed = false;
     #[cfg(not(test))]
     let current_tcb = crate::scheduler::core::switch::current_thread_raw();
     #[cfg(test)]
@@ -259,12 +284,17 @@ fn recv_reply(
             Ok(None) => {
                 let now = monotonic_ns();
                 let ended = server_has_ended(server_pid);
+                if !is_killed && caller_is_ending() {
+                    is_killed = true;
+                    deadline_ns = deadline_ns.min(now.saturating_add(KILLED_GRACE_NS));
+                }
                 if ended || now >= deadline_ns {
                     channel_raw::clear_waiter(reply_ep, current_tcb);
                     // It may have answered just before its end.
                     return match channel_raw::recv_raw(reply_ep, raw_reply, RAW_NOWAIT) {
                         Ok(n) => Ok(n),
                         Err(_) if ended => Err(IpcError::Closed),
+                        Err(_) if is_killed => Err(IpcError::Interrupted),
                         Err(_) => Err(IpcError::Timeout),
                     };
                 }
@@ -344,6 +374,8 @@ pub fn call_raw_with_timeout(
         return Err(IpcError::MessageTooLarge);
     }
 
+    IPC_STATS.record(StatEvent::RpcCall);
+
     // 1. Allocate unpredictable cookie and ephemeral reply endpoint.
     let cookie = next_cookie();
     let reply_ep = ephemeral_ep(cookie).ok_or(IpcError::InternalError)?;
@@ -381,6 +413,9 @@ pub fn call_raw_with_timeout(
         deadline_ns,
     );
     if let Err(e) = send_result {
+        if e == IpcError::Timeout {
+            IPC_STATS.record(StatEvent::RpcTimeout);
+        }
         unregister_ephemeral_reply_cap(reply_ep.get());
         channel_raw::mailbox_close(reply_ep);
         return Err(e);
@@ -394,6 +429,9 @@ pub fn call_raw_with_timeout(
     unregister_ephemeral_reply_cap(reply_ep.get());
     channel_raw::mailbox_close(reply_ep);
 
+    if recv_result == Err(IpcError::Timeout) {
+        IPC_STATS.record(StatEvent::RpcTimeout);
+    }
     let n = recv_result?;
     if n < CALL_HEADER_SIZE {
         return Err(IpcError::ProtocolError);
@@ -599,6 +637,36 @@ mod tests {
         assert_eq!(recv_reply(reply_ep, ENDED, &mut raw, deadline), Ok(4));
         assert!(start.elapsed().as_secs() < 5);
         channel_raw::mailbox_close(reply_ep);
+        channel_raw::mailbox_close(server_ep);
+    }
+
+    #[test]
+    fn a_caller_that_is_killed_does_not_wait_for_a_silent_server() {
+        let server_ep = EndpointId::new(0x4545).unwrap();
+        assert!(channel_raw::mailbox_open(server_ep));
+        CALLER_IS_ENDING.store(true, Ordering::Release);
+        let mut reply = [0u8; 8];
+        let got = call_raw_with_timeout(server_ep, 0, 0, b"exo", &mut reply, 2_000_000_000);
+        CALLER_IS_ENDING.store(false, Ordering::Release);
+        assert_eq!(got, Err(IpcError::Interrupted));
+        // The request had left: the server still gets it.
+        assert!(channel_raw::is_message_waiting(server_ep));
+        channel_raw::mailbox_close(server_ep);
+    }
+
+    /// What `exo_perf_read` shows to programs.
+    #[test]
+    fn calls_and_what_goes_nowhere_are_counted() {
+        let server_ep = EndpointId::new(0x4646).unwrap();
+        assert!(channel_raw::mailbox_open(server_ep));
+        let before = crate::ipc::ipc_stats_snapshot();
+        let mut reply = [0u8; 8];
+        assert_eq!(call_raw_with_timeout(server_ep, 0, 0, b"exo", &mut reply, 1_000_000), Err(IpcError::Timeout));
+        while channel_raw::send_raw(server_ep, b"full", RAW_NOWAIT).is_ok() {}
+        let after = crate::ipc::ipc_stats_snapshot();
+        assert_eq!(after.rpc_calls(), before.rpc_calls() + 1);
+        assert_eq!(after.rpc_timeouts(), before.rpc_timeouts() + 1);
+        assert_eq!(after.messages_dropped(), before.messages_dropped() + 1);
         channel_raw::mailbox_close(server_ep);
     }
 

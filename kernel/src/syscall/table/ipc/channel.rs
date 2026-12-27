@@ -1,8 +1,5 @@
 //! # syscall/table/ipc/channel.rs — Sending, receiving, RPC, and native IPC access control
 
-extern crate alloc;
-use alloc::vec::Vec;
-
 use crate::syscall::table::common::*;
 use super::endpoints::*;
 use crate::arch::x86_64::smp::kernel_lock::be_alone;
@@ -19,17 +16,7 @@ pub(super) const CRYPTO_PHOENIX_WAKE_ENTROPY: u32 = 255;
 const CRYPTO_REQUEST_WIRE_SIZE: usize = 240;
 const CRYPTO_REQUEST_CAP_TOKEN_OFFSET: usize = 20;
 
-/// Stack/heap threshold switch for `sys_exo_ipc_call`.
-const STACK_RPC_BUF_MAX: usize = 512;
 const IPC_RECV_IDLE_NAP_NS: u64 = 50_000_000;
-
-#[inline]
-pub(super) fn zeroed_user_vec(len: usize) -> Result<Vec<u8>, i64> {
-    let mut out = Vec::new();
-    out.try_reserve_exact(len).map_err(|_| ENOMEM)?;
-    out.resize(len, 0);
-    Ok(out)
-}
 
 #[inline]
 pub(super) fn is_reserved_kernel_ipc(endpoint: u64, payload: &[u8]) -> bool {
@@ -72,6 +59,10 @@ pub(super) fn validate_ipc_envelope_auth(
             return Ok(IpcEnvelopeAuth::NotRequired);
         }
         return Err(EACCES);
+    }
+    // A server reads who sends from the first four bytes: they must be there for the kernel to write them.
+    if payload.len() < core::mem::size_of::<u32>() {
+        return Err(EINVAL);
     }
     let caller_class = crate::security::service_class_of(crate::process::core::pid::Pid(caller_pid));
     if caller_can_inject {
@@ -195,33 +186,17 @@ pub(super) fn is_kernel_ephemeral_reply_endpoint(endpoint: u64) -> bool {
 
 pub(super) fn ipc_error_to_errno(err: IpcError) -> i64 {
     match err {
-        IpcError::WouldBlock
-        | IpcError::Retry
-        | IpcError::Full
-        | IpcError::QueueFull
-        | IpcError::QueueEmpty => EAGAIN,
+        IpcError::WouldBlock | IpcError::QueueFull | IpcError::QueueEmpty => EAGAIN,
         IpcError::EndpointNotFound | IpcError::NotFound => ENOENT,
         IpcError::PermissionDenied => EACCES,
         IpcError::MessageTooLarge => EMSGSIZE,
         IpcError::Timeout => crate::syscall::errno::ETIMEDOUT,
-        IpcError::ResourceExhausted | IpcError::ShmPoolFull | IpcError::OutOfResources => ENOMEM,
-        IpcError::ConnRefused => ENOENT,
+        IpcError::ResourceExhausted | IpcError::OutOfResources => ENOMEM,
         IpcError::AlreadyConnected => EBUSY,
-        IpcError::InvalidParam
-        | IpcError::InvalidHandle
-        | IpcError::Invalid
-        | IpcError::NullEndpoint
-        | IpcError::InvalidEndpoint
-        | IpcError::InvalidArgument => EINVAL,
+        IpcError::InvalidParam | IpcError::NullEndpoint | IpcError::InvalidEndpoint => EINVAL,
         IpcError::Interrupted => EINTR,
-        IpcError::ChannelClosed | IpcError::Closed => EBUSY,
-        IpcError::HandshakeFailed
-        | IpcError::OutOfOrder
-        | IpcError::ProtocolError
-        | IpcError::MappingFailed
-        | IpcError::InternalError
-        | IpcError::Internal
-        | IpcError::Loop => EINVAL,
+        IpcError::Closed => EBUSY,
+        IpcError::ProtocolError | IpcError::InternalError => EINVAL,
     }
 }
 
@@ -363,6 +338,9 @@ pub(super) fn recv_ipc_message(endpoint: u64, buf_ptr: u64, buf_len: u64, flags:
     if caller_pid == 0 || exo_ipc_endpoint_pid(endpoint) != caller_pid {
         return EACCES;
     }
+    if let Err(errno) = own_mailbox(endpoint_id, caller_pid) {
+        return errno;
+    }
 
     let recv_cap = len.min(crate::ipc::core::constants::MAX_MSG_SIZE);
     let mut payload = [0u8; crate::ipc::core::constants::MAX_MSG_SIZE];
@@ -464,6 +442,7 @@ fn authorize_and_stamp_ipc_send(endpoint: u64, payload: &mut [u8], flags: u64) -
     let caller_can_inject =
         crate::security::can_inject_src_pid(crate::process::core::pid::Pid(caller_pid));
     let envelope_auth = validate_ipc_envelope_auth(endpoint, caller_pid, caller_can_inject, payload)?;
+    // Every message but a reply has room for the number: `validate_ipc_envelope_auth` has looked.
     if flags & IPC_FLAG_INJECT_SRC_PID != 0 {
         if payload.len() < core::mem::size_of::<u32>() {
             return Err(EINVAL);
@@ -472,16 +451,9 @@ fn authorize_and_stamp_ipc_send(endpoint: u64, payload: &mut [u8], flags: u64) -
             return Err(EACCES);
         }
         payload[..4].copy_from_slice(&caller_pid.to_le_bytes());
-    } else if !caller_can_inject
-        && !is_kernel_ephemeral_reply_endpoint(endpoint)
-        && payload.len() >= core::mem::size_of::<u32>()
-    {
+    } else if !caller_can_inject && !is_kernel_ephemeral_reply_endpoint(endpoint) {
         payload[..4].copy_from_slice(&caller_pid.to_le_bytes());
-    } else if caller_can_inject
-        && !is_kernel_ephemeral_reply_endpoint(endpoint)
-        && (endpoint >> 32) == 0
-        && payload.len() >= core::mem::size_of::<u32>()
-    {
+    } else if caller_can_inject && !is_kernel_ephemeral_reply_endpoint(endpoint) && (endpoint >> 32) == 0 {
         if crate::security::service_class_of(crate::process::core::pid::Pid(caller_pid))
             == crate::security::ServiceClass::IpcBroker
         {
@@ -596,7 +568,7 @@ pub fn sys_exo_ipc_send(
         let packed_pid = (endpoint >> 32) as u32;
         packed_pid != 0
             && crate::process::is_alive(packed_pid)
-            && crate::ipc::channel::raw::count_mailboxes_for_pid(packed_pid) < 8
+            && crate::ipc::channel::raw::count_mailboxes_for_pid(packed_pid) < crate::ipc::channel::raw::MAILBOXES_PER_PROCESS
     };
 
     let do_send = |send_flags: u32| {
@@ -626,12 +598,7 @@ pub fn sys_exo_ipc_send(
         loop {
             match do_send(0x0001) {
                 Ok(_) => return 0,
-                Err(
-                    IpcError::Full
-                    | IpcError::QueueFull
-                    | IpcError::WouldBlock
-                    | IpcError::Retry,
-                ) => {
+                Err(IpcError::QueueFull | IpcError::WouldBlock) => {
                     let now = crate::scheduler::timer::clock::monotonic_ns();
                     if now >= deadline {
                         return ipc_error_to_errno(IpcError::Timeout);
@@ -724,40 +691,13 @@ pub fn sys_exo_ipc_call(
         None => return EINVAL,
     };
 
-    // Fast path without allocation on the stack for all sizes <= 512 bytes
-    if send_len <= STACK_RPC_BUF_MAX && recv_len <= STACK_RPC_BUF_MAX {
-        let mut req_buf = [0u8; STACK_RPC_BUF_MAX];
-        let mut resp_buf = [0u8; STACK_RPC_BUF_MAX];
-        if send_len != 0 {
-            if copy_from_user(req_buf.as_mut_ptr(), msg_ptr as *const u8, send_len).is_err() {
-                return EFAULT;
-            }
-        }
-        return dispatch_ipc_call(
-            endpoint,
-            server_ep,
-            &mut req_buf[..send_len],
-            &mut resp_buf[..recv_len],
-            resp_ptr,
-        );
+    // Nothing to allocate: the two fit on the stack.
+    let mut request = [0u8; crate::ipc::rpc::MAX_CALL_PAYLOAD];
+    let mut response = [0u8; crate::ipc::rpc::MAX_CALL_PAYLOAD];
+    if send_len != 0 && copy_from_user(request.as_mut_ptr(), msg_ptr as *const u8, send_len).is_err() {
+        return EFAULT;
     }
-
-    let mut request = match zeroed_user_vec(send_len) {
-        Ok(request) => request,
-        Err(errno) => return errno,
-    };
-    if send_len != 0 {
-        if copy_from_user(request.as_mut_ptr(), msg_ptr as *const u8, send_len).is_err() {
-            return EFAULT;
-        }
-    }
-
-    let mut response = match zeroed_user_vec(recv_len) {
-        Ok(response) => response,
-        Err(errno) => return errno,
-    };
-
-    dispatch_ipc_call(endpoint, server_ep, &mut request, &mut response, resp_ptr)
+    dispatch_ipc_call(endpoint, server_ep, &mut request[..send_len], &mut response[..recv_len], resp_ptr)
 }
 
 #[cfg(test)]
@@ -788,6 +728,13 @@ mod p0_security_tests {
             validate_ipc_envelope_auth(bogus_bit63, 25, false, &payload),
             Err(EACCES)
         );
+    }
+
+    #[test]
+    fn a_message_has_room_for_the_number_of_its_sender() {
+        for len in 0..4 {
+            assert_eq!(validate_ipc_envelope_auth(7, 25, true, &[0u8; 4][..len]), Err(EINVAL));
+        }
     }
 
     #[test]

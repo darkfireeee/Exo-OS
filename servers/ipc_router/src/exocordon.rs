@@ -180,7 +180,7 @@ impl AuthEdge {
     }
 }
 
-/// ExoCordon DAG — EXACT mirror of `kernel/src/security/ipc_policy.rs::POLICY` (101 pairs).
+/// ExoCordon DAG — EXACT mirror of `kernel/src/security/ipc_policy.rs::POLICY` (102 pairs).
 ///
 /// Checked in CI by `tools/check_ipc_policy_mirror.py`.
 /// Quota conventions (router-local QoS):
@@ -188,7 +188,7 @@ impl AuthEdge {
 ///   50_000   — infrastructure services (fs, crypto, network)
 ///   100_000  — display/input services (tty, fb, input)
 ///   500_000+ — drivers and shell (high throughput)
-static AUTHORIZED_GRAPH: [AuthEdge; 101] = [
+static AUTHORIZED_GRAPH: [AuthEdge; 102] = [
     // ── Init <-> core services (requests + replies) ──────────────────────────
     AuthEdge::new(ServiceId::Init,      ServiceId::Memory,        4, 10_000),
     AuthEdge::new(ServiceId::Memory,    ServiceId::Init,          2, 50_000),
@@ -236,6 +236,8 @@ static AUTHORIZED_GRAPH: [AuthEdge; 101] = [
 
     // ── exosh shell <-> authorized services ──────────────────────────────────
     AuthEdge::new(ServiceId::Exosh,     ServiceId::IpcBroker,     4, 500_000),
+    // `init` tells the router that a service has died.
+    AuthEdge::new(ServiceId::Init,      ServiceId::IpcBroker,     2, 10_000),
     AuthEdge::new(ServiceId::Exosh,     ServiceId::Crypto,        2, 100_000),
     AuthEdge::new(ServiceId::Crypto,    ServiceId::Exosh,         2, 100_000),
     AuthEdge::new(ServiceId::Exosh,     ServiceId::Input,         2, 100_000),
@@ -327,8 +329,8 @@ const _: () = assert!(
 );
 
 const _: () = assert!(
-    AUTHORIZED_GRAPH.len() == 101,
-    "ExoCordon DAG must remain an exact mirror of the 101 kernel ipc_policy.rs pairs"
+    AUTHORIZED_GRAPH.len() == 102,
+    "ExoCordon DAG must remain an exact mirror of the 102 kernel ipc_policy.rs pairs"
 );
 
 /// Refill interval for per-edge quotas (1 second in monotonic nanoseconds).

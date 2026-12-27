@@ -92,7 +92,7 @@ Implemented in `kernel/src/arch/x86_64/boot/early_init.rs` (called from `kernel/
 | **3 / 3b / 3c** | `scheduler::init()`, `init_percpu()`, `publish_current_boot_idle()`, `bind_boot_idle_threads()`, `register_addr_space_cloner(&KERNEL_AS_CLONER)` | BSP + AP idle threads bound; prints `SCHEDULER` OK |
 | **4** | `process::init()` | Runs with IRQs saved/restored; prints `PROCESS` OK |
 | **5 / 5b** | `security::security_init()`, `init_futex_seed()`, `start_integrity_monitor()`, `exophoenix::stage0::stage0_init_all_steps(true)` | Security initialized **before** IPC; Stage 0 IOMMU blocking domain; prints `SECURITY` and `STAGE0` OK |
-| **6** | `ipc::ring::spsc::init_spsc_rings()`, allocate 1 MiB SHM pool (`order = 8`), `ipc::ipc_init()`, install scheduler & VMM SHM hooks | Prints `IPC` OK |
+| **6** | `ipc::ipc_init()`: the registry of endpoint names | Prints `IPC` OK |
 | **7** | `fs::exofs::exofs_init()`, `exophoenix::forge::seed_kernel_a_image_blob()`, register `EXO_ELF_LOADER` & `FileFaultProvider`, `fs_bridge_init()`, `net_bridge_preinit()` | Prints `FS` OK |
 | **8** | `exophoenix::golden_mirror::init_golden_mirror()` | Seals the ExoPhoenix reference copy **before** any user process; prints `PHOENIX MIRROR` OK only if complete |
 
@@ -156,5 +156,5 @@ After `kernel_init()` completes, `kernel_main()` calls `kernel::userspace_boot::
 1. **Tamper rejection before loading** (`BOOT-02`): `exo-verity` runs before ELF segment loading in both UEFI and BIOS paths; tampered images always panic.
 2. **Entropy before the kernel** (`BOOT-05` / `BOOT-07`): the kernel gets 64 bytes of entropy, and draws its virtual address with them.
 3. **No Boot Services after `ExitBootServices`** (`BOOT-06`): Page table pool is allocated before exit; tables are built after exit.
-4. **Security before IPC**: Phase 5 completes before Phase 6 IPC ring/SHM setup.
+4. **Security before IPC**: Phase 5 completes before Phase 6.
 5. **`exo_shield` before `exosh`** (`STRATA-SEC-01`): `exosh` cannot start until `exo_shield` has registered its IPC endpoint (Wave 5 → Wave 6).

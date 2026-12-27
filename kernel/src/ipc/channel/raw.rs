@@ -9,7 +9,7 @@
 //
 // RULE NO-ALLOC: zero Vec/Box/Arc. Everything is static.
 // RULE IPC-RAW-01: auto-open on first write (send_raw creates the slot).
-// RULE IPC-RAW-02: ring overflow (full slot) increments drop_count.
+// RULE IPC-RAW-02: a send that finds the box full is counted (`MessageDropped`).
 
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -25,6 +25,9 @@ use crate::scheduler::sync::spinlock::SpinLock;
 
 /// Maximum number of concurrent raw mailboxes.
 pub const MAX_RAW_SLOTS: usize = 128;
+
+/// Boxes that one process may have, out of [`MAX_RAW_SLOTS`].
+pub const MAILBOXES_PER_PROCESS: usize = 16;
 
 /// Ring depth per mailbox (power of 2).
 pub const RAW_RING_DEPTH: usize = 64;
@@ -148,10 +151,6 @@ struct RawSlot {
     /// receiver therefore cannot leave `recv_ipc_message` (and free its
     /// TCB) while a sender wakes it up.
     waiter: AtomicUsize,
-    /// Statistical counters.
-    send_count: AtomicU64,
-    recv_count: AtomicU64,
-    drop_count: AtomicU64,
 }
 
 impl RawSlot {
@@ -160,9 +159,6 @@ impl RawSlot {
             endpoint_id: AtomicU64::new(0),
             ring: SpinLock::new(InnerRing::empty()),
             waiter: AtomicUsize::new(0),
-            send_count: AtomicU64::new(0),
-            recv_count: AtomicU64::new(0),
-            drop_count: AtomicU64::new(0),
         }
     }
 
@@ -426,11 +422,10 @@ fn send_raw_inner(
         }
         if !ring.is_full() {
             ring.enqueue(data);
-            slot.send_count.fetch_add(1, Ordering::Relaxed);
             IPC_STATS.record(StatEvent::MessageSent);
             Some(slot.take_waiter_locked())
         } else if nowait {
-            slot.drop_count.fetch_add(1, Ordering::Relaxed);
+            IPC_STATS.record(StatEvent::MessageDropped);
             return Err(IpcError::WouldBlock);
         } else {
             None
@@ -463,7 +458,6 @@ fn send_raw_inner(
                 return Err(IpcError::NotFound);
             }
             if ring.enqueue(data) {
-                slot.send_count.fetch_add(1, Ordering::Relaxed);
                 IPC_STATS.record(StatEvent::MessageSent);
                 Some(slot.take_waiter_locked())
             } else {
@@ -484,7 +478,7 @@ fn send_raw_inner(
             }
         }
         if spins > 200_000 {
-            slot.drop_count.fetch_add(1, Ordering::Relaxed);
+            IPC_STATS.record(StatEvent::MessageDropped);
             return Err(IpcError::Timeout);
         }
     }
@@ -529,7 +523,7 @@ pub fn try_send_raw_nowait(ep_id: EndpointId, data: &[u8]) -> Result<MessageId, 
         core::hint::spin_loop();
     }
     let Some(mut ring) = ring_guard else {
-        slot.drop_count.fetch_add(1, Ordering::Relaxed);
+        IPC_STATS.record(StatEvent::MessageDropped);
         return Err(IpcError::WouldBlock);
     };
 
@@ -540,7 +534,6 @@ pub fn try_send_raw_nowait(ep_id: EndpointId, data: &[u8]) -> Result<MessageId, 
 
     if !ring.is_full() {
         ring.enqueue(data);
-        slot.send_count.fetch_add(1, Ordering::Relaxed);
         IPC_STATS.record(StatEvent::MessageSent);
         let waiter = slot.take_waiter_locked();
         drop(ring);
@@ -549,7 +542,7 @@ pub fn try_send_raw_nowait(ep_id: EndpointId, data: &[u8]) -> Result<MessageId, 
         return Ok(alloc_message_id());
     }
 
-    slot.drop_count.fetch_add(1, Ordering::Relaxed);
+    IPC_STATS.record(StatEvent::MessageDropped);
     Err(IpcError::WouldBlock)
 }
 
@@ -566,6 +559,8 @@ pub fn is_message_waiting(ep_id: EndpointId) -> bool {
 
 /// Attempts to receive a message; if ring is empty and TCB is provided,
 /// atomically registers `waiter_tcb` as waiter under ring lock.
+///
+/// Waiting opens no box: there are few of them, and who may have one is decided before.
 pub fn recv_raw_or_register_waiter(
     ep_id: EndpointId,
     buf: &mut [u8],
@@ -574,9 +569,6 @@ pub fn recv_raw_or_register_waiter(
     let id = ep_id.get();
     if id == 0 {
         return Err(IpcError::NullEndpoint);
-    }
-    if find_slot(id).is_none() && !mailbox_open(ep_id) {
-        return Err(IpcError::OutOfResources);
     }
     let idx = find_slot(id).ok_or(IpcError::NotFound)?;
     let slot = &RAW_TABLE[idx];
@@ -589,7 +581,6 @@ pub fn recv_raw_or_register_waiter(
     }
     match ring.dequeue(buf) {
         Ok(Some(n)) => {
-            slot.recv_count.fetch_add(1, Ordering::Relaxed);
             IPC_STATS.record(StatEvent::MessageReceived);
             slot.waiter.store(0, Ordering::Release);
             Ok(Some(n))
@@ -663,7 +654,6 @@ pub fn recv_raw(ep_id: EndpointId, buf: &mut [u8], flags: u32) -> Result<usize, 
         }
         match ring.dequeue(buf) {
             Ok(Some(n)) => {
-                slot.recv_count.fetch_add(1, Ordering::Relaxed);
                 IPC_STATS.record(StatEvent::MessageReceived);
                 return Ok(n);
             }
@@ -689,7 +679,6 @@ pub fn recv_raw(ep_id: EndpointId, buf: &mut [u8], flags: u32) -> Result<usize, 
             }
             match ring.dequeue(buf) {
                 Ok(Some(n)) => {
-                    slot.recv_count.fetch_add(1, Ordering::Relaxed);
                     IPC_STATS.record(StatEvent::MessageReceived);
                     return Ok(n);
                 }
@@ -822,6 +811,18 @@ mod tests {
         assert_eq!(&out[..n], &payload);
 
         mailbox_close(ep);
+    }
+
+    /// A program that only waits, on one number after another, used to take every box of the machine.
+    #[test]
+    fn waiting_opens_no_box() {
+        let mut out = [0u8; 32];
+        for number in 1u64..=MAX_RAW_SLOTS as u64 + 1 {
+            let id = EndpointId::new(5_000 << 32 | number).unwrap();
+            let got = super::recv_raw_or_register_waiter(id, &mut out, core::ptr::null_mut());
+            assert_eq!(got, Err(crate::ipc::core::types::IpcError::NotFound));
+            assert!(!super::has_mailbox(id));
+        }
     }
 
     #[test]

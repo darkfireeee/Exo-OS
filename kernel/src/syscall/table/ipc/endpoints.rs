@@ -95,6 +95,25 @@ mod ipc_service_endpoint_class_tests {
         assert_eq!(crate::ipc::endpoint::lookup_endpoint(b"left_1"), None);
         assert_eq!(crate::ipc::endpoint::lookup_endpoint(b"left_2"), Some(of(alive, 1)));
         assert_eq!(crate::ipc::endpoint::lookup_endpoint(b"left_3"), Some(fixed));
+        // Its number will serve again: whoever gets it does not get the box.
+        assert_eq!(ipc_endpoint_owner_pid(fixed.get()), Some(u32::MAX));
+    }
+
+    #[test]
+    fn only_a_server_gets_a_box_by_waiting_and_only_a_few() {
+        use crate::ipc::channel::raw::{has_mailbox, mailbox_close, MAILBOXES_PER_PROCESS};
+        let of = |pid: u32, number: u64| EndpointId::new(u64::from(pid) << 32 | number).expect("endpoint");
+        let (stranger, server) = (40_101, 40_102);
+        assert!(crate::security::ipc_policy::register_service_class(Pid(server), ServiceClass::InputServer));
+        assert_eq!(own_mailbox(of(stranger, 1), stranger), Err(ENOENT));
+        assert!(!has_mailbox(of(stranger, 1)));
+        let numbers = 1..=MAILBOXES_PER_PROCESS as u64;
+        assert!(numbers.clone().all(|number| own_mailbox(of(server, number), server) == Ok(())));
+        assert_eq!(own_mailbox(of(server, 99), server), Err(ENOMEM));
+        // One that it has stays its own.
+        assert_eq!(own_mailbox(of(server, 1), server), Ok(()));
+        numbers.for_each(|number| mailbox_close(of(server, number)));
+        assert!(crate::security::unregister_service(Pid(server)));
     }
 
     #[test]
@@ -235,14 +254,22 @@ pub(crate) fn force_release_named_endpoint(ep_name: &[u8]) {
     let _ = crate::ipc::endpoint::unregister_endpoint(ep_name);
 }
 
-/// Gives back what a process that has ended had here: nobody else can answer in its place. The next server takes over the
-/// endpoints that have a fixed number, with the messages that wait there.
+/// The owner of a fixed number whose server has ended: nobody has this number, while the one of the server will
+/// serve again.
+const GONE: u32 = u32::MAX;
+
+/// Gives back what a process that has ended had here: nobody else can answer in its place. An endpoint with a fixed
+/// number keeps its name and its box for the next server, that starts with an empty one.
 pub(crate) fn forget_process(pid: u32) {
     let mut own = [0u64; IPC_ENDPOINT_OWNER_SLOTS];
     for (entry, own) in IPC_ENDPOINT_OWNERS.lock().iter_mut().zip(&mut own) {
-        if entry.owner_pid == pid && entry.endpoint >> 32 != 0 {
-            *own = entry.endpoint;
-            *entry = IpcEndpointOwner::EMPTY;
+        if entry.owner_pid == pid {
+            if entry.endpoint >> 32 != 0 {
+                *own = entry.endpoint;
+                *entry = IpcEndpointOwner::EMPTY;
+            } else {
+                entry.owner_pid = GONE;
+            }
         }
     }
     for endpoint in own.into_iter().filter_map(EndpointId::new) {
@@ -309,6 +336,24 @@ pub(super) fn exo_ipc_endpoint_pid(endpoint: u64) -> u32 {
     }
 }
 
+/// Whether `pid` may have one more box.
+fn may_open_a_mailbox(pid: u32) -> bool {
+    crate::ipc::channel::raw::count_mailboxes_for_pid(pid) < crate::ipc::channel::raw::MAILBOXES_PER_PROCESS
+}
+
+/// Before `pid` waits on one of its endpoints: the box is there, or a server gets it now. Nobody can send to the
+/// others, and every box that one of them takes is one that a call of the machine does not get for its answer.
+pub(super) fn own_mailbox(endpoint: EndpointId, pid: u32) -> Result<(), i64> {
+    use crate::ipc::channel::raw::{has_mailbox, mailbox_open};
+    if has_mailbox(endpoint) {
+        return Ok(());
+    }
+    if crate::security::service_class_of(Pid(pid)) == crate::security::ServiceClass::Unknown {
+        return Err(ENOENT);
+    }
+    if may_open_a_mailbox(pid) && mailbox_open(endpoint) { Ok(()) } else { Err(ENOMEM) }
+}
+
 /// `exo_ipc_create(name_ptr, name_len, endpoint)` — opens server raw mailbox.
 pub fn sys_exo_ipc_create(
     name_ptr: u64,
@@ -359,6 +404,10 @@ pub fn sys_exo_ipc_create(
                 return EEXIST;
             }
         }
+    }
+
+    if !crate::ipc::channel::raw::has_mailbox(ep) && !may_open_a_mailbox(caller_pid) {
+        return ENOMEM;
     }
 
     let reserve_outcome = match reserve_ipc_endpoint_owner(endpoint, caller_pid, is_system) {

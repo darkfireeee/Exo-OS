@@ -266,6 +266,8 @@ pub fn syscall_restriction_mask(nr: u64) -> u64 {
         | numbers::SYS_EXO_IPC_CREATE
         | numbers::SYS_EXO_IPC_DESTROY
         | numbers::SYS_EXO_IPC_LOOKUP
+        | numbers::SYS_EXO_IPC_RECV
+        | numbers::SYS_EXO_IPC_RECV_NB
         | numbers::SYS_EXOPHOENIX_TEST
         | numbers::SYS_PHOENIX_FORCE => SANDBOX_FULL,
         numbers::SYS_IRQ_REGISTER..=numbers::SYS_IOPORT_WRITE => SANDBOX_FULL,
@@ -443,6 +445,9 @@ mod tests {
         assert!(syscall_restriction_mask(numbers::SYS_SOCKET) & NO_NETWORK != 0);
         // Benign syscall (read=0) is never filtered by this mechanism.
         assert_eq!(syscall_restriction_mask(numbers::SYS_READ), 0);
+        // What is quarantined does not listen either: listening takes a box of the machine.
+        assert!(syscall_restriction_mask(numbers::SYS_EXO_IPC_RECV) & SANDBOX_FULL != 0);
+        assert!(syscall_restriction_mask(numbers::SYS_EXO_IPC_RECV_NB) & SANDBOX_FULL != 0);
     }
 
     /// `trust_for_pid`: init = System, unknown = Normal.

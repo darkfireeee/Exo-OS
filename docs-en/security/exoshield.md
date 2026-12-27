@@ -19,7 +19,7 @@ Exo-OS has **two distinct components** named ExoShield. They are complementary l
 | Credential harvesting | Kernel memory reads | KPTI hides the kernel from programs. PKS domains exist but no page belongs to one: they protect nothing yet |
 | Unauthorized NIC exfiltration | Socket / MMIO / DMA | Policy locked at boot (`exoseal`); hardware translated NIC VT-d domain tracked in Phase 3 |
 | Boot-window attack | Early boot steps | Closed (`exoseal` reverse-order boot seal) |
-| Stratum 1 lateral movement | Unauthorized IPC | Blocked (101-route static `ipc_policy` allowlist) |
+| Stratum 1 lateral movement | Unauthorized IPC | Blocked (102-route static `ipc_policy` allowlist) |
 | Privilege accumulation | Persistent capabilities | Bounded (`exokairos`: every token of a service ends by itself) |
 | Post-attack trace erasure | Audit log tampering | Critical events are never overwritten; refusals only by other refusals, 16 at most for one process. The log is lost when the machine stops |
 | Control-flow violation | Any CET fault | Not detected while CET is off; the `#CP` handler (vector 21) exists but cannot fire |
@@ -40,7 +40,7 @@ Explicitly out of scope:
 | **ExoLedger** | `exoledger.rs` | Append-only BLAKE3-chained audit log stored in SSR (`SSR_LOG_AUDIT_OFFSET = 0x8000`, 16 KiB). Contains an immutable P0 zone (`P0_ZONE_ENTRIES = 16`, never overwritten — saturates cleanly) for critical events (`CpViolation`, `IommuFault`, `HandoffTriggered`, `BootSealViolation`, `WatchdogExpired`) plus a circular ring buffer for operational events. ISR-safe (atomics, no allocation). |
 | **ExoArgos** | `exoargos.rs` | Minimal PMC telemetry hook installed on `context_switch` out (`IA32_FIXED_CTR0`, `IA32_FIXED_CTR1`, L3 misses, branch mispredicts, RDTSCP). Uses fixed-point integer math (zero `f64`), comparing against `DECEPTION_THRESHOLD = 3500` (0.35 fixed-point) and logging anomalies to `ExoLedger`. |
 | **ExoNmi** | `exonmi.rs` | Progressive APIC LVT NMI watchdog with 3 strikes before escalation to `ExoLedger` (`WatchdogExpired` P0) and ExoPhoenix handoff, avoiding single-jitter false positives. |
-| **IPC Policy** | `ipc_policy.rs` | Static compile-time **101-route** default-deny `(src_class → dst_class)` allowlist enforced at syscall boundary (`send`/`call`) and mirrored by `servers/ipc_router/src/exocordon.rs`. |
+| **IPC Policy** | `ipc_policy.rs` | Static compile-time **102-route** default-deny `(src_class → dst_class)` allowlist enforced at syscall boundary (`send`/`call`) and mirrored by `servers/ipc_router/src/exocordon.rs`. |
 
 ### 3. Boot Sequence
 

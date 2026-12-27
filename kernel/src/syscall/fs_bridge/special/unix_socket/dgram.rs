@@ -7,8 +7,9 @@ use crate::fs::exofs::syscall::object_fd::OBJECT_TABLE;
 use crate::syscall::fs_bridge::*;
 use crate::syscall::validation::copy_to_user;
 
+use super::super::waiting::{Account, Charge};
 use super::state::{
-    check_and_scope_abstract_unix_addr, check_may_talk, is_abstract_unix_addr, parse_sockaddr_un_path,
+    Patience,    check_and_scope_abstract_unix_addr, check_may_talk, is_abstract_unix_addr, parse_sockaddr_un_path,
     write_sockaddr_un,
 };
 
@@ -17,22 +18,88 @@ pub(super) const MAX_DGRAM_PACKET_SIZE: usize = 65536;
 
 #[inline]
 pub(super) fn dgram_queue_len(blob_id: BlobId) -> usize {
-    UNIX_DGRAM_QUEUES
-        .lock()
-        .iter()
-        .find(|(b, _)| *b == blob_id)
-        .map(|(_, q)| q.len())
-        .unwrap_or(0)
+    UNIX_SOCKET_META.lock().iter().find(|m| m.blob_id == blob_id).map_or(0, |m| m.letters.len())
 }
 
 #[inline]
 pub fn dgram_next_packet_len(blob_id: BlobId) -> usize {
-    UNIX_DGRAM_QUEUES
-        .lock()
-        .iter()
-        .find(|(b, _)| *b == blob_id)
-        .and_then(|(_, q)| q.first().map(|p| p.data.len()))
-        .unwrap_or(0)
+    let table = UNIX_SOCKET_META.lock();
+    let first = table.iter().find(|m| m.blob_id == blob_id).and_then(|m| m.letters.front());
+    first.map_or(0, |letter| letter.data.len())
+}
+
+/// Closes what travelled with a letter that nobody keeps.
+pub(super) fn close_letter(letter: UnixDgramPacket) {
+    for (handle, _) in letter.fds {
+        // The other end of it may already be gone.
+        let _was_open = close_object_handle_with_cleanup(handle);
+    }
+}
+
+/// The next letter of `blob_id`. With `consume` it leaves the socket, and its descriptors are with the caller;
+/// without, what comes is a copy that carries none.
+pub(super) fn take_letter(blob_id: BlobId, consume: bool) -> Result<Option<UnixDgramPacket>, FsBridgeError> {
+    let mut table = UNIX_SOCKET_META.lock();
+    let Some(socket) = table.iter_mut().find(|m| m.blob_id == blob_id) else {
+        return Ok(None);
+    };
+    if consume {
+        return Ok(socket.letters.pop_front());
+    }
+    let Some(first) = socket.letters.front() else { return Ok(None) };
+    let mut copy = UnixDgramPacket { sender_path: Vec::new(), data: Vec::new(), fds: Vec::new(), sender_pid: first.sender_pid, charge: None };
+    copy.data.try_reserve_exact(first.data.len()).map_err(|_| FsBridgeError::NoMemory)?;
+    copy.data.extend_from_slice(&first.data);
+    copy.sender_path.try_reserve_exact(first.sender_path.len()).map_err(|_| FsBridgeError::NoMemory)?;
+    copy.sender_path.extend_from_slice(&first.sender_path);
+    Ok(Some(copy))
+}
+
+/// The program could not be given this letter: it is the next one again.
+pub(super) fn put_letter_back(blob_id: BlobId, letter: UnixDgramPacket) {
+    let mut table = UNIX_SOCKET_META.lock();
+    let socket = table.iter_mut().find(|m| m.blob_id == blob_id);
+    if let Some(socket) = socket {
+        if socket.letters.try_reserve(1).is_ok() {
+            socket.letters.push_front(letter);
+            return;
+        }
+    }
+    drop(table);
+    close_letter(letter);
+}
+
+/// Puts a letter in the box of `target`, if that socket is still there and takes letters. `Ok(false)`: its box is full.
+/// The descriptors of `fds` go with the letter, and are only taken from the caller if it goes.
+fn drop_letter(
+    target: BlobId,
+    account: Account,
+    sender_path: &[u8],
+    data: &[u8],
+    fds: &mut Vec<(u32, u32)>,
+    pid: u32,
+) -> Result<bool, FsBridgeError> {
+    let mut letter = UnixDgramPacket { sender_path: Vec::new(), data: Vec::new(), fds: Vec::new(), sender_pid: pid, charge: None };
+    letter.data.try_reserve_exact(data.len()).map_err(|_| FsBridgeError::NoMemory)?;
+    letter.data.extend_from_slice(data);
+    letter.sender_path.try_reserve_exact(sender_path.len()).map_err(|_| FsBridgeError::NoMemory)?;
+    letter.sender_path.extend_from_slice(sender_path);
+    let mut table = UNIX_SOCKET_META.lock();
+    let socket = table.iter_mut().find(|m| m.blob_id == target && m.sock_type == 2);
+    let Some(socket) = socket else {
+        return Err(FsBridgeError::ConnRefused);
+    };
+    if socket.letters.len() >= MAX_DGRAM_QUEUE_PACKETS {
+        return Ok(false);
+    }
+    let Some(charge) = Charge::new(account, data.len(), socket.letters.is_empty()) else {
+        return Ok(false);
+    };
+    letter.charge = Some(charge);
+    socket.letters.try_reserve(1).map_err(|_| FsBridgeError::NoMemory)?;
+    letter.fds = core::mem::take(fds);
+    socket.letters.push_back(letter);
+    Ok(true)
 }
 
 pub(super) fn dgram_send_to_blob(
@@ -40,7 +107,18 @@ pub(super) fn dgram_send_to_blob(
     target_blob: BlobId,
     data: &[u8],
     nonblock: bool,
-    nosignal: bool,
+    pid: u32,
+) -> Result<i64, FsBridgeError> {
+    send_letter(self_blob, target_blob, data, &mut Vec::new(), nonblock, pid)
+}
+
+/// Sends one letter, and waits for room if the caller may.
+pub(super) fn send_letter(
+    self_blob: BlobId,
+    target_blob: BlobId,
+    data: &[u8],
+    fds: &mut Vec<(u32, u32)>,
+    nonblock: bool,
     pid: u32,
 ) -> Result<i64, FsBridgeError> {
     if data.len() > MAX_DGRAM_PACKET_SIZE {
@@ -49,51 +127,27 @@ pub(super) fn dgram_send_to_blob(
     if target_blob == BlobId([0u8; 32]) {
         return Err(FsBridgeError::NotConnected);
     }
-    let sender_path = UNIX_SOCKET_META
+    let (sender_path, account) = UNIX_SOCKET_META
         .lock()
         .iter()
         .find(|m| m.blob_id == self_blob)
-        .map(|m| m.bound_path.clone())
+        .map(|m| (m.bound_path.clone(), m.account))
         .unwrap_or_default();
+    let mut patience = Patience::sending(self_blob);
     loop {
         let gen = io_wait_gen();
-        if is_socket_closed(target_blob) {
-            if !nosignal {
-                let _ = crate::process::signal::delivery::send_signal_to_pid(
-                    crate::process::core::pid::Pid(pid),
-                    crate::process::signal::default::Signal::SIGPIPE,
-                );
+        match drop_letter(target_blob, account, &sender_path, data, fds, pid) {
+            Ok(true) => {
+                notify_io_event(Some(target_blob));
+                return Ok(data.len() as i64);
             }
-            return Err(FsBridgeError::ConnRefused);
+            Ok(false) => {}
+            Err(error) => return Err(error),
         }
-        let mut qs = UNIX_DGRAM_QUEUES.lock();
-        let queue = if let Some((_, q)) = qs.iter_mut().find(|(b, _)| *b == target_blob) {
-            q
-        } else {
-            qs.try_reserve(1).map_err(|_| FsBridgeError::NoMemory)?;
-            qs.push((target_blob, Vec::new()));
-            &mut qs.last_mut().unwrap().1
-        };
-        if queue.len() < MAX_DGRAM_QUEUE_PACKETS {
-            queue.try_reserve(1).map_err(|_| FsBridgeError::NoMemory)?;
-            let mut pkt_data = Vec::new();
-            pkt_data
-                .try_reserve_exact(data.len())
-                .map_err(|_| FsBridgeError::NoMemory)?;
-            pkt_data.extend_from_slice(data);
-            queue.push(UnixDgramPacket {
-                sender_path,
-                data: pkt_data,
-            });
-            drop(qs);
-            notify_io_event(Some(target_blob));
-            return Ok(data.len() as i64);
-        }
-        drop(qs);
         if nonblock {
             return Err(FsBridgeError::WouldBlock);
         }
-        let _ = wait_for_io_event(gen, None, 1_000_000_000)?;
+        patience.wait(None, gen)?;
     }
 }
 
@@ -110,37 +164,16 @@ pub(super) fn dgram_read_to_user(
     if count != 0 && buf_ptr == 0 {
         return Err(FsBridgeError::Fault);
     }
+    let mut patience = Patience::receiving(blob_id);
     loop {
         let gen = io_wait_gen();
-        let pkt_opt = {
-            let mut qs = UNIX_DGRAM_QUEUES.lock();
-            if let Some((_, q)) = qs.iter_mut().find(|(b, _)| *b == blob_id) {
-                if !q.is_empty() {
-                    if consume {
-                        Some(q.remove(0))
-                    } else {
-                        Some(UnixDgramPacket {
-                            sender_path: q[0].sender_path.clone(),
-                            data: q[0].data.clone(),
-                        })
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
-        if let Some(pkt) = pkt_opt {
+        if let Some(pkt) = take_letter(blob_id, consume)? {
             let full_len = pkt.data.len();
             let copy_len = full_len.min(count);
             if copy_len != 0 {
                 if copy_to_user(buf_ptr as *mut u8, pkt.data.as_ptr(), copy_len).is_err() {
                     if consume {
-                        let mut qs = UNIX_DGRAM_QUEUES.lock();
-                        if let Some((_, q)) = qs.iter_mut().find(|(b, _)| *b == blob_id) {
-                            q.insert(0, pkt);
-                        }
+                        put_letter_back(blob_id, pkt);
                     }
                     return Err(FsBridgeError::Fault);
                 }
@@ -149,6 +182,8 @@ pub(super) fn dgram_read_to_user(
                 write_sockaddr_un(addr_ptr, addr_len_ptr, &pkt.sender_path)?;
             }
             if consume {
+                // `read` has no place for descriptors.
+                close_letter(pkt);
                 notify_io_event(Some(blob_id));
             }
             let reported = if (flags & 0x20) != 0 { full_len } else { copy_len };
@@ -160,7 +195,25 @@ pub(super) fn dgram_read_to_user(
         if nonblock {
             return Err(FsBridgeError::WouldBlock);
         }
-        let _ = wait_for_io_event(gen, None, 1_000_000_000)?;
+        patience.wait(None, gen)?;
+    }
+}
+
+/// Where a letter of `from` goes: the name that the program gives, or the socket that it is connected to.
+pub(super) fn letter_target(from: BlobId, addr_ptr: u64, addr_len: u64, pid: u32) -> Result<BlobId, FsBridgeError> {
+    if addr_ptr == 0 {
+        let peer = socket_peer_blob(from)?;
+        return if peer == BlobId([0u8; 32]) { Err(FsBridgeError::NotConnected) } else { Ok(peer) };
+    }
+    let mut normalized = parse_sockaddr_un_path(addr_ptr, addr_len)?;
+    check_and_scope_abstract_unix_addr(pid, &mut normalized, crate::syscall::numbers::SYS_SENDTO as u32)?;
+    let is_abstract = is_abstract_unix_addr(&normalized);
+    check_may_talk(&normalized, pid)?;
+    let found = UNIX_DGRAM_ENDPOINTS.lock().iter().find(|(p, _)| *p == normalized).map(|(_, b)| *b);
+    match found {
+        Some(target) => Ok(target),
+        None if is_abstract || path_entry(&normalized).is_ok() => Err(FsBridgeError::ConnRefused),
+        None => Err(FsBridgeError::NotFound),
     }
 }
 
@@ -186,6 +239,14 @@ pub fn fs_unix_sendto(
     }
     let nonblock = ((resolved.flags | entry.flags) & O_NONBLOCK) != 0 || (flags & 0x40) != 0;
     let nosignal = (flags & 0x4000) != 0;
+    // Nothing is kept for more than can go: a letter goes whole, a stream takes what it has room for.
+    let len = if !socket_is_dgram(entry.blob_id) {
+        len.min(SOCKET_MAX_CAPACITY)
+    } else if len > MAX_DGRAM_PACKET_SIZE {
+        return Err(FsBridgeError::MsgSize);
+    } else {
+        len
+    };
     let input = if len == 0 {
         Vec::new()
     } else {
@@ -202,38 +263,8 @@ pub fn fs_unix_sendto(
             }
             return Err(FsBridgeError::BrokenPipe);
         }
-        let target_blob = if addr_ptr != 0 {
-            let mut normalized = parse_sockaddr_un_path(addr_ptr, addr_len)?;
-            check_and_scope_abstract_unix_addr(
-                pid,
-                &mut normalized,
-                crate::syscall::numbers::SYS_SENDTO as u32,
-            )?;
-            let is_abstract = is_abstract_unix_addr(&normalized);
-            check_may_talk(&normalized, pid)?;
-            let found = UNIX_DGRAM_ENDPOINTS
-                .lock()
-                .iter()
-                .find(|(p, _)| *p == normalized)
-                .map(|(_, b)| *b);
-            match found {
-                Some(b) => b,
-                None => {
-                    return Err(if is_abstract || path_entry(&normalized).is_ok() {
-                        FsBridgeError::ConnRefused
-                    } else {
-                        FsBridgeError::NotFound
-                    });
-                }
-            }
-        } else {
-            let peer = socket_peer_blob(entry.blob_id)?;
-            if peer == BlobId([0u8; 32]) {
-                return Err(FsBridgeError::NotConnected);
-            }
-            peer
-        };
-        return dgram_send_to_blob(entry.blob_id, target_blob, &input, nonblock, nosignal, pid);
+        let target_blob = letter_target(entry.blob_id, addr_ptr, addr_len, pid)?;
+        return dgram_send_to_blob(entry.blob_id, target_blob, &input, nonblock, pid);
     }
 
     if addr_ptr != 0 {

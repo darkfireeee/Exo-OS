@@ -61,7 +61,7 @@ To prevent deadlocks and priority inversion during blocking IPC:
 | 1 (acquire first) | `memory/` | Never held while calling into upper layers. |
 | 2 | `scheduler/` | RunQueue locks ordered by ascending `cpu_id`. Never held across IPC. |
 | 3 | `security/` | Capability table locks. Never held during IPC or FS calls. |
-| 4 | `ipc/` | Channel, endpoint, and SHM locks. Never held during FS calls. |
+| 4 | `ipc/` | Mailbox and endpoint locks. Never held during FS calls. |
 | 5 (acquire last) | `fs/` | Must release FS locks **before** any blocking IPC call. |
 
 > [!NOTE]
@@ -81,7 +81,7 @@ After `arch_boot_init()` completes early `x86_64` setup, `kernel_init(cpu_count)
 6. **Phase 4 — Process**: `process::init()` under an IRQ-saved guard (`PROCESS`).
 7. **Phase 5 — Security**: `security_init()`, SipHash futex seed, and `start_integrity_monitor()` (`SECURITY`).
 8. **Phase 5b — ExoPhoenix Stage0**: `exophoenix::stage0::stage0_init_all_steps(true)` (`STAGE0`).
-9. **Phase 6 — IPC**: `init_spsc_rings()`, 1 MiB zeroed SHM pool (`order = 8`), `ipc_init()`, scheduler blocking hooks, and VMM SHM map/unmap hooks (`IPC`).
+9. **Phase 6 — IPC**: `ipc_init()`, the registry of endpoint names (`IPC`).
 10. **Phase 7 — FS & Bridges**: `exofs_init()`, optional Kernel A blob seeding, ELF loader & `FileFaultProvider` registration, `fs_bridge_init()`, and `net_bridge_preinit()` (`FS`).
 
 ---

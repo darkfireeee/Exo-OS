@@ -8,8 +8,10 @@ use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
 use crate::syscall::fs_bridge::*;
 use crate::syscall::validation::write_user_typed;
 
+use super::super::waiting::account_of_process;
 use super::dgram::{dgram_read_to_user, dgram_send_to_blob};
 use super::state::{
+    Patience,
     check_and_scope_abstract_unix_addr, check_may_talk, note_peer, is_abstract_unix_addr, parse_sockaddr_un_path,
     process_uid_gid, register_unix_socket_meta, write_sockaddr_un,
 };
@@ -31,6 +33,7 @@ pub fn socket_read_to_user(
     if buf_ptr == 0 {
         return Err(FsBridgeError::Fault);
     }
+    let mut patience = Patience::receiving(blob_id);
     loop {
         let gen = io_wait_gen();
         let guard = SOCKET_PAYLOAD_LOCK.lock();
@@ -50,7 +53,7 @@ pub fn socket_read_to_user(
         if nonblock {
             return Err(FsBridgeError::WouldBlock);
         }
-        let _ = wait_for_io_event_of(blob_id, gen)?;
+        patience.wait(Some(blob_id), gen)?;
     }
 }
 
@@ -78,11 +81,12 @@ pub fn write_unix_socket_bytes(
         return Err(FsBridgeError::NotConnected);
     }
     if socket_is_dgram(self_blob) {
-        return dgram_send_to_blob(self_blob, peer, input, nonblock, nosignal, pid);
+        return dgram_send_to_blob(self_blob, peer, input, nonblock, pid);
     }
     if input.is_empty() {
         return append_socket_payload(peer, &[]);
     }
+    let mut patience = Patience::sending(self_blob);
     loop {
         let gen = io_wait_gen();
         if socket_is_write_shutdown(self_blob) || is_socket_closed(peer) {
@@ -106,7 +110,7 @@ pub fn write_unix_socket_bytes(
                 return Err(FsBridgeError::BrokenPipe);
             }
             Err(FsBridgeError::WouldBlock) if !nonblock => {
-                let _ = wait_for_io_event_of(self_blob, gen)?;
+                patience.wait(Some(self_blob), gen)?;
             }
             Err(e) => return Err(e),
         }
@@ -138,8 +142,9 @@ pub fn fs_socketpair(
 
     let a_blob = next_pseudo_blob(PSEUDO_SOCKET_TAG);
     let b_blob = next_pseudo_blob(PSEUDO_SOCKET_TAG);
-    byte_queue::connect(&a_blob, b_blob)?;
-    byte_queue::connect(&b_blob, a_blob).inspect_err(|_| byte_queue::remove(&a_blob))?;
+    let account = account_of_process(pid);
+    byte_queue::connect(&a_blob, b_blob, account)?;
+    byte_queue::connect(&b_blob, a_blob, account).inspect_err(|_| byte_queue::remove(&a_blob))?;
     let (uid, gid) = process_uid_gid(pid);
     for blob in [a_blob, b_blob] {
         register_unix_socket_meta(blob, clean_ty, pid);
@@ -203,7 +208,7 @@ pub fn fs_unix_socket(domain: i32, ty: i32, protocol: i32, pid: u32) -> Result<i
         return Err(FsBridgeError::Invalid);
     }
     let blob_id = next_pseudo_blob(PSEUDO_SOCKET_TAG);
-    byte_queue::connect(&blob_id, BlobId([0u8; 32]))?;
+    byte_queue::connect(&blob_id, BlobId([0u8; 32]), account_of_process(pid))?;
     register_unix_socket_meta(blob_id, clean_ty, pid);
     open_unix_socket(blob_id, ty, pid).inspect_err(|_| cleanup_closed_blob(blob_id))
 }
@@ -386,7 +391,7 @@ pub fn fs_unix_connect(
             });
         };
         let _guard = SOCKET_PAYLOAD_LOCK.lock();
-        byte_queue::connect(&entry.blob_id, target_blob)?;
+        byte_queue::connect(&entry.blob_id, target_blob, account_of_process(pid))?;
         drop(_guard);
         let mut meta = UNIX_SOCKET_META.lock();
         if let Some(m) = meta.iter_mut().find(|m| m.blob_id == entry.blob_id) {
@@ -433,8 +438,17 @@ pub fn fs_unix_connect(
         .try_reserve(1)
         .map_err(|_| FsBridgeError::NoMemory)?;
 
-    byte_queue::connect(&server_blob, entry.blob_id)?;
-    byte_queue::connect(&entry.blob_id, server_blob).inspect_err(|_| byte_queue::remove(&server_blob))?;
+    // Each queue is counted for the one that writes into it: the caller, and whoever listens.
+    let host = UNIX_SOCKET_META.lock().iter().find(|m| m.blob_id == listener.listener_blob).map(|m| m.account);
+    let caller = account_of_process(pid);
+    // What the caller asked for before there was anybody at the other end.
+    let asked = UNIX_SOCKET_META.lock().iter().find(|m| m.blob_id == entry.blob_id).map(|m| (m.sndbuf, m.rcvbuf));
+    byte_queue::connect(&server_blob, entry.blob_id, caller)?;
+    byte_queue::connect(&entry.blob_id, server_blob, host.unwrap_or(caller)).inspect_err(|_| byte_queue::remove(&server_blob))?;
+    if let Some((sndbuf, rcvbuf)) = asked {
+        byte_queue::set_room(&server_blob, sndbuf as usize);
+        byte_queue::set_room(&entry.blob_id, rcvbuf as usize);
+    }
     let listener_blob = listener.listener_blob;
     listener.pending.push(server_blob);
     drop(listeners);
@@ -496,6 +510,7 @@ pub fn fs_unix_accept(
         return Err(FsBridgeError::OpNotSupp);
     }
     let nonblock = ((resolved.flags | entry.flags) & O_NONBLOCK) != 0;
+    let mut patience = Patience::receiving(entry.blob_id);
     let server_blob = loop {
         let gen = io_wait_gen();
         {
@@ -516,8 +531,16 @@ pub fn fs_unix_accept(
         if nonblock {
             return Err(FsBridgeError::WouldBlock);
         }
-        let _ = wait_for_io_event(gen, None, 1_000_000_000)?;
+        patience.wait(None, gen)?;
     };
+    let_in(server_blob, addr_ptr, addr_len_ptr, pid).inspect_err(|_| {
+        // Nobody else will ever hold this end: whoever is at the other one learns that now.
+        cleanup_closed_blob(server_blob)
+    })
+}
+
+/// Gives the program the end of a connection that it has accepted, and the name of who called.
+fn let_in(server_blob: BlobId, addr_ptr: u64, addr_len_ptr: u64, pid: u32) -> Result<i64, FsBridgeError> {
     if addr_ptr != 0 && addr_len_ptr != 0 {
         let peer_path = UNIX_SOCKET_META
             .lock()

@@ -130,18 +130,16 @@ impl FsBridgeError {
 
 pub fn ipc_to_fs_error(err: IpcError) -> FsBridgeError {
     match err {
-        IpcError::WouldBlock | IpcError::QueueEmpty | IpcError::QueueFull | IpcError::Full => {
+        IpcError::WouldBlock | IpcError::QueueEmpty | IpcError::QueueFull => {
             FsBridgeError::WouldBlock
         }
         IpcError::Timeout => FsBridgeError::WouldBlock,
-        IpcError::OutOfResources | IpcError::ResourceExhausted | IpcError::ShmPoolFull => {
+        IpcError::OutOfResources | IpcError::ResourceExhausted => {
             FsBridgeError::NoMemory
         }
         IpcError::NotFound
         | IpcError::EndpointNotFound
-        | IpcError::ChannelClosed
-        | IpcError::Closed
-        | IpcError::ConnRefused => {
+        | IpcError::Closed => {
             TTY_ENDPOINT_CACHE.store(0, Ordering::Release);
             FsBridgeError::NotReady
         }

@@ -13,7 +13,6 @@ pub mod exceptions;
 pub mod framebuffer_early;
 pub mod gdt;
 pub mod idt;
-pub mod ipc_asm;
 pub mod irq;
 mod irqs_off;
 pub mod memory_iface;

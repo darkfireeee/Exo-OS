@@ -107,24 +107,7 @@ pub unsafe fn kernel_init(cpu_count: usize) {
     crate::arch::x86_64::boot_display::stage_ok("STAGE0");
 
     // ── Phase 6: IPC ────────────────────────────────────────────────────────
-    crate::ipc::ring::spsc::init_spsc_rings();
-    const SHM_POOL_ORDER: usize = 8; // 2^8 pages = 256 pages = 1 MiB
-    let shm_pool =
-        match crate::memory::alloc_pages(SHM_POOL_ORDER, crate::memory::AllocFlags::ZEROED) {
-            Ok(pool) => pool,
-            Err(err) => {
-                panic!(
-                    "ipc shm pool allocation failed: order={} err={:?}",
-                    SHM_POOL_ORDER, err
-                );
-            }
-        };
-    crate::ipc::ipc_init(shm_pool.start_address().as_u64(), 1);
-    crate::ipc::ipc_install_scheduler_hooks(crate::scheduler::core::switch::block_current_thread);
-    crate::ipc::ipc_install_vmm_hooks(
-        crate::arch::x86_64::memory_iface::shm_vmm_map_page,
-        crate::arch::x86_64::memory_iface::shm_vmm_unmap_page,
-    );
+    crate::ipc::ipc_init();
     debug_e9_byte(b'9');
     crate::arch::x86_64::boot_display::stage_ok("IPC");
 

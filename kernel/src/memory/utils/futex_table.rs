@@ -6,4 +6,4 @@
 pub use super::futex::{
     init_futex_seed, register_sleep_hook,
     register_tid_hook, register_wake_hook, sys_futex_with_timeout,
-    wake_clear_child_tid, FutexWaiter};
+    wake_clear_child_tid, FutexWaiter, FUTEX_STATS};

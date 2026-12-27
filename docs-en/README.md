@@ -27,7 +27,7 @@ Welcome to the English technical documentation for **Exo-OS** (`v0.2.0 "Strata"`
 - [Memory (`memory/`)](kernel/memory.md) — Physical frame allocation, SLUB/hybrid heap, CoW, VMA, and KPTI.
 - [Scheduler (`scheduler/`)](kernel/scheduler.md) — TCB layout, context switching, lazy FPU, CFS/RT/EDF policies, and SMP load balancing.
 - [Process (`process/`)](kernel/process.md) — PCB lifecycle, `fork`/`exec`/`exit`, signals, `SignalTcb`, and ELF loading.
-- [IPC (`ipc/`)](kernel/ipc.md) — `SpscRing`, endpoints, capabilities, zero-copy SHM, and mailboxes.
+- [IPC (`ipc/`)](kernel/ipc.md) — mailboxes, endpoint names, calls, local sockets.
 - [ExoFS (`fs/`)](kernel/exofs.md) — Native object filesystem: what is in use, on-disk format, write path, power-loss behavior, and known limits.
 
 ### Security
@@ -37,7 +37,7 @@ Welcome to the English technical documentation for **Exo-OS** (`v0.2.0 "Strata"`
 - [ExoPhoenix](security/exophoenix.md) — Dual-kernel fault tolerance, Stage0 IOMMU blocking, SSR layout, and resurrection flow.
 
 ### Stratum 1 Servers (`servers/`, Hardware DPL 3)
-- [`ipc_router`](servers/ipc-router.md) — Endpoint `2`: ExoCordon 101-edge IPC policy broker, service registry, security gate, and load balancer.
+- [`ipc_router`](servers/ipc-router.md) — Endpoint `2`: ExoCordon 102-edge IPC policy broker, service registry, security gate, and load balancer.
 - [`memory_server`](servers/memory-server.md) — Endpoint `5`: Per-PID memory quotas, strict W^X private regions, ACL-gated SHM, and dead-PID reclamation.
 - [`init_server`](servers/init-server.md) — Endpoint `1`: Service supervision, dependency waves, 3-strike watchdog, PHX-03 BLAKE3 manifest, and ExoPhoenix cold respawn.
 - [`exo_shield`](servers/exo-shield.md) — Endpoint `10`: confines the programs that look for a hole, and tells people, and Stratum 1 isolation broadcast.

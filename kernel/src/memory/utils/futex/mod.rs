@@ -12,7 +12,7 @@ pub(crate) mod wait_wake;
 mod tests;
 
 pub use bucket_table::{
-    init_futex_seed, FutexWaiter,
+    init_futex_seed, FutexWaiter, FUTEX_STATS,
 };
 pub use syscall_ops::{
     register_sleep_hook, register_tid_hook, register_wake_hook, sys_futex_with_timeout};
