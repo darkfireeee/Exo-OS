@@ -1,5 +1,6 @@
 //! FS bridge unit tests
 
+mod append;
 mod channels;
 mod false_folders;
 mod files;

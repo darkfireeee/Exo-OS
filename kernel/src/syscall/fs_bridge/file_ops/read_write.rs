@@ -7,7 +7,7 @@ use spin::Mutex;
 
 use crate::fs::exofs::cache::BLOB_CACHE;
 use crate::fs::exofs::core::{BlobId, ExofsError};
-use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
+use crate::fs::exofs::syscall::object_fd::{open_flags, ObjectFdEntry, OBJECT_TABLE};
 use crate::fs::exofs::syscall::{blob_load, blob_names, object_store};
 use crate::syscall::validation::{copy_from_user, copy_to_user, read_user_typed, write_user_typed};
 use super::super::{
@@ -189,24 +189,41 @@ pub fn fs_write(fd: u32, buf_ptr: u64, count: usize, pid: u32) -> Result<i64, Fs
     }
 
     let input = read_user_bytes(buf_ptr, count)?;
+    write_file_bytes(obj_fd, &entry, &input)
+}
 
-    let start = if entry.flags & open_flags::O_APPEND != 0 {
-        blob_len(&entry.blob_id).map_err(exofs_to_bridge_error)?
-    } else {
-        entry.cursor as usize
-    };
-    let end = start.checked_add(count).ok_or(FsBridgeError::NoSpace)?;
+/// Writes into an ordinary file: at the end with `O_APPEND`, at the position of the open file without it.
+fn write_file_bytes(obj_fd: u32, entry: &ObjectFdEntry, input: &[u8]) -> Result<i64, FsBridgeError> {
     note_write(entry.blob_id);
-    blob_load::write(entry.blob_id, start, &input).map_err(exofs_to_bridge_error)?;
-    sync_blob_write_to_shared_frames(&entry.blob_id, start, &input);
+    let start = if entry.flags & open_flags::O_APPEND != 0 {
+        blob_load::append(entry.blob_id, input).map_err(exofs_to_bridge_error)?
+    } else {
+        let start = entry.cursor as usize;
+        start.checked_add(input.len()).ok_or(FsBridgeError::NoSpace)?;
+        blob_load::write(entry.blob_id, start, input).map_err(exofs_to_bridge_error)?;
+        start
+    };
+    let end = start.saturating_add(input.len());
+    sync_blob_write_to_shared_frames(&entry.blob_id, start, input);
     OBJECT_TABLE
         .set_cursor(obj_fd, end as u64)
         .map_err(exofs_to_bridge_error)?;
     OBJECT_TABLE
         .set_size(obj_fd, end as u64)
         .map_err(exofs_to_bridge_error)?;
-    let _ = pid;
-    Ok(count as i64)
+    Ok(input.len() as i64)
+}
+
+/// The open file, if it is an ordinary file of ExoFS that is written at its end.
+fn appending(fd: u32, pid: u32) -> Option<(u32, ObjectFdEntry)> {
+    let resolved = resolve_fd(pid, fd).ok().filter(|resolved| !is_tty_handle(resolved.handle))?;
+    let entry = OBJECT_TABLE.get(resolved.handle).ok()?;
+    let is_appending = entry.flags & open_flags::O_APPEND != 0
+        && entry.can_write()
+        && !entry.is_folder
+        && KernelFdKind::classify(entry.blob_id).is_exofs_storage()
+        && removable::opened(&entry.blob_id).is_none();
+    is_appending.then_some((resolved.handle, entry))
 }
 
 /// `pread64(fd, buf, count, offset)` without moving the shared file cursor.
@@ -288,6 +305,17 @@ pub fn fs_readv(fd: u32, iov_ptr: u64, iovcnt: u32, pid: u32) -> Result<i64, FsB
 pub fn fs_writev(fd: u32, iov_ptr: u64, iovcnt: u32, pid: u32) -> Result<i64, FsBridgeError> {
     if let Some(result) = crate::syscall::net_bridge::net_vectored(fd, iov_ptr, iovcnt, pid, true) {
         return result.map_err(errno_to_fs_error);
+    }
+    if let Some((obj_fd, entry)) = appending(fd, pid) {
+        // In one piece: the pieces of another program do not come between these.
+        let mut all = Vec::new();
+        vectored_io(iov_ptr, iovcnt, |base, len| {
+            let piece = read_user_bytes(base, len)?;
+            all.try_reserve(piece.len()).map_err(|_| FsBridgeError::NoMemory)?;
+            all.extend_from_slice(&piece);
+            Ok(len as i64)
+        })?;
+        return if all.is_empty() { Ok(0) } else { write_file_bytes(obj_fd, &entry, &all) };
     }
     vectored_io(iov_ptr, iovcnt, |base, len| fs_write(fd, base, len, pid))
 }

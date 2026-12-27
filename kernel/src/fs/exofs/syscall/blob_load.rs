@@ -77,6 +77,23 @@ pub(crate) fn write_at(blob_id: BlobId, offset: usize, bytes: &[u8]) -> ExofsRes
     }
 }
 
+/// Adds `bytes` at the end of a blob, and returns where they are. The end is read and the bytes are put in one step of
+/// the cache: of two programs that add at once, the second one finds the other end.
+pub(crate) fn append(blob_id: BlobId, bytes: &[u8]) -> ExofsResult<usize> {
+    load_or_create(blob_id)?;
+    loop {
+        let start = BLOB_CACHE.len(&blob_id).unwrap_or(0);
+        let size = start.saturating_add(bytes.len());
+        let added = with_room(blob_id, size, || BLOB_CACHE.write_at_if(blob_id, start, bytes, |len| len == start));
+        match added {
+            Ok(Some(_)) => return Ok(start),
+            Ok(None) => {}
+            Err(ExofsError::BlobNotFound) => load_or_create(blob_id)?,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// Changes the size of a blob, which is created if it does not exist.
 pub(crate) fn resize(blob_id: BlobId, size: usize) -> ExofsResult<()> {
     loop {
