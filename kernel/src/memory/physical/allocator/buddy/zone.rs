@@ -15,7 +15,6 @@ use crate::memory::physical::frame::descriptor::{FrameFlags, FRAME_DESCRIPTORS};
 use super::node::{
     phys_to_virt_buddy, virt_to_phys_buddy, zero_pages, BuddyOrderLevel, FreeNode,
 };
-use super::stats::BuddyZoneStats;
 
 pub struct BuddyZoneInner {
     /// Free-lists per order (0..=BUDDY_MAX_ORDER).
@@ -128,36 +127,15 @@ impl BuddyZoneInner {
     }
 }
 
-#[inline(always)]
-pub fn reserve_frame_descriptor(frame: Frame) {
-    let desc = FRAME_DESCRIPTORS.get(frame);
-    desc.set_flag(FrameFlags::PINNED);
-    desc.set_flag(FrameFlags::RESERVED);
-    desc.clear_flag(FrameFlags::FREE);
-}
-
-#[inline(always)]
-pub fn unreserve_frame_descriptor(frame: Frame) {
-    let desc = FRAME_DESCRIPTORS.get(frame);
-    desc.clear_flag(FrameFlags::PINNED);
-    desc.clear_flag(FrameFlags::RESERVED);
-}
-
 /// Buddy allocator for a given memory zone.
 pub struct BuddyZone {
     pub zone_type: ZoneType,
-    pub numa_node: u8,
     pub phys_start: PhysAddr,
     pub phys_end: PhysAddr,
     /// Pages that belong to it, without the holes.
     pub total_frames: AtomicUsize,
     pub inner: Mutex<BuddyZoneInner>,
     pub free_frames: AtomicUsize,
-    pub alloc_count: AtomicUsize,
-    pub free_count: AtomicUsize,
-    pub fail_count: AtomicUsize,
-    pub split_count: AtomicUsize,
-    pub merge_count: AtomicUsize,
     pub initialized: AtomicBool,
 }
 
@@ -165,17 +143,11 @@ impl BuddyZone {
     pub const fn new_uninit() -> Self {
         BuddyZone {
             zone_type: ZoneType::Normal,
-            numa_node: 0,
             phys_start: PhysAddr::new(0),
             phys_end: PhysAddr::new(0),
             total_frames: AtomicUsize::new(0),
             inner: Mutex::new(BuddyZoneInner::new()),
             free_frames: AtomicUsize::new(0),
-            alloc_count: AtomicUsize::new(0),
-            free_count: AtomicUsize::new(0),
-            fail_count: AtomicUsize::new(0),
-            split_count: AtomicUsize::new(0),
-            merge_count: AtomicUsize::new(0),
             initialized: AtomicBool::new(false),
         }
     }
@@ -188,7 +160,6 @@ impl BuddyZone {
     pub unsafe fn init(
         &self,
         zone_type: ZoneType,
-        numa_node: u8,
         phys_start: PhysAddr,
         phys_end: PhysAddr,
         bitmap_buf: *mut u64,
@@ -196,7 +167,6 @@ impl BuddyZone {
     ) {
         let s = self as *const BuddyZone as *mut BuddyZone;
         (*s).zone_type = zone_type;
-        (*s).numa_node = numa_node;
         (*s).phys_start = phys_start;
         (*s).phys_end = phys_end;
 
@@ -265,7 +235,6 @@ impl BuddyZone {
 
     unsafe fn add_free_block(&self, phys: PhysAddr, order: usize) {
         if order > BUDDY_MAX_ORDER || !self.contains_aligned_block(phys, order) {
-            self.fail_count.fetch_add(1, Ordering::Relaxed);
             return;
         }
 
@@ -279,7 +248,6 @@ impl BuddyZone {
         let node_ptr = phys_to_virt_buddy(phys) as *mut FreeNode;
         FreeNode::init(node_ptr, order as u8);
         FreeNode::insert_after(&mut inner.orders[order].head as *mut FreeNode, node_ptr);
-        inner.orders[order].count.fetch_add(1, Ordering::Relaxed);
 
         for i in 0..count {
             inner.bitmap_clear(pfn + i);
@@ -291,7 +259,6 @@ impl BuddyZone {
 
     pub fn alloc_pages(&self, order: usize, flags: AllocFlags) -> Result<Frame, AllocError> {
         if order > BUDDY_MAX_ORDER {
-            self.fail_count.fetch_add(1, Ordering::Relaxed);
             return Err(AllocError::InvalidParams);
         }
 
@@ -307,22 +274,15 @@ impl BuddyZone {
         match result {
             Ok(phys) => {
                 self.free_frames.fetch_sub(1 << order, Ordering::Relaxed);
-                self.alloc_count.fetch_add(1, Ordering::Relaxed);
                 if flags.contains(AllocFlags::ZEROED) {
                     unsafe {
                         zero_pages(phys, order);
                     }
                 }
                 let frame = Frame::containing(phys);
-                if flags.contains(AllocFlags::DMA) || flags.contains(AllocFlags::DMA32) {
-                    FRAME_DESCRIPTORS
-                        .get(frame)
-                        .set_flag(FrameFlags::DMA_PINNED);
-                }
                 Ok(frame)
             }
             Err(e) => {
-                self.fail_count.fetch_add(1, Ordering::Relaxed);
                 Err(e)
             }
         }
@@ -338,26 +298,19 @@ impl BuddyZone {
             unsafe {
                 let head = &mut inner.orders[current_order].head as *mut FreeNode;
                 while let Some(node) = FreeNode::pop(head) {
-                    inner.orders[current_order]
-                        .count
-                        .fetch_sub(1, Ordering::Relaxed);
 
                     let phys = virt_to_phys_buddy(node as usize);
                     if !self.contains_aligned_block(phys, current_order) {
-                        self.fail_count.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
                     let popped_pfn = self.phys_to_pfn(phys);
                     if self.descriptors_range_has_reserved(popped_pfn, 1usize << current_order) {
-                        self.fail_count.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
                     if !inner.bitmap_range_is_free(popped_pfn, 1usize << current_order) {
-                        self.fail_count.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
                     if !self.descriptors_range_is_free(popped_pfn, 1usize << current_order) {
-                        self.fail_count.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
 
@@ -371,16 +324,12 @@ impl BuddyZone {
                         FreeNode::init(buddy_node, split_order as u8);
                         let buddy_head = &mut inner.orders[split_order].head as *mut FreeNode;
                         FreeNode::insert_after(buddy_head, buddy_node);
-                        inner.orders[split_order]
-                            .count
-                            .fetch_add(1, Ordering::Relaxed);
 
                         let buddy_pfn = self.phys_to_pfn(buddy_phys);
                         for i in 0..(1usize << split_order) {
                             inner.bitmap_clear(buddy_pfn + i);
                         }
 
-                        self.split_count.fetch_add(1, Ordering::Relaxed);
                     }
 
                     let pfn = self.phys_to_pfn(block_phys);
@@ -399,7 +348,6 @@ impl BuddyZone {
 
     pub fn free_pages(&self, frame: Frame, order: usize) -> Result<(), AllocError> {
         if order > BUDDY_MAX_ORDER {
-            self.fail_count.fetch_add(1, Ordering::Relaxed);
             return Err(AllocError::InvalidParams);
         }
 
@@ -409,12 +357,10 @@ impl BuddyZone {
 
         let phys = frame.start_address();
         if !self.contains_block(phys, order) {
-            self.fail_count.fetch_add(1, Ordering::Relaxed);
             return Err(AllocError::InvalidParams);
         }
         let zone_relative = phys.as_u64().saturating_sub(self.phys_start.as_u64()) as usize;
         if !is_aligned(zone_relative, PAGE_SIZE << order) {
-            self.fail_count.fetch_add(1, Ordering::Relaxed);
             return Err(AllocError::InvalidParams);
         }
 
@@ -424,7 +370,6 @@ impl BuddyZone {
             for k in 0..count {
                 let desc = FRAME_DESCRIPTORS.get(self.pfn_to_frame(pfn_check + k));
                 if desc.flags().contains(FrameFlags::RESERVED) {
-                    self.fail_count.fetch_add(1, Ordering::Relaxed);
                     return Err(AllocError::InvalidParams);
                 }
             }
@@ -434,11 +379,9 @@ impl BuddyZone {
             let mut inner = self.inner.lock();
             let pfn = self.phys_to_pfn(phys);
             if unsafe { !inner.bitmap_range_is_allocated(pfn, 1usize << order) } {
-                self.fail_count.fetch_add(1, Ordering::Relaxed);
                 return Err(AllocError::InvalidParams);
             }
             if !self.descriptors_range_is_allocated(pfn, 1usize << order) {
-                self.fail_count.fetch_add(1, Ordering::Relaxed);
                 return Err(AllocError::InvalidParams);
             }
             self.mark_descriptors_free(pfn, 1usize << order);
@@ -448,7 +391,6 @@ impl BuddyZone {
         }
 
         self.free_frames.fetch_add(1 << order, Ordering::Relaxed);
-        self.free_count.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -481,9 +423,6 @@ impl BuddyZone {
                 break;
             }
             FreeNode::remove(buddy_node);
-            inner.orders[current_order]
-                .count
-                .fetch_sub(1, Ordering::Relaxed);
 
             current_phys = if current_phys < buddy_phys {
                 current_phys
@@ -491,16 +430,12 @@ impl BuddyZone {
                 buddy_phys
             };
             current_order += 1;
-            self.merge_count.fetch_add(1, Ordering::Relaxed);
         }
 
         let node_ptr = phys_to_virt_buddy(current_phys) as *mut FreeNode;
         FreeNode::init(node_ptr, current_order as u8);
         let head = &mut inner.orders[current_order].head as *mut FreeNode;
         FreeNode::insert_after(head, node_ptr);
-        inner.orders[current_order]
-            .count
-            .fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline(always)]
@@ -597,31 +532,6 @@ impl BuddyZone {
     #[inline(always)]
     pub fn total_frames_count(&self) -> usize {
         self.total_frames.load(Ordering::Relaxed)
-    }
-
-    pub fn stats(&self) -> BuddyZoneStats {
-        let inner = self.inner.lock();
-        let mut free_by_order = [0usize; BUDDY_ORDER_COUNT];
-        for (i, order) in inner.orders.iter().enumerate() {
-            free_by_order[i] = order.count.load(Ordering::Relaxed);
-        }
-        BuddyZoneStats {
-            zone_type: self.zone_type,
-            numa_node: self.numa_node,
-            total_frames: self.total_frames_count(),
-            free_frames: self.free_frames.load(Ordering::Relaxed),
-            alloc_count: self.alloc_count.load(Ordering::Relaxed),
-            free_count: self.free_count.load(Ordering::Relaxed),
-            fail_count: self.fail_count.load(Ordering::Relaxed),
-            split_count: self.split_count.load(Ordering::Relaxed),
-            merge_count: self.merge_count.load(Ordering::Relaxed),
-            free_by_order,
-        }
-    }
-
-    #[inline(always)]
-    pub fn manages_zone(&self, zone: ZoneType) -> bool {
-        self.zone_type == zone
     }
 
     #[inline(always)]

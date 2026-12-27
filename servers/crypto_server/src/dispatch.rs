@@ -4,12 +4,9 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use ed25519_dalek::{Signer, SigningKey};
 use exo_syscall_abi as syscall;
 
+use crate::derive;
 use crate::keystore::{self, KeyType, KEY_SIZE};
 use crate::owners;
-use crate::tls;
-use crate::tls_handler::{
-    tls_close_reply, tls_decrypt_reply, tls_encrypt_reply, tls_handshake_reply, tls_init_reply,
-};
 use crate::tls_server_key::{self, ServerKeyError};
 use crate::verify::{
     abort_verify_context, alloc_verify_context, append_verify_context, clear_all_verify_contexts,
@@ -22,11 +19,10 @@ use crate::wire::{
     CRYPTO_ERR_BUSY, CRYPTO_ERR_CAP, CRYPTO_ERR_CRYPTO_FAULT, CRYPTO_ERR_KEY_INVALID, CRYPTO_HASH,
     CRYPTO_KEY_REVOKE, CRYPTO_KEY_REVOKE_OWNER, CRYPTO_KEY_ROTATE, CRYPTO_KEY_STATS, CRYPTO_OK,
     CRYPTO_PROTOCOL_VERSION, CRYPTO_RANDOM, CRYPTO_REPLY_DATA_SIZE, CRYPTO_SERVER_PID, CRYPTO_SIGN,
-    CRYPTO_TLS_CLOSE, CRYPTO_TLS_DECRYPT, CRYPTO_TLS_ENCRYPT, CRYPTO_TLS_HANDSHAKE,
-    CRYPTO_TLS_INIT, CRYPTO_TLS_SERVER_PUBKEY, CRYPTO_TLS_SERVER_SIGN, CRYPTO_VERIFY,
+    CRYPTO_TLS_SERVER_PUBKEY, CRYPTO_TLS_SERVER_SIGN, CRYPTO_VERIFY,
     IPC_REPLY_TIMEOUT_MS, PHOENIX_WAKE_ENTROPY,
 };
-use crate::xchacha20::{self, NONCE_SIZE, TAG_SIZE};
+use crate::xchacha20::{self, OVERHEAD};
 
 pub static REQUESTS_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub static REQUESTS_OK: AtomicU64 = AtomicU64::new(0);
@@ -63,7 +59,7 @@ pub const LIVE_HOOKS: DispatchHooks = DispatchHooks {
     cap_check: live_cap_check,
     peer_restrictions: syscall::peer_restrictions,
     peer_identity: syscall::peer_identity,
-    report_theft: |pid| syscall::report_to_shield(pid, syscall::SHIELD_REPORT_KEY_OF_ANOTHER),
+    report_theft: |pid| syscall::report_to_shield(pid, 0),
     get_random: crate::secure_random,
     get_hw_random: crate::secure_random_hw,
 };
@@ -84,8 +80,11 @@ pub fn hash_blake3(data: &[u8]) -> [u8; 32] {
 
 /// Sends a bounded-timeout IPC reply so a stalled client can never deadlock `crypto_server`
 /// or violate ExoPhoenix Wave R0 `PHOENIX_WAKE_ENTROPY` SLAs.
-pub fn send_reply(destination: u64, reply: &CryptoReply) {
-    if destination == 0 {
+///
+/// Only the kernel, that has no number, chooses freely where the answer goes.
+pub fn send_reply(request: &CryptoRequest, reply: &CryptoReply) {
+    let destination = request.reply_endpoint;
+    if destination == 0 || request.sender_pid != 0 && !syscall::validate_reply_endpoint(request.sender_pid, destination) {
         return;
     }
     let flags = syscall::ipc_send_timeout_flags(IPC_REPLY_TIMEOUT_MS);
@@ -170,10 +169,17 @@ fn with_room<T>(hooks: &DispatchHooks, is_refused: fn(&T) -> bool, mut ask: impl
     if is_refused(&answer) && owners::forget_lost(hooks) != 0 { ask() } else { answer }
 }
 
-/// The key `handle` of this client. Whoever asks for the key of another one is reported.
-fn key_of(handle: u32, principal: u64, hooks: &DispatchHooks) -> Option<([u8; KEY_SIZE], KeyType)> {
+/// The key `handle` of this client, for the use that it was made for: one that has signed something does not also encrypt.
+/// Whoever asks for the key of another one is reported.
+fn key_of(handle: u32, key_type: KeyType, principal: u64, hooks: &DispatchHooks) -> Option<[u8; KEY_SIZE]> {
     report_if_stolen(handle, principal, hooks);
-    keystore::get_key(handle, principal)
+    keystore::get_key(handle, principal).and_then(|(mut key, its_type)| {
+        let is_for_this = its_type == key_type;
+        if !is_for_this {
+            wipe_bytes(&mut key);
+        }
+        is_for_this.then_some(key)
+    })
 }
 
 fn report_if_stolen(handle: u32, principal: u64, hooks: &DispatchHooks) {
@@ -242,18 +248,18 @@ pub fn handle_request_with(req: &CryptoRequest, hooks: &DispatchHooks) -> Crypto
             if payload.is_empty() {
                 reply.status = CRYPTO_ERR_ARGS;
             } else if let Some(key_type) = KeyType::from_u8(payload[0]) {
-                let mut derived_key = [0u8; KEY_SIZE];
-                crate::wire::derive_key_hkdf(&payload[1..], &mut derived_key);
-
-                let handle = with_room(hooks, |&handle| handle == 0, || keystore::insert_key(&derived_key, key_type, caller_principal));
-                wipe_bytes(&mut derived_key);
-
-                if handle != 0 {
-                    reply.status = CRYPTO_OK;
-                    reply.key_handle = handle;
-                } else {
-                    reply.status = CRYPTO_ERR_BUSY;
-                }
+                let key = derive::derive(&payload[1..], caller_principal, key_type, hooks.get_random);
+                let handle = key.map(|mut key| {
+                    let handle = with_room(hooks, |&handle| handle == 0, || keystore::insert_key(&key, key_type, caller_principal));
+                    wipe_bytes(&mut key);
+                    handle
+                });
+                reply.status = match handle {
+                    None => CRYPTO_ERR_CRYPTO_FAULT,
+                    Some(0) => CRYPTO_ERR_BUSY,
+                    Some(_) => CRYPTO_OK,
+                };
+                reply.key_handle = handle.unwrap_or(0);
             } else {
                 reply.status = CRYPTO_ERR_ARGS;
             }
@@ -293,43 +299,28 @@ pub fn handle_request_with(req: &CryptoRequest, hooks: &DispatchHooks) -> Crypto
                 return reply;
             }
 
-            if 6 + data_len > payload.len()
-                || data_len + NONCE_SIZE + TAG_SIZE > CRYPTO_REPLY_DATA_SIZE
-            {
+            if 6 + data_len > payload.len() || data_len + OVERHEAD > CRYPTO_REPLY_DATA_SIZE {
                 reply.status = CRYPTO_ERR_ARGS;
                 REQUESTS_ERR.fetch_add(1, Ordering::Relaxed);
                 return reply;
             }
 
-            let Some((mut key, _)) = key_of(key_handle, caller_principal, hooks) else {
+            let Some(mut key) = key_of(key_handle, KeyType::Encryption, caller_principal, hooks) else {
                 reply.status = CRYPTO_ERR_KEY_INVALID;
                 REQUESTS_ERR.fetch_add(1, Ordering::Relaxed);
                 return reply;
             };
 
-            let mut nonce = [0u8; NONCE_SIZE];
-            let plaintext = &payload[6..6 + data_len];
             let mut sealed = [0u8; CRYPTO_REPLY_DATA_SIZE];
-            let ct_tag_len = data_len + TAG_SIZE;
-            let sealed_len = xchacha20::xchacha20_seal(
-                &key,
-                plaintext,
-                &[],
-                &mut nonce,
-                &mut sealed[NONCE_SIZE..NONCE_SIZE + ct_tag_len],
-            );
+            let size = xchacha20::seal(&key, &payload[6..6 + data_len], &[], hooks.get_random, &mut sealed);
             wipe_bytes(&mut key);
-
-            if sealed_len == ct_tag_len {
-                sealed[..NONCE_SIZE].copy_from_slice(&nonce);
-                let total = NONCE_SIZE + sealed_len;
+            if let Some(size) = size {
                 reply.status = CRYPTO_OK;
                 reply.key_handle = key_handle;
-                reply.write_data(&sealed[..total]);
+                reply.write_data(&sealed[..size]);
             } else {
                 reply.status = CRYPTO_ERR_CRYPTO_FAULT;
             }
-            wipe_bytes(&mut sealed);
         }
         CRYPTO_DECRYPT => {
             let Some(key_handle) = read_u32_le(payload, 0) else {
@@ -350,31 +341,20 @@ pub fn handle_request_with(req: &CryptoRequest, hooks: &DispatchHooks) -> Crypto
                 return reply;
             }
 
-            if 6 + sealed_len > payload.len() || sealed_len < NONCE_SIZE + TAG_SIZE {
+            if 6 + sealed_len > payload.len() || sealed_len < OVERHEAD {
                 reply.status = CRYPTO_ERR_ARGS;
                 REQUESTS_ERR.fetch_add(1, Ordering::Relaxed);
                 return reply;
             }
 
-            let Some((mut key, _)) = key_of(key_handle, caller_principal, hooks) else {
+            let Some(mut key) = key_of(key_handle, KeyType::Encryption, caller_principal, hooks) else {
                 reply.status = CRYPTO_ERR_KEY_INVALID;
                 REQUESTS_ERR.fetch_add(1, Ordering::Relaxed);
                 return reply;
             };
 
-            let nonce: &[u8; NONCE_SIZE] = match payload[6..6 + NONCE_SIZE].try_into() {
-                Ok(n) => n,
-                Err(_) => {
-                    wipe_bytes(&mut key);
-                    reply.status = CRYPTO_ERR_ARGS;
-                    REQUESTS_ERR.fetch_add(1, Ordering::Relaxed);
-                    return reply;
-                }
-            };
-
-            let ciphertext = &payload[6 + NONCE_SIZE..6 + sealed_len];
             let mut plaintext = [0u8; CRYPTO_REPLY_DATA_SIZE];
-            let opened = xchacha20::xchacha20_open(&key, nonce, ciphertext, &[], &mut plaintext);
+            let opened = xchacha20::open(&key, &payload[6..6 + sealed_len], &[], &mut plaintext);
             wipe_bytes(&mut key);
 
             if let Some(pt_len) = opened {
@@ -416,7 +396,7 @@ pub fn handle_request_with(req: &CryptoRequest, hooks: &DispatchHooks) -> Crypto
                 return reply;
             }
 
-            let Some((mut key_seed, _)) = key_of(key_handle, caller_principal, hooks) else {
+            let Some(mut key_seed) = key_of(key_handle, KeyType::Signing, caller_principal, hooks) else {
                 reply.status = CRYPTO_ERR_KEY_INVALID;
                 REQUESTS_ERR.fetch_add(1, Ordering::Relaxed);
                 return reply;
@@ -531,24 +511,6 @@ pub fn handle_request_with(req: &CryptoRequest, hooks: &DispatchHooks) -> Crypto
                 }
             }
         }
-        CRYPTO_TLS_INIT => {
-            with_room(hooks, |&status| status == CRYPTO_ERR_BUSY, || {
-                tls_init_reply(payload, caller_principal, &mut reply);
-                reply.status
-            });
-        }
-        CRYPTO_TLS_HANDSHAKE => {
-            tls_handshake_reply(payload, caller_principal, &mut reply);
-        }
-        CRYPTO_TLS_CLOSE => {
-            tls_close_reply(payload, caller_principal, &mut reply);
-        }
-        CRYPTO_TLS_ENCRYPT => {
-            tls_encrypt_reply(payload, caller_principal, &mut reply);
-        }
-        CRYPTO_TLS_DECRYPT => {
-            tls_decrypt_reply(payload, caller_principal, &mut reply);
-        }
         CRYPTO_TLS_SERVER_PUBKEY => {
             let key = with_room(hooks, |key| matches!(key, Err(ServerKeyError::NotOwner)), || {
                 tls_server_key::public_key(caller_principal, hooks.get_hw_random)
@@ -627,10 +589,9 @@ pub fn handle_request_with(req: &CryptoRequest, hooks: &DispatchHooks) -> Crypto
             let authenticated_kernel_wake = req.sender_pid == 0 && caller_principal != 0;
             if !authenticated_kernel_wake {
                 reply.status = CRYPTO_ERR_CAP;
-            } else if let Some((entropy, timestamp)) = phoenix_wake_params_from_payload(payload) {
-                xchacha20::xchacha20_reseed_with_timestamp(entropy, timestamp);
+            } else if phoenix_wake_params_from_payload(payload).is_some() {
+                derive::renew();
                 let _ = keystore::revoke_all_pre_phoenix();
-                let _ = tls::close_all_pre_phoenix();
                 let _ = tls_server_key::revoke_all();
                 let _ = clear_all_verify_contexts();
                 let new_epoch = PHOENIX_EPOCH_ID.fetch_add(1, Ordering::AcqRel) + 1;

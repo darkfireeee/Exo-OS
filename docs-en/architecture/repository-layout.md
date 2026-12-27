@@ -23,7 +23,7 @@ Exo-OS uses **six separate lockfile-pinned Cargo workspaces** (root `Cargo.toml`
 | `tests/` | `ring1-unit` (in root workspace) and `exo-compliance` (standalone workspace). |
 | `tools/` | `exofs_mkroot`, `kernel_signer`, `generate_sbom.py`, semgrep rules, AI agent orchestrator (`tools/agents/`), and audit scripts (`check_*.py`, `audit_constants.py`, `scan_unsafe_contracts.py`). |
 | `verification/` | Verification artifacts and helper configs. |
-| `targets/` | Additional target JSON specs (e.g., `targets/x86_64-unknown-exo-pie.json`). |
+| `targets/` | Additional target JSON specs (e.g., `targets/x86_64-unknown-exo-fixed.json`). |
 | `docs/` | 4 canonical showcase guides (`ARCHITECTURE.md`, `SECURITY_MODEL.md`, `EXOPHOENIX_BENCHMARK.md`, `HARDWARE_COMPATIBILITY.md`), TLA+ models (`Exo-OS-TLA+/`), `EQUIPE-IA.md`, and `docs/archive/` for legacy French docs. |
 | `docs-en/` | Deep code-verified English per-subsystem technical documentation. |
 
@@ -42,7 +42,6 @@ Key root target specs: `x86_64-unknown-none.json`, `x86_64-exo-userspace.json`, 
 ### Drivers (`drivers/`)
 - `drivers` (`exo-os-drivers` — shared driver framework traits & helpers)
 - `drivers/audio`
-- `drivers/display/vga`
 - `drivers/gpu/virtio_gpu`
 - `drivers/input/ps2`
 - `drivers/input/usb_hid`
@@ -50,9 +49,6 @@ Key root target specs: `x86_64-unknown-none.json`, `x86_64-exo-userspace.json`, 
 - `drivers/network/e1000`
 - `drivers/network/loopback`
 - `drivers/network/virtio_net`
-- `drivers/storage/ahci`
-- `drivers/storage/common_hal`
-- `drivers/storage/nvme`
 - `drivers/storage/virtio_blk`
 - `drivers/tty`
 
@@ -63,12 +59,9 @@ Key root target specs: `x86_64-unknown-none.json`, `x86_64-exo-userspace.json`, 
 - `servers/exo_compositor`
 - `servers/exo_shield`
 - `servers/exosh`
-- `servers/ext_server`
-- `servers/fat_server`
 - `servers/fb_server`
 - `servers/init_server`
 - `servers/input_server`
-- `servers/ipc_router`
 - `servers/memory_server`
 - `servers/net_policy_server`
 - `servers/network_server`
@@ -128,9 +121,9 @@ kernel/src/
 ├── drivers/            # GI-03 Ring 0 driver infra: IOMMU, DMA, PCI cfg/link/topology, device_claims, MSI
 ├── exophoenix/         # Dual-kernel Stage0, SSR, forge
 ├── fs/                 # ExoFS, block cache, ELF64 loader, VFS compat
-├── ipc/                # SpscRing, endpoints, SHM, mailboxes
-├── memory/             # EmergencyPool, physical, virtual, heap (SLUB/hybrid), CoW, DMA/IOMMU tables
-├── process/            # PCB, lifecycle (fork/exec/exit), signals, cgroup
+├── ipc/                # Mailboxes, endpoint names, calls
+├── memory/             # physical, virtual, heap (SLUB/hybrid), CoW, DMA/IOMMU tables
+├── process/            # PCB, lifecycle (fork/exec/exit), signals
 ├── scheduler/          # TCB, context switch, runqueues, policies, SMP
 ├── security/           # ExoSeal, ExoCage, Zero-Trust, CapTokens, crypto/RNG, integrity monitor
 └── syscall/            # Dispatch table (0..=551), fs_bridge, net_bridge, ipc_bridge
@@ -144,7 +137,6 @@ kernel/src/
 - `tools/check_abi_sync.py` — Checks ABI synchronization between Ring 0, logical Stratum 1, and Ring 3.
 - `tools/check_arch_asm_border.py` — Enforces architecture/assembly boundaries.
 - `tools/check_crate_dag.py` — Verifies crate dependency DAG.
-- `tools/check_ipc_policy_mirror.py` — Verifies `ServiceClass` mirror consistency (`122` routes).
 - `tools/check_module_hygiene.py` — Checks module size and structure hygiene.
 - `tools/check_phoenix_strata.py` — Validates ExoPhoenix Strata invariants.
 - `tools/check_service_order.py` — Verifies logical Stratum 1 DAG startup order.

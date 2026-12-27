@@ -1,7 +1,7 @@
 //! Claim authorization validator for `device_server`.
 //!
 //! Enforces the same hardware driver `ServiceClass` allowlist and Zero-Trust
-//! confinement rules enforced in Ring 0 (`kernel/src/syscall/table/drivers.rs`).
+//! confinement rules enforced in Ring 0 (`kernel/src/syscall/table/drivers`).
 
 use exo_syscall_abi as syscall;
 
@@ -10,7 +10,7 @@ use crate::registry::PciRegistry;
 
 /// Kernel-attested Ring 1 hardware driver classes allowed to own a claimed PCI device.
 ///
-/// Infrastructure/control-plane services (`InitServer`, `IpcBroker`, `DeviceServer`,
+/// Infrastructure/control-plane services (`InitServer`, `DeviceServer`,
 /// `SchedulerServer`, `ExoShield`, `MemoryServer`, `VfsServer`, `CryptoServer`) and
 /// Stratum 2 / Ring 3 processes (`Exosh`, `ExoCompositor`, `Unknown`) are strictly excluded.
 pub const DEVICE_CLAIM_ALLOWED_CLASSES: &[u8] = &[
@@ -56,8 +56,8 @@ pub fn validate_claim_with(
         return Err(syscall::EINVAL);
     }
 
-    // Never allow core infrastructure PIDs (init, ipc_router, device_server) as PCI owners.
-    if input.owner_pid <= 2 || (input.self_pid != 0 && input.owner_pid == input.self_pid) {
+    // Never allow core infrastructure PIDs (init, device_server) as PCI owners.
+    if input.owner_pid <= 1 || (input.self_pid != 0 && input.owner_pid == input.self_pid) {
         return Err(syscall::EPERM);
     }
 

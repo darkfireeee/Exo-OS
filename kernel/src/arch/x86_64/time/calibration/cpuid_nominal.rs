@@ -88,19 +88,6 @@ pub enum CrystalSource {
     NotAvailable,
 }
 
-impl CrystalSource {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            CrystalSource::CpuidEcx => "CPUID-ECX",
-            CrystalSource::Standard24Mhz => "24MHz-SKL",
-            CrystalSource::Standard192Mhz => "19.2MHz-ATOM",
-            CrystalSource::Standard384Mhz => "38.4MHz-TGL",
-            CrystalSource::DefaultIntel24Mhz => "24MHz-DFLT",
-            CrystalSource::NotAvailable => "N/A",
-        }
-    }
-}
-
 /// Result of reading CPUID leaf 0x16.
 #[derive(Debug, Clone, Copy)]
 pub struct CpuidLeaf16Result {
@@ -138,11 +125,6 @@ pub fn cpuid_tsc_hz() -> Option<u64> {
     }
 }
 
-/// Variant returning complete result with diagnostics.
-pub fn cpuid_tsc_hz_detailed() -> Option<CpuidLeaf15Result> {
-    cpuid_leaf15_full()
-}
-
 /// Attempts to read the base frequency via CPUID leaf 0x16.
 ///
 /// Returns CPU base frequency × 1_000_000 (conversion MHz → Hz).
@@ -154,21 +136,6 @@ pub fn cpuid_tsc_hz_leaf16() -> Option<u64> {
     } else {
         Some(result.tsc_hz)
     }
-}
-
-/// Variant returning complete leaf 0x16 result.
-pub fn cpuid_leaf16_detailed() -> Option<CpuidLeaf16Result> {
-    cpuid_leaf16_full()
-}
-
-/// Checks if CPUID leaf 0x15 is available.
-pub fn cpuid_leaf15_available() -> bool {
-    max_cpuid_leaf() >= 0x15
-}
-
-/// Checks if CPUID leaf 0x16 is available.
-pub fn cpuid_leaf16_available() -> bool {
-    max_cpuid_leaf() >= 0x16
 }
 
 /// Returns the best available CPUID estimate (0x15 > 0x16 > None).
@@ -475,65 +442,4 @@ fn read_cpu_family_model() -> (u32, u32, u32) {
     };
 
     (family, model, stepping)
-}
-
-// ── Exported utilities ────────────────────────────────────────────────────────
-
-/// Returns the detected crystal frequency for current CPU without calculating TSC.
-/// Useful for system diagnostics.
-pub fn detect_crystal_hz() -> u64 {
-    let (hz, _src) = detect_crystal_from_model();
-    hz
-}
-
-/// Checks if nominal TSC is consistent with the expected range for the
-/// CPU base frequency announced by leaf 0x16.
-///
-/// Returns `true` if both sources are consistent (delta < 5%).
-pub fn cross_check_0x15_vs_0x16() -> bool {
-    let hz15 = match cpuid_tsc_hz() {
-        Some(v) => v,
-        None => return true,
-    };
-    let hz16 = match cpuid_tsc_hz_leaf16() {
-        Some(v) => v,
-        None => return true,
-    };
-    if hz16 == 0 {
-        return true;
-    }
-    let diff = hz15.abs_diff(hz16);
-    let pct_x100 = (diff as u128 * 10_000) / hz16 as u128;
-    pct_x100 <= 500 // <= 5% acceptable delta
-}
-
-/// Checks complete availability of the nominal CPUID path.
-/// Returns true if at least leaf 0x15 or 0x16 can provide a frequency.
-pub fn cpuid_nominal_available() -> bool {
-    cpuid_tsc_hz().is_some() || cpuid_tsc_hz_leaf16().is_some()
-}
-
-/// Returns a human-readable label of the available CPUID source.
-pub fn cpuid_source_label() -> &'static str {
-    if cpuid_leaf15_available() {
-        if let Some(r) = cpuid_leaf15_full() {
-            if r.tsc_hz > 0 {
-                return "CPUID-0x15";
-            }
-        }
-    }
-    if cpuid_leaf16_available() {
-        return "CPUID-0x16";
-    }
-    "CPUID-N/A"
-}
-
-/// Returns the extended CPU family (for diagnostics).
-pub fn cpu_extended_family() -> u32 {
-    read_cpu_family_model().0
-}
-
-/// Returns the extended CPU model (for diagnostics).
-pub fn cpu_extended_model() -> u32 {
-    read_cpu_family_model().1
 }

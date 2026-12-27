@@ -17,7 +17,6 @@ jobs:
       - run: python3 tools/audit_constants.py --fail-on-warn
       - run: python3 tools/check_service_order.py
       - run: python3 tools/check_phoenix_strata.py
-      - run: python3 tools/check_ipc_policy_mirror.py
       - run: python3 tools/check_abi_sync.py
       - run: python3 tools/check_crate_dag.py
       - run: python3 tools/check_arch_asm_border.py
@@ -128,11 +127,11 @@ jobs:
             -Z build-std-features=compiler-builtins-mem \
             --target x86_64-unknown-none
           cargo check --locked \
-            -p exo-init-server -p exo-ipc-router -p exo-memory-server -p exo-vfs-server \
+            -p exo-init-server -p exo-memory-server -p exo-vfs-server \
             -p exo-crypto-server -p exo-device-server -p exo-virtio-drivers -p exo-e1000-driver \
             -p exo-virtio-net-driver -p exo-loopback-driver -p exo-network-server \
             -p exo-scheduler-server -p exo-input-server -p exo-fb-server -p exo-tty-server \
-            -p exo-ps2-input -p exo-shield -p exo-fat-server -p exo-ext-server -p exo-audio-server \
+            -p exo-ps2-input -p exo-shield -p exo-audio-server \
             -p exo-usb-server \
             -F exo-network-server/baremetal-bin \
             --target x86_64-exo-userspace.json \
@@ -149,7 +148,7 @@ jobs:
             --target targets/x86_64-unknown-exo.json "${STD_FLAGS[@]}"
           cargo check --locked --manifest-path tests/exo-compliance/Cargo.toml \
             --bins --target-dir target \
-            --target targets/x86_64-unknown-exo-pie.json "${STD_FLAGS[@]}"
+            --target targets/x86_64-unknown-exo-fixed.json "${STD_FLAGS[@]}"
           cargo check --locked --manifest-path libs/wayland-rs/Cargo.toml \
             -p rustix@1.0.2 -p wayland-client -p wayland-protocols -p wayland-cursor \
             --target targets/x86_64-unknown-exo.json "${STD_FLAGS[@]}"

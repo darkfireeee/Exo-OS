@@ -45,7 +45,7 @@ impl state::LoopbackState {
                 self.note_echo();
                 let rx_idx = unsafe {
                     let cur = NEXT_RX_IDX;
-                    let max = RX_POOL_COUNT.max(1) as u16;
+                    let max = RX_POOL_COUNT.clamp(1, u16::MAX.into()) as u16;
                     NEXT_RX_IDX = cur.wrapping_add(1) % max;
                     cur
                 };
@@ -67,6 +67,7 @@ static mut LOOPBACK: state::LoopbackState = state::LoopbackState::new();
 pub extern "C" fn _start() -> ! {
     register_endpoint();
     let mut request = LoopbackRequest::zeroed();
+    let mut server = syscall::OnlyFrom::new(syscall::SVC_NETWORK_SERVER);
     loop {
         let rc = unsafe {
             syscall::syscall4(
@@ -77,7 +78,8 @@ pub extern "C" fn _start() -> ! {
                 syscall::IPC_FLAG_TIMEOUT | 100,
             )
         };
-        if rc > 0 {
+        if rc > 0 && server.accepts(request.sender_pid, request.msg_type == NET_CTRL_DRIVER_INIT) {
+            // SAFETY: only this thread uses it.
             unsafe {
                 LOOPBACK.process_request(&request);
             }

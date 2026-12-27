@@ -85,10 +85,15 @@ impl Image {
         };
         phys | rights | PRESENT | GLOBAL
     }
+
+    /// The code and the constants: nobody writes to them, by whatever address.
+    fn is_constant(&self, phys: u64) -> bool {
+        self.entry(phys) & (PRESENT | WRITABLE) == PRESENT
+    }
 }
 
 #[cfg(target_os = "none")]
-pub use machine::{leave_low_addresses, random, rise};
+pub use machine::{constants, leave_low_addresses, random, rise};
 
 #[cfg(target_os = "none")]
 mod machine {
@@ -186,6 +191,18 @@ mod machine {
         slide
     }
 
+    /// Tells whether a page of physical memory holds code or constants of the kernel.
+    pub fn constants() -> impl Fn(u64) -> bool {
+        let slide = crate::memory::core::layout::kernel_slide();
+        let mut image = image();
+        // The bounds have moved with the kernel. The first one is a number.
+        for (start, end) in [&mut image.text, &mut image.constants, &mut image.data, &mut image.payloads, &mut image.bss] {
+            *start -= slide;
+            *end -= slide;
+        }
+        move |phys| image.is_constant(phys)
+    }
+
     /// The low half belongs to programs from now on: every processor has started, and the kernel has moved what
     /// it needs. A null pointer, or a physical address taken for a pointer, faults.
     pub fn leave_low_addresses() {
@@ -253,5 +270,11 @@ mod tests {
             assert_eq!(image.entry(hole), 0, "{hole:#x}");
         }
         assert_eq!(image.entry(0x10_3000) & 0x000F_FFFF_FFFF_F000, 0x10_3000);
+        // What the map of the whole memory must not let anybody write to: neither the holes, that are memory as any other.
+        let constants: alloc::vec::Vec<u64> = [0, 0x10_0000, 0x10_2000, 0x20_F000, 0x21_0000, 0x22_0000, 0x100_0000, 0x101_F000, 0x102_0000, 0x200_0000]
+            .into_iter()
+            .filter(|&phys| image.is_constant(phys))
+            .collect();
+        assert_eq!(constants, [0x10_0000, 0x10_2000, 0x20_F000, 0x101_F000]);
     }
 }

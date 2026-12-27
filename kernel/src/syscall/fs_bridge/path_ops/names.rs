@@ -11,14 +11,15 @@ use spin::Mutex;
 
 use super::super::*;
 use super::resolution::{
-    allocate_fresh_file_blob, blob_id_to_object_id, path_entry, split_parent_and_leaf,
+    allocate_fresh_file_blob, path_entry, split_parent_and_leaf,
     upsert_parent_entry,
 };
 
+use crate::security::capability::files;
+use crate::fs::elf_loader_impl::cache as elf_cache;
 use crate::fs::exofs::cache::BLOB_CACHE;
 use crate::fs::exofs::core::BlobId;
 use crate::fs::exofs::path::path_component::PathComponent;
-use crate::fs::exofs::path::symlink::invalidate_symlink;
 use crate::fs::exofs::syscall::object_fd::OBJECT_TABLE;
 use crate::fs::exofs::syscall::{attributes, blob_names, object_store};
 
@@ -56,15 +57,15 @@ fn forget_content(blob: &BlobId) {
 
 /// Blob to change when the file `path` is about to be written.
 ///
-/// The pages of a program are read from its file while it runs, so the file of a program
-/// started since the boot never changes: the name gets a new blob, which starts as a copy
+/// The file of a program that runs never changes: the name gets a new blob, which starts as a copy
 /// or empty, and the next start uses it. With several names this would split the file in
 /// two: it is refused, like a running program on other systems.
 ///
 /// `path` is normalized, without symbolic links; the names must be locked.
 pub fn blob_to_change(path: &[u8], keep_content: bool, pid: u32) -> Result<BlobId, FsBridgeError> {
     let (blob, kind) = path_entry(path)?;
-    if !crate::fs::elf_loader_impl::registry::is_elf_blob_registered(&blob) {
+    if !elf_cache::is_running(&blob) {
+        elf_cache::forget_image(&blob);
         return Ok(blob);
     }
     if blob_names::has_several_names(&blob).map_err(exofs_to_bridge_error)? {
@@ -79,7 +80,11 @@ pub fn blob_to_change(path: &[u8], keep_content: bool, pid: u32) -> Result<BlobI
     }
     note_written_file(path, new);
     name_new_blob(&parent, &leaf, new, kind)?;
-    name_removed(blob, kind, pid)?;
+    crate::security::activity::has_moved(&blob, new, pid);
+    if files::may_change_opened(pid, &blob, false) {
+        files::made(pid, &new);
+    }
+    name_removed(blob, pid)?;
     Ok(new)
 }
 
@@ -94,7 +99,7 @@ pub fn blob_id_in_use(blob: &BlobId) -> Result<bool, FsBridgeError> {
         || is_deferred_unlink(blob)
         || BLOB_CACHE.contains(blob)
         // Pages shared by `mmap` are written back into the blob they came from.
-        || SHARED_BLOB_FRAMES.lock().iter().any(|page| page.blob_id == *blob)
+        || SHARED_BLOB_FRAMES.lock().has_any_of(blob)
         || object_store::lookup_mapping(blob)
             .map_err(exofs_to_bridge_error)?
             .is_some())
@@ -117,14 +122,12 @@ fn may_have_another_name(blob: &BlobId) -> bool {
 
 /// Called once a name of `blob` is gone and nobody has it open: forgets the content if
 /// that was the last name. The names must be locked.
-fn drop_unnamed_blob(blob: BlobId, is_symlink: bool) {
+fn drop_unnamed_blob(blob: BlobId) {
     if may_have_another_name(&blob) {
         return;
     }
     LINKED_BLOBS.lock().remove(&blob);
-    if is_symlink {
-        invalidate_symlink(&blob_id_to_object_id(blob));
-    }
+    files::gone(&blob);
     forget_content(&blob);
     // The blocks are given back by the next save, together with the removal of the name.
     blob_names::request_removal(blob);
@@ -132,24 +135,26 @@ fn drop_unnamed_blob(blob: BlobId, is_symlink: bool) {
 
 /// Called when a removed file is closed for the last time. A task may be closing its
 /// files with locks held: it never waits here.
-pub fn removed_blob_closed(blob: BlobId, is_symlink: bool) {
+pub fn removed_blob_closed(blob: BlobId) {
     match blob_names::try_lock_names() {
-        Some(_names) => drop_unnamed_blob(blob, is_symlink),
+        Some(_names) => drop_unnamed_blob(blob),
         // Names are changing: the next saves check them, then free the file.
-        None => blob_names::request_removal(blob),
+        None => {
+            files::gone(&blob);
+            blob_names::request_removal(blob);
+        }
     }
 }
 
 /// Called right after a name of `blob` was removed from its directory. An open file
 /// keeps its content until it is closed.
-pub fn name_removed(blob: BlobId, kind: u8, pid: u32) -> Result<(), FsBridgeError> {
-    let is_symlink = kind == PATH_INDEX_KIND_SYMLINK;
+pub fn name_removed(blob: BlobId, pid: u32) -> Result<(), FsBridgeError> {
     if OBJECT_TABLE.open_count_for(&blob) != 0 {
         // The saves wait until it is closed, even if the system restarts meanwhile or if
         // the list just below is full.
         blob_names::request_removal(blob);
-        return mark_deferred_unlink_for_pid(blob, is_symlink, pid);
+        return mark_deferred_unlink_for_pid(blob, pid);
     }
-    drop_unnamed_blob(blob, is_symlink);
+    drop_unnamed_blob(blob);
     Ok(())
 }

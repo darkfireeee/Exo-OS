@@ -7,6 +7,8 @@ use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
 use crate::syscall::fs_bridge::*;
 use crate::syscall::validation::write_user_typed;
 
+use crate::security::shares::account_of_process;
+
 pub const PIPE_MAX_CAPACITY: usize = 65536;
 
 /// The next bytes of a pipe, at most `count`. If `consume`, they leave it.
@@ -102,7 +104,7 @@ pub fn fs_pipe2(fds_ptr: u64, flags: u32, pid: u32) -> Result<i64, FsBridgeError
     }
 
     let blob_id = next_pseudo_blob(PSEUDO_PIPE_TAG);
-    byte_queue::connect(&blob_id, BlobId([0; 32]))?;
+    byte_queue::connect(&blob_id, BlobId([0; 32]), account_of_process(pid))?;
     open_pipe(blob_id, fds_ptr, flags, pid).inspect_err(|_| cleanup_closed_blob(blob_id))
 }
 

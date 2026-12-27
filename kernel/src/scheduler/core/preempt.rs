@@ -41,8 +41,6 @@ struct PreemptCounter(AtomicI32, [u8; 60]); // cache line padding
 static PREEMPT_COUNT: [PreemptCounter; MAX_CPUS] =
     [const { PreemptCounter(AtomicI32::new(0), [0u8; 60]) }; MAX_CPUS];
 
-/// Global preemption disable counter (instrumentation).
-static PREEMPT_DISABLE_TOTAL: AtomicI32 = AtomicI32::new(0);
 
 /// Returns current CPU ID.
 /// In a real x86_64 kernel, GS:percpu_cpu_id would be read.
@@ -84,7 +82,6 @@ fn preempt_disable_raw() {
     let cpu = current_cpu_id();
     let prev = PREEMPT_COUNT[cpu].0.fetch_add(1, Ordering::Acquire);
     publish_preempt_shadow(prev.saturating_add(1));
-    PREEMPT_DISABLE_TOTAL.fetch_add(1, Ordering::Relaxed);
     // Positive overflow detection > 64 -> sign of a nesting bug.
     debug_assert!(
         prev < 64,
@@ -125,16 +122,6 @@ fn publish_preempt_shadow(depth: i32) {
 pub fn is_preempt_disabled() -> bool {
     let cpu = current_cpu_id();
     PREEMPT_COUNT[cpu].0.load(Ordering::Relaxed) > 0
-}
-
-#[inline(always)]
-pub(crate) fn preempt_disable_for_arch_compat() {
-    preempt_disable_raw();
-}
-
-#[inline(always)]
-pub(crate) fn preempt_enable_for_arch_compat() {
-    preempt_enable_raw();
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -235,12 +222,6 @@ impl IrqGuard {
         }
     }
 
-    /// True if IRQs were enabled before this guard (IF bit = 9 of RFLAGS).
-    #[inline(always)]
-    pub fn irqs_were_enabled(&self) -> bool {
-        self.rflags & (1 << 9) != 0
-    }
-
     /// Releases preemption depth while keeping IRQs disabled.
     ///
     /// Context switch cannot keep an RAII guard alive across the
@@ -310,14 +291,4 @@ pub fn assert_preempt_enabled() {
         !PreemptGuard::is_preempted_disabled(),
         "Assertion préemption activée : ÉCHEC — can_sleep() hors section dormable"
     );
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Instrumentation
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Returns total number of times preemption has been disabled
-/// since boot (across all CPUs, instrumentation).
-pub fn total_preempt_disable_count() -> i32 {
-    PREEMPT_DISABLE_TOTAL.load(Ordering::Relaxed)
 }

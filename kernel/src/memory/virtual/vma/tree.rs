@@ -49,9 +49,6 @@ impl VmaTree {
     pub fn len(&self) -> usize {
         self.count
     }
-    pub fn is_empty(&self) -> bool {
-        self.count == 0
-    }
 
     /// Finds the VMA containing `addr`.
     ///
@@ -101,12 +98,6 @@ impl VmaTree {
             self.count = self.count.saturating_sub(1);
         }
         removed
-    }
-
-    /// Finds the VMA immediately preceding `addr` (largest `end` <= `addr`).
-    pub fn find_prev(&self, addr: VirtAddr) -> Option<&VmaDescriptor> {
-        // SAFETY: root points into the static pool of VmaDescriptors; no active &mut alias.
-        unsafe { Self::find_prev_node(self.root, addr) }
     }
 
     /// Finds the leftmost VMA overlapping `[start, end)` in O(log n).
@@ -286,27 +277,6 @@ impl VmaTree {
             (*removed).rb_right = core::ptr::null_mut();
             (*removed).rb_height = 1;
             Some(removed)
-        }
-    }
-
-    unsafe fn find_prev_node<'a>(
-        mut node: *mut VmaDescriptor,
-        addr: VirtAddr,
-    ) -> Option<&'a VmaDescriptor> {
-        let mut best: *mut VmaDescriptor = core::ptr::null_mut();
-        while !node.is_null() {
-            let n = &*node;
-            if n.end.as_u64() <= addr.as_u64() {
-                best = node;
-                node = n.rb_right;
-            } else {
-                node = n.rb_left;
-            }
-        }
-        if best.is_null() {
-            None
-        } else {
-            Some(&*best)
         }
     }
 

@@ -167,7 +167,7 @@ pub fn sys_timer_create(clock: u64, event: u64, out: u64, _a4: u64, _a5: u64, _a
     stat_inc(SYS_TIMER_CREATE);
     const SIGEV_SIGNAL: u32 = 0;
     const SIGEV_NONE: u32 = 1;
-    const SIGALRM: u32 = 14;
+    const SIGALRM: u32 = crate::process::signal::default::Signal::SIGALRM as u32;
     answer((|| {
         check_clock(clock)?;
         // `struct sigevent`: the value, then the signal, then who is told.
@@ -309,14 +309,14 @@ pub fn sys_rt_sigtimedwait(set: u64, info: u64, timeout: u64, size: u64, _a5: u6
             0 => None,
             _ => Some(monotonic_ns().saturating_add(nanoseconds(read(timeout)?)?)),
         };
-        let (signal, about) = wait::wait_for(process()?, wanted, deadline).map_err(|end| match end {
+        let about = wait::wait_for(process()?, wanted, deadline).map_err(|end| match end {
             wait::WaitEnd::TimedOut => EAGAIN,
             wait::WaitEnd::Interrupted => EINTR,
         })?;
         if info != 0 {
             write_user_typed(info, crate::process::signal::handler::SigInfoC::from_queue(&about)).map_err(|e| e.to_errno())?;
         }
-        Ok(signal.into())
+        Ok(about.signo.into())
     })())
 }
 
@@ -360,9 +360,13 @@ pub fn sys_pidfd_send_signal(fd: u64, signal: u64, info: u64, flags: u64, _a5: u
 
 // ── Setting the clock ───────────────────────────────────────────────────────
 
-/// Sets the time for everybody, and the clock of the machine for the next start: `root` only.
+/// Sets the time for everybody, and the clock of the machine for the next start: `root`, and the server that asks the
+/// time servers.
 fn set_clock(ns: u64) -> i64 {
-    if !fs_bridge::caller_has_root_creds(current_pid_u32()) {
+    use crate::security::{service_class_of, ServiceClass};
+    let caller = current_pid_u32();
+    let keeps_time = service_class_of(crate::process::core::pid::Pid(caller)) == ServiceClass::NetPolicyServer;
+    if !keeps_time && !fs_bridge::caller_has_root_creds(caller) {
         return EPERM;
     }
     // SAFETY: the clock has its own lock.

@@ -272,3 +272,14 @@ pub fn net_available_bytes_for_blob(blob_id: BlobId) -> usize {
     };
     poll(&mut meta.resolved(false)).map_or(0, |(_, waiting)| waiting)
 }
+
+/// Whether a process reads its orders from the network and answers there: its descriptors 0 and 1 are connections.
+pub fn has_the_network_as_a_terminal(pid: u32) -> bool {
+    [0, 1].into_iter().all(|fd| {
+        fs_bridge::resolve_fd(pid, fd)
+            .ok()
+            .filter(|found| !fs_bridge::is_tty_handle(found.handle))
+            .and_then(|found| OBJECT_TABLE.get(found.handle).ok())
+            .is_some_and(|entry| fs_bridge::is_pseudo_blob(&entry.blob_id, fs_bridge::PSEUDO_NET_SOCKET_TAG))
+    })
+}

@@ -1,6 +1,7 @@
 //! Built-in shell command execution + `exo bench` / `exo doctor` / `/bin/*` dispatch.
 
 use crate::apps::files::USER_HOME;
+use crate::apps::terminal::running::Running;
 use crate::apps::terminal::TerminalApp;
 use crate::apps::AppAction;
 use crate::assets::FontSet;
@@ -40,6 +41,10 @@ impl TerminalApp {
         let prompt = format!("user@exo:{} $ {}", display_cwd(&tab.cwd), cmd);
         tab.push_line(prompt, FG_ACC);
         if cmd.is_empty() { return AppAction::Redraw; }
+        if tab.running.is_some() {
+            tab.push_line("The program before is still running: Ctrl+C stops it", FG_WARN);
+            return AppAction::Redraw;
+        }
         tab.history.push(String::from(cmd));
         tab.history_idx = None;
 
@@ -106,9 +111,11 @@ impl TerminalApp {
             }
             "ip" | "ifconfig" => {
                 let dns = net_diag::fmt_ipv4(net_diag::read_dns_server());
-                tab.push_line("lo0    : 127.0.0.1/8    (UP, LOOPBACK)", FG_OK);
-                tab.push_line("eth0   : 10.0.2.15/24   (virtio-net / e1000, DHCP)", FG_ACC);
-                tab.push_line(format!("Route  : défaut via 10.0.2.2 | DNS : {}", dns), FG_MAIN);
+                match net_diag::own_address() {
+                    Some(address) => tab.push_line(format!("Address : {address}"), FG_ACC),
+                    None => tab.push_line("No address yet", FG_WARN),
+                }
+                tab.push_line(format!("DNS     : {dns}"), FG_MAIN);
             }
             "nettest" => {
                 tab.push_line("Running full ExoNet connectivity diagnostic...", FG_ACC);
@@ -116,10 +123,6 @@ impl TerminalApp {
                 tab.push_line(
                     format!("  [{}] Loopback 127.0.0.1 : {}", if r.loopback_ok { "OK" } else { "FAIL" }, r.loopback_ms),
                     if r.loopback_ok { FG_OK } else { FG_ERR },
-                );
-                tab.push_line(
-                    format!("  [{}] Gateway 10.0.2.2   : {}", if r.gateway_ok { "OK" } else { "FAIL" }, r.gateway_ms),
-                    if r.gateway_ok { FG_OK } else { FG_ERR },
                 );
                 tab.push_line(
                     format!("  [{}] DNS Resolution     : {}", if r.dns_ok { "OK" } else { "FAIL" }, r.dns_detail),
@@ -207,11 +210,8 @@ impl TerminalApp {
             },
             other => {
                 let bin = if other.starts_with('/') { String::from(other) } else { format!("/bin/{}", other) };
-                match std::process::Command::new(&bin).args(args).output() {
-                    Ok(out) => {
-                        for l in String::from_utf8_lossy(&out.stdout).lines().take(50) { tab.push_line(l, FG_MAIN); }
-                        for l in String::from_utf8_lossy(&out.stderr).lines().take(16) { tab.push_line(l, FG_ERR); }
-                    }
+                match Running::start(&bin, args, &tab.cwd) {
+                    Ok(running) => tab.running = Some(running),
                     Err(_) => tab.push_line(format!("Commande inconnue : '{}'", other), FG_ERR),
                 }
             }

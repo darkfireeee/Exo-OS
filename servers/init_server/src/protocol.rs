@@ -22,6 +22,12 @@ pub const INIT_MSG_RELAUNCH_STRATE2: u32 = 8;
 pub const INIT_MSG_COLD_RESPAWN_PHOENIX: u32 = 9;
 /// Authorized system power request from Strate 2 desktop (`payload[0]`: 1 = Reboot, 2 = PowerOff).
 pub const INIT_MSG_POWER_ACTION: u32 = 10;
+/// Password of the administrator, then the new one: see `admin.rs`.
+pub const INIT_MSG_ADMIN_SET: u32 = 11;
+/// Password of the administrator, then one thing to do: see `console.rs`.
+pub const INIT_MSG_ADMIN_RUN: u32 = 12;
+/// A password alone, from the desktop: does it open the screen? It gives no right.
+pub const INIT_MSG_UNLOCK: u32 = 13;
 
 #[repr(C)]
 pub struct InitRequest {
@@ -125,6 +131,21 @@ pub fn authorize_request(
         }
         INIT_MSG_CHILD_DIED | INIT_MSG_COLD_RESPAWN_PHOENIX => {
             if is_kernel_or_init {
+                Ok(())
+            } else {
+                Err(syscall::EPERM)
+            }
+        }
+        // Only the shell of the console: `init` has started it, and nobody else has its class.
+        INIT_MSG_ADMIN_SET | INIT_MSG_ADMIN_RUN => {
+            if sender_class == syscall::SVC_EXOSH && sender_restrictions == 0 {
+                Ok(())
+            } else {
+                Err(syscall::EPERM)
+            }
+        }
+        INIT_MSG_UNLOCK => {
+            if sender_class == syscall::SVC_EXO_COMPOSITOR && sender_restrictions == 0 {
                 Ok(())
             } else {
                 Err(syscall::EPERM)

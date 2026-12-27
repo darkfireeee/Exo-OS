@@ -7,10 +7,8 @@ use super::flags as open_flags;
 
 /// Reserved fds: 0 (stdin), 1 (stdout), 2 (stderr), 3 (exofs-ctrl).
 pub const FD_RESERVED: u32 = 4;
-/// Number of slots actually allocated in the static table.
-pub const MAX_FDS: usize = 4096;
-/// Maximum inclusive fd.
-pub const FD_MAX: u32 = FD_RESERVED + MAX_FDS as u32 - 1;
+/// Open files of all the programs together, at most.
+pub const MAX_FDS: usize = 65_536;
 /// Free slot marker.
 pub const SLOT_FREE: u32 = u32::MAX;
 
@@ -59,6 +57,14 @@ pub struct ObjectFdEntry {
     pub epoch_id: u64,
     /// Caller uid (for subsequent permission checks).
     pub owner_uid: u64,
+    /// What the file looked like before it could be changed (`security/activity`). `None`: nobody asks.
+    pub was: Option<u16>,
+    /// Said by the entry of the parent when the name was opened: the content is never asked.
+    pub is_folder: bool,
+    /// Number of the open file, that `dup` and `fork` share and that no other open file gets. `flock` is its own.
+    pub description: u64,
+    /// `flock` has locked it once: its locks go when its last descriptor does.
+    pub is_flocked: bool,
 }
 
 impl ObjectFdEntry {
@@ -73,6 +79,10 @@ impl ObjectFdEntry {
             ref_count: 0,
             epoch_id: 0,
             owner_uid: 0,
+            was: None,
+            is_folder: false,
+            description: 0,
+            is_flocked: false,
         }
     }
 

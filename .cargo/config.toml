@@ -26,7 +26,7 @@ rustflags = [
   "-C", "link-arg=--pack-dyn-relocs=relr",
   "-C", "relro-level=off",
   "-C", "debuginfo=1",
-  # A guard in every function that has an array: kernel/src/security/exploit_mitigations/stack_protector.rs.
+  # A guard in every function that has an array: kernel/src/security/stack_protector.rs.
   "-Z", "stack-protector=strong",
   # Disable CPU extensions unavailable in bare-metal kernel context.
   # sha / aes: SHA-NI and AES-NI emit SIMD code that LLVM cannot lower
@@ -34,6 +34,17 @@ rustflags = [
   "-C", "target-feature=-sha,-aes,-avx512f,-avx512bw,-avx512dq,-avx512vl,-avx2,-avx,-pclmulqdq,-sse4.2,-sse4.1,-ssse3,-sse2",
   "--cfg", "curve25519_dalek_backend=\"serial\"",
 ]
+
+# The programs have the same guard; the kernel draws its value for each of them. It is read directly: the first function of
+# a program checks it as well, when no table of addresses is good yet.
+[target.x86_64-exo-userspace]
+rustflags = ["-Z", "stack-protector=strong", "-Z", "direct-access-external-data=yes"]
+
+[target.x86_64-unknown-exo]
+rustflags = ["-Z", "stack-protector=strong", "-Z", "direct-access-external-data=yes"]
+
+[target.x86_64-unknown-exo-fixed]
+rustflags = ["-Z", "stack-protector=strong", "-Z", "direct-access-external-data=yes"]
 
 [unstable]
 # NOTE: `build-std` is intentionally not set globally here.

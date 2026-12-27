@@ -7,7 +7,7 @@
 //! - `descriptors`    : File descriptor manipulation (open/close/lseek/dup/fcntl/ioctl/truncate/sync).
 //! - `path_ops`       : Path traversal and manipulation (stat/access/mkdir/unlink/rename/link/symlink/chmod/chown/statx).
 //! - `dirs`           : Directory navigation and process FS context (getdents64/getcwd/chdir/umask/sync).
-//! - `poll_event`     : I/O multiplexing and events (pipe/eventfd/inotify/poll/select/epoll).
+//! - `poll_event`     : I/O multiplexing and events (pipe/eventfd/poll/select/epoll).
 //! - `sockets`        : Standard BSD Sockets network interface (socket/connect/bind/listen/accept/sendto/recvfrom/etc.).
 //! - `system_misc`    : Resource management and system reboot (getrlimit/setrlimit/reboot/mremap/msync/clock_gettime).
 

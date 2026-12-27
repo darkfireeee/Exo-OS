@@ -8,7 +8,7 @@ Exo-OS v0.2.0 ("Strata") splits graphics into a **Stratum 1 hardware-facing fram
 
 ```text
 Wayland Clients (exosh, future GUI apps)
-        │  /run/wayland-0 (AF_UNIX + SCM_RIGHTS + wl_shm)
+        │  /run/user/wayland-0 (AF_UNIX + SCM_RIGHTS + wl_shm)
         ▼
 ┌──────────────────────────────────────────────────────────┐
 │ Stratum 2: servers/exo_compositor (std, ZERO MMIO)       │
@@ -36,16 +36,16 @@ Verified modules in `servers/fb_server/src/`:
 - `main.rs` — Framebuffer mapping (`SYS_FRAMEBUFFER_INFO`, `SYS_MMIO_MAP`), endpoint `20` registration, IPC loop (`IPC_RECV_TIMEOUT_MS = 16`, `BATCH_DRAIN_MAX = 64`, `ring1_panic_exit_handler!`).
 - `protocol.rs` — Canonical opcodes (`FB_MSG_HEARTBEAT`, `FB_MSG_STATS`), `validate_reply_endpoint()`, stale-payload-safe receive, and bit-1-safe bounded replies (`12 ms`).
 - `framebuffer.rs` — 24/32-bit geometry validation, MMIO + shadow RAM backbuffer, bounds-checked damage flush, and VirtIO-GPU status probe.
-- `surface_table.rs` — Typed `SurfaceGrant` / `DamageRect` scanout table with paired local+remote unmapping and per-PID quotas.
+- `surface_table/` — Typed `SurfaceGrant` / `DamageRect` scanout table with paired local+remote unmapping and per-PID quotas.
 - `vt_console.rs` — ANSI VT100 emergency/boot terminal console.
 - `cursor.rs` — 12x18 shadow-composited cursor sprite and pointer interaction state.
-- `desktop.rs` — Stratum 1 fallback desktop shell and RTC/telemetry HUD.
+- `desktop/` — Stratum 1 fallback desktop shell and RTC/telemetry HUD.
 
-Full Wayland wire protocol and `/run/wayland-0` socket serving live exclusively in Stratum 2 (`exo_compositor`).
+Full Wayland wire protocol and `/run/user/wayland-0` socket serving live exclusively in Stratum 2 (`exo_compositor`).
 
 ### 1.2 Stratum 2 — `servers/exo_compositor/`
 
-Package `exo-compositor` (Rust `std`, zero MMIO), compiled at `opt-level = 3` in dev profile (see root `Cargo.toml`). Depends on `exo-syscall-abi` and `exo-ui`. Binds `/run/wayland-0` with `epoll` (`MAX_WAYLAND_CLIENTS = 8`, `MAX_RX_BUF = 8192`) and targets 60 Hz frame pacing (`TARGET_FRAME_NS = 16_666_667`).
+Package `exo-compositor` (Rust `std`, zero MMIO), compiled at `opt-level = 3` in dev profile (see root `Cargo.toml`). Depends on `exo-syscall-abi` and `exo-ui`. Binds `/run/user/wayland-0` with `epoll` (`MAX_WAYLAND_CLIENTS = 8`, `MAX_RX_BUF = 8192`) and targets 60 Hz frame pacing (`TARGET_FRAME_NS = 16_666_667`).
 
 Verified modules in `servers/exo_compositor/src/`:
 - **Core:** `main.rs`, `assets.rs` (embedded fonts/icons/wallpapers), `i18n.rs` (EN/FR live switching), `keymap.rs` (AZERTY/QWERTY/BÉPO), `fb_grant_client.rs` (IPC bridge to `fb_server`, `input_server`, and `init_server` power actions), `net_diag.rs`, `shm_pool.rs`, `wl_protocol.rs`.

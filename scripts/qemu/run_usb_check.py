@@ -109,12 +109,9 @@ def main() -> int:
                     time.sleep(0.05 if turn % 3 else 0.4)
                 bench.check("still there after 40 bad contacts of another device", types(vm))
 
-                pid = re.search(r"^(\d+)\s+usb_server", vm.run("ps"), re.M)
-                killed = vm.start(f"kill {pid[1]}")
-                vm.wait(b"usb_server: keyboard", 15, killed)
-                time.sleep(1)
-                bench.check("back after the death of the driver", types(vm))
-                bench.check("ExoPhoenix switch", "switch completed" in (out := vm.run("exo phoenix switch")), out)
+                wrong = vm.restart("usb_server")
+                bench.check("back after the death of the driver", not wrong and types(vm), wrong or "")
+                bench.check("ExoPhoenix switch", "switch completed" in (out := vm.admin("switch")), out)
                 bench.check("keyboard after the switch", types(vm))
 
         def hubs() -> None:

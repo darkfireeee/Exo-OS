@@ -10,7 +10,7 @@ use crate::arch::x86_64::{disable_interrupts, halt_cpu, read_rip};
 ///
 /// Follows DOC2 + DOC3 order:
 /// 1. `arch`       (already done prior to this call)
-/// 2. `memory/`    — EmergencyPool FIRST (RULE EMERGENCY-01)
+/// 2. `memory/`    — the heap
 /// 3. `scheduler/` — after memory
 /// 4. `process/`   — after scheduler
 /// 5. `security/`  — after process bootstrap (RULE SEC-BOOT-GAP: before IPC)
@@ -20,10 +20,6 @@ use crate::arch::x86_64::{disable_interrupts, halt_cpu, read_rip};
 /// # Safety
 /// Must be called exactly once, from the BSP, after `arch_boot_init`.
 pub unsafe fn kernel_init(cpu_count: usize) {
-    // ── Phase 2a: EmergencyPool — ABSOLUTELY FIRST (RULE EMERGENCY-01) ─────────
-    crate::memory::physical::frame::emergency_pool::init();
-    debug_e9_byte(b'2');
-
     // ── Phase 2b: Heap allocator (SLUB + large) ────────────────────────────
     crate::memory::heap::allocator::hybrid::init();
     let has_controllers = crate::arch::x86_64::apic::local_apic::init_lapic_fixmap_post_memory()
@@ -53,20 +49,13 @@ pub unsafe fn kernel_init(cpu_count: usize) {
     debug_e9_byte(b'C');
     crate::arch::x86_64::boot_display::stage_ok("EXOSEAL0");
 
-    // ── Phase 2f: cgroup root before runqueues (CORR-77) ─────────────
-    crate::process::resource::cgroup::init();
-    debug_e9_byte(b'c');
-
     // ── Phase 3: Scheduler ───────────────────────────────────────────
     let total_cpus = if crate::arch::x86_64::smp::init::smp_boot_complete() {
         cpu_count.max(1)
     } else {
         1
     };
-    crate::scheduler::init(&crate::scheduler::SchedInitParams {
-        nr_cpus: total_cpus,
-        nr_nodes: 1,
-    });
+    crate::scheduler::init(total_cpus);
     debug_e9_byte(b'5');
 
     // ── Phase 3b: Bootstrap idle thread (BSP + APs already online) ─────────
@@ -96,21 +85,15 @@ pub unsafe fn kernel_init(cpu_count: usize) {
 
     // ── Phase 5: Security ──────────────────────────────────────────────────
     if !crate::security::is_security_ready() {
-        let mut entropy = crate::arch::x86_64::cpu::tsc::read_tsc();
-        let mut rdrand = [0u8; 8];
-        if crate::security::crypto::rng::rdrand_fill(&mut rdrand).is_ok() {
-            entropy ^= u64::from_le_bytes(rdrand);
-        }
-        crate::security::security_init(entropy);
+        crate::security::security_init();
     }
     debug_e9_byte(b'7');
 
     // ERR-05 fix: Init SipHash seed of the futex table (anti-DoS hash collision).
     {
         let mut seed = [0u8; 16];
-        if crate::security::crypto::rng_fill(&mut seed).is_ok() {
-            crate::memory::utils::futex_table::init_futex_seed(seed);
-        }
+        crate::security::crypto::rng_fill(&mut seed);
+        crate::memory::utils::futex_table::init_futex_seed(seed);
     }
     debug_e9_byte(b'8');
     crate::arch::x86_64::boot_display::stage_ok("SECURITY");
@@ -124,29 +107,18 @@ pub unsafe fn kernel_init(cpu_count: usize) {
     crate::arch::x86_64::boot_display::stage_ok("STAGE0");
 
     // ── Phase 6: IPC ────────────────────────────────────────────────────────
-    crate::ipc::ring::spsc::init_spsc_rings();
-    const SHM_POOL_ORDER: usize = 8; // 2^8 pages = 256 pages = 1 MiB
-    let shm_pool =
-        match crate::memory::alloc_pages(SHM_POOL_ORDER, crate::memory::AllocFlags::ZEROED) {
-            Ok(pool) => pool,
-            Err(err) => {
-                panic!(
-                    "ipc shm pool allocation failed: order={} err={:?}",
-                    SHM_POOL_ORDER, err
-                );
-            }
-        };
-    crate::ipc::ipc_init(shm_pool.start_address().as_u64(), 1);
-    crate::ipc::ipc_install_scheduler_hooks(crate::scheduler::core::switch::block_current_thread);
-    crate::ipc::ipc_install_vmm_hooks(
-        crate::arch::x86_64::memory_iface::shm_vmm_map_page,
-        crate::arch::x86_64::memory_iface::shm_vmm_unmap_page,
-    );
+    crate::ipc::ipc_init();
     debug_e9_byte(b'9');
     crate::arch::x86_64::boot_display::stage_ok("IPC");
 
     // ── Phase 7: FS ─────────────────────────────────────────────────────────
-    let exofs_ready = crate::fs::exofs::exofs_init().is_ok();
+    let mounted = crate::fs::exofs::exofs_init();
+    let exofs_ready = mounted.is_ok();
+    if let Err(crate::fs::exofs::core::ExofsError::PermissionDenied) = mounted {
+        crate::arch::x86_64::terminal::debug_write(
+            b"[ExoFS] the root disk is encrypted, and exo-boot has not given its key: it is left alone\n",
+        );
+    }
 
     debug_e9_byte(b'R');
     if exofs_ready {
@@ -155,20 +127,7 @@ pub unsafe fn kernel_init(cpu_count: usize) {
     debug_e9_byte(b'T');
 
     // CORRECTION P0-02: register ELF loader after exofs_init
-    {
-        use crate::fs::elf_loader_impl::EXO_ELF_LOADER;
-        use crate::memory::virt::fault::demand_paging::{
-            register_file_fault_provider, FileFaultProvider,
-        };
-        use crate::process::lifecycle::exec::register_elf_loader;
-        register_elf_loader(&EXO_ELF_LOADER);
-
-        let provider: &dyn FileFaultProvider = &EXO_ELF_LOADER;
-        let (data, vtable): (*const (), *const ()) = unsafe { core::mem::transmute(provider) };
-        unsafe {
-            register_file_fault_provider(data, vtable);
-        }
-    }
+    crate::process::lifecycle::exec::register_elf_loader(&crate::fs::elf_loader_impl::EXO_ELF_LOADER);
     debug_e9_byte(b'E');
 
     unsafe {

@@ -222,26 +222,6 @@ pub fn b_device(index: usize) -> Option<PciDeviceRecord> {
     Some(unsafe { (*B_DEVICE_TABLE.0.get())[index] })
 }
 
-/// Returns driver BlobId associated with a BDF (0x00BB_DDFF key), if present.
-pub fn driver_blob_id(bdf_key: u32) -> Option<BlobId> {
-    let count = b_device_count();
-    let mut idx = 0usize;
-    while idx < count {
-        let dev = b_device(idx)?;
-        let key = ((dev.bus as u32) << 16) | ((dev.device as u32) << 8) | dev.function as u32;
-        if key == bdf_key {
-            // SAFETY: writes only during stage0 boot; read in RO afterwards.
-            let blob = unsafe { (*B_DRIVER_BLOB_TABLE.0.get())[idx] };
-            if blob == BlobId::ZERO {
-                return None;
-            }
-            return Some(blob);
-        }
-        idx += 1;
-    }
-    None
-}
-
 pub fn parse_facs_from_fadt(fadt_phys: u64) -> u64 {
     let Some(length) = acpi_table_len(fadt_phys) else {
         return 0;
@@ -296,15 +276,6 @@ pub fn store_madt_hash(hash: [u8; 32]) {
     }
 }
 
-pub fn load_madt_hash() -> [u8; 32] {
-    let mut out = [0u8; 32];
-    for idx in 0..4 {
-        let q = MADT_HASH_QWORDS[idx].load(Ordering::Acquire).to_le_bytes();
-        out[idx * 8..idx * 8 + 8].copy_from_slice(&q);
-    }
-    out
-}
-
 /// The hash of the MADT as it is now (BLAKE3, 32 bytes).
 pub fn hash_madt(madt_phys: u64) -> Option<[u8; 32]> {
     let length = acpi_table_len(madt_phys)?;
@@ -318,8 +289,4 @@ pub fn hash_and_store_madt(madt_phys: u64) -> Option<[u8; 32]> {
     let hash = hash_madt(madt_phys)?;
     store_madt_hash(hash);
     Some(hash)
-}
-
-pub fn madt_hash() -> [u8; 32] {
-    load_madt_hash()
 }

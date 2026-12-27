@@ -48,111 +48,6 @@ pub const IPI_TLB_SHOOTDOWN_VECTOR: u8 = super::idt::VEC_IPI_TLB_SHOOTDOWN;
 const MAX_CPUS: usize = super::smp::percpu::MAX_CPUS;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// LOW-LEVEL CPU INSTRUCTIONS — exported to memory/
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Returns the content of CR2 (faulting virtual address of last #PF).
-///
-/// # Safety
-/// CPL 0 only.
-#[inline(always)]
-pub unsafe fn read_cr2() -> u64 {
-    let val: u64;
-    core::arch::asm!(
-        "mov {v}, cr2",
-        v = out(reg) val,
-        options(nostack, nomem, preserves_flags),
-    );
-    val
-}
-
-/// Reloads CR3 with the current value (non-global TLB flush).
-///
-/// # Safety
-/// CPL 0. Active page tables must remain valid.
-#[inline(always)]
-pub unsafe fn flush_cr3() {
-    let cr3: u64;
-    core::arch::asm!(
-        "mov {v}, cr3",
-        v = out(reg) cr3,
-        options(nostack, nomem, preserves_flags),
-    );
-    core::arch::asm!(
-        "mov cr3, {v}",
-        v = in(reg) cr3,
-        options(nostack, nomem),
-    );
-}
-
-/// Switches to a new address space by loading `pml4_phys` into CR3.
-///
-/// # Safety
-/// CPL 0. `pml4_phys` must be the physical address of a valid PML4, 4 KiB aligned.
-#[inline(always)]
-pub unsafe fn switch_cr3(pml4_phys: u64) {
-    core::arch::asm!(
-        "mov cr3, {v}",
-        v = in(reg) pml4_phys & !0xFFFu64,
-        options(nostack, nomem),
-    );
-}
-
-/// Invalidates a TLB entry for `addr` on the current CPU (INVLPG).
-///
-/// # Safety
-/// `addr` must be a canonical x86_64 address.
-#[inline(always)]
-pub unsafe fn flush_tlb_single(addr: u64) {
-    core::arch::asm!(
-        "invlpg [{v}]",
-        v = in(reg) addr,
-        options(nostack),
-    );
-}
-
-/// Invalidates a range of TLB entries [start, end) on the current CPU.
-///
-/// # Safety
-/// All addresses in [start, end) must be canonical.
-#[inline]
-pub unsafe fn flush_tlb_range(start: u64, end: u64) {
-    const PAGE: u64 = 0x1000;
-    let mut addr = start & !(PAGE - 1);
-    let end_aligned = (end.wrapping_add(PAGE - 1)) & !(PAGE - 1);
-    while addr < end_aligned {
-        flush_tlb_single(addr);
-        addr = addr.wrapping_add(PAGE);
-    }
-}
-
-/// Global TLB flush (toggles CR4.PGE) — invalidates even global entries.
-///
-/// # Safety
-/// CPL 0. Must be executed with interrupts disabled.
-#[inline]
-pub unsafe fn flush_tlb_global() {
-    let cr4: u64;
-    core::arch::asm!(
-        "mov {v}, cr4",
-        v = out(reg) cr4,
-        options(nostack, nomem, preserves_flags),
-    );
-    // Clear CR4.PGE (bit 7)
-    core::arch::asm!(
-        "mov cr4, {v}",
-        v = in(reg) cr4 & !(1u64 << 7),
-        options(nostack, nomem),
-    );
-    // Restore CR4.PGE — forces flush of global entries
-    core::arch::asm!(
-        "mov cr4, {v}",
-        v = in(reg) cr4,
-        options(nostack, nomem),
-    );
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
 // TLB SHOOTDOWN IPI SENDING
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -260,10 +155,6 @@ impl FrameAllocatorForWalk for UserFaultAllocator<'_> {
     fn alloc_frame(&self, flags: AllocFlags) -> Result<Frame, AllocError> {
         alloc_page(flags)
     }
-
-    fn free_frame(&self, frame: Frame) {
-        let _ = free_page(frame);
-    }
 }
 
 impl FaultAllocator for UserFaultAllocator<'_> {
@@ -335,10 +226,6 @@ impl FrameAllocatorForWalk for KernelFaultAllocator {
     fn alloc_frame(&self, flags: AllocFlags) -> Result<Frame, AllocError> {
         alloc_page(flags)
     }
-
-    fn free_frame(&self, frame: Frame) {
-        let _ = free_page(frame);
-    }
 }
 
 impl FaultAllocator for KernelFaultAllocator {
@@ -395,102 +282,3 @@ impl FaultAllocator for KernelFaultAllocator {
 /// Zero overhead: stateless, all operations delegate to
 /// memory/ and KERNEL_AS global allocators.
 pub static KERNEL_FAULT_ALLOC: KernelFaultAllocator = KernelFaultAllocator;
-
-// ─────────────────────────────────────────────────────────────────────────────
-// VMM HOOKS FOR SHM  —  P1-02
-// ─────────────────────────────────────────────────────────────────────────────
-//
-// These two functions are registered with ipc::shared_memory::mapping
-// via ipc_install_vmm_hooks() at boot (Phase 6, lib.rs).
-//
-// They allow shm_map() to map physical SHM pages into
-// the address space of a target process identified by its PID.
-//
-// Signature required by MapPageFn / UnmapPageFn in mapping.rs:
-//   map_page_fn  : unsafe fn(phys: u64, virt: u64, flags: u32, pid: u32) -> i32
-//   unmap_page_fn: unsafe fn(virt: u64, pid: u32) -> i32
-
-/// VMM Hook — maps `phys` → `virt` in the address space of process `pid`.
-///
-/// Used by shm_map() and map_shm_into_process() for SHM mappings.
-///
-/// # Safety
-/// `phys` must be a valid SHM physical frame.
-/// `virt` must be a canonical user address aligned to PAGE_SIZE.
-/// `pid` must correspond to an active process with a valid addr_space_ptr.
-pub unsafe fn shm_vmm_map_page(phys: u64, virt: u64, flags: u32, pid: u32) -> i32 {
-    use crate::memory::core::AllocError;
-    use crate::memory::core::{Frame, PageFlags, PhysAddr, VirtAddr};
-    use crate::memory::physical::allocator::buddy;
-    use crate::memory::virt::page_table::FrameAllocatorForWalk;
-    use crate::process::core::pid::Pid;
-    use crate::process::PROCESS_REGISTRY;
-
-    // Retrieve target process address space by PID
-    let pcb = match PROCESS_REGISTRY.find_by_pid(Pid(pid)) {
-        Some(p) => p,
-        None => return -3, // ESRCH
-    };
-    let as_ptr = pcb
-        .address_space
-        .load(core::sync::atomic::Ordering::Acquire);
-    if as_ptr == 0 {
-        return -12; // ENOMEM — uninitialized address space
-    }
-    let user_as =
-        unsafe { &*(as_ptr as *const crate::memory::virt::address_space::UserAddressSpace) };
-
-    // Translate flags (MapPageFn uses simple u32) into kernel PageFlags
-    // flags & 0x1 = READ, flags & 0x2 = WRITE
-    let page_flags = if flags & 0x2 != 0 {
-        PageFlags::PRESENT | PageFlags::WRITABLE | PageFlags::USER | PageFlags::NO_EXECUTE
-    } else {
-        PageFlags::PRESENT | PageFlags::USER | PageFlags::NO_EXECUTE
-    };
-
-    // Intermediate table allocator only (frames come from the SHM pool)
-    struct PtOnly;
-    impl FrameAllocatorForWalk for PtOnly {
-        fn alloc_frame(&self, f: crate::memory::AllocFlags) -> Result<Frame, AllocError> {
-            buddy::alloc_pages(0, f)
-        }
-        fn free_frame(&self, fr: Frame) {
-            let _ = buddy::free_pages(fr, 0);
-        }
-    }
-
-    let frame = Frame::containing(PhysAddr::new(phys));
-    let vaddr = VirtAddr::new(virt);
-
-    match unsafe { user_as.map_page(vaddr, frame, page_flags, &PtOnly) } {
-        Ok(()) => 0,
-        Err(_) => -12, // ENOMEM
-    }
-}
-
-/// VMM Hook — unmaps `virt` in the address space of process `pid`.
-///
-/// # Safety
-/// `virt` must be a previously mapped canonical user address.
-/// `pid` must correspond to an active process.
-pub unsafe fn shm_vmm_unmap_page(virt: u64, pid: u32) -> i32 {
-    use crate::memory::core::VirtAddr;
-    use crate::process::core::pid::Pid;
-    use crate::process::PROCESS_REGISTRY;
-
-    let pcb = match PROCESS_REGISTRY.find_by_pid(Pid(pid)) {
-        Some(p) => p,
-        None => return -3, // ESRCH
-    };
-    let as_ptr = pcb
-        .address_space
-        .load(core::sync::atomic::Ordering::Acquire);
-    if as_ptr == 0 {
-        return -12;
-    }
-    let user_as =
-        unsafe { &*(as_ptr as *const crate::memory::virt::address_space::UserAddressSpace) };
-
-    unsafe { user_as.unmap_page(VirtAddr::new(virt)) };
-    0
-}

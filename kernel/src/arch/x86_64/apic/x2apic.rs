@@ -16,24 +16,17 @@ const X2APIC_BASE: u32 = 0x800;
 pub const X2APIC_ID: u32 = X2APIC_BASE + 0x02; // 0x802
 pub const X2APIC_VER: u32 = X2APIC_BASE + 0x03;
 pub const X2APIC_TPR: u32 = X2APIC_BASE + 0x08;
-pub const X2APIC_PPR: u32 = X2APIC_BASE + 0x0A;
 pub const X2APIC_EOI: u32 = X2APIC_BASE + 0x0B;
-pub const X2APIC_LDR: u32 = X2APIC_BASE + 0x0D;
 pub const X2APIC_SIVR: u32 = X2APIC_BASE + 0x0F;
-pub const X2APIC_ISR0: u32 = X2APIC_BASE + 0x10;
 pub const X2APIC_ESR: u32 = X2APIC_BASE + 0x28;
 pub const X2APIC_LVT_CMCI: u32 = X2APIC_BASE + 0x2F;
 pub const X2APIC_ICR: u32 = X2APIC_BASE + 0x30; // 64-bit ICR (combined hi+lo)
-pub const X2APIC_LVT_TIMER: u32 = X2APIC_BASE + 0x32;
 pub const X2APIC_LVT_THERMAL: u32 = X2APIC_BASE + 0x33;
 pub const X2APIC_LVT_PERF: u32 = X2APIC_BASE + 0x34;
 pub const X2APIC_LVT_LINT0: u32 = X2APIC_BASE + 0x35;
 pub const X2APIC_LVT_LINT1: u32 = X2APIC_BASE + 0x36;
 pub const X2APIC_LVT_ERROR: u32 = X2APIC_BASE + 0x37;
-pub const X2APIC_TIMER_ICR: u32 = X2APIC_BASE + 0x38;
 pub const X2APIC_TIMER_CCR: u32 = X2APIC_BASE + 0x39;
-pub const X2APIC_TIMER_DCR: u32 = X2APIC_BASE + 0x3E;
-pub const X2APIC_SELF_IPI: u32 = X2APIC_BASE + 0x3F; // Self-IPI (x2APIC only)
 
 /// MSR of the register found at offset `reg` in xAPIC mode.
 #[inline(always)]
@@ -52,13 +45,6 @@ const APICBASE_EXTD: u64 = 1 << 10;
 pub fn x2apic_read32(reg: u32) -> u32 {
     // SAFETY: validated x2APIC register, Ring 0 only
     unsafe { msr::read_msr(reg) as u32 }
-}
-
-/// Reads an x2APIC register (64-bit, ICR only)
-#[inline(always)]
-pub fn x2apic_read64(reg: u32) -> u64 {
-    // SAFETY: reg must be X2APIC_ICR for 64-bit access
-    unsafe { msr::read_msr(reg) }
 }
 
 /// Writes an x2APIC register (32-bit)
@@ -165,25 +151,4 @@ pub fn broadcast_ipi_except_self_x2apic(vector: u8) {
     // shorthand 0b11 = all excluding self
     let icr: u64 = (0b11u64 << 18) | (1 << 14) | (vector as u64);
     x2apic_write_icr(icr);
-}
-
-/// Self-IPI in x2APIC (dedicated register MSR 0x83F)
-#[inline]
-pub fn self_ipi_x2apic(vector: u8) {
-    x2apic_write32(X2APIC_SELF_IPI, vector as u32);
-}
-
-/// LVT timer configuration in TSC-Deadline mode
-pub fn timer_init_tsc_deadline_x2apic(vector: u8) {
-    let mode_tsc_deadline = 0b10 << 17;
-    x2apic_write32(X2APIC_LVT_TIMER, mode_tsc_deadline | (vector as u32));
-}
-
-/// Programs the next TSC deadline (same as in xAPIC)
-#[inline]
-pub fn timer_set_deadline_x2apic(deadline: u64) {
-    // SAFETY: MSR TSC_DEADLINE available if CPUID validated
-    unsafe {
-        msr::write_msr(msr::MSR_TSC_DEADLINE, deadline);
-    }
 }

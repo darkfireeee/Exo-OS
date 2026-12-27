@@ -17,12 +17,10 @@
 
 pub mod node;
 mod pages;
-pub mod stats;
 pub mod zone;
 
 pub use pages::{alloc_page, alloc_pages, free_page, free_pages};
-pub use stats::BuddyZoneStats;
-pub use zone::{reserve_frame_descriptor, unreserve_frame_descriptor, BuddyZone};
+pub use zone::{BuddyZone};
 
 use core::sync::atomic::{AtomicBool, Ordering};
 use crate::memory::core::{AllocError, AllocFlags, Frame, PhysAddr, ZoneType, PAGE_SIZE};
@@ -36,10 +34,9 @@ use crate::memory::core::{AllocError, AllocFlags, Frame, PhysAddr, ZoneType, PAG
 /// Allocation routing according to flags:
 ///   - AllocFlags::DMA    → BuddyZone DMA
 ///   - AllocFlags::DMA32  → BuddyZone DMA32
-///   - Default           → BuddyZone Normal (NUMA-preferred)
+///   - Default           → BuddyZone Normal
 pub struct GlobalBuddyAllocator {
-    // One zone per ZoneType per NUMA node
-    // Simplified: array [ZoneType::COUNT] (NUMA node 0 by default for now)
+    // One zone per ZoneType.
     zones: [BuddyZone; 4], // DMA, DMA32, Normal, Movable
     initialized: AtomicBool,
 }
@@ -101,17 +98,6 @@ impl GlobalBuddyAllocator {
         zone.is_some_and(|zone| (zone.phys_start..zone.phys_end).contains(&frame.start_address()))
     }
 
-    /// Allocates near a NUMA node if possible, else anywhere that suits the request.
-    pub fn alloc_on_node(&self, order: usize, flags: AllocFlags, numa_node: u8) -> Result<Frame, AllocError> {
-        let near = zones_for(flags).iter().map(|&zone| &self.zones[zone]).filter(|zone| zone.numa_node == numa_node);
-        for zone in near {
-            if let Ok(frame) = zone.alloc_pages(order, flags) {
-                return Ok(frame);
-            }
-        }
-        self.alloc_pages(order, flags)
-    }
-
     /// Returns total number of free frames across all zones.
     pub fn total_free_frames(&self) -> usize {
         self.zones
@@ -151,7 +137,6 @@ impl GlobalBuddyAllocator {
         let idx = (zone_type.index()).min(3);
         self.zones[idx].init(
             zone_type,
-            0, /* NUMA node 0 */
             phys_start,
             phys_end,
             bitmap_buf,
@@ -186,31 +171,6 @@ impl GlobalBuddyAllocator {
             zone.add_free_range(first_pfn, last_pfn);
         }
     }
-
-    /// Returns reference to zone for given type.
-    pub fn zone(&self, zone_type: ZoneType) -> Option<&BuddyZone> {
-        let idx = match zone_type {
-            ZoneType::Dma => 0,
-            ZoneType::Dma32 => 1,
-            ZoneType::Normal => 2,
-            ZoneType::Movable => 3,
-            ZoneType::High => return None,
-        };
-        let z = &self.zones[idx];
-        if z.is_initialized() {
-            Some(z)
-        } else {
-            None
-        }
-    }
-
-    /// Mutable access to a zone (initialization only).
-    ///
-    /// # Safety
-    /// Must be called only during init, in single-CPU.
-    pub unsafe fn zone_mut(&self, zone_type: ZoneType) -> Option<&BuddyZone> {
-        self.zone(zone_type)
-    }
 }
 
 /// Zones that can serve a request, the best one first.
@@ -232,34 +192,6 @@ fn zones_for(flags: AllocFlags) -> &'static [usize] {
 
 /// Global buddy allocator.
 pub static BUDDY: GlobalBuddyAllocator = GlobalBuddyAllocator::new();
-
-/// Reserves a physical frame against any buddy freeing/reallocation.
-#[inline(always)]
-pub fn reserve_frame(frame: Frame) {
-    reserve_frame_descriptor(frame);
-}
-
-/// Reserves a series of contiguous physical frames.
-#[inline(always)]
-pub fn reserve_frames(frames: &[Frame]) {
-    for &frame in frames {
-        reserve_frame_descriptor(frame);
-    }
-}
-
-/// Unpins a previously reserved physical frame.
-#[inline(always)]
-pub fn unreserve_frame(frame: Frame) {
-    unreserve_frame_descriptor(frame);
-}
-
-/// Unpins a series of physical frames.
-#[inline(always)]
-pub fn unreserve_frames(frames: &[Frame]) {
-    for &frame in frames {
-        unreserve_frame_descriptor(frame);
-    }
-}
 
 #[cfg(test)]
 #[path = "tests.rs"]

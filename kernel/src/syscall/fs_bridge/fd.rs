@@ -3,24 +3,13 @@
 #![allow(unused_imports)]
 use super::*;
 use alloc::vec::Vec;
-use core::mem::size_of;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
-use spin::Mutex as SpinMutex;
 
-use crate::fs::exofs::cache::BLOB_CACHE;
-use crate::fs::exofs::core::{BlobId, ExofsError, ObjectId};
-use crate::fs::exofs::path::path_component::{PathComponent, PathComponentBuf};
-use crate::fs::exofs::path::path_index::{
-    PathIndex, PathIndexHeader, PATH_INDEX_MAGIC, PATH_INDEX_VERSION,
-};
-use crate::fs::exofs::path::symlink::{
-    invalidate_symlink, is_valid_symlink_target, register_symlink, SYMLINK_MAX_DEPTH,
-};
-use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
-use crate::fs::exofs::syscall::object_store;
-use crate::ipc::core::types::{EndpointId, IpcError};
-use crate::syscall::validation::{copy_from_user, copy_to_user, read_user_typed, write_user_typed};
+use crate::fs::exofs::core::ExofsError;
+use crate::fs::exofs::syscall::object_fd::{open_flags, ObjectFdEntry, OBJECT_TABLE};
+use crate::fs::exofs::posix_bridge::fcntl_lock::{lock_object, FCNTL_LOCK_TABLE};
+use crate::syscall::validation::{read_user_typed, write_user_typed};
 
 #[derive(Clone, Copy)]
 pub struct ResolvedFd {
@@ -177,10 +166,6 @@ pub fn fd_readiness_mask(fd: u32, pid: u32) -> Result<u32, FsBridgeError> {
         return Ok(mask);
     }
 
-    if is_pseudo_blob(&entry.blob_id, PSEUDO_INOTIFY_TAG) {
-        return Ok(0);
-    }
-
     if let Some(ready) = event_fd_ready(&entry.blob_id, pid) {
         return Ok(if ready { EPOLLIN } else { 0 });
     }
@@ -209,12 +194,6 @@ pub fn fd_readiness_mask(fd: u32, pid: u32) -> Result<u32, FsBridgeError> {
         mask |= EPOLLOUT;
     }
     Ok(mask)
-}
-
-#[inline]
-pub fn fd_readiness(fd: u32, pid: u32) -> Result<(bool, bool), FsBridgeError> {
-    let mask = fd_readiness_mask(fd, pid)?;
-    Ok(((mask & EPOLLIN) != 0, (mask & EPOLLOUT) != 0))
 }
 
 #[inline]
@@ -280,10 +259,27 @@ fn wait_for_lock_event(observed_gen: u64) -> Result<(), FsBridgeError> {
     Ok(())
 }
 
+/// The file that a process has open under this number, if it may read it.
+pub fn file_of(pid: u32, fd: u32) -> Option<crate::fs::exofs::core::types::BlobId> {
+    let entry = OBJECT_TABLE.get_for(resolve_fd(pid, fd).ok()?.handle, pid.into())?;
+    let is_file = !entry.is_folder && blob_len(&entry.blob_id).is_ok() && removable::opened(&entry.blob_id).is_none();
+    (is_file && entry.can_read()).then_some(entry.blob_id)
+}
+
 /// Close an `OBJECT_TABLE` handle and clean up any pseudo-blob when its last reference drops.
 #[inline]
 pub fn close_object_handle_with_cleanup(obj_fd: u32) -> bool {
-    if let Some(blob_id) = OBJECT_TABLE.close_for_cleanup(obj_fd) {
+    if let Some(entry) = OBJECT_TABLE.close_for_cleanup(obj_fd) {
+        use crate::security::activity::{closed, files, shape::Shape};
+        let ObjectFdEntry { blob_id, was, owner_uid, .. } = entry;
+        if let Some(was) = was {
+            let number = removable::number_of(&blob_id).unwrap_or(blob_id);
+            // One that came with `fork` or in a message has nobody's name on it: it is that of whoever closes it.
+            let who = if owner_uid == 0 { crate::syscall::fast_path::syscall_current_pid() } else { owner_uid as u32 };
+            closed(&number, Shape::from_number(was), who);
+        } else if entry.can_write() && !blob_id.is_volatile() {
+            files::closed(&blob_id);
+        }
         if OBJECT_TABLE.open_count_for(&blob_id) == 0 {
             cleanup_closed_blob(blob_id);
         }
@@ -292,6 +288,22 @@ pub fn close_object_handle_with_cleanup(obj_fd: u32) -> bool {
     } else {
         false
     }
+}
+
+/// Closes what a process does not have in its table any more: `dup2` onto it, `exec`, or its end.
+pub fn close_handle_of(pid: u32, handle: u64) {
+    let Some(handle) = u32::try_from(handle).ok().filter(|_| !is_tty_handle_u64(handle)) else { return };
+    let blob = OBJECT_TABLE.blob_id_of(handle);
+    close_object_handle_with_cleanup(handle);
+    if let Ok(blob) = blob {
+        drop_record_locks(pid, &blob);
+    }
+}
+
+/// POSIX: when a program closes any descriptor of a file, its locks of `fcntl` on that file go.
+fn drop_record_locks(pid: u32, blob: &crate::fs::exofs::core::types::BlobId) {
+    FCNTL_LOCK_TABLE.release_holder(lock_object(blob), u64::from(pid));
+    notify_lock_waiters();
 }
 
 /// `close(fd)`.
@@ -317,16 +329,7 @@ pub fn fs_close(fd: u32, pid: u32) -> Result<i64, FsBridgeError> {
     }
     let closed_blob = entry.blob_id;
     if close_object_handle_with_cleanup(obj_fd) {
-        // POSIX: closing any fd referencing an inode releases the process's fcntl/flock locks on it.
-        let object_id = inode_from_blob_id(&closed_blob);
-        let _ = crate::fs::exofs::posix_bridge::fcntl_lock::FCNTL_LOCK_TABLE.release(
-            object_id,
-            pid as u64,
-            0,
-            0,
-            u64::MAX,
-        );
-        notify_lock_waiters();
+        drop_record_locks(pid, &closed_blob);
         notify_io_event(Some(closed_blob));
         Ok(0)
     } else {
@@ -371,9 +374,7 @@ pub fn fs_dup2(oldfd: u32, newfd: u32, pid: u32) -> Result<i64, FsBridgeError> {
     let resolved = resolve_fd(pid, oldfd)?;
     remove_epoll_watches_for_fd(pid, newfd);
     if let Some(old_handle) = close_process_fd(pid, newfd) {
-        if !is_tty_handle_u64(old_handle) && old_handle <= u32::MAX as u64 {
-            let _ = close_object_handle_with_cleanup(old_handle as u32);
-        }
+        close_handle_of(pid, old_handle);
     }
     // POSIX specifies that FD_CLOEXEC must always be cleared on newfd during dup2
     let dup_flags = resolved.flags & !O_CLOEXEC;
@@ -383,21 +384,14 @@ pub fn fs_dup2(oldfd: u32, newfd: u32, pid: u32) -> Result<i64, FsBridgeError> {
         }
         return Err(FsBridgeError::NoMemory);
     }
-    if process_has_fd_table(pid) {
-        let handle = OBJECT_TABLE
-            .dup(resolved.handle)
-            .map_err(exofs_to_bridge_error)?;
-        if install_process_fd_at(pid, newfd, handle as u64, dup_flags) {
-            Ok(newfd as i64)
-        } else {
-            let _ = close_object_handle_with_cleanup(handle);
-            Err(FsBridgeError::NoMemory)
-        }
+    let handle = OBJECT_TABLE
+        .dup(resolved.handle)
+        .map_err(exofs_to_bridge_error)?;
+    if install_process_fd_at(pid, newfd, handle as u64, dup_flags) {
+        Ok(newfd as i64)
     } else {
-        OBJECT_TABLE
-            .dup2(resolved.handle, newfd)
-            .map(|fd| fd as i64)
-            .map_err(exofs_to_bridge_error)
+        close_object_handle_with_cleanup(handle);
+        Err(FsBridgeError::NoMemory)
     }
 }
 
@@ -459,10 +453,8 @@ pub fn fs_fcntl(fd: u32, cmd: u32, arg: u64, pid: u32) -> Result<i64, FsBridgeEr
                 let _ = OBJECT_TABLE.close(handle);
                 Err(FsBridgeError::NoSpace)
             } else {
-                OBJECT_TABLE
-                    .dup_from(resolved.handle, arg as u32)
-                    .map(|new_fd| new_fd as i64)
-                    .map_err(exofs_to_bridge_error)
+                OBJECT_TABLE.close(handle);
+                Err(FsBridgeError::BadFd)
             }
         }
         F_GETFD => {
@@ -530,9 +522,7 @@ pub fn fs_fcntl(fd: u32, cmd: u32, arg: u64, pid: u32) -> Result<i64, FsBridgeEr
                 .map_err(exofs_to_bridge_error)?;
             let (start, length) = flock_range_from_abi(fl)?;
             let object_id = inode_from_blob_id(&entry.blob_id);
-            use crate::fs::exofs::posix_bridge::fcntl_lock::{
-                make_lock, validate_lock, LockKind, FCNTL_LOCK_TABLE,
-            };
+            use crate::fs::exofs::posix_bridge::fcntl_lock::{make_lock, validate_lock, LockKind};
             let kind = match fl.l_type {
                 F_RDLCK => LockKind::Read,
                 F_WRLCK => LockKind::Write,
@@ -540,6 +530,15 @@ pub fn fs_fcntl(fd: u32, cmd: u32, arg: u64, pid: u32) -> Result<i64, FsBridgeEr
                 _ => return Err(FsBridgeError::Invalid),
             };
             let lock = make_lock(object_id, pid as u64, 0, start, length, kind);
+            // Whoever cannot write does not make the writers wait.
+            let is_allowed = match kind {
+                LockKind::Read => entry.can_read(),
+                LockKind::Write => entry.can_write(),
+                LockKind::Unlock => true,
+            };
+            if !is_allowed {
+                return Err(FsBridgeError::BadFd);
+            }
             if kind != LockKind::Unlock {
                 validate_lock(&lock).map_err(exofs_to_bridge_error)?;
             }
@@ -570,9 +569,7 @@ pub fn fs_fcntl(fd: u32, cmd: u32, arg: u64, pid: u32) -> Result<i64, FsBridgeEr
                 .map_err(exofs_to_bridge_error)?;
             let (start, length) = flock_range_from_abi(fl)?;
             let object_id = inode_from_blob_id(&entry.blob_id);
-            use crate::fs::exofs::posix_bridge::fcntl_lock::{
-                make_lock, LockKind, FCNTL_LOCK_TABLE,
-            };
+            use crate::fs::exofs::posix_bridge::fcntl_lock::{make_lock, LockKind};
             let kind = match fl.l_type {
                 F_RDLCK => LockKind::Read,
                 F_WRLCK => LockKind::Write,
@@ -592,7 +589,7 @@ pub fn fs_fcntl(fd: u32, cmd: u32, arg: u64, pid: u32) -> Result<i64, FsBridgeEr
                     };
                     fl.l_whence = SEEK_SET as i16;
                     fl.l_start = info.start as i64;
-                    fl.l_len = if info.length == u64::MAX {
+                    fl.l_len = if info.start.saturating_add(info.length) == u64::MAX {
                         0
                     } else {
                         info.length as i64
@@ -654,29 +651,28 @@ pub fn fs_flock(fd: u32, operation: u32, pid: u32) -> Result<i64, FsBridgeError>
         return Err(FsBridgeError::NotReady);
     }
     let clean = operation & !LOCK_NB;
-    let entry = OBJECT_TABLE
-        .get(resolve_fd(pid, fd)?.handle)
-        .map_err(exofs_to_bridge_error)?;
+    let obj_fd = resolve_fd(pid, fd)?.handle;
+    let entry = OBJECT_TABLE.get(obj_fd).map_err(exofs_to_bridge_error)?;
     let kind = match clean {
         LOCK_SH => crate::fs::exofs::posix_bridge::fcntl_lock::LockKind::Read,
         LOCK_EX => crate::fs::exofs::posix_bridge::fcntl_lock::LockKind::Write,
         LOCK_UN => crate::fs::exofs::posix_bridge::fcntl_lock::LockKind::Unlock,
         _ => return Err(FsBridgeError::Invalid),
     };
-    let object_id = inode_from_blob_id(&entry.blob_id);
     let nonblock = (operation & LOCK_NB) != 0;
-    use crate::fs::exofs::posix_bridge::fcntl_lock::{
-        make_lock, validate_lock, LockKind, FCNTL_LOCK_TABLE,
-    };
-    let lock = make_lock(object_id, pid as u64, 0, 0, u64::MAX, kind);
+    use crate::fs::exofs::posix_bridge::fcntl_lock::{make_lock, validate_lock, LockKind, FLOCK_TABLE};
+    // The holder is the open file, not the program.
+    let lock = make_lock(lock_object(&entry.blob_id), entry.description, 0, 0, u64::MAX, kind);
     if kind != LockKind::Unlock {
         validate_lock(&lock).map_err(exofs_to_bridge_error)?;
     }
     loop {
         let gen = LOCK_WAIT_GEN.load(Ordering::Acquire);
-        match FCNTL_LOCK_TABLE.acquire(lock) {
+        match FLOCK_TABLE.acquire(lock) {
             Ok(()) => {
-                if kind == LockKind::Unlock {
+                if kind != LockKind::Unlock {
+                    OBJECT_TABLE.set_flocked(obj_fd).map_err(exofs_to_bridge_error)?;
+                } else {
                     notify_lock_waiters();
                 }
                 return Ok(0);
@@ -692,4 +688,3 @@ pub fn fs_flock(fd: u32, operation: u32, pid: u32) -> Result<i64, FsBridgeError>
         }
     }
 }
-

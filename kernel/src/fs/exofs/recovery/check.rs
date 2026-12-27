@@ -11,6 +11,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use core::fmt::Write;
 
+use crate::security::activity::on_disk;
 use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
 use crate::fs::exofs::core::types::object_id_from_blob_id;
 use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult, ObjectId};
@@ -280,7 +281,9 @@ impl Check {
         let mut folders: BTreeSet<BlobId> = BTreeSet::new();
         for blob in &lost {
             let list = object_store::load_damaged(blob)?;
-            if is_directory_list(&list) {
+            // Nothing else tells what a content without a name was. A program's file has rights that say it is a
+            // file; a folder of the image has none.
+            if is_directory_list(&list) && !attributes::get(blob).is_some_and(|a| a.mode & crate::syscall::fs_bridge::S_IFMT == attributes::S_IFREG) {
                 folders.insert(*blob);
                 let _ = for_each_raw_name(&list, |_, object, _| {
                     if let Some(child) = content_of(&object).filter(|child| child != blob) {
@@ -315,6 +318,7 @@ impl Check {
         };
     }
 
+    #[cfg(test)]
     pub fn totals(&self) -> Totals {
         self.totals
     }
@@ -322,7 +326,7 @@ impl Check {
 
 /// Contents that the file system keeps for itself.
 fn is_of_the_system(blob: &BlobId) -> bool {
-    attributes::is_record(blob) || blob_names::is_record(blob) || epoch_commit::is_recent_record(blob)
+    attributes::is_record(blob) || blob_names::is_record(blob) || on_disk::is_record(blob) || epoch_commit::is_recent_record(blob)
 }
 
 /// The files of the system image have no rights of their own, and everybody reads them.
@@ -420,7 +424,6 @@ mod tests {
     use crate::fs::exofs::syscall::object_fd::open_flags;
     use crate::fs::exofs::recovery::boot_recovery::boot_recovery_sequence;
     use crate::fs::exofs::syscall::object_store::lookup_mapping;
-    use crate::fs::exofs::test_support::TestUnwrapExt;
     use crate::fs::exofs::tests::support::{install_mock_disk, reset_state, MockBlockDevice};
     use crate::syscall::fs_bridge::path_ops::resolution::path_entry;
     use crate::syscall::fs_bridge::{fs_close, fs_mkdir, fs_open, fs_read, fs_write};
@@ -639,6 +642,29 @@ mod tests {
         reset_state();
     }
 
+    /// A file that a program has made look like a list of names comes back as a file.
+    #[test]
+    fn a_lost_file_that_looks_like_a_list_is_not_a_folder() {
+        let disk = disk();
+        let mut list = PathIndex::new(ObjectId([0; 32]));
+        let target = path_entry(b"/d0/e0/file0").unwrap().0;
+        list.insert(&validate_component(b"door").unwrap(), ObjectId(target.0), 1).unwrap();
+        let fake = list.serialize().unwrap();
+        write("/d2/fake", &fake);
+        commit_and_wait().unwrap();
+        let mut bytes = disk.snapshot_storage();
+        let at = place("/d2");
+        bytes[at..at + BLOCK].fill(0xA5);
+        restart(&disk, &bytes).unwrap();
+        let (totals, text) = check(true);
+        assert_eq!(totals.lost, 3, "the two directories and the file: {text}");
+        let found = text.lines().filter_map(|line| line.strip_prefix("without a name, now: ")).filter(|path| {
+            path_entry(alloc::format!("{path}/door").as_bytes()).is_ok()
+        });
+        assert_eq!(found.count(), 0, "{text}");
+        reset_state();
+    }
+
     #[test]
     fn a_name_without_a_content_is_removed() {
         let disk = disk();
@@ -653,6 +679,31 @@ mod tests {
         assert!(path_entry(b"/d1/e0/file4").is_err());
         assert_eq!(good_files(), 23);
         drop(disk);
+        reset_state();
+    }
+
+    /// Neither copy is good as a whole, but each content has its identifier in one of them.
+    #[test]
+    fn an_identifier_that_is_damaged_in_one_copy_is_taken_from_the_other() {
+        const HEADER: usize = 72;
+        const ENTRY: usize = 64;
+        let disk = disk();
+        let bytes = disk.snapshot_storage();
+        let mut tried = 0;
+        for (bad, other) in [(COPIES[0], COPIES[1]), (COPIES[1], COPIES[0])] {
+            for entry in (bad * BLOCK + HEADER..).step_by(ENTRY).take_while(|&at| bytes[at..at + ENTRY].iter().any(|&byte| byte != 0)) {
+                let mut bytes = bytes.clone();
+                bytes[entry + 4] ^= 0x10;
+                bytes[other * BLOCK + 40] ^= 0x10;
+                assert_eq!(restart(&disk, &bytes), Ok(()));
+                assert!(object_store::contents_salvaged() > 30, "entry at {entry}, tried {tried}: {}", object_store::contents_salvaged());
+                assert_eq!(good_files(), 24, "entry at {entry}");
+                let (totals, text) = check(false);
+                assert_eq!(totals.problems(), 0, "entry at {entry}: {text}");
+                tried += 1;
+            }
+        }
+        assert!(tried > 60, "{tried}");
         reset_state();
     }
 

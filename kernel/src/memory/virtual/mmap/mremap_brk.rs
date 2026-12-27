@@ -7,7 +7,14 @@ use crate::memory::core::{PageFlags, VirtAddr, PAGE_SIZE};
 use crate::memory::virt::address_space::{UserAddressSpace, USER_MMAP_BASE};
 use crate::memory::virt::vma::{VmaBacking, VmaDescriptor, VmaFlags};
 
+use super::munmap_shootdown::do_munmap_range_in_as;
+use super::{room_for_areas, room_for_heap};
 use super::{free_removed_vma, get_current_user_as, MmapError, MremapZeroCopy, PtAllocOnly};
+
+/// False for the memory and the registers of a device: what has given them knows where they are.
+pub(super) fn may_move(flags: VmaFlags, backing: VmaBacking) -> bool {
+    !matches!(backing, VmaBacking::Direct | VmaBacking::Device) && !flags.contains(VmaFlags::IO)
+}
 
 /// Moves a complete VMA by moving PTEs, without copying data.
 pub fn do_mremap_zero_copy(
@@ -57,12 +64,17 @@ pub fn do_mremap_zero_copy(
 
     let old_vma_ptr = user_as.find_vma(old_start).ok_or(MmapError::NotMapped)?;
     let old_vma = unsafe { &*old_vma_ptr };
+    if !may_move(old_vma.flags, old_vma.backing) {
+        return Err(MmapError::PermissionDenied);
+    }
     if old_vma.start.as_u64() != old_addr || old_vma.size() != old_len_aligned {
         return Ok(MremapZeroCopy::Unsupported);
     }
     if new_len_aligned > old_len_aligned && old_vma.flags.contains(VmaFlags::DONTEXPAND) {
         return Err(MmapError::PermissionDenied);
     }
+
+    room_for_areas(user_as, (new_len_aligned - old_len_aligned) as u64)?;
 
     let target_start = if flags & MREMAP_FIXED != 0 {
         VirtAddr::new(new_addr)
@@ -154,8 +166,8 @@ fn align_up_page(addr: u64) -> Option<u64> {
     addr.checked_add(mask).map(|value| value & !mask)
 }
 
-/// Expands or shrinks user heap (per-process via `UserAddressSpace`).
-pub fn do_brk(addr: u64) -> Result<u64, MmapError> {
+/// Expands or shrinks user heap (per-process via `UserAddressSpace`). `pause` is called between two pieces that go.
+pub fn do_brk(addr: u64, pause: &dyn Fn()) -> Result<u64, MmapError> {
     let user_as_ptr = get_current_user_as().ok_or(MmapError::NoAddressSpace)?;
     let user_as: &UserAddressSpace = unsafe { &*user_as_ptr };
 
@@ -185,7 +197,21 @@ pub fn do_brk(addr: u64) -> Result<u64, MmapError> {
         user_as.init_heap_bounds(heap_base);
     }
 
+    // What is given back goes back to the machine, and is zero when it comes again.
+    // From the end, so that the heap is right between two pieces: another thread may ask for more of it meanwhile.
+    let piece = align_up_page((cur.saturating_sub(new_brk) / 1024).max(4 << 20)).ok_or(MmapError::InvalidAddress)?;
+    let mut end = cur;
+    while new_brk < end {
+        let start = end.saturating_sub(piece).max(new_brk);
+        do_munmap_range_in_as(user_as, start, (end - start) as usize)?;
+        user_as.heap_end.store(start, Ordering::Release);
+        pause();
+        end = user_as.heap_end.load(Ordering::Acquire);
+    }
+
     if new_brk > cur {
+        room_for_heap(new_brk - heap_base)?;
+        room_for_areas(user_as, new_brk - cur)?;
         let start = user_as
             .heap_covered_end_from(VirtAddr::new(cur), VirtAddr::new(new_brk))
             .ok_or(MmapError::PermissionDenied)?;

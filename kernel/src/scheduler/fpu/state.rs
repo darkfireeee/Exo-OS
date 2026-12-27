@@ -29,10 +29,6 @@ pub static XSAVE_AREA_SIZE: AtomicUsize = AtomicUsize::new(512);
 
 /// Minimum size (FXSAVE, always available on x86_64).
 pub const FXSAVE_SIZE: usize = 512;
-/// Size with XSAVE + AVX.
-pub const XSAVE_AVX_SIZE: usize = 832;
-/// Size with XSAVE + AVX-512.
-pub const XSAVE_AVX512_SIZE: usize = 2688;
 /// Maximum supported size — must match FpuState::MAX_SIZE.
 pub const FPU_STATE_MAX_SIZE: usize = 2688;
 
@@ -109,12 +105,6 @@ impl FpuState {
     #[inline(always)]
     pub fn refresh_size(&mut self) {
         self.active_size = XSAVE_AREA_SIZE.load(Ordering::Relaxed);
-    }
-
-    /// Returns active size in bytes.
-    #[inline(always)]
-    pub fn size(&self) -> usize {
-        self.active_size
     }
 }
 

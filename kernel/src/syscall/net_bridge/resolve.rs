@@ -7,8 +7,9 @@
 //! follows the call cannot race the admission.
 
 use core::sync::atomic::{AtomicU64, Ordering};
+use spin::Mutex;
 
-use exo_abi::errno::{EAGAIN, EFAULT, EINVAL, ENAMETOOLONG, ENOENT, ETIMEDOUT};
+use exo_abi::errno::{EAGAIN, EFAULT, EINTR, EINVAL, ENAMETOOLONG, ENOENT, ETIMEDOUT};
 use exo_abi::NET_RESOLVE_ALL;
 use exo_wire::netpolicy::{
     subject_from_image, ResolveReply, ResolveRequest, RESOLVE_MAGIC, RESOLVE_MAX_ADDRS,
@@ -17,6 +18,7 @@ use exo_wire::netpolicy::{
 
 use crate::ipc::core::types::{EndpointId, IpcError};
 use crate::process::core::pid::Pid;
+use crate::scheduler::timer::clock::monotonic_ns;
 use crate::syscall::validation::{copy_from_user, copy_to_user};
 
 use super::{check_net_permission, current_pid};
@@ -25,6 +27,54 @@ use super::{check_net_permission, current_pid};
 const RESOLVE_TIMEOUT_NS: u64 = 15_000_000_000;
 
 static ARBITER_ENDPOINT: AtomicU64 = AtomicU64::new(0);
+
+/// Questions that wait for the Arbiter at the same time: of one program, and of all together. Each one holds one of
+/// the 64 places where the kernel waits for an answer, that every call to a server needs.
+const ASKED_BY_ONE: usize = 4;
+const ASKED_AT_ONCE: usize = 16;
+
+/// The programs whose questions are with the Arbiter; 0 for a free place.
+type Askers = [u32; ASKED_AT_ONCE];
+
+static ASKERS: Mutex<Askers> = Mutex::new([0; ASKED_AT_ONCE]);
+
+/// The place of one more question of `pid`, if it may ask now.
+fn take_a_place(askers: &mut Askers, pid: u32) -> Option<usize> {
+    if askers.iter().filter(|&&asker| asker == pid).count() >= ASKED_BY_ONE {
+        return None;
+    }
+    let free = askers.iter().position(|&asker| asker == 0)?;
+    askers[free] = pid;
+    Some(free)
+}
+
+/// A question that is with the Arbiter, until the end of this value.
+struct Turn(usize);
+
+impl Turn {
+    /// Waits until `pid` may ask, for as long as it would have waited for the answer.
+    fn wait(pid: u32) -> Result<Self, i64> {
+        let deadline = monotonic_ns().saturating_add(RESOLVE_TIMEOUT_NS);
+        loop {
+            if let Some(place) = take_a_place(&mut ASKERS.lock(), pid) {
+                return Ok(Self(place));
+            }
+            if monotonic_ns() >= deadline {
+                return Err(EAGAIN);
+            }
+            crate::arch::x86_64::smp::kernel_lock::be_alone();
+            if !crate::scheduler::timer::sleep_ns(5_000_000) {
+                return Err(EINTR);
+            }
+        }
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        ASKERS.lock()[self.0] = 0;
+    }
+}
 
 /// Network policy subject of `pid`'s executable image (0 = none recorded).
 pub(in crate::syscall::net_bridge) fn image_subject_of(pid: u32) -> u64 {
@@ -123,6 +173,7 @@ pub fn net_resolve(
         core::ptr::write_unaligned(msg.as_mut_ptr() as *mut ResolveRequest, req);
     }
 
+    let _turn = Turn::wait(pid)?;
     let endpoint = arbiter_endpoint()?;
     let mut reply_buf = [0u8; core::mem::size_of::<ResolveReply>()];
     let n = crate::ipc::rpc::call_raw_with_timeout(
@@ -159,4 +210,20 @@ pub fn net_resolve(
         return Err(EFAULT);
     }
     Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn neither_one_program_nor_all_of_them_take_every_place() {
+        let mut askers = [0; ASKED_AT_ONCE];
+        let asked = (0..90).filter(|_| take_a_place(&mut askers, 100).is_some()).count();
+        assert_eq!(asked, ASKED_BY_ONE);
+        let others = (101..200).filter(|&pid| take_a_place(&mut askers, pid).is_some()).count();
+        assert_eq!(others, ASKED_AT_ONCE - ASKED_BY_ONE);
+        // Far fewer than the places where the kernel waits for answers.
+        assert!(ASKED_AT_ONCE <= 64 / 4);
+    }
 }

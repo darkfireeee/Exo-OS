@@ -157,7 +157,10 @@ pub struct BootInfo {
     // Reserved (must be zero — RULE BOOT-03)
     pub system_key:           [u8; 32], // key of the list of programs, 0: not checked
     pub security_version:     u64,
-    pub _reserved:            [u64; 11],
+    /// 1: `disk_key` opens the root disk. The kernel erases both.
+    pub has_disk_key:         u64,
+    pub disk_key:             [u8; 32],
+    pub _reserved:            [u64; 6],
 }
 ```
 

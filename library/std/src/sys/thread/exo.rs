@@ -188,8 +188,11 @@ impl Thread {
             .map_err(io::Error::from_raw_os_error)?
         };
 
-        // Guard page at bottom of stack.
-        let _ = unsafe { sys_mprotect(stack_base, page_sz, PROT_NONE) };
+        // Guard page at bottom of stack. A thread never runs without it.
+        if let Err(errno) = unsafe { sys_mprotect(stack_base, page_sz, PROT_NONE) } {
+            let _ = unsafe { sys_munmap(stack_base, total_alloc_size) };
+            return Err(io::Error::from_raw_os_error(errno));
+        }
 
         let (tls_alloc_base, tls_alloc_len, tls_fs_base) = match unsafe { runtime::allocate_thread_tls() } {
             Ok(v) => v,

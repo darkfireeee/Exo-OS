@@ -4,7 +4,7 @@
 //! and enforces an exact digest match on every subsequent respawn or ExoPhoenix cold
 //! recovery. Rejects non-ELF, non-ELF64-LE, truncated (`< 64` bytes), or tampered binaries.
 
-pub const PHX03_SLOTS: usize = 8;
+pub const PHX03_SLOTS: usize = 7;
 pub const ELF64_HEADER_MIN_SIZE: usize = 64;
 
 const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
@@ -81,11 +81,6 @@ impl Phx03Manifest {
         Self {
             entries: [
                 Phx03Entry {
-                    name: "ipc_router",
-                    sealed: false,
-                    digest: [0; 32],
-                },
-                Phx03Entry {
                     name: "memory_server",
                     sealed: false,
                     digest: [0; 32],
@@ -127,8 +122,7 @@ impl Phx03Manifest {
     pub fn is_tracked(service_name: &str) -> bool {
         matches!(
             service_name,
-            "ipc_router"
-                | "memory_server"
+            "memory_server"
                 | "vfs_server"
                 | "crypto_server"
                 | "device_server"

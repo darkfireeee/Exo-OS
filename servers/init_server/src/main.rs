@@ -8,21 +8,21 @@
 //! 2. Seals `PHX-03` BLAKE3 digests of Stratum 1 binaries at boot time before spawning them.
 //! 3. Boots the canonical 20-service dependency graph in parallel waves.
 //! 4. Supervises all services: non-blocking zombie reaping, 3-strike watchdog, genuine
-//!    exponential backoff (`2 -> 4 -> 8 -> 16 -> 32`), dead-PID unregistration in `ipc_router`,
+//!    exponential backoff (`2 -> 4 -> 8 -> 16 -> 32`),
 //!    graceful stop/restart (`SIGTERM` -> `SIGKILL`), ExoPhoenix cold respawn, and clean shutdown.
 
 pub(crate) use exo_init_server::{
-    boot_info, dependency, isolation, phx03, protocol, service_manager, service_table, supervisor,
+    dependency, isolation, phx03, protocol, service_manager, service_table, supervisor,
     watchdog, Service,
 };
 pub(crate) use exo_syscall_abi as syscall;
 
+mod places;
 mod boot_sequence;
+mod console;
 mod log;
 mod sigchld_handler;
 
-const IPC_ROUTER_ENDPOINT: u64 = 2;
-const IPC_ROUTER_MSG_UNREGISTER: u32 = 4;
 const STOP_GRACE_MS: u64 = 500;
 const GLOBAL_BOOT_TIMEOUT_MS: u64 = 180_000;
 
@@ -51,7 +51,6 @@ static SERVICES: [Service; service_table::SERVICE_COUNT] = [
     Service::new(service_table::CANONICAL_SERVICES[17].name, service_table::CANONICAL_SERVICES[17].bin_path),
     Service::new(service_table::CANONICAL_SERVICES[18].name, service_table::CANONICAL_SERVICES[18].bin_path),
     Service::new(service_table::CANONICAL_SERVICES[19].name, service_table::CANONICAL_SERVICES[19].bin_path),
-    Service::new(service_table::CANONICAL_SERVICES[20].name, service_table::CANONICAL_SERVICES[20].bin_path),
 ];
 
 #[inline(always)]
@@ -90,34 +89,7 @@ fn stop_machine(stop: sigchld_handler::Stop, service_watchdog: &mut ServiceWatch
     log::service_error(b"init: the machine does not stop ", "reboot", rc);
 }
 
-/// Sends a non-blocking, zero-reply `IPC_MSG_UNREGISTER(dead_pid)` notification to `ipc_router`
-/// so dead endpoints, routes, quarantine counters, and load-balancer slots are immediately purged.
-///
-/// Uses a 4-byte payload (omitting optional `reply_endpoint`) so `ipc_router` never sends a
-/// reply back into `init_server`'s PID 1 control-plane mailbox.
-fn notify_ipc_router_unregister(dead_pid: u32, service_name: &str) {
-    if dead_pid <= 2 || service_name == "ipc_router" {
-        return;
-    }
-    let mut msg = [0u8; syscall::IPC_HEADER_SIZE + 4];
-    msg[0..4].copy_from_slice(&1u32.to_le_bytes());
-    msg[4..8].copy_from_slice(&IPC_ROUTER_MSG_UNREGISTER.to_le_bytes());
-    msg[8..12].copy_from_slice(&dead_pid.to_le_bytes());
-    // SAFETY: `msg` is a valid 12-byte stack buffer; `ipc_send_timeout_flags(0)` is nowait.
-    unsafe {
-        let _ = syscall::syscall6(
-            syscall::SYS_IPC_SEND,
-            IPC_ROUTER_ENDPOINT,
-            msg.as_ptr() as u64,
-            msg.len() as u64,
-            syscall::ipc_send_timeout_flags(0),
-            0,
-            0,
-        );
-    }
-}
-
-/// Reaps all zombie children (`WNOHANG`), updates the service table, and notifies `ipc_router`.
+/// Reaps all zombie children (`WNOHANG`) and updates the service table.
 unsafe fn reap_children(service_watchdog: &mut ServiceWatchdog) {
     loop {
         let mut wstatus: u32 = 0;
@@ -137,9 +109,9 @@ unsafe fn reap_children(service_watchdog: &mut ServiceWatchdog) {
         }
 
         let dead_pid = pid as u32;
+        console::note_child_exit(dead_pid, wstatus);
         if let Some(idx) = supervisor::note_child_exit(&SERVICES, dead_pid) {
             service_watchdog.observe_stop(idx);
-            notify_ipc_router_unregister(dead_pid, SERVICES[idx].name);
         }
     }
 }
@@ -220,7 +192,6 @@ fn start_service(idx: usize, service_watchdog: &mut ServiceWatchdog) -> i64 {
         if unsafe { boot_sequence::terminate_timed_out_pid(pid) } {
             service.mark_dead();
             service_watchdog.observe_stop(idx);
-            notify_ipc_router_unregister(pid, service.name);
         }
         syscall::ETIMEDOUT
     }
@@ -232,7 +203,6 @@ fn stop_service(idx: usize, service_watchdog: &mut ServiceWatchdog) -> i64 {
     if pid != 0 {
         // SAFETY: `pid` is a child supervised by `init_server`; waits for exit before marking disabled.
         let _ = unsafe { boot_sequence::stop_pid_gracefully(pid, STOP_GRACE_MS) };
-        notify_ipc_router_unregister(pid, svc.name);
     }
     svc.disable();
     service_watchdog.observe_stop(idx);
@@ -366,7 +336,6 @@ fn execute_cold_respawn_phoenix(service_watchdog: &mut ServiceWatchdog) -> proto
                 SERVICES[idx].mark_dead();
                 SERVICES[idx].clear_restart_backoff();
                 service_watchdog.observe_stop(idx);
-                notify_ipc_router_unregister(pid, SERVICES[idx].name);
             }
         }
         k += 1;
@@ -382,7 +351,6 @@ fn execute_cold_respawn_phoenix(service_watchdog: &mut ServiceWatchdog) -> proto
                 SERVICES[idx].mark_dead();
                 SERVICES[idx].clear_restart_backoff();
                 service_watchdog.observe_stop(idx);
-                notify_ipc_router_unregister(pid, SERVICES[idx].name);
             }
         }
         k2 += 1;
@@ -392,7 +360,7 @@ fn execute_cold_respawn_phoenix(service_watchdog: &mut ServiceWatchdog) -> proto
         reap_children(service_watchdog);
     }
 
-    // 2. Wave R0 (parallel): crypto_server + memory_server (ipc_router verified alive / SRV-05).
+    // 2. Wave R0 (parallel): crypto_server + memory_server.
     let (r0_ready, crypto_pid, mem_pid) =
         cold_respawn_wave(&["crypto_server", "memory_server"], 2500, service_watchdog);
 
@@ -400,12 +368,10 @@ fn execute_cold_respawn_phoenix(service_watchdog: &mut ServiceWatchdog) -> proto
     let (r1_ready, vfs_pid, dev_pid) =
         cold_respawn_wave(&["vfs_server", "device_server"], 2500, service_watchdog);
 
-    // 4. Wave R2: PHX-03 BLAKE3 verification against boot-sealed digests of init_server,
-    //    ipc_router, and fb_server.
+    // 4. Wave R2: PHX-03 BLAKE3 verification against boot-sealed digests of init_server and fb_server.
     // SAFETY: all paths are NUL-terminated static byte slices.
     let phx03_ok = unsafe {
         boot_sequence::verify_binary_integrity("init_server", service_table::INIT_SERVER_BIN)
-            && boot_sequence::verify_binary_integrity("ipc_router", service_table::IPC_ROUTER_BIN)
             && boot_sequence::verify_binary_integrity("fb_server", service_table::FB_SERVER_BIN)
     };
 
@@ -444,6 +410,11 @@ fn spawn_strate2_async_after_reply(service_watchdog: &mut ServiceWatchdog) {
         }
         i += 1;
     }
+}
+
+/// What a client wrote, but for the token that the kernel has checked.
+fn without_token(payload: &[u8]) -> &[u8] {
+    &payload[..payload.len().min(syscall::TOKEN_MESSAGE_SIZE)]
 }
 
 fn handle_control_plane(service_watchdog: &mut ServiceWatchdog) {
@@ -559,7 +530,6 @@ fn handle_control_plane(service_watchdog: &mut ServiceWatchdog) {
                     let _ = protocol::read_i32(payload, 4);
                     if let Some(idx) = supervisor::note_child_exit(&SERVICES, pid) {
                         service_watchdog.observe_stop(idx);
-                        notify_ipc_router_unregister(pid, SERVICES[idx].name);
                     }
                     protocol::lifecycle_reply(pid, supervisor::running_mask(&SERVICES))
                 }
@@ -587,6 +557,30 @@ fn handle_control_plane(service_watchdog: &mut ServiceWatchdog) {
                 async_strate2_after_reply = true;
                 execute_cold_respawn_phoenix(service_watchdog)
             }
+            protocol::INIT_MSG_ADMIN_SET => match console::set_password(without_token(payload)) {
+                0 => protocol::InitReply::ok(),
+                error => protocol::InitReply::error(error),
+            },
+            protocol::INIT_MSG_UNLOCK => match console::may_open(without_token(payload)) {
+                0 => protocol::InitReply::ok(),
+                error => protocol::InitReply::error(error),
+            },
+            protocol::INIT_MSG_ADMIN_RUN => match console::run(without_token(payload), sender_pid) {
+                console::Answer::Later => return,
+                console::Answer::Now(error) => protocol::InitReply::error(error),
+                console::Answer::Restart(name) => match supervisor::runtime_index_by_name(&SERVICES, name) {
+                    // The shell that asks would not be there for the answer.
+                    Some(idx) if SERVICES[idx].name != "exosh" => match restart_service(idx, service_watchdog) {
+                        error @ ..0 => protocol::InitReply::error(error),
+                        _ => protocol::InitReply::ok(),
+                    },
+                    _ => protocol::InitReply::error(syscall::ESRCH),
+                },
+                console::Answer::Release(pid, is_for_ever) => match console::release(pid, is_for_ever) {
+                    0 => protocol::InitReply::ok(),
+                    error => protocol::InitReply::error(error),
+                },
+            },
             protocol::INIT_MSG_POWER_ACTION => {
                 let stop = match payload.first() {
                     Some(1) => Some(sigchld_handler::Stop::Restart),
@@ -622,17 +616,8 @@ fn handle_control_plane(service_watchdog: &mut ServiceWatchdog) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[no_mangle]
-pub extern "C" fn _start(boot_info_virt: usize) -> ! {
+pub extern "C" fn _start() -> ! {
     log::line(b"init_server: PID1 online");
-
-    // SAFETY: kernel passes either `0` or the virtual address of a mapped read-only `BootInfo`.
-    let boot_info = unsafe { boot_info::BootInfo::from_virt(boot_info_virt) };
-    if let Some(info) = boot_info {
-        if !info.validate() {
-            log::line(b"init_server: invalid boot info");
-            halt_forever();
-        }
-    }
 
     let mut service_watchdog = ServiceWatchdog::new();
 
@@ -651,6 +636,8 @@ pub extern "C" fn _start(boot_info_virt: usize) -> ! {
     {
         log::line(b"init_server: warning phx03 self-seal failed");
     }
+
+    places::prepare();
 
     // ── 2. Start all services in dependency waves ─────────────────────────────
     log::line(b"init_server: starting service graph");
@@ -694,7 +681,6 @@ pub extern "C" fn _start(boot_info_virt: usize) -> ! {
                 let dead_pid = SERVICES[check_idx].current_pid();
                 if dead_pid != 0 {
                     let _ = boot_sequence::pid_alive(dead_pid);
-                    notify_ipc_router_unregister(dead_pid, SERVICES[check_idx].name);
                 }
                 SERVICES[check_idx].mark_dead();
                 service_watchdog.observe_stop(check_idx);

@@ -66,12 +66,8 @@ pub struct BootInfo {
     pub rsdp_phys: u64,
     pub multiboot2_magic: u32,
     pub multiboot2_addr: u64,
-    pub uefi_memmap_addr: u64,
-    pub uefi_memmap_size: u64,
-    pub uefi_desc_size: u32,
     pub total_memory_kb: u64,
     pub cpu_count: u32,
-    pub lapic_base: u64,
     pub framebuffer_phys_addr: u64,
     pub framebuffer_width: u32,
     pub framebuffer_height: u32,
@@ -87,12 +83,8 @@ impl BootInfo {
             rsdp_phys: 0,
             multiboot2_magic: 0,
             multiboot2_addr: 0,
-            uefi_memmap_addr: 0,
-            uefi_memmap_size: 0,
-            uefi_desc_size: 0,
             total_memory_kb: 0,
             cpu_count: 1,
-            lapic_base: 0xFEE00000,
             framebuffer_phys_addr: 0,
             framebuffer_width: 0,
             framebuffer_height: 0,
@@ -268,8 +260,6 @@ pub unsafe fn arch_boot_init(mb2_magic: u32, mb2_info: u64, rsdp_phys: u64) -> B
         boot_info.framebuffer_size_bytes = mb2.framebuffer_size_bytes;
 
         // ── Physical memory subsystem init (E820) ─────────────────────────────────────
-        // Rule MEM-02 DOC2: EmergencyPool FIRST before any allocator
-        crate::memory::physical::frame::emergency_pool::init();
         // Phases 1→4: bitmap | free_regions | slab | NUMA (from E820 map)
         super::memory_map::init_memory_subsystem_multiboot2(&mb2);
 
@@ -278,9 +268,8 @@ pub unsafe fn arch_boot_init(mb2_magic: u32, mb2_info: u64, rsdp_phys: u64) -> B
         crate::memory::virt::address_space::KERNEL_AS.init(
             crate::memory::core::types::PhysAddr::new(super::super::read_cr3()),
         );
-        crate::memory::virt::fault::swap_in::register_backend_swap_provider();
 
-        // ── Hardware memory protections (NX / SMEP / SMAP / PKU) ──────────────────────
+        // ── Hardware memory protections (NX / SMEP / SMAP / UMIP) ──────────────────────
         // Enabled after complete memory subsystem init (DOC2 §2.3)
         crate::memory::protection::init();
     } else if mb2_magic == super::memory_map::EXOBOOT_MAGIC_U32 && mb2_info != 0 {
@@ -288,9 +277,6 @@ pub unsafe fn arch_boot_init(mb2_magic: u32, mb2_info: u64, rsdp_phys: u64) -> B
         // `mb2_info` = physical address of exo-boot BootInfo (identity-mapped).
         // `mb2_magic` = EXOBOOT_MAGIC_U32 (0x4F4F_5845 "EXOO").
         //
-        // RULE MEM-02: EmergencyPool FIRST.
-        crate::memory::physical::frame::emergency_pool::init();
-
         // Init memory subsystem from exo-boot memory map
         super::memory_map::init_memory_subsystem_exoboot(mb2_info);
 
@@ -308,7 +294,11 @@ pub unsafe fn arch_boot_init(mb2_magic: u32, mb2_info: u64, rsdp_phys: u64) -> B
         crate::security::integrity_check::secure_boot::record_boot_flags(
             core::ptr::read_volatile((mb2_info + 6304) as *const u64),
         );
-        // SAFETY: same BootInfo, already checked by `init_memory_subsystem_exoboot`.
+        // SAFETY: same BootInfo, already checked by `init_memory_subsystem_exoboot`, and nobody else uses it yet.
+        unsafe { super::memory_map::take_exoboot_random(mb2_info) };
+        // SAFETY: same BootInfo, and still nobody else uses it.
+        unsafe { super::memory_map::take_exoboot_disk_key(mb2_info) };
+        // SAFETY: same BootInfo.
         let (key, version) = unsafe { super::memory_map::exoboot_system_key(mb2_info) };
         crate::security::integrity_check::system_files::record_boot_key(key, version);
         // SAFETY: same BootInfo.
@@ -337,7 +327,6 @@ pub unsafe fn arch_boot_init(mb2_magic: u32, mb2_info: u64, rsdp_phys: u64) -> B
         crate::memory::virt::address_space::KERNEL_AS.init(
             crate::memory::core::types::PhysAddr::new(super::super::read_cr3()),
         );
-        crate::memory::virt::fault::swap_in::register_backend_swap_provider();
 
         // Hardware memory protections (NX / SMEP / SMAP)
         crate::memory::protection::init();
@@ -381,13 +370,7 @@ pub unsafe fn arch_boot_init(mb2_magic: u32, mb2_info: u64, rsdp_phys: u64) -> B
     // The call is idempotent on the boot flow side: kernel_init() also checks this flag.
     probe!(b'g');
     if !crate::security::is_security_ready() {
-        let mut entropy =
-            super::super::cpu::tsc::read_tsc() ^ ((mb2_magic as u64) << 32) ^ mb2_info ^ rsdp;
-        let mut rdrand = [0u8; 8];
-        if crate::security::crypto::rng::rdrand_fill(&mut rdrand).is_ok() {
-            entropy ^= u64::from_le_bytes(rdrand);
-        }
-        crate::security::security_init(entropy);
+        crate::security::security_init();
     }
     super::super::mark_arch_initialized();
 

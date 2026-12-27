@@ -95,7 +95,7 @@ Ordre proposé, du plus exposé au moins exposé :
 
 1. Appels système : **231 servis directement**, plus 20 par la couche POSIX.
 2. Mémoire : pagination, copie sur écriture, `mmap`, partage entre processus.
-3. Messages entre serveurs : 122 routes autorisées, et tous les couples qui doivent être refusés.
+3. Messages entre serveurs : 100 routes autorisées, et tous les couples qui doivent être refusés.
 4. Démarrage : `exo-boot`, carte mémoire, ACPI, plusieurs modèles de processeur.
 5. Réseau, avec la nouvelle pile.
 
@@ -158,7 +158,7 @@ Relire la source officielle de chaque CVE avant d'écrire son test.
 
 Fusionnés dans `main` le 23 décembre 2026 (24 défauts, commits `65195a56`, `979d1875`, `47faf7e9`). Le
 détail et les preuves sont dans [`CORRECTIONS-EXOFS.md`](CORRECTIONS-EXOFS.md). Chaque défaut coché a au
-moins un test dans `kernel/src/fs/exofs/tests/test_save.rs` (vu en échec avant la correction).
+moins un test dans `kernel/src/fs/exofs/tests/test_save/` (vu en échec avant la correction).
 
 | Famille | Ce qui est corrigé |
 |---|---|

@@ -1,22 +1,18 @@
 extern crate alloc;
 
+use crate::syscall::fs_bridge::{
+    bridge_result, fs_bridge_init, fs_close, fs_getdents64, fs_mkdir, fs_open, fs_pread64, fs_pwrite64, FsBridgeError,
+};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use spin::Mutex;
 
 use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
-use crate::fs::exofs::core::rights::{RIGHT_LIST, RIGHT_READ, RIGHT_WRITE};
+use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
+use crate::fs::exofs::syscall::object_store::OBJECT_STORE;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use crate::fs::exofs::recovery::boot_recovery::BlockDevice;
 use crate::fs::exofs::storage::virtio_adapter;
-use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
-use crate::fs::exofs::syscall::object_open::{sys_exofs_object_open, OpenArgs};
-use crate::fs::exofs::syscall::object_read::sys_exofs_object_read;
-use crate::fs::exofs::syscall::object_store::OBJECT_STORE;
-use crate::fs::exofs::syscall::object_write::sys_exofs_object_write;
-use crate::fs::exofs::syscall::open_by_path::sys_exofs_open_by_path;
-use crate::fs::exofs::syscall::readdir::sys_exofs_readdir;
-use crate::fs::exofs::syscall::validation::EXOFS_PATH_MAX;
 
 pub(crate) struct MockBlockDevice {
     storage: Mutex<Vec<u8>>,
@@ -89,97 +85,72 @@ pub(crate) fn install_mock_disk(block_size: u32, blocks: usize) -> Arc<MockBlock
     device
 }
 
-fn path_bytes(path: &str) -> Vec<u8> {
-    let mut out = alloc::vec![0u8; EXOFS_PATH_MAX];
-    let raw = path.as_bytes();
-    let copy_len = raw.len().min(EXOFS_PATH_MAX.saturating_sub(1));
-    out[..copy_len].copy_from_slice(&raw[..copy_len]);
-    out
+/// The program of these helpers: it has no entry in the registry, so its descriptors are the open files themselves.
+const HELPER_PID: u32 = 7;
+
+/// Descriptor or negative errno, through `open`: the one door to files.
+fn open_as(path: &str, flags: u32) -> i64 {
+    bridge_result(fs_open(path.as_bytes(), flags, 0o644, HELPER_PID))
+}
+
+/// The folders that lead to `path`, made if they are not there.
+fn make_parents(path: &str) {
+    ready_tree();
+    let ends = path.char_indices().filter(|&(at, c)| c == '/' && at != 0).map(|(at, _)| at);
+    for end in ends {
+        match fs_mkdir(path[..end].as_bytes(), 0o755, HELPER_PID) {
+            Ok(_) | Err(FsBridgeError::Exists) => {}
+            Err(error) => panic!("mkdir {}: {error:?}", &path[..end]),
+        }
+    }
+}
+
+fn ready_tree() {
+    // SAFETY: the tests that use these helpers take their turns.
+    unsafe { fs_bridge_init() };
 }
 
 pub(crate) fn open_path(path: &str, flags: u32) -> u32 {
-    let bytes = path_bytes(path);
-    let mut fd = 0u32;
-    let args = OpenArgs {
-        flags,
-        mode: 0o644,
-        epoch_id: 0,
-        owner_uid: 0,
-        size_hint: 0,
-        _reserved: [0u64; 2],
-    };
-    let rc = sys_exofs_object_open(
-        bytes.as_ptr() as u64,
-        bytes.len() as u64,
-        flags as u64,
-        (&mut fd as *mut u32) as u64,
-        (&args as *const OpenArgs) as u64,
-        (RIGHT_READ | RIGHT_WRITE) as u64,
-    );
+    make_parents(path);
+    let rc = open_as(path, flags);
     assert!(rc >= 0, "open failed: {rc}");
-    fd
-}
-
-pub(crate) fn open_path_atomic(path: &str, flags: u32) -> u32 {
-    let bytes = path_bytes(path);
-    let rc = sys_exofs_open_by_path(
-        bytes.as_ptr() as u64,
-        flags as u64,
-        0o644,
-        0,
-        0,
-        (RIGHT_READ | RIGHT_WRITE) as u64,
-    );
-    assert!(rc >= 0, "open_by_path failed: {rc}");
     rc as u32
 }
 
+pub(crate) fn open_path_atomic(path: &str, flags: u32) -> u32 {
+    open_path(path, flags)
+}
+
 pub(crate) fn write_at(fd: u32, data: &[u8], offset: u64) -> usize {
-    let rc = sys_exofs_object_write(
-        fd as u64,
-        data.as_ptr() as u64,
-        data.len() as u64,
-        offset,
-        0,
-        RIGHT_WRITE as u64,
-    );
+    let rc = try_write_at(fd, data, offset);
     assert!(rc >= 0, "write failed: {rc}");
     rc as usize
 }
 
+/// Bytes written, or a negative errno.
+pub(crate) fn try_write_at(fd: u32, data: &[u8], offset: u64) -> i64 {
+    bridge_result(fs_pwrite64(fd, data.as_ptr() as u64, data.len(), offset, HELPER_PID))
+}
+
 pub(crate) fn read_at(fd: u32, count: usize, offset: u64) -> Vec<u8> {
     let mut out = alloc::vec![0u8; count];
-    let rc = sys_exofs_object_read(
-        fd as u64,
-        out.as_mut_ptr() as u64,
-        count as u64,
-        offset,
-        0,
-        RIGHT_READ as u64,
-    );
+    let rc = bridge_result(fs_pread64(fd, out.as_mut_ptr() as u64, count, offset, HELPER_PID));
     assert!(rc >= 0, "read failed: {rc}");
     out.truncate(rc as usize);
     out
 }
 
 pub(crate) fn close_fd(fd: u32) {
-    assert!(OBJECT_TABLE.close(fd), "close failed for fd {fd}");
+    assert_eq!(fs_close(fd, HELPER_PID), Ok(0), "close failed for fd {fd}");
 }
 
 pub(crate) fn open_rdwr(path: &str) -> u32 {
-    open_path(path, open_flags::O_RDWR)
+    open_path(path, open_flags::O_RDWR | open_flags::O_CREAT)
 }
 
 pub(crate) fn readdir_fd(fd: u32, buf_len: usize) -> Vec<u8> {
     let mut out = alloc::vec![0u8; buf_len];
-    let rc = sys_exofs_readdir(
-        fd as u64,
-        out.as_mut_ptr() as u64,
-        buf_len as u64,
-        0,
-        0,
-        RIGHT_LIST as u64,
-    );
+    let rc = bridge_result(fs_getdents64(fd, out.as_mut_ptr() as u64, buf_len, HELPER_PID));
     assert!(rc >= 0, "readdir failed: {rc}");
     out.truncate(rc as usize);
     out

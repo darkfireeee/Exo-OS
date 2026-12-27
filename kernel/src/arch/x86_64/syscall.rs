@@ -21,8 +21,6 @@
 //! per-CPU GS slots `kpti_kernel_cr3`/`kpti_user_cr3`. `switch_asm.s` only covers
 //! scheduler context switches.
 
-use core::sync::atomic::{AtomicU64, Ordering};
-
 use super::cpu::msr;
 use super::gdt::{GDT_KERNEL_CS, GDT_USER_CS32};
 
@@ -381,7 +379,7 @@ fn is_canonical(addr: u64) -> bool {
 }
 
 #[inline(always)]
-fn is_user_return_addr(addr: u64) -> bool {
+pub(super) fn is_user_return_addr(addr: u64) -> bool {
     is_canonical(addr) && addr < crate::memory::core::layout::USER_END.as_u64()
 }
 
@@ -396,11 +394,6 @@ unsafe fn write_saved_user_rsp(rsp: u64) {
 
 // ── Rust SYSCALL Handler ─────────────────────────────────────────────────────
 
-/// Syscall dispatch table
-/// Indexed by syscall number, returns handler or default
-#[allow(dead_code)]
-type SyscallFn = fn(u64, u64, u64, u64, u64, u64) -> i64;
-
 /// Handler called from ASM with SyscallFrame
 ///
 /// # Safety
@@ -411,8 +404,6 @@ pub unsafe extern "C" fn syscall_rust_handler(frame: *mut SyscallFrame) {
     // `dispatch` takes the lock of the kernel once it needs it.
     // SAFETY: frame is a valid SyscallFrame built by the entry ASM
     let frame = &mut *frame;
-
-    SYSCALL_COUNT.fetch_add(1, Ordering::Relaxed);
 
     // FIX-B-02 (Security_Audit_Pass2 §B-02): apply_ibrs() on syscall entry path.
     // On CPUs without Enhanced IBRS (EIBRS), IBRS must be enabled on each
@@ -457,20 +448,4 @@ pub unsafe extern "C" fn syscall_rust_handler(frame: *mut SyscallFrame) {
     }
     // If it has not been given back yet.
     crate::arch::x86_64::smp::kernel_lock::kernel_lock_leave();
-}
-
-// ── Syscall Instrumentation ──────────────────────────────────────────────────
-
-static SYSCALL_COUNT: AtomicU64 = AtomicU64::new(0);
-static SYSCALL_ERROR_COUNT: AtomicU64 = AtomicU64::new(0);
-
-pub fn syscall_count() -> u64 {
-    SYSCALL_COUNT.load(Ordering::Relaxed)
-}
-pub fn syscall_error_count() -> u64 {
-    SYSCALL_ERROR_COUNT.load(Ordering::Relaxed)
-}
-
-pub fn record_syscall_error() {
-    SYSCALL_ERROR_COUNT.fetch_add(1, Ordering::Relaxed);
 }

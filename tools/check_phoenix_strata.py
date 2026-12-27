@@ -3,8 +3,8 @@
 check_phoenix_strata.py — Static anti-drift verifier for ExoPhoenix 3-Strata O(1) SLA (<= 1s).
 
 Enforces Specification §6.1:
-  1. Closed Strate 1 whitelist: ONLY the 6 canonical critical servers
-     (`ipc_broker`/`ipc_router`, `memory_server`, `init_server`, `vfs_server`,
+  1. Closed Strate 1 whitelist: ONLY the 5 canonical critical servers
+     (`memory_server`, `init_server`, `vfs_server`,
      `crypto_server`, `device_server`) + permanent fallback display (`fb_server`)
      may declare `PhoenixRecovery::CriticalSync` or own an `isolation.rs` file.
   2. Default recovery policy in `libs/exo-phoenix-ssr/src/lib.rs` must be
@@ -22,8 +22,6 @@ import re
 import sys
 
 STRATE1_WHITELIST = frozenset({
-    "ipc_broker",
-    "ipc_router",
     "memory_server",
     "init_server",
     "vfs_server",

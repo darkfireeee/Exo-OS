@@ -13,11 +13,7 @@ pub mod ipi;
 pub mod local_apic;
 pub mod x2apic;
 
-pub use ipi::{
-    broadcast_ipi_panic, send_ipi_cpu_hotplug, send_ipi_reschedule, send_ipi_tlb_shootdown,
-    send_ipi_wakeup,
-};
-pub use local_apic::{init_local_apic, lapic_id, ApicMode};
+pub use local_apic::ApicMode;
 
 use core::sync::atomic::{AtomicU8, Ordering};
 

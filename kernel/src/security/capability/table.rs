@@ -1,28 +1,10 @@
-// kernel/src/security/capability/table.rs
-//
-// ═══════════════════════════════════════════════════════════════════════════════
-// CAP TABLE — Per-process capability table (Exo-OS Security · Layer 2b)
-// ═══════════════════════════════════════════════════════════════════════════════
-//
-// ⚠️  OUT of formal verification scope (proptest + INVARIANTS.md only).
-//     table.rs is the concrete implementation — not included in the proof.
-//     The formal scope covers: model.rs, token.rs, rights.rs,
-//     revocation.rs, delegation.rs (see DOC7, RULE CAP-02).
-//
-// STRUCTURE:
-//   Each process owns a CapTable corresponding to an ObjectId→Entry map.
-//   The implementation uses a static array of CAP_TABLE_CAPACITY entries
-//   with a global spinlock — no heap allocation in the verification hot path.
-//
-// PROPERTIES:
-//   • Insertion: amortized O(1) (linear scan of free slots)
-//   • Verification: O(1) — direct access by hashed index
-//   • Revocation: O(1) — atomic increment of generation
-//   • Thread-safety: Spinlock on mutations, atomic read of generation
-//
-// RESERVED MEMORY SPACE:
-//   CAP_TABLE_CAPACITY × size_of::<CapEntry>() = 512 × 24 = 12 288 bytes ≈ 12 KiB
-// ═══════════════════════════════════════════════════════════════════════════════
+//! # security/capability/table.rs — Who holds which token
+//!
+//! A map from objects to rights, in a fixed array: nothing is allocated, and a check takes no lock. Taking a token back
+//! changes its generation: the copies that are around are worth nothing from then on.
+//!
+//! The kernel has one for the tokens of the services (`service_tokens.rs`), each process a small one for the places of the
+//! system that it may change (`places.rs`).
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use spin::Mutex;
@@ -35,12 +17,16 @@ use super::verify::CapError;
 // Constants
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Maximum entry capacity per CapTable (per process).
-/// 512 concurrent capabilities — sufficient for a complex process.
+/// Tokens that the table of the kernel holds.
 pub const CAP_TABLE_CAPACITY: usize = 512;
+/// Tokens that a process holds: more than there are commands of the administrator at one time.
+pub const TOKENS_OF_A_PROCESS: usize = 16;
 
 /// Empty slot marker.
 const SLOT_FREE: u64 = u64::MAX;
+/// The slot of a token that was given back: free for another one, but the search goes on behind it. As a free slot, it hid
+/// the tokens that had been put further: they could not be taken back any more, and came to life again later.
+const SLOT_GIVEN_BACK: u64 = u64::MAX - 1;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // CapEntry — internal table entry
@@ -75,21 +61,7 @@ impl CapEntry {
 
     #[inline(always)]
     fn is_free(&self) -> bool {
-        self.object_id.load(Ordering::Acquire) == SLOT_FREE
-    }
-
-    /// Returns (rights, generation, type_tag) if the ObjectId matches.
-    #[inline(always)]
-    #[allow(dead_code)]
-    fn load_for_verify(&self, expected_oid: ObjectId) -> Option<(Rights, u32, CapObjectType)> {
-        let oid = self.object_id.load(Ordering::Acquire);
-        if oid != expected_oid.0 {
-            return None;
-        }
-        let r = Rights::from_bits_truncate(self.rights.load(Ordering::Acquire));
-        let gen = self.generation.load(Ordering::Acquire);
-        let tt = CapObjectType::from_u16(self.type_tag.load(Ordering::Acquire) as u16);
-        Some((r, gen, tt))
+        matches!(self.object_id.load(Ordering::Acquire), SLOT_FREE | SLOT_GIVEN_BACK)
     }
 }
 
@@ -97,51 +69,15 @@ impl CapEntry {
 // CapTable — main structure
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Capability table of a process.
-///
-/// # Process security
-/// Each process owns its own CapTable — no direct sharing.
-/// Write access is protected by a Mutex; verification (atomic read)
-/// does not take the lock under normal conditions.
-pub struct CapTable {
+/// `N` tokens at most, a power of two.
+pub struct CapTable<const N: usize = CAP_TABLE_CAPACITY> {
     /// Fixed array of entries — no heap allocation.
-    entries: [CapEntry; CAP_TABLE_CAPACITY],
+    entries: [CapEntry; N],
     /// Mutex for mutations (grant, revoke, inherit).
     /// Not taken on verify() path except fallback.
     write_lock: Mutex<()>,
     /// Number of currently occupied entries.
     count: AtomicU32,
-    /// Statistics.
-    stats: CapTableStats,
-}
-
-/// Statistics per table.
-struct CapTableStats {
-    grants: AtomicU64,
-    revocations: AtomicU64,
-    lookups: AtomicU64,
-    misses: AtomicU64,
-}
-
-impl CapTableStats {
-    const fn new() -> Self {
-        Self {
-            grants: AtomicU64::new(0),
-            revocations: AtomicU64::new(0),
-            lookups: AtomicU64::new(0),
-            misses: AtomicU64::new(0),
-        }
-    }
-}
-
-/// CapTable statistics snapshot.
-#[derive(Debug, Clone, Copy)]
-pub struct CapTableSnapshot {
-    pub grants: u64,
-    pub revocations: u64,
-    pub lookups: u64,
-    pub misses: u64,
-    pub count: u32,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -150,104 +86,37 @@ pub struct CapTableSnapshot {
 
 // SAFETY: CapTable contains only atomic types + Mutex.
 // Concurrent accesses are properly synchronized.
-unsafe impl Send for CapTable {}
-unsafe impl Sync for CapTable {}
+unsafe impl<const N: usize> Send for CapTable<N> {}
+unsafe impl<const N: usize> Sync for CapTable<N> {}
 
-// Macro to create a [CapEntry; N] array with free entries.
-// Necessary because CapEntry is not Copy.
-macro_rules! init_cap_entries {
-    () => {{
-        let mut arr: [core::mem::MaybeUninit<CapEntry>; CAP_TABLE_CAPACITY] =
-            // SAFETY: MaybeUninit uninit array is valid; each slot is overwritten by new_free() afterwards.
-            unsafe { core::mem::MaybeUninit::uninit().assume_init() };
-        let mut i = 0usize;
-        while i < CAP_TABLE_CAPACITY {
-            arr[i] = core::mem::MaybeUninit::new(CapEntry::new_free());
-            i += 1;
-        }
-        // SAFETY: All elements initialized.
-        unsafe { core::mem::transmute::<_, [CapEntry; CAP_TABLE_CAPACITY]>(arr) }
-    }};
-}
-
-impl CapTable {
+impl<const N: usize> CapTable<N> {
     /// Creates a new empty CapTable.
     pub fn new() -> Self {
+        const { assert!(N.is_power_of_two()) };
         Self {
-            entries: init_cap_entries!(),
+            entries: core::array::from_fn(|_| CapEntry::new_free()),
             write_lock: Mutex::new(()),
             count: AtomicU32::new(0),
-            stats: CapTableStats::new(),
         }
     }
 
-    /// FIX-P2-A03 (Security_Audit_Passe2 §A-03): creates a CapTable inherited
-    /// from the parent for fork(). Copies all non-free entries.
-    ///
-    /// Uses real fields of CapEntry: object_id, rights, generation, type_tag.
-    /// A slot is free if object_id == SLOT_FREE (u64::MAX).
-    pub fn inherit_from(parent: &CapTable) -> Self {
+    /// The table of a child at `fork`: the same tokens, at the same generations.
+    pub fn inherit_from(parent: &Self) -> Self {
         let child = Self::new();
         let _guard = parent.write_lock.lock();
         let mut inherited = 0u32;
-        for i in 0..CAP_TABLE_CAPACITY {
+        for i in 0..N {
             let oid = parent.entries[i].object_id.load(Ordering::Acquire);
-            // SLOT_FREE = u64::MAX means empty slot — do not copy.
-            if oid != u64::MAX {
-                // Copy all fields atomically (under parent's write_lock).
-                // SAFETY: write_lock is held, no concurrent writer on parent.
-                child.entries[i].object_id.store(oid, Ordering::Relaxed);
-                child.entries[i].rights.store(
-                    parent.entries[i].rights.load(Ordering::Relaxed),
-                    Ordering::Relaxed,
-                );
-                child.entries[i].generation.store(
-                    parent.entries[i].generation.load(Ordering::Relaxed),
-                    Ordering::Relaxed,
-                );
-                child.entries[i].type_tag.store(
-                    parent.entries[i].type_tag.load(Ordering::Relaxed),
-                    Ordering::Release,
-                );
-                inherited += 1;
-            }
-        }
-        child.count.store(inherited, Ordering::Release);
-        child
-    }
-
-    /// FIX-SEC-T1.0: fork inheritance with **least privilege**. Like `inherit_from`,
-    /// but strips `strip_rights` bits from rights of any cap where
-    /// `type_tag == strip_type`. Prevents automatic propagation of privileged FS
-    /// rights (gc/import/snapshot/admin) to children: only an explicit `grant` or
-    /// delegation re-establishes them. Operational rights (read/write/…)
-    /// are preserved. Other types of caps are copied as is.
-    pub fn inherit_from_masked(
-        parent: &CapTable,
-        strip_rights: Rights,
-        strip_type: CapObjectType,
-    ) -> Self {
-        let child = Self::new();
-        let _guard = parent.write_lock.lock();
-        let mut inherited = 0u32;
-        let strip = strip_rights.bits();
-        let strip_tt = strip_type as u32;
-        for i in 0..CAP_TABLE_CAPACITY {
-            let oid = parent.entries[i].object_id.load(Ordering::Acquire);
-            if oid != u64::MAX {
+            if oid != SLOT_FREE {
                 let tt = parent.entries[i].type_tag.load(Ordering::Relaxed);
-                let mut r = parent.entries[i].rights.load(Ordering::Relaxed);
-                if tt == strip_tt {
-                    r &= !strip;
-                }
                 child.entries[i].object_id.store(oid, Ordering::Relaxed);
-                child.entries[i].rights.store(r, Ordering::Relaxed);
+                child.entries[i].rights.store(parent.entries[i].rights.load(Ordering::Relaxed), Ordering::Relaxed);
                 child.entries[i].generation.store(
                     parent.entries[i].generation.load(Ordering::Relaxed),
                     Ordering::Relaxed,
                 );
                 child.entries[i].type_tag.store(tt, Ordering::Release);
-                inherited += 1;
+                inherited += u32::from(oid != SLOT_GIVEN_BACK);
             }
         }
         child.count.store(inherited, Ordering::Release);
@@ -262,7 +131,7 @@ impl CapTable {
     fn hash_index(oid: ObjectId) -> usize {
         let h = oid.0.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let h = h ^ (h >> 30);
-        (h as usize) & (CAP_TABLE_CAPACITY - 1)
+        (h as usize) & (N - 1)
     }
 
     // ── Slot lookup ──────────────────────────────────────────────────────────
@@ -272,8 +141,8 @@ impl CapTable {
     #[inline]
     fn find_slot(&self, oid: ObjectId) -> Option<usize> {
         let start = Self::hash_index(oid);
-        for probe in 0..CAP_TABLE_CAPACITY {
-            let idx = (start + probe) & (CAP_TABLE_CAPACITY - 1);
+        for probe in 0..N {
+            let idx = (start + probe) & (N - 1);
             let entry = &self.entries[idx];
             let stored = entry.object_id.load(Ordering::Acquire);
             if stored == oid.0 {
@@ -290,18 +159,12 @@ impl CapTable {
     /// Finds a free slot — used during grant().
     #[inline]
     fn find_free_slot(&self, oid: ObjectId) -> Option<usize> {
-        let start = Self::hash_index(oid);
-        for probe in 0..CAP_TABLE_CAPACITY {
-            let idx = (start + probe) & (CAP_TABLE_CAPACITY - 1);
-            if self.entries[idx].is_free() {
-                return Some(idx);
-            }
-            // If same ObjectId already present, return this index (update)
-            if self.entries[idx].object_id.load(Ordering::Acquire) == oid.0 {
-                return Some(idx);
-            }
+        // The slot of this very object, that may be behind one that was given back.
+        if let Some(own) = self.find_slot(oid) {
+            return Some(own);
         }
-        None
+        let start = Self::hash_index(oid);
+        (0..N).map(|probe| (start + probe) & (N - 1)).find(|&idx| self.entries[idx].is_free())
     }
 
     // ── Public API ───────────────────────────────────────────────────────────
@@ -320,7 +183,11 @@ impl CapTable {
         type_tag: CapObjectType,
     ) -> Result<CapToken, CapError> {
         let _guard = self.write_lock.lock();
+        self.write(object_id, rights, type_tag)
+    }
 
+    /// With `write_lock`.
+    fn write(&self, object_id: ObjectId, rights: Rights, type_tag: CapObjectType) -> Result<CapToken, CapError> {
         let idx = self.find_free_slot(object_id).ok_or(CapError::TableFull)?;
         let entry = &self.entries[idx];
 
@@ -343,29 +210,7 @@ impl CapTable {
             next_gen
         };
 
-        self.stats.grants.fetch_add(1, Ordering::Relaxed);
         Ok(CapToken::new(object_id, rights, gen, type_tag))
-    }
-
-    /// Revokes all tokens for a given ObjectId.
-    ///
-    /// Revocation is O(1): only the generation counter is incremented.
-    /// Existing tokens with the old generation will return Err(Revoked).
-    ///
-    /// # VERIFIED PROPERTY (proptest + INVARIANTS.md — LAC-02)
-    /// ∀ token t, revoke(obj) → verify(t) = Err(Denied)
-    pub fn revoke(&self, object_id: ObjectId) -> Result<(), CapError> {
-        if let Some(idx) = self.find_slot(object_id) {
-            // Atomic increment of generation — invalidates ALL existing tokens
-            self.entries[idx].generation.fetch_add(1, Ordering::Release);
-            // Reset rights to zero — immediately invalidates check_object and check_right_any_type
-            self.entries[idx].rights.store(0, Ordering::Release);
-            self.stats.revocations.fetch_add(1, Ordering::Relaxed);
-            crate::security::exokairos::cap_deadline_table::remove(object_id);
-            Ok(())
-        } else {
-            Err(CapError::ObjectNotFound)
-        }
     }
 
     /// Completely removes an entry (frees the slot).
@@ -378,7 +223,7 @@ impl CapTable {
             // Then free the slot by marking it free
             self.entries[idx]
                 .object_id
-                .store(SLOT_FREE, Ordering::Release);
+                .store(SLOT_GIVEN_BACK, Ordering::Release);
             self.entries[idx].rights.store(0, Ordering::Release);
             self.count.fetch_sub(1, Ordering::Relaxed);
             Ok(())
@@ -387,20 +232,9 @@ impl CapTable {
         }
     }
 
-    /// Directly increments the generation counter of an object.
-    /// Used by internal `revocation::revoke()`.
-    #[inline]
-    pub(super) fn increment_generation(&self, object_id: ObjectId, ord: Ordering) {
-        if let Some(idx) = self.find_slot(object_id) {
-            self.entries[idx].rights.store(0, Ordering::Release);
-            self.entries[idx].generation.fetch_add(1, ord);
-        }
-    }
-
     /// Loads the entry for a given ObjectId — used by `revocation::verify()`.
     #[inline]
     pub(super) fn get(&self, object_id: ObjectId) -> Option<CapEntryView> {
-        self.stats.lookups.fetch_add(1, Ordering::Relaxed);
         if let Some(idx) = self.find_slot(object_id) {
             let entry = &self.entries[idx];
             let rights = Rights::from_bits_truncate(entry.rights.load(Ordering::Acquire));
@@ -412,21 +246,18 @@ impl CapTable {
                 type_tag: tt,
             })
         } else {
-            self.stats.misses.fetch_add(1, Ordering::Relaxed);
             None
         }
     }
 
     /// Checks whether the object exists in the table.
+    #[cfg(test)]
     #[inline]
     pub fn contains(&self, object_id: ObjectId) -> bool {
         self.find_slot(object_id).is_some()
     }
 
-    /// FIX-SEC-T0: PUBLIC enforcement entry point — verifies (atomic read)
-    /// that a capability exists for `object_id`, of type `ty`, covering **at least**
-    /// the `required` rights. Avoids exposing `get()` (reserved for the module). Used by
-    /// ExoFS enforcement ([fs/exofs/syscall/captable.rs]).
+    /// Whether it has a token for `object_id`, of this type, that gives at least the `required` rights.
     #[inline]
     pub fn check_object(&self, object_id: ObjectId, required: Rights, ty: CapObjectType) -> bool {
         match self.get(object_id) {
@@ -435,41 +266,15 @@ impl CapTable {
         }
     }
 
-    /// Checks that a capability exists for `object_id` covering at least the `required` rights,
-    /// regardless of the object type (used for universal rights such as REVOKE).
-    #[inline]
-    pub fn check_right_any_type(&self, object_id: ObjectId, required: Rights) -> bool {
-        match self.get(object_id) {
-            Some(v) => v.rights.contains(required),
-            None => false,
-        }
-    }
-
-    /// Returns a stats snapshot.
-    pub fn stats(&self) -> CapTableSnapshot {
-        CapTableSnapshot {
-            grants: self.stats.grants.load(Ordering::Relaxed),
-            revocations: self.stats.revocations.load(Ordering::Relaxed),
-            lookups: self.stats.lookups.load(Ordering::Relaxed),
-            misses: self.stats.misses.load(Ordering::Relaxed),
-            count: self.count.load(Ordering::Relaxed),
-        }
-    }
-
     /// Number of active entries.
+    #[cfg(test)]
     #[inline]
     pub fn len(&self) -> usize {
         self.count.load(Ordering::Relaxed) as usize
     }
-
-    /// True if the table is empty.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
 }
 
-impl Default for CapTable {
+impl<const N: usize> Default for CapTable<N> {
     fn default() -> Self {
         Self::new()
     }
@@ -491,12 +296,8 @@ pub struct CapEntryView {
 mod tier_sec_tests {
     use super::*;
 
-    // Local ExoFS bits (avoids dependency on fs/exofs crate in test).
     const R_READ: u32 = 1 << 0;
     const R_WRITE: u32 = 1 << 1;
-    const R_GC: u32 = 1 << 13; // RIGHT_GC_TRIGGER (privileged)
-    const R_ADMIN: u32 = 1 << 16; // RIGHT_ADMIN (privileged)
-    const PRIV: u32 = R_GC | R_ADMIN;
 
     fn oid(v: u64) -> ObjectId {
         ObjectId::from_raw(v)
@@ -509,7 +310,7 @@ mod tier_sec_tests {
     /// bitmask). This proves that ExoFS enforcement is not theater.
     #[test]
     fn check_object_enforces_rights_and_type() {
-        let t = CapTable::new();
+        let t = CapTable::<CAP_TABLE_CAPACITY>::new();
         t.grant(oid(42), r(R_READ), CapObjectType::FileInode)
             .unwrap();
         assert!(t.check_object(oid(42), r(R_READ), CapObjectType::FileInode));
@@ -521,7 +322,7 @@ mod tier_sec_tests {
     /// Revocation (remove) invalidates cap → check denies.
     #[test]
     fn revoke_then_check_denies() {
-        let t = CapTable::new();
+        let t = CapTable::<CAP_TABLE_CAPACITY>::new();
         t.grant(oid(7), r(R_READ | R_WRITE), CapObjectType::FileInode)
             .unwrap();
         assert!(t.check_object(oid(7), r(R_WRITE), CapObjectType::FileInode));
@@ -529,24 +330,31 @@ mod tier_sec_tests {
         assert!(!t.check_object(oid(7), r(R_READ), CapObjectType::FileInode));
     }
 
-    /// FIX-SEC-T1.0: least-privilege fork inheritance strips privileged FS rights
-    /// (gc/admin) from child but preserves read/write; parent (init)
-    /// keeps everything.
     #[test]
-    fn fork_inherit_masked_strips_privileged_fs_rights() {
-        let parent = CapTable::new();
-        parent
-            .grant(
-                oid(0),
-                r(R_READ | R_WRITE | R_GC | R_ADMIN),
-                CapObjectType::FileInode,
-            )
-            .unwrap();
-        let child = CapTable::inherit_from_masked(&parent, r(PRIV), CapObjectType::FileInode);
+    fn a_child_has_the_tokens_of_its_parent() {
+        let parent = CapTable::<CAP_TABLE_CAPACITY>::new();
+        parent.grant(oid(0), r(R_READ | R_WRITE), CapObjectType::FileInode).unwrap();
+        let child = CapTable::inherit_from(&parent);
         assert!(child.check_object(oid(0), r(R_READ | R_WRITE), CapObjectType::FileInode));
-        assert!(!child.check_object(oid(0), r(R_GC), CapObjectType::FileInode));
-        assert!(!child.check_object(oid(0), r(R_ADMIN), CapObjectType::FileInode));
-        // init keeps all its rights.
-        assert!(parent.check_object(oid(0), r(R_ADMIN), CapObjectType::FileInode));
+        assert_eq!(child.len(), 1);
+    }
+
+    /// A small table is full, says so, and forgets nothing.
+    #[test]
+    fn a_full_table_refuses_one_more_and_keeps_the_others() {
+        const FILE: CapObjectType = CapObjectType::FileInode;
+        let table = CapTable::<TOKENS_OF_A_PROCESS>::new();
+        let room = TOKENS_OF_A_PROCESS as u64;
+        assert!((1..=room).all(|n| table.grant(oid(n), r(R_READ), FILE).is_ok()));
+        assert_eq!(table.grant(oid(99), r(R_READ), FILE).err(), Some(CapError::TableFull));
+        // Each one that is given back makes room for one, wherever it is.
+        for n in 1..=room {
+            table.remove(oid(n)).unwrap();
+            assert!(table.grant(oid(100 + n), r(R_READ), FILE).is_ok());
+            assert!(!table.check_object(oid(n), r(R_READ), FILE));
+            assert!((n + 1..=room).chain(101..=100 + n).all(|n| table.check_object(oid(n), r(R_READ), FILE)));
+        }
+        let child = CapTable::inherit_from(&table);
+        assert!((101..=100 + room).all(|n| child.check_object(oid(n), r(R_READ), FILE)));
     }
 }

@@ -21,9 +21,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use super::support::{install_mock_disk, reset_state, MockBlockDevice};
 use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
 use crate::fs::exofs::core::{
-    BlobId, DiskOffset, EpochFlags, EpochId, ExofsError, ExofsResult, ObjectId,
+    DiskOffset, EpochFlags, EpochId, ExofsError, ExofsResult, ObjectId,
 };
-use crate::fs::exofs::crypto::at_rest;
 use crate::fs::exofs::epoch::epoch_barriers::register_nvme_flush_fn;
 use crate::fs::exofs::epoch::epoch_record::EpochRecord;
 use crate::fs::exofs::epoch::epoch_root::verify_epoch_root_page;
@@ -32,8 +31,7 @@ use crate::fs::exofs::recovery::boot_recovery::{boot_recovery_sequence, BlockDev
 use crate::fs::exofs::storage::superblock::ExoSuperblockDisk;
 use crate::fs::exofs::storage::{layout, superblock_backup, virtio_adapter};
 use crate::fs::exofs::syscall::epoch_commit::{
-    self, commit_current_epoch, current_epoch, do_commit, epoch_flags, reset_epoch_counter,
-    EpochCommitArgs,
+    self, commit_current_epoch, current_epoch, reset_epoch_counter,
 };
 use crate::fs::exofs::syscall::object_fd::OBJECT_TABLE;
 use crate::fs::exofs::syscall::object_store::{self, OBJECT_STORE};
@@ -165,23 +163,12 @@ fn count_epoch_catalog_entries(start: u64, end: u64) -> usize {
     count
 }
 
-/// Reads an `EpochRoot` page directly from `root_offset` on disk, decrypting
-/// block-by-block when at-rest encryption is active (always enabled under
-/// `cfg(test)` via `volume_secret`), then checks magic + checksum via
+/// Reads an `EpochRoot` page directly from `root_offset` on disk, then checks magic + checksum via
 /// `verify_epoch_root_page`.
-fn read_and_verify_root_page(root_blob: &BlobId, root_offset: DiskOffset) {
+fn read_and_verify_root_page(root_offset: DiskOffset) {
     assert!(root_offset.0 > 0, "slot has zero root_offset");
-    let mut page = virtio_adapter::read_at_offset(root_offset, EPOCH_ROOT_PAGE_SIZE)
+    let page = virtio_adapter::read_at_offset(root_offset, EPOCH_ROOT_PAGE_SIZE)
         .expect("failed to read epoch root page from disk");
-    if let Some(key) = at_rest::blob_at_rest_key(root_blob) {
-        let bs = BLOCK_SIZE as usize;
-        let mut off = 0usize;
-        while off < page.len() {
-            let end = (off + bs).min(page.len());
-            at_rest::xor_block(&key, root_blob, off as u64, &mut page[off..end]);
-            off += bs;
-        }
-    }
     verify_epoch_root_page(&page).expect("epoch root page failed verification");
 }
 
@@ -215,7 +202,7 @@ fn assert_valid_slots_roots_intact(disk_size: u64) {
             "catalog mapping offset diverged from slot root_offset for epoch {}",
             eid
         );
-        read_and_verify_root_page(&root_blob, root_off);
+        read_and_verify_root_page(root_off);
     }
 }
 
@@ -548,15 +535,9 @@ fn epoch_restore_force_same_epoch() {
     assert_eq!(commit_current_epoch().expect("commit 1").new_epoch, 2);
     assert_eq!(commit_current_epoch().expect("commit 2").new_epoch, 3);
 
-    // FORCE commit with epoch_id = 2 -> writes slot C = 3 (also references blob 2).
-    let force_args = EpochCommitArgs {
-        flags: epoch_flags::FORCE,
-        _pad: 0,
-        epoch_id: 2,
-        checksum: 0,
-        hints: 0,
-    };
-    let force_res = do_commit(&force_args).expect("FORCE commit failed");
+    // The count goes back: a commit of epoch = 2 -> writes slot C = 3 (also references blob 2).
+    epoch_commit::set_current_epoch(2);
+    let force_res = commit_current_epoch().expect("commit of epoch 2");
     assert_eq!(force_res.new_epoch, 3);
     let slot_c = layout::epoch_slot_c(DISK_SIZE_4_MIB).expect("slot C offset");
     assert_eq!(
@@ -617,15 +598,9 @@ fn epoch_force_rewrite_same_epoch_keeps_blobs() {
     assert_eq!(commit_current_epoch().expect("commit 2").new_epoch, 3);
     assert_eq!(commit_current_epoch().expect("commit 3").new_epoch, 4);
 
-    // FORCE commit with epoch_id = 1 overwrites slot A with epoch 2 (same as evicted).
-    let force_args = EpochCommitArgs {
-        flags: epoch_flags::FORCE,
-        _pad: 0,
-        epoch_id: 1,
-        checksum: 0,
-        hints: 0,
-    };
-    let res = do_commit(&force_args).expect("FORCE commit epoch_id=1 failed");
+    // The count goes back: a commit of epoch = 1 overwrites slot A with epoch 2 (same as evicted).
+    epoch_commit::set_current_epoch(1);
+    let res = commit_current_epoch().expect("commit of epoch 1");
     assert_eq!(res.new_epoch, 2);
 
     // Blobs for epoch 1 must still be present and slot A's root page must verify.
@@ -643,7 +618,7 @@ fn epoch_force_rewrite_same_epoch_keeps_blobs() {
     );
     let rec_a = read_slot_record(layout::epoch_slot_a()).expect("slot A valid");
     assert_eq!(rec_a.epoch_id().0, 2);
-    read_and_verify_root_page(&epoch_commit::epoch_root_blob_id(1), rec_a.root_offset());
+    read_and_verify_root_page(rec_a.root_offset());
 
     teardown();
 }

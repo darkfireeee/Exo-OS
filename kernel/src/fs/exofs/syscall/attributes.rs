@@ -35,6 +35,8 @@ pub struct Attributes {
     pub mode: u32,
     pub uid: u32,
     pub gid: u32,
+    /// Its levels (`SecurityLabel::encode`), that no change of the mode lifts. 0: those that its owner and its mode give.
+    pub label: u16,
     pub accessed: FileTime,
     pub modified: FileTime,
 }
@@ -48,6 +50,8 @@ pub const WRITE: u32 = 2;
 pub const ENTER: u32 = 1;
 /// In the mode of a directory: only the owner of a file removes its name.
 pub const STICKY: u32 = 0o1000;
+/// Everybody may write.
+pub const OTHERS_WRITE: u32 = 0o002;
 
 impl Attributes {
     /// True if this user has all the `wanted` rights. The owner is judged by the rights of the
@@ -70,7 +74,7 @@ static TABLE: SpinLock<Vec<(BlobId, Attributes)>> = SpinLock::new(Vec::new());
 static CHANGED: AtomicBool = AtomicBool::new(false);
 
 const MAGIC: [u8; 8] = *b"EXOATTR1";
-const RECORD: usize = 68;
+pub(crate) const RECORD: usize = 68;
 
 /// System blob holding the list.
 pub(crate) fn list_blob() -> BlobId {
@@ -123,20 +127,25 @@ fn encode(table: &[(BlobId, Attributes)]) -> ExofsResult<Vec<u8>> {
     let mut out = Vec::new();
     out.try_reserve_exact(MAGIC.len() + table.len() * RECORD).map_err(|_| ExofsError::NoMemory)?;
     out.extend_from_slice(&MAGIC);
-    for (blob, attributes) in table {
-        out.extend_from_slice(&blob.0);
-        for number in [attributes.mode, attributes.uid, attributes.gid] {
-            out.extend_from_slice(&number.to_le_bytes());
-        }
-        for time in [attributes.accessed, attributes.modified] {
-            out.extend_from_slice(&time.seconds.to_le_bytes());
-            out.extend_from_slice(&time.nanoseconds.to_le_bytes());
-        }
-    }
+    table.iter().for_each(|(blob, attributes)| encode_record(&mut out, blob, attributes));
     Ok(out)
 }
 
-fn decode_record(record: &[u8]) -> (BlobId, Attributes) {
+/// Adds `RECORD` bytes.
+pub(crate) fn encode_record(out: &mut Vec<u8>, blob: &BlobId, attributes: &Attributes) {
+    out.extend_from_slice(&blob.0);
+    // The high half of the mode has never been used: the kernels before labels ignore it.
+    for number in [attributes.mode | u32::from(attributes.label) << 16, attributes.uid, attributes.gid] {
+        out.extend_from_slice(&number.to_le_bytes());
+    }
+    for time in [attributes.accessed, attributes.modified] {
+        out.extend_from_slice(&time.seconds.to_le_bytes());
+        out.extend_from_slice(&time.nanoseconds.to_le_bytes());
+    }
+}
+
+/// `record`: `RECORD` bytes.
+pub(crate) fn decode_record(record: &[u8]) -> (BlobId, Attributes) {
     let mut blob = [0u8; 32];
     blob.copy_from_slice(&record[..32]);
     let word = |at: usize| u32::from_le_bytes([record[at], record[at + 1], record[at + 2], record[at + 3]]);
@@ -148,6 +157,7 @@ fn decode_record(record: &[u8]) -> (BlobId, Attributes) {
         mode: word(32) & 0o177_777,
         uid: word(36),
         gid: word(40),
+        label: (word(32) >> 16) as u16,
         accessed: time(44),
         modified: time(56),
     };
@@ -255,7 +265,7 @@ mod tests {
     fn a_damaged_list_is_refused() {
         let entry = |n: u8| {
             let time = FileTime { seconds: -5 + i64::from(n), nanoseconds: 999_999_999 };
-            (BlobId([n; 32]), Attributes { mode: 0o100_640, uid: n.into(), gid: 7, accessed: time, modified: time })
+            (BlobId([n; 32]), Attributes { mode: 0o100_640, uid: n.into(), gid: 7, label: 0x0303 * u16::from(n % 2), accessed: time, modified: time })
         };
         let table = [entry(1), entry(2), entry(9)];
         let content = encode(&table).expect("encode");

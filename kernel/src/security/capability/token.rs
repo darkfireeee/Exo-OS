@@ -28,7 +28,6 @@
 // ═══════════════════════════════════════════════════════════════════════════════
 
 use core::fmt;
-use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::rights::Rights;
 
@@ -38,19 +37,6 @@ use super::rights::Rights;
 /// but the stable wire format only carries useful fields
 /// `(object_id, rights, generation, type_tag)`.
 pub const CAP_TOKEN_WIRE_SIZE: usize = 20;
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Global tokens counter — Instrumentation
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Total tokens issued since startup.
-static TOKENS_ISSUED: AtomicU64 = AtomicU64::new(0);
-
-/// Total verification attempts.
-static TOKENS_VERIFIED: AtomicU64 = AtomicU64::new(0);
-
-/// Number of failed verifications (all causes combined).
-static TOKENS_DENIED: AtomicU64 = AtomicU64::new(0);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // ObjectId — System object identifier
@@ -75,11 +61,6 @@ impl ObjectId {
     #[inline(always)]
     pub fn as_u64(self) -> u64 {
         self.0
-    }
-
-    #[inline(always)]
-    pub fn is_valid(self) -> bool {
-        self.0 != u64::MAX
     }
 }
 
@@ -142,6 +123,8 @@ pub enum CapObjectType {
     PortalDevice = 15,
     /// Observation Scope (ExoNet V5 K1). Reserved, unused.
     ObservationScope = 16,
+    /// The right to change one part of the system: see `places.rs`.
+    SystemPlace = 17,
 }
 
 impl CapObjectType {
@@ -165,6 +148,7 @@ impl CapObjectType {
             14 => Self::NetworkSession,
             15 => Self::PortalDevice,
             16 => Self::ObservationScope,
+            17 => Self::SystemPlace,
             _ => Self::Invalid,
         }
     }
@@ -231,7 +215,6 @@ impl CapToken {
         generation: u32,
         type_tag: CapObjectType,
     ) -> Self {
-        TOKENS_ISSUED.fetch_add(1, Ordering::Relaxed);
         Self {
             object_id,
             rights,
@@ -248,6 +231,7 @@ impl CapToken {
     }
 
     /// Returns granted rights.
+    #[cfg(test)]
     #[inline(always)]
     pub fn rights(self) -> Rights {
         self.rights
@@ -260,15 +244,10 @@ impl CapToken {
     }
 
     /// Returns object type.
+    #[cfg(test)]
     #[inline(always)]
     pub fn object_type(self) -> CapObjectType {
         self.type_tag
-    }
-
-    /// True if token holds at least requested rights.
-    #[inline(always)]
-    pub fn has_rights(self, required: Rights) -> bool {
-        self.rights.contains(required)
     }
 
     /// True if token is manifestly invalid (ObjectId::INVALID).
@@ -325,39 +304,6 @@ impl fmt::Debug for CapToken {
 impl Default for CapToken {
     fn default() -> Self {
         Self::INVALID
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Global statistics — instrumentation
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Snapshot of token statistics.
-#[derive(Debug, Clone, Copy)]
-pub struct TokenStats {
-    pub issued: u64,
-    pub verified: u64,
-    pub denied: u64,
-}
-
-/// Increments verification counter — called from revocation::verify().
-#[inline(always)]
-pub(super) fn stat_verified() {
-    TOKENS_VERIFIED.fetch_add(1, Ordering::Relaxed);
-}
-
-/// Increments denial counter — called from revocation::verify().
-#[inline(always)]
-pub(super) fn stat_denied() {
-    TOKENS_DENIED.fetch_add(1, Ordering::Relaxed);
-}
-
-/// Reads a coherent snapshot (each counter read independently — acceptable for perf monitoring).
-pub fn read_stats() -> TokenStats {
-    TokenStats {
-        issued: TOKENS_ISSUED.load(Ordering::Relaxed),
-        verified: TOKENS_VERIFIED.load(Ordering::Relaxed),
-        denied: TOKENS_DENIED.load(Ordering::Relaxed),
     }
 }
 

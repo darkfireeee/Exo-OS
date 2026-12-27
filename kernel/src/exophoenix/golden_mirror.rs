@@ -7,7 +7,7 @@
 //!   closed Strate 1 `#![no_std]` full ELF binaries (~1.2 MiB) — total ~2.74 MiB <= 8 MiB.
 //! - On EVERY ExoPhoenix switch (`t1 -> t2`, under `cli`, zero heap allocation, zero disk I/O),
 //!   recomputes live uncached BLAKE3 over:
-//!   1. The entire RO Golden RAM Mirror (`.text` copy + `.rodata` copy + all 7 Strate 1 ELFs),
+//!   1. The entire RO Golden RAM Mirror (`.text` copy + `.rodata` copy + all 6 Strate 1 ELFs),
 //!   2. The entire live active Kernel A `.text` (`__text_start..__text_end`) and `.rodata`
 //!      (`__rodata_start..__rodata_end`).
 //! - On ANY divergence anywhere in `.text` or `.rodata`, physically heals the diverging bytes
@@ -28,7 +28,7 @@ use crate::security::crypto::blake3::blake3_hash;
 /// Maximum memory budget for the Golden RAM Mirror (Strates 0 & 1 only): 8 MiB.
 pub const GOLDEN_MIRROR_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// Number of closed Strate 1 `#![no_std]` binaries tracked in the Golden RAM Mirror.
-pub const STRATE1_MIRROR_COUNT: usize = 7;
+pub const STRATE1_MIRROR_COUNT: usize = 6;
 
 /// Deterministic value returned by the live `.text` integrity sentinel (P5.3).
 pub const TEXT_SENTINEL_MAGIC: u64 = 0x5048_4F45_4E49_5837; // "PHOENIX7"
@@ -153,7 +153,6 @@ unsafe fn with_cr0_wp_disabled<R>(f: impl FnOnce() -> R) -> R {
 /// Closed Strate 1 `#![no_std]` binary paths eligible for the Golden RAM Mirror.
 pub const STRATE1_MIRROR_PATHS: [&str; STRATE1_MIRROR_COUNT] = [
     "/sbin/exo-init-server",
-    "/sbin/exo-ipc-router",
     "/sbin/exo-memory-server",
     "/sbin/exo-vfs-server",
     "/sbin/exo-crypto-server",
@@ -242,7 +241,7 @@ fn fetch_strate1_elf_bytes(path: &str) -> Option<Vec<u8>> {
 }
 
 /// Initializes the Golden RAM Mirror from the ENTIRE live Kernel A `.text` + `.rodata`
-/// and ALL 7 closed Strate 1 `#![no_std]` full ELF binaries within the strict 8 MiB budget.
+/// and ALL 6 closed Strate 1 `#![no_std]` full ELF binaries within the strict 8 MiB budget.
 ///
 /// The live sections become the trusted reference, so the first call must happen at boot, before
 /// any user process runs. Later calls only add Strate 1 binaries that were missing.
@@ -345,6 +344,7 @@ pub fn is_complete() -> bool {
 }
 
 /// Returns the number of bytes sealed in the Golden RAM Mirror.
+#[cfg(test)]
 #[inline]
 pub fn mirror_bytes_used() -> usize {
     MIRROR_BYTES_USED.load(Ordering::Acquire)
@@ -355,6 +355,7 @@ pub fn last_verified_bytes() -> usize {
     LAST_VERIFIED_BYTES.load(Ordering::Acquire)
 }
 
+#[cfg(test)]
 #[inline]
 pub fn is_iommu_excluded() -> bool {
     MIRROR_IOMMU_EXCLUDED.load(Ordering::Acquire)
@@ -364,6 +365,7 @@ pub fn is_iommu_excluded() -> bool {
 /// mirror + all mirrored Strate 1 full ELF binaries) directly from RAM via BLAKE3.
 ///
 /// 100% `no_alloc` and zero disk I/O once initialized.
+#[cfg(test)]
 pub fn verify_strate0_and_strate1_mirror() -> Result<MirrorVerifyReport, &'static str> {
     if !MIRROR_INITIALIZED.load(Ordering::Acquire) {
         init_golden_mirror();
@@ -656,7 +658,7 @@ mod tests {
     #[test]
     fn mirror_without_strate1_binaries_is_not_reported_complete() {
         let _serial = TEST_SERIAL.lock();
-        // Host tests have no ExoFS volume, so the 7 Strate 1 ELFs cannot be sealed.
+        // Host tests have no ExoFS volume, so the 6 Strate 1 ELFs cannot be sealed.
         init_golden_mirror();
         assert!(mirror_bytes_used() >= HOST_TEXT_LEN + HOST_RODATA_LEN);
         assert!(!is_complete());

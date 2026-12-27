@@ -6,7 +6,6 @@
 pub mod cow;
 pub mod demand_paging;
 pub mod handler;
-pub mod swap_in;
 
 use crate::memory::core::VirtAddr;
 use crate::memory::virt::vma::VmaDescriptor;
@@ -95,5 +94,4 @@ impl FaultResult {
     }
 }
 
-pub use handler::{handle_page_fault, FaultAllocator, FAULT_STATS};
-pub use swap_in::SwapInProvider;
+pub use handler::{handle_page_fault, FaultAllocator};

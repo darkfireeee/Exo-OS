@@ -1,12 +1,14 @@
 //! Futex wait, cancel, wake, clear_child_tid, and requeue queue operations.
 
+#[cfg(test)]
+use crate::memory::utils::futex::bucket_table::KERNEL_SPACE_ID;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
 use super::bucket_table::{
-    bucket_index, private_space_id, read_futex_word, BucketInner, FutexWaiter, WakeFn,
-    FUTEX_BITSET_MATCH_ANY, FUTEX_STATS, FUTEX_TABLE, KERNEL_SPACE_ID, SHARED_SPACE_ID,
-};
+    FUTEX_STATS, bucket_index, private_space_id, read_futex_word, BucketInner, FutexWaiter, WakeFn,
+    FUTEX_BITSET_MATCH_ANY, FUTEX_TABLE, SHARED_SPACE_ID};
+
 use super::syscall_ops::FutexError;
 
 /// Result of `futex_wait`.
@@ -33,7 +35,6 @@ pub(super) unsafe fn futex_wait_in_space_bitset(
 
     let (current_val, _) = read_futex_word(value_addr, is_user)?;
     if current_val != expected {
-        FUTEX_STATS.value_mismatches.fetch_add(1, Ordering::Relaxed);
         return Ok(FutexWaitResult::ValueMismatch);
     }
 
@@ -47,46 +48,17 @@ pub(super) unsafe fn futex_wait_in_space_bitset(
 
     bucket.push(waiter);
 
-    let depth = bucket.count;
     drop(bucket);
-    let prev_max = FUTEX_STATS.max_bucket_depth.load(Ordering::Relaxed);
-    if depth > prev_max {
-        FUTEX_STATS.max_bucket_depth.store(depth, Ordering::Relaxed);
-    }
 
     Ok(FutexWaitResult::Waiting)
-}
-
-#[allow(dead_code)]
-unsafe fn futex_wait_in_space(
-    space_id: u64,
-    key_addr: u64,
-    value_addr: u64,
-    is_user: bool,
-    expected: u32,
-    waiter: *mut FutexWaiter,
-    wake_fn: WakeFn,
-) -> Result<FutexWaitResult, FutexError> {
-    futex_wait_in_space_bitset(
-        space_id,
-        key_addr,
-        value_addr,
-        is_user,
-        expected,
-        FUTEX_BITSET_MATCH_ANY,
-        waiter,
-        wake_fn,
-    )
 }
 
 pub(super) fn check_expired_wait(value_addr: u64, is_user: bool, expected: u32) -> FutexError {
     match unsafe { read_futex_word(value_addr, is_user) } {
         Ok((cur, _)) if cur != expected => {
-            FUTEX_STATS.value_mismatches.fetch_add(1, Ordering::Relaxed);
             FutexError::ValueMismatch
         }
         Ok(_) => {
-            FUTEX_STATS.timeouts.fetch_add(1, Ordering::Relaxed);
             FutexError::Timeout
         }
         Err(e) => e,
@@ -94,6 +66,7 @@ pub(super) fn check_expired_wait(value_addr: u64, is_user: bool, expected: u32) 
 }
 
 /// Enqueues a waiter on kernel-space key `virt_addr` if `*virt_addr == expected`.
+#[cfg(test)]
 pub unsafe fn futex_wait(
     virt_addr: u64,
     expected: u32,
@@ -138,7 +111,6 @@ pub unsafe fn futex_cancel(waiter: *mut FutexWaiter) {
             (*waiter).next = None;
             (*waiter).wake_code = -1;
             (*waiter).woken.store(true, Ordering::Release);
-            FUTEX_STATS.timeouts.fetch_add(1, Ordering::Relaxed);
         }
         return;
     }
@@ -172,9 +144,6 @@ pub unsafe fn futex_wake_in_space_bitset(
     for (tid, wake_fn, code) in wake_batch {
         wake_fn(tid, code);
     }
-    FUTEX_STATS
-        .total_woken
-        .fetch_add(woken as u64, Ordering::Relaxed);
     woken
 }
 
@@ -199,14 +168,9 @@ pub unsafe fn wake_clear_child_tid(pid: u32, virt_addr: u64, phys_addr: Option<u
 }
 
 /// Wakes up to `max` threads waiting on kernel key `virt_addr`.
+#[cfg(test)]
 pub unsafe fn futex_wake(virt_addr: u64, max: u32, wake_code: i32) -> u32 {
     futex_wake_in_space(KERNEL_SPACE_ID, virt_addr, max, wake_code)
-}
-
-/// Wakes up to `n` threads waiting on kernel key `virt_addr`.
-#[inline]
-pub unsafe fn futex_wake_n(virt_addr: u64, n: u32) -> u32 {
-    futex_wake(virt_addr, n, 0)
 }
 
 pub(super) unsafe fn futex_requeue_in_space(
@@ -219,7 +183,6 @@ pub(super) unsafe fn futex_requeue_in_space(
     max_requeue: u32,
     wake_code: i32,
 ) -> Result<(u32, u32), FutexError> {
-    FUTEX_STATS.requeue_calls.fetch_add(1, Ordering::Relaxed);
 
     let src_idx = bucket_index(src_space, src_key);
     let dst_idx = bucket_index(dst_space, dst_key);
@@ -258,15 +221,13 @@ pub(super) unsafe fn futex_requeue_in_space(
             (dst_idx, src_idx)
         };
 
-        let lo_guard = FUTEX_TABLE.buckets[lo].inner.lock();
-        let hi_guard = FUTEX_TABLE.buckets[hi].inner.lock();
+        let mut lo_guard = FUTEX_TABLE.buckets[lo].inner.lock();
+        let mut hi_guard = FUTEX_TABLE.buckets[hi].inner.lock();
 
-        let lo_ptr = core::ptr::addr_of!(*lo_guard) as *mut BucketInner;
-        let hi_ptr = core::ptr::addr_of!(*hi_guard) as *mut BucketInner;
-        let (src_inner, dst_inner) = if src_idx < dst_idx {
-            (&mut *lo_ptr, &mut *hi_ptr)
+        let (src_inner, dst_inner): (&mut BucketInner, &mut BucketInner) = if src_idx < dst_idx {
+            (&mut lo_guard, &mut hi_guard)
         } else {
-            (&mut *hi_ptr, &mut *lo_ptr)
+            (&mut hi_guard, &mut lo_guard)
         };
 
         if let Some((uaddr, expected_val, is_user)) = cmp_expected {
@@ -300,32 +261,5 @@ pub(super) unsafe fn futex_requeue_in_space(
         wake_fn(tid, code);
     }
 
-    FUTEX_STATS
-        .total_woken
-        .fetch_add(woken as u64, Ordering::Relaxed);
     Ok((woken, requeued))
 }
-
-/// Wakes `max_wake` threads on kernel `src_addr` and requeues `max_requeue` others.
-pub unsafe fn futex_requeue(
-    src_addr: u64,
-    dst_addr: u64,
-    max_wake: u32,
-    max_requeue: u32,
-    wake_code: i32,
-) -> (u32, u32) {
-    futex_requeue_in_space(
-        KERNEL_SPACE_ID,
-        src_addr,
-        KERNEL_SPACE_ID,
-        dst_addr,
-        None,
-        max_wake,
-        max_requeue,
-        wake_code,
-    )
-    .unwrap_or((0, 0))
-}
-
-/// Init futex table — structure already initialized const.
-pub fn init() {}

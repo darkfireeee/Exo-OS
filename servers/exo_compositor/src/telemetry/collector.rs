@@ -84,13 +84,12 @@ pub struct TelemetryState {
     pub last_phoenix_msg: String,
     pub exofs_used_kb: u64,
     pub exofs_total_kb: u64,
-    pub exofs_snapshots: Vec<String>,
     pub services: Vec<ServiceProbe>,
     pub processes: Vec<ProcessEntry>,
+    pub shield: super::shield::Shield,
 }
 
-const MONITORED_SERVICES: [(&str, bool); 13] = [
-    ("ipc_router", true),
+const MONITORED_SERVICES: [(&str, bool); 12] = [
     ("memory_server", true),
     ("vfs_server", true),
     ("crypto_server", true),
@@ -148,12 +147,12 @@ impl TelemetryState {
             last_phoenix_msg: String::from("Noyau de secours prêt — image vérifiée"),
             exofs_used_kb: 22_400,
             exofs_total_kb: 524_288,
-            exofs_snapshots: vec![String::from("boot-root • vérifié BLAKE3")],
             services: MONITORED_SERVICES
                 .iter()
                 .map(|&(name, critical)| ServiceProbe { name, critical, online: false })
                 .collect(),
             processes: Vec::new(),
+            shield: super::shield::Shield::default(),
         };
         s.poll();
         s
@@ -183,8 +182,11 @@ impl TelemetryState {
         let ipc_s = if self.ipc_dropped == 0 { 0.96 } else { 0.72 };
         let fs_s = (1.0 - (self.exofs_used_kb as f32 / self.exofs_total_kb.max(1) as f32) * 0.5)
             .clamp(0.5, 0.97);
-        let shield_up = self.services.iter().any(|s| s.name == "exo_shield" && s.online);
-        let shield_s = if shield_up { 0.95 } else { 0.45 };
+        let shield_s = match (self.shield.is_there, self.shield.held.is_empty()) {
+            (false, _) => 0.35,
+            (true, false) => 0.55,
+            (true, true) => 0.95,
+        };
         let phx_s = if self.phoenix_state >= 1 && up == tot { 0.98 } else { 0.75 };
         [
             ("CPU", cpu_s),
@@ -242,7 +244,7 @@ impl TelemetryState {
     /// Stop a non-critical user process via real `SYS_KILL(pid, SIGTERM = 15)`.
     pub fn terminate_process(&mut self, pid: u32) -> Result<(), &'static str> {
         if let Some(p) = self.processes.iter().find(|p| p.pid == pid) {
-            if p.critical || pid <= 2 {
+            if p.critical || pid <= 1 {
                 return Err("Processus système critique protégé par la politique");
             }
         }
@@ -298,33 +300,6 @@ impl TelemetryState {
             );
             true
         }
-    }
-
-    pub fn create_exofs_snapshot(&mut self, tag: &str) -> String {
-        let label = format!(
-            "snap-{:02}{:02}{:02} ({})",
-            self.clock.hour, self.clock.minute, self.clock.second, tag
-        );
-        #[cfg(target_os = "exo")]
-        {
-            let cname = format!("{}\0", tag);
-            let rc = unsafe {
-                syscall::syscall3(
-                    syscall::SYS_EXOFS_SNAPSHOT_CREATE,
-                    cname.as_ptr() as u64,
-                    tag.len() as u64,
-                    0,
-                )
-            };
-            if rc >= 0 {
-                let s = format!("{} [id={}]", label, rc);
-                self.exofs_snapshots.insert(0, s.clone());
-                return s;
-            }
-        }
-        self.exofs_snapshots.insert(0, label.clone());
-        self.exofs_snapshots.truncate(16);
-        label
     }
 
     pub fn system_report_text(&self, hostname: &str) -> String {
@@ -437,7 +412,7 @@ impl TelemetryState {
                 for p in &raw[..count] {
                     let end = p.name.iter().position(|&b| b == 0).unwrap_or(p.name.len());
                     let name = String::from_utf8_lossy(&p.name[..end]).into_owned();
-                    let crit = p.pid <= 14 || name.ends_with("-server") || name == "exo-shield" || name == "exo-ipc-router";
+                    let crit = p.pid <= 14 || name.ends_with("-server") || name == "exo-shield";
                     self.processes.push(ProcessEntry {
                         pid: p.pid,
                         ppid: p.ppid,
@@ -455,7 +430,7 @@ impl TelemetryState {
             if self.processes.is_empty() {
                 self.processes = vec![
                     ProcessEntry { pid: 1, ppid: 0, state: 1, cpu_ticks: 420, memory_kb: 4096, name: String::from("exo-init-server"), critical: true },
-                    ProcessEntry { pid: 2, ppid: 1, state: 1, cpu_ticks: 980, memory_kb: 2048, name: String::from("exo-ipc-router"), critical: true },
+                    ProcessEntry { pid: 2, ppid: 1, state: 1, cpu_ticks: 980, memory_kb: 2048, name: String::from("exo-memory-server"), critical: true },
                     ProcessEntry { pid: 5, ppid: 1, state: 1, cpu_ticks: 610, memory_kb: 16384, name: String::from("exo-vfs-server"), critical: true },
                     ProcessEntry { pid: 10, ppid: 1, state: 1, cpu_ticks: 540, memory_kb: 8192, name: String::from("exo-shield"), critical: true },
                     ProcessEntry { pid: 13, ppid: 1, state: 1, cpu_ticks: 1120, memory_kb: 24576, name: String::from("exo-fb-server"), critical: true },

@@ -289,7 +289,7 @@ struct LiveWaylandSummary {
     buffer_released: bool,
 }
 
-/// Connects to the real `/run/wayland-0` `fb_server` compositor via `wayland_client::Connection::connect_to_env`,
+/// Connects to the real `/run/user/wayland-0` `fb_server` compositor via `wayland_client::Connection::connect_to_env`,
 /// performs registry discovery, transfers a `memfd` pool via `SCM_RIGHTS`, completes XDG configure handshake,
 /// commits an ARGB8888 surface buffer, and verifies buffer release over the live compositor socket.
 fn run_wayland_rs_roundtrip() -> Result<LiveWaylandSummary, &'static str> {
@@ -342,7 +342,7 @@ fn run_wayland_rs_roundtrip() -> Result<LiveWaylandSummary, &'static str> {
     }
 
     let conn = unsafe { wayland_client::Connection::connect_to_env() }
-        .map_err(|_| "connect_to_env(/run/wayland-0) failed")?;
+        .map_err(|_| "connect_to_env(/run/user/wayland-0) failed")?;
     let mut event_queue = conn.new_event_queue::<ExoWaylandClientState>();
     let qh = event_queue.handle();
 
@@ -414,7 +414,7 @@ fn run_wayland_rs_roundtrip() -> Result<LiveWaylandSummary, &'static str> {
 
 pub(super) fn handle_exo_wayland(_args: &[u8]) {
     write_all(b"=== ExoCompositor : Wayland & VirtIO-GPU Stack ===\n\n");
-    write_all(b"  Protocol Engine : Wayland Wire Protocol (/run/wayland-0 -> exo_compositor Strate 2 -> fb_server Strate 1)\n");
+    write_all(b"  Protocol Engine : Wayland Wire Protocol (/run/user/wayland-0 -> exo_compositor Strate 2 -> fb_server Strate 1)\n");
     write_all(b"  Global Objects  : wl_compositor#6, wl_shm#1, xdg_wm_base#6, wl_seat#7\n");
     if let Some((threads_ok, tls_sum)) = run_std_runtime_verification() {
         write_all(b"  Rust std PAL    : LIVE OK (threads=");
@@ -425,7 +425,7 @@ pub(super) fn handle_exo_wayland(_args: &[u8]) {
     }
     match run_wayland_rs_roundtrip() {
         Ok(res) => {
-            write_all(b"  wayland-rs std  : LIVE OK (/run/wayland-0 globals=");
+            write_all(b"  wayland-rs std  : LIVE OK (/run/user/wayland-0 globals=");
             write_u64(res.globals as u64);
             write_all(b", shm_formats=");
             write_u64(res.shm_formats as u64);

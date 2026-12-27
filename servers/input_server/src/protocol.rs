@@ -79,25 +79,7 @@ pub const fn endpoint_owner_pid(endpoint: u64) -> u32 {
     }
 }
 
-/// Validates that `reply_endpoint` belongs to `sender_pid` (or is `0` for fire-and-forget).
-///
-/// Prevents a malicious caller from spoofing another service's mailbox (e.g. `init_server`
-/// endpoint `1` or `fb_server` endpoint `20`) to inject forged `InputReply` packets.
-#[inline]
-pub const fn validate_reply_endpoint(sender_pid: u32, reply_endpoint: u64) -> bool {
-    if reply_endpoint == 0 {
-        return true;
-    }
-    if sender_pid == 0 {
-        return false;
-    }
-    let hi_pid = (reply_endpoint >> 32) as u32;
-    if hi_pid != 0 {
-        hi_pid == sender_pid
-    } else {
-        reply_endpoint == sender_pid as u64
-    }
-}
+pub use syscall::validate_reply_endpoint;
 
 /// Validates wire fields of an incoming `InputEventWire` before queuing or broadcasting.
 #[inline]

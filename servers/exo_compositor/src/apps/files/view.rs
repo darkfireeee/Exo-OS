@@ -1,11 +1,11 @@
-//! Clean Dark/Light renderer for Files (toolbar, sidebar, Grid/List viewport, Trash, Snapshots).
+//! Clean Dark/Light renderer for Files (toolbar, sidebar, Grid/List viewport, Trash).
 
 use crate::apps::draw_textfield;
 use crate::apps::files::{format_bytes, is_read_only_zone, FilesApp, FilesSection, SortBy, ViewMode, SIDEBAR_PLACES};
 use crate::assets::{FontSet, IconId};
 use crate::i18n::Lang;
 use crate::telemetry::TelemetryState;
-use exo_ui::widgets::{compute_scrollbar, draw_badge, draw_button, draw_scrollbar};
+use exo_ui::widgets::{compute_scrollbar, draw_button, draw_scrollbar};
 use exo_ui::{Canvas, Color, Palette, Rect, Theme};
 
 impl FilesApp {
@@ -137,7 +137,6 @@ impl FilesApp {
         // 3. Main Viewport
         let prev_vp = cv.push_clip(viewport);
         match self.section {
-            FilesSection::Snapshots => self.draw_snapshots(cv, viewport, mx, my, &pal, lang, fonts, telemetry),
             FilesSection::Trash | FilesSection::Directory => {
                 self.draw_directory(cv, viewport, mx, my, &pal, lang, fonts);
             }
@@ -146,7 +145,7 @@ impl FilesApp {
 
         // 4. Properties & Capabilities Inspector
         if inspector.w > 0 {
-            self.draw_inspector(cv, inspector, mx, my, &pal, lang, fonts);
+            self.draw_inspector(cv, inspector, &pal, lang, fonts);
         }
 
         // 5. Status bar
@@ -202,7 +201,6 @@ impl FilesApp {
         sy += 22;
         for (lbl, sec, ico) in [
             (lang.pick("Corbeille", "Trash"), FilesSection::Trash, IconId::Trash),
-            (lang.pick("Instantanés", "Snapshots"), FilesSection::Snapshots, IconId::Files),
         ] {
             let r = Rect::new(sb.x + 8, sy, sb.w - 16, 28);
             let active = self.section == sec;
@@ -300,21 +298,6 @@ impl FilesApp {
         let eff_scroll = self.scroll_y.clamp(0, (ch - content_vp.h).max(0));
         if let Some(sb) = compute_scrollbar(content_vp, ch, eff_scroll) {
             draw_scrollbar(cv, sb, sb.track.inset(-3, 0).contains(mx, my), self.dragging_scrollbar, pal);
-        }
-    }
-
-    fn draw_snapshots(&self, cv: &mut Canvas<'_>, vp: Rect, mx: i32, my: i32, pal: &Palette, lang: Lang, fonts: &FontSet, t: &TelemetryState) {
-        cv.draw_text(&fonts.lg_bold, vp.x + 16, vp.y + 14, lang.pick("Instantanés ExoFS (Époques)", "ExoFS Snapshots (Epochs)"), pal.text_primary);
-        let btn = Rect::new(vp.right() - 178, vp.y + 12, 162, 30);
-        draw_button(cv, btn, lang.pick("+ Nouvel instantané", "+ New Snapshot"), true, btn.contains(mx, my), pal, &fonts.sm);
-        let mut y = vp.y + 56;
-        for (i, snap) in t.exofs_snapshots.iter().enumerate() {
-            let card = Rect::new(vp.x + 16, y, vp.w - 32, 46);
-            cv.fill_rounded_rect(card, 10, pal.card_bg);
-            cv.stroke_rounded_rect(card, 10, pal.border_subtle);
-            cv.draw_text_ellipsis(&fonts.md, card.x + 14, card.y + 14, snap, card.w - 130, pal.text_primary);
-            draw_badge(cv, card.right() - 104, card.y + 11, if i == 0 { "Actif" } else { "Scellé" }, Color::rgb(0x10, 0xB9, 0x81), &fonts.sm);
-            y += 54;
         }
     }
 }

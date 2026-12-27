@@ -147,43 +147,6 @@ impl DeviceServerEventQueue {
             }
         }
     }
-
-    pub fn pop(&self) -> Option<DeviceServerEvent> {
-        let mut pos = self.tail.load(Ordering::Relaxed);
-        loop {
-            let idx = (pos % DEVICE_SERVER_EVENT_CAPACITY) as usize;
-            let slot = &self.slots[idx];
-            let seq = slot.seq.load(Ordering::Acquire);
-            let dif = seq as i64 - (pos + 1) as i64;
-
-            if dif == 0 {
-                match self
-                    .tail
-                    .compare_exchange(pos, pos + 1, Ordering::AcqRel, Ordering::Relaxed)
-                {
-                    Ok(_) => {
-                        let event = unsafe { *slot.event.get() };
-                        slot.seq
-                            .store(pos + DEVICE_SERVER_EVENT_CAPACITY, Ordering::Release);
-                        return Some(event);
-                    }
-                    Err(actual) => {
-                        pos = actual;
-                        core::hint::spin_loop();
-                    }
-                }
-            } else if dif < 0 {
-                return None;
-            } else {
-                pos = self.tail.load(Ordering::Relaxed);
-                core::hint::spin_loop();
-            }
-        }
-    }
-
-    pub fn drain_dropped(&self) -> u32 {
-        self.dropped.swap(0, Ordering::AcqRel)
-    }
 }
 
 pub static DEVICE_SERVER_EVENTS: DeviceServerEventQueue = DeviceServerEventQueue::new();
@@ -191,16 +154,6 @@ pub static DEVICE_SERVER_EVENTS: DeviceServerEventQueue = DeviceServerEventQueue
 #[inline]
 pub fn init() {
     DEVICE_SERVER_EVENTS.init();
-}
-
-#[inline]
-pub fn pop_notification() -> Option<DeviceServerEvent> {
-    DEVICE_SERVER_EVENTS.pop()
-}
-
-#[inline]
-pub fn drain_dropped() -> u32 {
-    DEVICE_SERVER_EVENTS.drain_dropped()
 }
 
 #[inline]
@@ -249,16 +202,5 @@ pub fn notify_iommu_fault_kill(pid: u32, iova: u64, reason: u8) {
         pid,
         iova,
         reason as u64,
-    ));
-}
-
-/// IOMMU domain/mapping leak detected by the kernel.
-pub fn notify_iommu_leak(domain_id: u32) {
-    notify(DeviceServerEvent::at(
-        DeviceServerEventKind::IommuLeak,
-        0,
-        0,
-        domain_id as u64,
-        0,
     ));
 }

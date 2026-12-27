@@ -22,6 +22,11 @@ Cases:
   root-server     one byte of a server changed: it does not run, the rest of the system does
   root-settings   a network policy changed, certificates added: not read, the system starts
   usb-stick       all of it on a USB stick: runs from memory, checked as usual
+  encrypted       encrypted disk, a wrong password, then the right one: boots to the shell
+  enc-usb         the same on a USB stick
+  enc-no-key      encrypted disk, nobody knows the password: the disk is left alone, nothing starts
+  enc-changed     one bit of a server changed on the encrypted disk: it does not run
+  enc-flag        the disk says that it is not encrypted any more: nothing starts
 
 Usage (after `make iso-release`; needs qemu-system-x86, ovmf, mtools; sbsigntool for `sb-*`):
 
@@ -53,6 +58,8 @@ REFUSED = "DEMARRAGE REFUSE : PROGRAMMES DU SYSTEME"
 INIT = "init: start"
 # Read at each start by `net_policy_server`.
 SETTINGS = ("etc/exonet/pacts.signed", "etc/exo-tls/roots.signed")
+PASSWORD = "open sesame"
+QUESTION = "Mot de passe du disque"
 
 
 @dataclass(frozen=True)
@@ -69,6 +76,8 @@ class Case:
     never: tuple[str, ...] = ()
     # How the disk is plugged in, if not as `--bus` says.
     bus: str = ""
+    # What the person answers each time that the password of the disk is asked. "esc": gives up.
+    answers: tuple[str, ...] = ()
 
     @property
     def boots(self) -> bool:
@@ -95,6 +104,14 @@ CASES = {
     "root-server": Case("signed", (SHELL, "exec failed audio_server rc=-13"), root="server", never=("audio_server: service",)),
     "root-settings": Case("signed", (SHELL, f"settings: not the signed content, refused: /{SETTINGS[0]}", "network frozen"), root="settings"),
     "usb-stick": Case("signed", (SHELL, "programmes du systeme : verifies", "root disk: memory"), bus="usb"),
+    "encrypted": Case("signed", ("Mot de passe faux", "Disque ouvert", SHELL, "programmes du systeme : verifies"), root="encrypted",
+                      answers=("open sesam", PASSWORD), never=(PASSWORD,)),
+    "enc-usb": Case("signed", ("Disque ouvert", SHELL, "root disk: memory"), root="encrypted", bus="usb", answers=(PASSWORD,)),
+    "enc-no-key": Case("signed", ("Mot de passe faux", "the root disk is encrypted"), root="encrypted", answers=("guess", "esc"),
+                       never=(INIT, SHELL)),
+    "enc-changed": Case("signed", ("Disque ouvert", SHELL, "exec failed audio_server"), root="enc-changed", answers=(PASSWORD,),
+                        never=("audio_server: service",)),
+    "enc-flag": Case("signed", (REFUSED,), root="enc-flag", never=(INIT, SHELL, QUESTION)),
 }
 
 
@@ -159,8 +176,59 @@ def prepare(work: Path, kernel: Path, rootfs: Path) -> None:
         if name == "swapped":
             a, b = init.read_bytes(), tty.read_bytes()
             init.write_bytes(b), tty.write_bytes(a)
-        run(REPO / "target/debug/exofs-mkroot", "--image", work / f"{name}.img", "--size", "128M", "--root", root,
-            stdout=subprocess.DEVNULL)
+        image, password = work / f"{name}.img", work / "password"
+        password.write_text(PASSWORD + "\n")
+        run(REPO / "target/debug/exofs-mkroot", "--image", image, "--size", "128M", "--root", root,
+            *(["--password-file", password] if name.startswith("enc") else []), stdout=subprocess.DEVNULL)
+        if name == "enc-changed":
+            # The same disk, not encrypted, tells where the server is.
+            clear = work / "clear.img"
+            run(REPO / "target/debug/exofs-mkroot", "--image", clear, "--size", "128M", "--root", root, stdout=subprocess.DEVNULL)
+            where = clear.read_bytes().index(audio.read_bytes()[:4096])
+            clear.unlink()
+            with image.open("r+b") as disk:
+                disk.seek(where + 2000)
+                byte = disk.read(1)[0]
+                disk.seek(where + 2000)
+                disk.write(bytes([byte ^ 1]))
+        if name == "enc-flag":
+            clear_the_flag(image)
+
+
+def clear_the_flag(image: Path) -> None:
+    """The three superblocks say that the disk is not encrypted, with a right checksum: it has no key."""
+    with image.open("r+b") as disk:
+        size = disk.seek(0, 2)
+        for at in (0, 12 << 10, size - 4096):
+            disk.seek(at)
+            block = bytearray(disk.read(512))
+            block[8] &= ~4
+            block[480:] = blake3(bytes(block[:480]))
+            disk.seek(at)
+            disk.write(block)
+
+
+def blake3(data: bytes) -> bytes:
+    """Of at most 1024 bytes: one chunk."""
+    first = [0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19]
+    mask, chain = 0xFFFFFFFF, first
+    order = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8]
+    blocks = [data[at:at + 64] for at in range(0, max(len(data), 1), 64)]
+    for number, block in enumerate(blocks):
+        flags = (number == 0) | (10 if number == len(blocks) - 1 else 0)
+        words = [int.from_bytes(block.ljust(64, b"\0")[i:i + 4], "little") for i in range(0, 64, 4)]
+        v = [*chain, *first[:4], 0, 0, len(block), flags]
+        for _ in range(7):
+            for i, (a, b, c, d) in enumerate(((0, 4, 8, 12), (1, 5, 9, 13), (2, 6, 10, 14), (3, 7, 11, 15),
+                                              (0, 5, 10, 15), (1, 6, 11, 12), (2, 7, 8, 13), (3, 4, 9, 14))):
+                for word, turn_d, turn_b in ((words[2 * i], 16, 12), (words[2 * i + 1], 8, 7)):
+                    v[a] = (v[a] + v[b] + word) & mask
+                    v[d] = ((v[d] ^ v[a]) >> turn_d | (v[d] ^ v[a]) << (32 - turn_d)) & mask
+                    v[c] = (v[c] + v[d]) & mask
+                    v[b] = ((v[b] ^ v[c]) >> turn_b | (v[b] ^ v[c]) << (32 - turn_b)) & mask
+            words = [words[i] for i in order]
+        chain = [v[i] ^ v[i + 8] for i in range(8)]
+    return b"".join(word.to_bytes(4, "little") for word in chain)
 
 
 def text(path: Path) -> str:
@@ -194,7 +262,8 @@ def boot(name: str, work: Path, smp: int, timeout: float, out: Path | None, bus:
         if out:
             out.mkdir(parents=True, exist_ok=True)
             (out / f"{name}-before.txt").write_text(first, "utf-8")
-    seen = machine(box, box / "disk.img", box / "console", code, smp, case.bus or bus, timeout, case.expect, 0 if SHELL in case.expect else 10)
+    seen = machine(box, box / "disk.img", box / "console", code, smp, case.bus or bus, timeout, case.expect, 0 if SHELL in case.expect else 10,
+                   case.answers)
     missing = [want for want in case.expect if want not in seen] + [f"NOT {bad}" for bad in case.never if bad in seen]
     started = "stage ok" in seen
     ok = not missing and started == case.boots
@@ -209,9 +278,9 @@ def boot(name: str, work: Path, smp: int, timeout: float, out: Path | None, bus:
 
 
 def machine(box: Path, disk: Path, console: Path, code: str | None, smp: int, bus: str, timeout: float,
-            expect: tuple[str, ...], then: float = 0) -> str:
+            expect: tuple[str, ...], then: float = 0, answers: tuple[str, ...] = ()) -> str:
     """Starts a machine until everything expected is on its consoles, then `then` seconds more: a
-    refusal must hold."""
+    refusal must hold. `answers` are typed on its keyboard, each time that a password is asked."""
     console.mkdir()
     serial, e9 = console / "serial.txt", console / "e9.txt"
     cmd = [
@@ -227,14 +296,24 @@ def machine(box: Path, disk: Path, console: Path, code: str | None, smp: int, bu
         "-drive", f"if=none,id=disk0,format=raw,file={disk}",
         *(["-device", "qemu-xhci,id=usb"] if bus == "usb" else []),
         "-device", BUSES[bus].replace("exofs0", "disk0"),
-        "-serial", f"file:{serial}", "-debugcon", f"file:{e9}", "-monitor", "none",
+        "-serial", f"file:{serial}", "-debugcon", f"file:{e9}", "-monitor", "stdio",
     ]
     with (console / "qemu.log").open("wb") as log:
-        qemu = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
+        qemu = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT)
+
+    def press(answer: str) -> None:
+        for key in ["esc"] if answer == "esc" else [*("spc" if letter == " " else letter for letter in answer), "ret"]:
+            qemu.stdin.write(f"sendkey {key} 40\n".encode())
+            qemu.stdin.flush()
+            time.sleep(0.12)
+
     try:
-        deadline = time.time() + timeout
+        deadline, given = time.time() + timeout, 0
         while time.time() < deadline and qemu.poll() is None:
             time.sleep(1)
+            if given < len(answers) and text(serial).count(QUESTION) > given:
+                press(answers[given])
+                given += 1
             if all(want in text(serial) + text(e9) for want in expect):
                 break
         time.sleep(then)

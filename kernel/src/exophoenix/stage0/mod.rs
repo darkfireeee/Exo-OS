@@ -24,29 +24,25 @@ pub mod isolation;
 
 pub use apic_routing::{
     apic_slot, arm_apic_watchdog, build_apic_to_slot_from_real_madt,
-    calibrate_and_store_ticks_per_us, calibrate_apic_timer_via_pit_ch2,
-    init_local_apic_dispatch, send_sipi_once, set_apic_slot, ticks_per_us,
-    watchdog_armed_ms, watchdog_armed_ticks, SendSipiError, TICKS_PER_US,
-};
+    calibrate_and_store_ticks_per_us,
+    init_local_apic_dispatch, ticks_per_us};
+
 pub use features::{
-    detect_apic_mode, init_feature_probe, vmxoff_if_active, BootApicMode, BootFeatures, B_FEATURES,
-};
+    init_feature_probe, vmxoff_if_active, BootApicMode, B_FEATURES};
+
 pub use hardware_scan::{
-    b_device, b_device_count, calc_pool_r3_size, driver_blob_id, enumerate_pci_devices,
-    hash_and_store_madt, hash_madt, madt_hash, parse_facs_from_fadt, parse_stage0_acpi,
-    PciDeviceRecord, Stage0AcpiSnapshot, MAX_B_DEVICES,
-};
+    b_device, b_device_count, enumerate_pci_devices,
+    hash_and_store_madt, parse_stage0_acpi, Stage0AcpiSnapshot};
+
 pub use isolation::{
-    activate_exophoenix_vectors, blocked_domain_id, deactivate_exophoenix_vectors,
-    exophoenix_vectors_active, facs_ro_marked, init_b_tss, init_pool_r3_from_stage0_size,
-    install_b_page_tables, iommu_acs_root_ports, iommu_policy_ready, mark_facs_ro_in_a_pts,
-    pool_r3_alloc_bytes, pool_r3_base_phys, pool_r3_size_bytes, setup_b_idt_with_stubs,
-    setup_b_stack_with_guard_page, setup_iommu_stage0, B_STACK_GUARD_SIZE, B_STACK_SIZE,
-};
+    activate_exophoenix_vectors, blocked_domain_id,
+    init_b_tss, init_pool_r3_from_stage0_size,
+    install_b_page_tables, mark_facs_ro_in_a_pts, setup_b_idt_with_stubs,
+    setup_b_stack_with_guard_page, setup_iommu_stage0};
 
 use core::sync::atomic::Ordering;
-use crate::exophoenix::{sentinel, PhoenixState, PHOENIX_STATE};
-use apic_routing::{CORE_A_SLOT, A_ENTRY_VECTOR, WATCHDOG_DEFAULT_MS};
+use crate::exophoenix::{PhoenixState, PHOENIX_STATE};
+use apic_routing::{WATCHDOG_DEFAULT_MS};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Stage0Summary {
@@ -187,36 +183,4 @@ pub fn stage0_init_all_steps(kernel_a_boot: bool) -> Stage0Summary {
         apic_slots_mapped,
         ticks_per_us,
     }
-}
-
-/// Full Stage0 (1→13): switches to Normal, one-shot SIPI, then sentinel loop.
-pub fn stage0_init() -> ! {
-    let _summary = stage0_init_all_steps(false);
-
-    if !crate::exophoenix::forge::kernel_a_image_provisioned() {
-        log::error!("FORGE: image Kernel A absente — ExoPhoenix désactivé (degraded)");
-        PHOENIX_STATE.store(PhoenixState::Degraded as u8, Ordering::Release);
-        loop {
-            unsafe {
-                crate::arch::x86_64::halt_once();
-            }
-        }
-    }
-
-    let n_cores = crate::arch::x86_64::smp::init::smp_cpu_count();
-    exo_phoenix_ssr::init_core_count(n_cores.min(exo_phoenix_ssr::SSR_MAX_CORES_LAYOUT as u32));
-
-    if let Err(err) = super::ssr::validate_layout_v7() {
-        log::error!("SSR ExoPhoenix v7 invalide après init SMP: {:?}", err);
-        PHOENIX_STATE.store(PhoenixState::Degraded as u8, Ordering::Release);
-        loop {
-            unsafe {
-                crate::arch::x86_64::halt_once();
-            }
-        }
-    }
-
-    PHOENIX_STATE.store(PhoenixState::Normal as u8, Ordering::Release);
-    let _ = send_sipi_once(CORE_A_SLOT, A_ENTRY_VECTOR);
-    sentinel::run_forever()
 }

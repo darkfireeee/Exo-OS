@@ -64,6 +64,11 @@ def copy_tree(tree: Path) -> None:
             continue
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
+    # A module that has become a folder would be there twice.
+    known = {tree / name for name in listed.decode().split("\0") if (REPO / name).is_file()}
+    for old in set(tree.glob("*/**/*.rs")) - known:
+        if old.relative_to(tree).parts[0] != "target":
+            old.unlink()
 
 
 def certificate(work: Path, name: str, ca: str | None, host: str) -> None:
@@ -209,14 +214,9 @@ def works_again(vm: Machine, host: Host, timeout: float = 60, address: str = HOS
 
 
 def kill_and_check(vm: Machine, host: Host, victim: str, address: str = HOST) -> str | None:
-    """Kills a process (`ps` cuts names after 16 characters). None if the network is back."""
+    """Ends a server. None if there is a new one, and the network is back."""
     mark = len(vm.log())
-    pid = re.search(rf"^(\d+)\s+{victim}", vm.run("ps"), re.M)
-    if not pid:
-        return "not running"
-    vm.run(f"kill {pid.group(1)}")
-    time.sleep(1)
-    wrong = works_again(vm, host, address=address)
+    wrong = vm.restart(victim) or works_again(vm, host, address=address)
     if b"cannot register" in vm.log()[mark:]:
         return "a restarted server could not register its name"
     return wrong
@@ -273,10 +273,10 @@ def main() -> int:
             check("TLS server: key in crypto_server, page served",
                   page.startswith("TLSv1.3") and "hello from Exo-OS" in page, page)
             for _ in range(2):
-                out = vm.run("exo phoenix switch")
+                out = vm.admin("switch")
                 wrong = works_again(vm, host) if "switch completed" in out else out
                 check("ExoPhoenix switch: network and policy are back", not wrong, str(wrong))
-            for victim in ("network_server", "net_policy_serve", "crypto_server", "virtio_net_drive"):
+            for victim in ("network_server", "net_policy_server", "crypto_server", "virtio_net_driver"):
                 wrong = kill_and_check(vm, host, victim)
                 check(f"{victim} killed: network and policy are back", not wrong, str(wrong))
             out = vm.run("uptime")

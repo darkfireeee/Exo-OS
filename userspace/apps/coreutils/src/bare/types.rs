@@ -2,7 +2,6 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use core::panic::PanicInfo;
 use exo_syscall_abi as syscall;
 
 
@@ -149,15 +148,5 @@ use exo_syscall_abi as syscall;
         loop {
             core::hint::spin_loop();
         }
-    }
-
-    #[cfg(target_os = "none")]
-    #[panic_handler]
-    fn panic(_info: &PanicInfo) -> ! {
-        unsafe {
-            let msg = b"coreutils: panic\n";
-            let _ = syscall::syscall3(syscall::SYS_WRITE, STDERR, msg.as_ptr() as u64, msg.len() as u64);
-        }
-        exit(125);
     }
 

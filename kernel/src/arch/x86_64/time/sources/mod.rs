@@ -40,7 +40,7 @@
 //   RULE PIT-QEMU-01: Unavailable PIT marked Degraded on QEMU TCG.
 // ════════════════════════════════════════════════════════════════════════════════
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 pub mod hpet;
 pub mod pit;
@@ -51,13 +51,8 @@ pub mod tsc;
 
 /// Common trait for all hardware clock sources.
 pub trait ClockSource {
-    fn name(&self) -> &'static str;
     /// Selection priority: higher -> preferred source.
     fn rating(&self) -> u32;
-    /// Reads the raw counter value (in ticks).
-    fn read(&self) -> u64;
-    /// Frequency in Hz.
-    fn freq_hz(&self) -> u64;
     /// Indicates whether the source is available and functional.
     fn available(&self) -> bool;
 }
@@ -72,29 +67,6 @@ pub enum SourceId {
     PmTimer,
     Pit,
     None,
-}
-
-impl SourceId {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            SourceId::Tsc => "TSC",
-            SourceId::Hpet => "HPET",
-            SourceId::PmTimer => "PM_TIMER",
-            SourceId::Pit => "PIT",
-            SourceId::None => "NONE",
-        }
-    }
-
-    /// Default rating of the source.
-    pub fn default_rating(self) -> u32 {
-        match self {
-            SourceId::Tsc => 400,
-            SourceId::Hpet => 300,
-            SourceId::PmTimer => 200,
-            SourceId::Pit => 50,
-            SourceId::None => 0,
-        }
-    }
 }
 
 // ── Source status ─────────────────────────────────────────────────────────────
@@ -112,21 +84,6 @@ pub enum SourceStatus {
     Untested,
 }
 
-impl SourceStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            SourceStatus::Available => "OK",
-            SourceStatus::Degraded => "DEGRADED",
-            SourceStatus::Unavailable => "UNAVAIL",
-            SourceStatus::Untested => "UNTESTED",
-        }
-    }
-
-    pub fn is_usable(self) -> bool {
-        matches!(self, SourceStatus::Available | SourceStatus::Degraded)
-    }
-}
-
 // ── Source registry ───────────────────────────────────────────────────────────
 
 /// Source registry entry.
@@ -135,16 +92,6 @@ pub struct SourceEntry {
     pub id: SourceId,
     pub status: SourceStatus,
     pub rating: u32,
-}
-
-impl SourceEntry {
-    pub const fn new(id: SourceId) -> Self {
-        SourceEntry {
-            id,
-            status: SourceStatus::Untested,
-            rating: 0,
-        }
-    }
 }
 
 // Global registry of 4 sources.
@@ -236,135 +183,7 @@ pub fn init_sources() {
     write_entry(IDX_PIT, pit_status, pit::PitSource.rating());
 }
 
-// ── Source selection ──────────────────────────────────────────────────────────
-
-/// Returns the best source for TSC calibration (NOT the TSC itself).
-/// Order: HPET > PM Timer > PIT > None.
-pub fn best_source_for_calibration() -> SourceId {
-    if read_entry(IDX_HPET).status.is_usable() {
-        return SourceId::Hpet;
-    }
-    if read_entry(IDX_PMTIMER).status.is_usable() {
-        return SourceId::PmTimer;
-    }
-    if read_entry(IDX_PIT).status.is_usable() {
-        return SourceId::Pit;
-    }
-    SourceId::None
-}
-
-/// Returns the best source for reading time at runtime.
-/// Order: TSC > HPET > PM Timer > PIT.
-pub fn best_runtime_source() -> SourceId {
-    let tsc = read_entry(IDX_TSC);
-    if tsc.status.is_usable() && tsc.rating >= 350 {
-        return SourceId::Tsc;
-    }
-    if read_entry(IDX_HPET).status.is_usable() {
-        return SourceId::Hpet;
-    }
-    if read_entry(IDX_PMTIMER).status.is_usable() {
-        return SourceId::PmTimer;
-    }
-    if read_entry(IDX_PIT).status.is_usable() {
-        return SourceId::Pit;
-    }
-    SourceId::None
-}
-
-/// Reads current value of the requested source (in raw ticks).
-pub fn read_source(id: SourceId) -> u64 {
-    match id {
-        SourceId::Tsc => tsc::rdtsc_read(),
-        SourceId::Hpet => hpet::read(),
-        SourceId::PmTimer => pm_timer::read(),
-        SourceId::Pit => pit::read_latch_ch2() as u64,
-        SourceId::None => 0,
-    }
-}
-
-/// Returns the frequency in Hz of the requested source.
-pub fn source_freq_hz(id: SourceId) -> u64 {
-    match id {
-        SourceId::Tsc => tsc::tsc_freq_hz(),
-        SourceId::Hpet => hpet::freq_hz(),
-        SourceId::PmTimer => pm_timer::freq_hz(),
-        SourceId::Pit => pit::PIT_FREQ_HZ,
-        SourceId::None => 0,
-    }
-}
-
 // ── Health monitoring ─────────────────────────────────────────────────────────
-
-/// Count of performed health checks.
-static HEALTH_CHECK_COUNT: AtomicU64 = AtomicU64::new(0);
-
-/// Performs a cross-check between HPET and PM Timer.
-/// Returns `true` if both sources are consistent (divergence < 1%).
-pub fn source_health_check() -> bool {
-    HEALTH_CHECK_COUNT.fetch_add(1, Ordering::Relaxed);
-
-    let hpet_ok = read_entry(IDX_HPET).status.is_usable();
-    let pm_ok = read_entry(IDX_PMTIMER).status.is_usable();
-
-    if !hpet_ok || !pm_ok {
-        // Not enough sources for cross-verification.
-        return true;
-    }
-
-    // Measure an interval with both sources simultaneously.
-    let hpet_start = hpet::read();
-    let pm_start = pm_timer::read();
-
-    // Wait ~100 µs (approximate measurement via spin_loop).
-    // No real wait here because this function is called periodically.
-    let hpet_end = hpet::read();
-    let pm_end = pm_timer::read();
-
-    let hpet_delta = hpet::delta(hpet_start, hpet_end);
-    let pm_delta = pm_timer::delta(pm_start, pm_end);
-
-    if hpet_delta == 0 || pm_delta == 0 {
-        return true; // Not enough time elapsed.
-    }
-
-    // Convert to nanoseconds for comparison.
-    let hpet_ns = hpet::ticks_to_ns(hpet_delta);
-    let pm_ns = pm_timer::ticks_to_ns(pm_delta);
-
-    if hpet_ns == 0 || pm_ns == 0 {
-        return true;
-    }
-
-    // Divergence in hundredths of % = |hpet_ns - pm_ns| × 10000 / pm_ns.
-    let diff = hpet_ns.abs_diff(pm_ns);
-    let divergence_x100 = (diff as u128 * 10_000) / pm_ns as u128;
-
-    if divergence_x100 > 500 {
-        // Divergence > 5% -> mark HPET as degraded.
-        write_entry(
-            IDX_HPET,
-            SourceStatus::Degraded,
-            read_entry(IDX_HPET).rating,
-        );
-        return false;
-    }
-
-    true
-}
-
-/// Updates status of a source (for dynamic updates).
-pub fn update_source_status(id: SourceId, status: SourceStatus) {
-    let idx = match id {
-        SourceId::Tsc => IDX_TSC,
-        SourceId::Hpet => IDX_HPET,
-        SourceId::PmTimer => IDX_PMTIMER,
-        SourceId::Pit => IDX_PIT,
-        SourceId::None => return,
-    };
-    let current_rating = read_entry(idx).rating;
-    write_entry(idx, status, current_rating);
-}
 
 /// Updates rating of a source (e.g., upgrade TSC after successful calibration).
 pub fn update_source_rating(id: SourceId, rating: u32) {
@@ -377,20 +196,4 @@ pub fn update_source_rating(id: SourceId, rating: u32) {
     };
     let current_status = read_entry(idx).status;
     write_entry(idx, current_status, rating);
-}
-
-/// Returns all registry entries (for diagnostics).
-pub fn all_entries() -> [SourceEntry; NUM_SOURCES] {
-    [
-        read_entry(IDX_TSC),
-        read_entry(IDX_HPET),
-        read_entry(IDX_PMTIMER),
-        read_entry(IDX_PIT),
-    ]
-}
-
-/// Returns the number of usable sources (Available or Degraded).
-pub fn usable_source_count() -> u8 {
-    let entries = all_entries();
-    entries.iter().filter(|e| e.status.is_usable()).count() as u8
 }

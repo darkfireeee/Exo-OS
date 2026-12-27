@@ -5,11 +5,8 @@ edition = "2021"
 license.workspace = true
 publish.workspace = true
 
-# SINGLE source of truth for ExoFS at-rest encryption crypto, shared between the
-# kernel (no_std, x86_64-unknown-none) and the mkfs tool (std). Prevents any
-# kernel↔tool divergence. Does NOT use the chacha20/chacha20poly1305 crates
-# (bare-metal incompatible: LLVM 128-bit split) — pure u32 XChaCha20, BLAKE3
-# MAC, matching the existing kernel primitive.
+# The encryption of ExoFS disks: one source for the kernel, `exo-boot` and `exofs-mkroot`.
+# No `chacha20` crate: it does not compile for the kernel, that has no SSE registers.
 
 [lib]
 path = "src/lib.rs"
@@ -17,7 +14,9 @@ crate-type = ["rlib"]
 
 [dependencies]
 blake3 = { workspace = true }
-argon2 = { workspace = true }
+argon2 = { workspace = true, optional = true }
 
 [features]
-default = []
+default = ["password"]
+# Opens and closes the key of a disk with a password. The kernel does not do it.
+password = ["dep:argon2"]

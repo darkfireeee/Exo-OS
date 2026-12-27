@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::process::core::pid::Pid;
 use crate::process::lifecycle::create::{create_kthread, KthreadParams};
-use crate::process::signal::delivery::send_signal_number_to_pid;
+use crate::process::signal::{default::Signal, delivery::send_signal_number_to_pid};
 use crate::scheduler::core::switch::current_thread_raw;
 use crate::scheduler::core::task::Priority;
 use crate::scheduler::sync::spinlock::SpinLock;
@@ -75,14 +75,13 @@ pub fn create(pid: u32, signal: u8) -> Option<i32> {
 /// Starts a timer at `next` on the monotonic clock, or stops it with 0. Returns its former
 /// state, or `None` if it does not exist.
 pub fn set(pid: u32, id: i32, next: u64, interval: u64) -> Option<Left> {
-    const SIGALRM: u8 = 14;
     let mut alarms = ALARMS.lock();
     let found = alarms.iter().position(|a| a.pid == pid && a.id == id);
     let at = match found {
         Some(at) => at,
         None if id == REAL_TIMER => {
             alarms.try_reserve(1).ok()?;
-            alarms.push(Alarm { pid, id, signal: SIGALRM, next: 0, interval: 0, missed: 0 });
+            alarms.push(Alarm { pid, id, signal: Signal::SIGALRM.number(), next: 0, interval: 0, missed: 0 });
             alarms.len() - 1
         }
         None => return None,
@@ -159,7 +158,6 @@ fn work(_: usize) -> ! {
 /// Starts the thread. Called once at boot.
 pub fn start() {
     let _ = create_kthread(&KthreadParams {
-        name: "alarms",
         entry: work,
         arg: 0,
         target_cpu: 0,

@@ -1,7 +1,7 @@
 //! Futex waiter node, intrusive FIFO hash buckets, SipHash-1-3 keying, and global table.
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use spin::Mutex;
 
 use crate::memory::core::constants::FUTEX_HASH_BUCKETS;
@@ -13,9 +13,6 @@ pub const FUTEX_BITSET_MATCH_ANY: u32 = 0xFFFF_FFFF;
 
 /// Signature of the wake-up function provided by the scheduler.
 pub type WakeFn = fn(tid: u64, code: i32);
-
-#[allow(dead_code)]
-fn nop_wake(_tid: u64, _code: i32) {}
 
 /// A thread waiting on a futex address.
 #[repr(C)]
@@ -260,46 +257,15 @@ impl FutexBucket {
             inner: Mutex::new(BucketInner::new()),
         }
     }
-
-    #[inline]
-    pub fn count(&self) -> u32 {
-        self.inner.lock().count
-    }
 }
 
-#[repr(C)]
+/// What `exo_perf_read` shows.
 pub struct FutexStats {
     pub wait_calls: AtomicU64,
     pub wake_calls: AtomicU64,
-    pub requeue_calls: AtomicU64,
-    pub value_mismatches: AtomicU64,
-    pub timeouts: AtomicU64,
-    pub total_woken: AtomicU64,
-    pub max_bucket_depth: AtomicU32,
 }
 
-impl Default for FutexStats {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl FutexStats {
-    const fn new() -> Self {
-        Self {
-            wait_calls: AtomicU64::new(0),
-            wake_calls: AtomicU64::new(0),
-            requeue_calls: AtomicU64::new(0),
-            value_mismatches: AtomicU64::new(0),
-            timeouts: AtomicU64::new(0),
-            total_woken: AtomicU64::new(0),
-            max_bucket_depth: AtomicU32::new(0),
-        }
-    }
-}
-
-unsafe impl Sync for FutexStats {}
-pub static FUTEX_STATS: FutexStats = FutexStats::new();
+pub static FUTEX_STATS: FutexStats = FutexStats { wait_calls: AtomicU64::new(0), wake_calls: AtomicU64::new(0) };
 
 /// Futex hash table — global singleton (`FUTEX_HASH_BUCKETS = 4096`).
 pub struct FutexHashTable {
@@ -366,6 +332,7 @@ fn siphash13(k0: u64, k1: u64, data: u64) -> u64 {
     v0 ^ v1 ^ v2 ^ v3
 }
 
+#[cfg(test)]
 pub(super) const KERNEL_SPACE_ID: u64 = 0;
 pub(super) const SHARED_SPACE_ID: u64 = 1;
 const PRIVATE_SPACE_BIT: u64 = 1u64 << 63;

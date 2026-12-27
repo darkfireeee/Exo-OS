@@ -81,18 +81,6 @@ pub fn sys_eventfd2(initval: u64, flags: u64, _a3: u64, _a4: u64, _a5: u64, _a6:
     fs_bridge::bridge_result(fs_bridge::fs_eventfd2(initval, flags, pid))
 }
 
-/// `inotify_init1(flags)`.
-pub fn sys_inotify_init1(flags: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
-    stat_inc(SYS_INOTIFY_INIT1);
-    let flags = match checked_u32_sysarg(flags) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    use crate::syscall::fs_bridge;
-    let pid = current_pid_u32();
-    fs_bridge::bridge_result(fs_bridge::fs_inotify_init1(flags, pid))
-}
-
 /// `poll(fds, nfds, timeout)`.
 pub fn sys_poll(fds_ptr: u64, nfds: u64, timeout: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     stat_inc(SYS_POLL);

@@ -1,49 +1,13 @@
-#![cfg_attr(target_os = "none", no_std)]
-
-#[cfg(target_os = "none")]
-extern crate exo_alloc;
-
-#[cfg(target_os = "none")]
-pub use exo_rt;
-
-#[cfg(not(any(target_os = "none", target_os = "exo")))]
+#[cfg(not(target_os = "exo"))]
 pub mod host;
 
-#[cfg(not(any(target_os = "none", target_os = "exo")))]
+#[cfg(not(target_os = "exo"))]
 pub use host::{cat, echo, ls, mkdir, rm, rmdir, touch};
 
-#[cfg(any(target_os = "none", target_os = "exo"))]
+#[cfg(target_os = "exo")]
 pub mod bare;
 
-#[cfg(not(target_os = "none"))]
 pub mod filters;
-
-#[cfg(target_os = "none")]
-#[macro_export]
-macro_rules! exo_command {
-    ($run:path) => {
-        core::arch::global_asm!(
-            ".global _start",
-            "_start:",
-            "xor rbp, rbp",
-            "mov rdi, rsp",
-            "and rsp, -16",
-            "call {entry}",
-            "ud2",
-            entry = sym __exo_coreutils_entry,
-        );
-
-        #[no_mangle]
-        extern "C" fn __exo_coreutils_entry(stack: usize) -> ! {
-            unsafe {
-                let _ = $crate::exo_rt::exo_rt_init_from_stack(stack as *const usize);
-            }
-            let args = unsafe { $crate::bare::Args::from_stack(stack) };
-            let code = $run(&args);
-            $crate::bare::exit(code);
-        }
-    };
-}
 
 #[cfg(target_os = "exo")]
 #[macro_export]

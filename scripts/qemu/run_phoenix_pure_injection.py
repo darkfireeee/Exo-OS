@@ -7,7 +7,7 @@ port 0xE9 log, shell round-trips typed through QMP, and vCPU registers read over
 
 Cases:
   control   no fault: proves the harness and the shell round-trip work
-  switch    voluntary `exo phoenix switch` (SYS_PHOENIX_FORCE): positive control of the cycle
+  switch    voluntary `admin switch` (SYS_PHOENIX_FORCE): positive control of the cycle
   ud2       one vCPU is diverted, inside a system call, to an existing `ud2` of the kernel .text
   pf        one vCPU is diverted, inside a system call, to an unmapped kernel address (#PF)
   deadlock  one vCPU is parked in Ring 0 on a `jmp $` with IF=0; needs --smp 2 or more, and
@@ -48,7 +48,7 @@ import sys
 import tempfile
 import time
 
-from guest import monitor, slide_of
+from guest import answer, monitor, slide_of
 
 KEYS = {
     "\n": ["ret"], " ": ["spc"], "/": ["slash"], ".": ["dot"], "-": ["minus"],
@@ -349,9 +349,15 @@ def cpu_report(gdb: Gdb, sym: Symbols, samples: int = 4) -> list[str]:
 
 
 def voluntary_switch(guest: Guest) -> None:
-    start = len(guest.log())
-    guest.command("exo phoenix switch")
-    if not guest.wait(b"switch completed", 30, start):
+    for _ in range(3):
+        typed: list[int] = []
+        # The prompts before the command are not the answer to it.
+        guest.command("admin switch", lambda: typed.append(len(guest.log())))
+        said = answer(guest, typed[0], 60)
+        # The letters are not shown: one can be lost on a busy host.
+        if b"they are not the same" not in said and b"wrong password" not in said:
+            break
+    if b"switch completed" not in said:
         raise HarnessError("voluntary switch did not complete")
 
 
@@ -423,7 +429,8 @@ def check_user_pointers(guest: Guest, gdb: Gdb, sym: Symbols, target: str, say) 
         out = {"own buffer": path - 0x100, "kernel memory": sym.find("_exo_boot_stack_bottom"),
                "read-only page": rip & ~0xFFF}[name]
         kept = gdb.read(path, 16)
-        gdb.write(path, b"/no/such/file\0\0\0")
+        # One that is there: otherwise the kernel says so, and never looks at the buffer.
+        gdb.write(path, b"/bin/ls".ljust(16, b"\0"))
         before = gdb.read(out, size)
         frame = bytearray(saved)
         # rax = system call number, then rdi, rsi, rdx, r10.
@@ -601,6 +608,8 @@ def main() -> int:
             raise HarnessError("guest never reached the shell")
         if not guest.wait(b"exosh:", 120):
             raise HarnessError("no shell prompt")
+        # The last thing that anybody says at the start: later, it would be in the middle of what is typed.
+        guest.wait(b"Desktop initial frame presented", 30)
         say(f"shell reached after {time.time() - t0:.0f} s")
         time.sleep(5)
         if not any(guest.alive(f"before{i}", 20) for i in range(3)):

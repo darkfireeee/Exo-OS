@@ -4,10 +4,9 @@
 //! Extracted from `security/mod.rs` so the module root stays a thin wiring facade.
 
 use super::{
-    access_control, assert_kernel_integrity, audit_init, blake3_hash, capability, crypto_init,
-    exoargos, exocage, exokairos, exoledger, exonmi, exoseal, integrity_check, integrity_init,
-    mitigations_init, rng_fill,
-};
+    capability, crypto_init,
+    exoargos, exocage, exoledger, exonmi, exoseal, integrity_check, integrity_init,
+    stack_protector};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // FIX-F6 — Production hardening report
@@ -84,15 +83,9 @@ fn exoargos_context_switch_snapshot(tcb: &crate::scheduler::core::task::ThreadCo
 /// 1. **integrity_check** — Must lead: calculates reference hashes of
 ///    `.text/.rodata` while sections are intact (prior to any IRQ).
 /// 2. **capability** — Capability tables, init of revocation mechanism.
-/// 3. **zero_trust** — MLS policy tables, initial trust context.
-/// 4. **crypto** — CSPRNG via RDRAND + ChaCha20.
-/// 5. **isolation** — Domains, sandbox, namespaces, pledge.
-/// 6. **exploit_mitigations** — checks the guard of the stacks; CET if the processor and the kernel can.
-/// 7. **audit** — Ring-buffer logger, installs default rules.
-/// 8. **access_control** — ObjectKind mapping registration (v6, step 18).
-///
-/// `entropy` only counts on a machine without any random generator.
-pub fn security_init(entropy: u64) {
+/// 3. **crypto** — the random generator starts: a machine without one in its processor is told.
+/// 4. **stack_protector** — checks that the guard of the stacks was drawn.
+pub fn security_init() {
     #[inline(always)]
     fn probe(byte: u8) {
         crate::arch::x86_64::debug_e9_byte(byte);
@@ -115,42 +108,24 @@ pub fn security_init(entropy: u64) {
     capability::init_capability_subsystem();
     probe(b'm');
 
-    // Zero Trust policy is lazy-initialized.
     probe(b'n');
 
     crypto_init();
     probe(b'o');
 
-    // Isolation domains/namespaces/sandbox/pledge initialize via their statics.
     probe(b'p');
 
-    mitigations_init();
+    // `kernel_main` draws it, before any other function.
+    assert!(stack_protector::is_drawn());
     probe(b'q');
 
-    audit_init();
     probe(b'r');
 
-    access_control::init();
     probe(b's');
 
     exoledger::exo_ledger_init();
     probe(b't');
 
-    {
-        let mut secret = [0u8; 32];
-        if rng_fill(&mut secret).is_err() {
-            let mut fallback_material = [0u8; 32];
-            let tsc = crate::arch::x86_64::cpu::tsc::read_tsc();
-            fallback_material[0..8].copy_from_slice(&entropy.to_le_bytes());
-            fallback_material[8..16].copy_from_slice(&crate::memory::core::layout::kernel_slide().to_le_bytes());
-            fallback_material[16..24].copy_from_slice(&tsc.to_le_bytes());
-            fallback_material[24..32].copy_from_slice(
-                &(entropy.rotate_left(17) ^ tsc).to_le_bytes(),
-            );
-            secret = blake3_hash(&fallback_material);
-        }
-        exokairos::init_kernel_secret(&secret);
-    }
     probe(b'u');
 
     unsafe {
@@ -175,12 +150,6 @@ pub fn security_init(entropy: u64) {
     }
     warn_if_not_production_hardened();
     probe(b'y');
-}
-
-/// Performs periodic kernel integrity check.
-#[inline]
-pub fn security_periodic_check() {
-    assert_kernel_integrity();
 }
 
 #[cfg(test)]

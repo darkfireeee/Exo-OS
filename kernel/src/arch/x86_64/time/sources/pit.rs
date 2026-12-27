@@ -42,13 +42,10 @@
 // ════════════════════════════════════════════════════════════════════════════════
 
 use super::ClockSource;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 // ── PIT ports ─────────────────────────────────────────────────────────────────
 
-const PIT_CHANNEL0: u16 = 0x40; // Channel 0 (system timer, IRQ0)
-#[allow(dead_code)]
-const PIT_CHANNEL1: u16 = 0x41; // Channel 1 (DRAM refresh, ignored)
 const PIT_CHANNEL2: u16 = 0x42; // Channel 2 (speaker / calibration)
 const PIT_CONTROL: u16 = 0x43; // Control register (OCW)
 const PIT_GATE: u16 = 0x61; // Speaker/gate port for channel 2
@@ -63,52 +60,24 @@ const PIT_GATE61_OUT2: u8 = 1 << 5; // 1 = Channel 2 output is HIGH (end of one-
 
 /// Channel 2, LSB+MSB, Mode 0 (one-shot), Binary.
 const PIT_OCW_CH2_MODE0: u8 = 0xB0;
-/// Channel 0, LSB+MSB, Mode 2 (rate generator), Binary.
-const PIT_OCW_CH0_MODE2: u8 = 0x34;
-/// Channel 2, Latch command (to read current value).
-const PIT_OCW_CH2_LATCH: u8 = 0x80;
 
 // ── Calibration constants ─────────────────────────────────────────────────────
 
 /// PIT frequency in Hz (fixed per ISA 8254 spec).
 pub const PIT_FREQ_HZ: u64 = 1_193_182;
-/// PIT ticks for ≈10ms measurement (PIT_FREQ_HZ / 100 = 11931).
-const PIT_COUNT_10MS: u16 = 11_931;
 /// Fallback TSC bound for awaiting completion of a 10 ms one-shot.
 /// 200 M cycles cover at least 20 ms up to 10 GHz even before calibration.
 const PIT_WAIT_TIMEOUT_FALLBACK_CYCLES: u64 = 200_000_000;
 
-// ── PIT state ─────────────────────────────────────────────────────────────────
-
-/// State of last PIT calibration.
-#[derive(Debug, Clone, Copy)]
-pub struct PitCalibrationResult {
-    /// Estimated TSC frequency via PIT (Hz).
-    pub tsc_hz: u64,
-    /// Measured TSC ticks during PIT_COUNT_10MS PIT ticks.
-    pub tsc_delta: u64,
-    /// `true` if measurement is within confidence bounds.
-    pub valid: bool,
-    /// Quality indicator: 0 (invalid) to 100 (perfect).
-    pub quality: u8,
-    /// Suspected QEMU TCG (blocked PIT or abnormal drift).
-    pub qemu_tcg_suspect: bool,
-}
-
 // ── Globals ───────────────────────────────────────────────────────────────────
 
 static PIT_QEMU_TCG_DETECTED: AtomicBool = AtomicBool::new(false);
-static PIT_LAST_QUALITY: AtomicU32 = AtomicU32::new(0);
-static PIT_CALIBRATION_COUNT: AtomicU64 = AtomicU64::new(0);
 
 // ── PIT ClockSource source ────────────────────────────────────────────────────
 
 pub struct PitSource;
 
 impl ClockSource for PitSource {
-    fn name(&self) -> &'static str {
-        "PIT"
-    }
     fn rating(&self) -> u32 {
         // Reduced rating to 30 if QEMU TCG detected (unreliable signal).
         if PIT_QEMU_TCG_DETECTED.load(Ordering::Relaxed) {
@@ -118,42 +87,8 @@ impl ClockSource for PitSource {
         }
     }
 
-    fn read(&self) -> u64 {
-        // Latch channel 2, read LSB+MSB (down-counter mode).
-        read_latch_ch2() as u64
-    }
-
-    fn freq_hz(&self) -> u64 {
-        PIT_FREQ_HZ
-    }
-
     fn available(&self) -> bool {
         !PIT_QEMU_TCG_DETECTED.load(Ordering::Relaxed)
-    }
-}
-
-// ── PIT read ──────────────────────────────────────────────────────────────────
-
-/// Reads latched value of channel 2 (current count).
-/// Sends latch command then reads LSB+MSB.
-pub fn read_latch_ch2() -> u16 {
-    unsafe {
-        outb_raw(PIT_CONTROL, PIT_OCW_CH2_LATCH);
-        io_delay();
-        let lo = inb_raw(PIT_CHANNEL2);
-        io_delay();
-        let hi = inb_raw(PIT_CHANNEL2);
-        ((hi as u16) << 8) | lo as u16
-    }
-}
-
-/// Reads channel 2 value without latch (reading during operation).
-/// May produce unstable values if counter changes between reads.
-pub fn read_ch2_raw() -> u16 {
-    unsafe {
-        let lo = inb_raw(PIT_CHANNEL2);
-        let hi = inb_raw(PIT_CHANNEL2);
-        ((hi as u16) << 8) | lo as u16
     }
 }
 
@@ -218,168 +153,11 @@ pub fn disable_ch2() {
     }
 }
 
-/// Configures channel 0 in mode 2 (rate generator) with the given divisor.
-/// Divisor 0 = 65536 (max, ≈ 18.2 Hz tick rate).
-pub fn setup_ch0_rate(divisor: u16) {
-    unsafe {
-        outb_raw(PIT_CONTROL, PIT_OCW_CH0_MODE2);
-        io_delay();
-        outb_raw(PIT_CHANNEL0, (divisor & 0xFF) as u8);
-        io_delay();
-        outb_raw(PIT_CHANNEL0, (divisor >> 8) as u8);
-        io_delay();
-    }
-}
-
-// ── Calibration ───────────────────────────────────────────────────────────────
-
-/// Calibrates TSC frequency using PIT channel 2.
-///
-/// Procedure:
-///   1. CLI (caller must have disabled interrupts)
-///   2. Configure channel 2 in one-shot ~10ms (11931 ticks)
-///   3. Read starting TSC (LFENCE + RDTSC)
-///   4. Await OUT2 = HIGH or timeout 200M iters
-///   5. Read ending TSC (RDTSCP + LFENCE)
-///   6. Compute TSC frequency = delta_tsc × PIT_FREQ_HZ / 11931
-///
-/// Returns `None` if PIT does not respond (QEMU TCG) or invalid measurement.
-///
-/// RULE PIT-QEMU-01: function may block on QEMU TCG — caller must
-/// ensure fallback in calibration chain.
-pub fn calibrate_tsc_via_pit() -> Option<u64> {
-    PIT_CALIBRATION_COUNT.fetch_add(1, Ordering::Relaxed);
-
-    let result = run_pit_calibration(PIT_COUNT_10MS);
-    PIT_LAST_QUALITY.store(result.quality as u32, Ordering::Relaxed);
-
-    if result.qemu_tcg_suspect {
-        PIT_QEMU_TCG_DETECTED.store(true, Ordering::Relaxed);
-    }
-
-    if result.valid {
-        Some(result.tsc_hz)
-    } else {
-        None
-    }
-}
-
-/// Executes internal PIT calibration and returns detailed result.
-pub fn run_pit_calibration(count: u16) -> PitCalibrationResult {
-    // Setup channel 2.
-    setup_ch2_oneshot(count);
-
-    // Read start TSC (serialized via LFENCE).
-    let tsc_start = tsc_serialized_start();
-
-    // Await end of one-shot.
-    let done = wait_ch2_done();
-    disable_ch2();
-
-    if !done {
-        // Suspected QEMU TCG (timeout).
-        return PitCalibrationResult {
-            tsc_hz: 0,
-            tsc_delta: 0,
-            valid: false,
-            quality: 0,
-            qemu_tcg_suspect: true,
-        };
-    }
-
-    // Read end TSC (RDTSCP + LFENCE).
-    let tsc_end = tsc_serialized_end();
-    let tsc_delta = tsc_end.wrapping_sub(tsc_start);
-
-    if tsc_delta == 0 {
-        return PitCalibrationResult {
-            tsc_hz: 0,
-            tsc_delta: 0,
-            valid: false,
-            quality: 0,
-            qemu_tcg_suspect: true,
-        };
-    }
-
-    // Compute frequency: tsc_hz = tsc_delta × PIT_FREQ_HZ / count
-    let tsc_hz_raw = (tsc_delta as u128 * PIT_FREQ_HZ as u128 / count as u128) as u64;
-
-    // Validate physical range.
-    let valid = (100_000_000..=10_000_000_000).contains(&tsc_hz_raw);
-
-    // Quality indicator: depends on tsc_delta value.
-    // Too small delta (< 100_000 cycles) -> imprecise measurement.
-    let quality = if !valid {
-        0
-    } else if tsc_delta < 100_000 {
-        30
-    } else if tsc_delta < 1_000_000 {
-        60
-    } else {
-        85 // PIT maximum quality (lower than HPET because less accurate)
-    };
-
-    // QEMU TCG detection: if tsc_hz < 200 MHz -> very likely TCG.
-    let qemu_tcg_suspect = valid && tsc_hz_raw < 200_000_000;
-
-    PitCalibrationResult {
-        tsc_hz: tsc_hz_raw,
-        tsc_delta,
-        valid,
-        quality,
-        qemu_tcg_suspect,
-    }
-}
-
 // ── QEMU detection ────────────────────────────────────────────────────────────
 
 /// Returns `true` if QEMU TCG was detected during PIT calibrations.
 pub fn qemu_tcg_detected() -> bool {
     PIT_QEMU_TCG_DETECTED.load(Ordering::Relaxed)
-}
-
-/// Attempts to detect QEMU TCG via KVM CPUID leaf 0x40000001.
-/// Real KVM: bit 0 of EAX = "KVM_FEATURE_CLOCKSOURCE". TCG: CPUID returns 0.
-pub fn detect_kvm_vs_tcg() -> bool {
-    // Check hypervisor presence.
-    let ecx: u32;
-    unsafe {
-        core::arch::asm!(
-            "xchg {tmp:r}, rbx",
-            "cpuid",
-            "xchg {tmp:r}, rbx",
-            inout("eax") 0x0000_0001u32 => _,
-            inout("ecx") 0u32 => ecx,
-            out("edx") _,
-            tmp = inout(reg) 0u64 => _,
-            options(nostack, nomem)
-        );
-    }
-    if (ecx & (1 << 31)) == 0 {
-        return false;
-    } // No hypervisor.
-
-    // KVM leaf 0x40000001 -> EAX = KVM features.
-    let eax: u32;
-    unsafe {
-        core::arch::asm!(
-            "xchg {tmp:r}, rbx",
-            "cpuid",
-            "xchg {tmp:r}, rbx",
-            inout("eax") 0x4000_0001u32 => eax,
-            inout("ecx") 0u32 => _,
-            out("edx") _,
-            tmp = inout(reg) 0u64 => _,
-            options(nostack, nomem)
-        );
-    }
-    // Bit 0 = KVM_FEATURE_CLOCKSOURCE (real KVM).
-    (eax & 1) != 0
-}
-
-/// Returns quality indicator of last PIT calibration (0-100).
-pub fn last_calibration_quality() -> u8 {
-    PIT_LAST_QUALITY.load(Ordering::Relaxed) as u8
 }
 
 // ── I/O primitives ────────────────────────────────────────────────────────────
@@ -418,27 +196,4 @@ unsafe fn io_delay() {
     unsafe {
         core::arch::asm!("out 0x80, al", in("al") 0u8, options(nostack, nomem));
     }
-}
-
-/// Serialized TSC read (LFENCE before RDTSC).
-#[inline(always)]
-fn tsc_serialized_start() -> u64 {
-    let lo: u32;
-    let hi: u32;
-    unsafe {
-        core::arch::asm!(
-            "lfence",
-            "rdtsc",
-            out("eax") lo,
-            out("edx") hi,
-            options(nostack, nomem)
-        );
-    }
-    ((hi as u64) << 32) | lo as u64
-}
-
-/// Serialized TSC read at end of measurement.
-#[inline(always)]
-fn tsc_serialized_end() -> u64 {
-    super::tsc::read_ordered_with_cpu().0
 }

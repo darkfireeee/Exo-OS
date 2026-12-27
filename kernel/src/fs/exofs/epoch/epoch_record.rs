@@ -10,7 +10,7 @@
 // RULE V-08      : magic verified FIRST before any payload access.
 
 use core::fmt;
-use core::mem::{size_of, MaybeUninit};
+use core::mem::size_of;
 
 use crate::fs::exofs::core::flags::EpochFlags;
 use crate::fs::exofs::core::{
@@ -131,19 +131,6 @@ impl EpochRecord {
         rec
     }
 
-    /// Creates a "zero" record (empty slot — magic = 0, invalid checksum).
-    ///
-    /// Used to initialize/clear a slot.
-    pub fn zeroed() -> Self {
-        let mut rec = MaybeUninit::<Self>::uninit();
-        // SAFETY: EpochRecord is #[repr(C, packed)] composed solely of primitive
-        // types. All-zeros is a valid "empty" state (magic=0 != EXOFS_MAGIC).
-        unsafe {
-            core::ptr::write_bytes(rec.as_mut_ptr() as *mut u8, 0, size_of::<Self>());
-            rec.assume_init()
-        }
-    }
-
     // =========================================================================
     // Serialization / deserialization
     // =========================================================================
@@ -246,45 +233,12 @@ impl EpochRecord {
         EpochId(unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(self.epoch_id)) })
     }
 
-    /// EpochRoot ObjectId.
-    #[inline]
-    pub fn root_oid(&self) -> ObjectId {
-        ObjectId(self.root_oid)
-    }
-
     /// EpochRoot disk offset.
+    #[cfg(test)]
     #[inline]
     pub fn root_offset(&self) -> DiskOffset {
         // SAFETY: buffer of sufficient length, checked before call, repr(C).
         DiskOffset(unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(self.root_offset)) })
-    }
-
-    /// Previous slot offset.
-    #[inline]
-    pub fn prev_slot(&self) -> DiskOffset {
-        // SAFETY: buffer of sufficient length, checked before call, repr(C).
-        DiskOffset(unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(self.prev_slot)) })
-    }
-
-    /// Epoch flags.
-    #[inline]
-    pub fn flags(&self) -> EpochFlags {
-        // SAFETY: buffer of sufficient length, checked before call, repr(C).
-        EpochFlags(unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(self.flags)) })
-    }
-
-    /// TSC timestamp.
-    #[inline]
-    pub fn timestamp(&self) -> u64 {
-        // SAFETY: buffer of sufficient length, checked before call, repr(C).
-        unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(self.timestamp)) }
-    }
-
-    /// Format version.
-    #[inline]
-    pub fn version(&self) -> u16 {
-        // SAFETY: buffer of sufficient length, checked before call, repr(C).
-        unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(self.version)) }
     }
 
     /// True if the epoch has the RECOVERING flag (incomplete previous crash).
@@ -311,14 +265,6 @@ impl EpochRecord {
         EpochFlags(f).contains(EpochFlags::SNAPSHOT)
     }
 
-    /// True if the epoch contains object deletions.
-    #[inline]
-    pub fn has_deletions(&self) -> bool {
-        // SAFETY: buffer of sufficient length, checked before call, repr(C).
-        let f = unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(self.flags)) };
-        EpochFlags(f).contains(EpochFlags::HAS_DELETIONS)
-    }
-
     // =========================================================================
     // Comparison utilities
     // =========================================================================
@@ -329,110 +275,6 @@ impl EpochRecord {
         let self_id = unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(self.epoch_id)) };
         let other_id = { other.epoch_id };
         self_id > other_id
-    }
-
-    /// Returns the record with the largest epoch_id.
-    pub fn newest<'a>(a: &'a Self, b: &'a Self) -> &'a Self {
-        if a.is_newer_than(b) {
-            a
-        } else {
-            b
-        }
-    }
-}
-
-// =============================================================================
-// EpochRecordBuilder — Builder pattern for safely constructing a record
-// =============================================================================
-
-/// Builder to create an EpochRecord step by step.
-///
-/// Validates required fields before producing the final record.
-pub struct EpochRecordBuilder {
-    epoch_id: Option<EpochId>,
-    flags: EpochFlags,
-    timestamp: u64,
-    root_oid: Option<ObjectId>,
-    root_offset: Option<DiskOffset>,
-    prev_slot: DiskOffset,
-}
-
-impl EpochRecordBuilder {
-    /// Creates an empty builder.
-    pub fn new() -> Self {
-        EpochRecordBuilder {
-            epoch_id: None,
-            flags: EpochFlags::default(),
-            timestamp: 0,
-            root_oid: None,
-            root_offset: None,
-            prev_slot: DiskOffset(0),
-        }
-    }
-
-    /// Sets the EpochId (required, must be > 0).
-    pub fn epoch_id(mut self, id: EpochId) -> Self {
-        self.epoch_id = Some(id);
-        self
-    }
-
-    /// Sets the epoch flags.
-    pub fn flags(mut self, f: EpochFlags) -> Self {
-        self.flags = f;
-        self
-    }
-
-    /// Sets the TSC timestamp.
-    pub fn timestamp(mut self, ts: u64) -> Self {
-        self.timestamp = ts;
-        self
-    }
-
-    /// Sets the EpochRoot ObjectId.
-    pub fn root_oid(mut self, oid: ObjectId) -> Self {
-        self.root_oid = Some(oid);
-        self
-    }
-
-    /// Sets the EpochRoot disk offset.
-    pub fn root_offset(mut self, off: DiskOffset) -> Self {
-        self.root_offset = Some(off);
-        self
-    }
-
-    /// Sets the previous slot offset.
-    pub fn prev_slot(mut self, off: DiskOffset) -> Self {
-        self.prev_slot = off;
-        self
-    }
-
-    /// Marks the epoch as committed (adds the COMMITTED flag).
-    pub fn mark_committed(mut self) -> Self {
-        self.flags.set(EpochFlags::COMMITTED);
-        self
-    }
-
-    /// Builds the EpochRecord.
-    ///
-    /// # Errors
-    /// - `InvalidEpochId` if epoch_id is not set or equals 0.
-    /// - `CorruptedStructure` if root_oid or root_offset are missing.
-    pub fn build(self) -> ExofsResult<EpochRecord> {
-        let epoch_id = self.epoch_id.ok_or(ExofsError::InvalidEpochId)?;
-        if epoch_id.0 == 0 {
-            return Err(ExofsError::InvalidEpochId);
-        }
-        let root_oid = self.root_oid.ok_or(ExofsError::CorruptedStructure)?;
-        let root_offset = self.root_offset.ok_or(ExofsError::CorruptedStructure)?;
-
-        Ok(EpochRecord::new(
-            epoch_id,
-            self.flags,
-            self.timestamp,
-            root_oid,
-            root_offset,
-            self.prev_slot,
-        ))
     }
 }
 

@@ -11,18 +11,27 @@
   "linker": "rust-lld",
   "panic-strategy": "abort",
   "disable-redzone": true,
-  "relocation-model": "static",
-  "code-model": "large",
-  "position-independent-executables": false,
+  "relocation-model": "pic",
+  "code-model": "small",
+  "position-independent-executables": true,
   "features": "-sha,-aes",
   "pre-link-args": {
     "ld.lld": [
-      "--no-pie",
-      "--image-base=0x0000010000000000",
+      "--pie",
       "-u",
       "_exo_ring1_entry",
       "-e",
-      "_exo_ring1_entry"
+      "_exo_ring1_entry",
+      "-z",
+      "now",
+      "-z",
+      "separate-loadable-segments",
+      "--pack-dyn-relocs=relr"
     ]
-  }
+  },
+  "static-position-independent-executables": true,
+  "stack-probes": {
+    "kind": "inline"
+  },
+  "relax-elf-relocations": true
 }

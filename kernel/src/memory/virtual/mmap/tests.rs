@@ -118,12 +118,8 @@ fn resolve_mmap_range_and_fixed_noreplace_respect_bounds() {
         .unmap_vma_range_next(VirtAddr::new(0x2000_1000), VirtAddr::new(0x2000_3000))
         .unwrap();
     assert_eq!(
-        unmapped,
-        Some((
-            VirtAddr::new(0x2000_1000),
-            VirtAddr::new(0x2000_3000),
-            VmaBacking::Anonymous
-        ))
+        unmapped.map(|part| (part.start, part.end, part.backing)),
+        Some((VirtAddr::new(0x2000_1000), VirtAddr::new(0x2000_3000), VmaBacking::Anonymous))
     );
     assert!(user_as.verify_vma_range_covered(VirtAddr::new(0x2000_0000), VirtAddr::new(0x2000_1000)));
     assert!(!user_as.verify_vma_range_covered(VirtAddr::new(0x2000_1000), VirtAddr::new(0x2000_3000)));
@@ -301,4 +297,51 @@ fn the_next_area_of_a_range() {
     assert_eq!(next(3, 9), Some((at(3), at(4), false)));
     assert_eq!(next(4, 9), None);
     assert_eq!(user_as.next_area(VirtAddr::new(BASE - 8 * PAGE_SIZE as u64), at(1)).map(|area| (area.0, area.1)), Some((at(0), at(1))));
+}
+
+/// A buffer of a device that moves stays mapped where the kernel does not look when it takes it back.
+#[test]
+fn the_memory_of_a_device_does_not_move() {
+    use crate::memory::virt::vma::{VmaBacking, VmaFlags};
+    let may = super::mremap_brk::may_move;
+    let rw = VmaFlags::READ | VmaFlags::WRITE;
+    assert!(!may(rw | VmaFlags::LOCKED, VmaBacking::Direct));
+    assert!(!may(rw | VmaFlags::IO, VmaBacking::Device));
+    assert!(may(rw, VmaBacking::Anonymous) && may(rw, VmaBacking::Shared) && may(rw, VmaBacking::File));
+}
+
+/// What `RLIMIT_AS` looks at, after areas have come, been cut and gone.
+#[test]
+fn the_size_of_the_memory_of_a_program_is_counted() {
+    let space = UserAddressSpace::new(PhysAddr::new(0), 1);
+    let area = |start: u64, end: u64| {
+        let area = VmaDescriptor::new(VirtAddr::new(start), VirtAddr::new(end), VmaFlags::READ, PageFlags::USER_DATA, VmaBacking::Anonymous);
+        Box::into_raw(Box::new(area))
+    };
+    // SAFETY: new descriptors, that the tree takes.
+    assert!(unsafe { space.insert_vma(area(0x10_000, 0x20_000)) && space.insert_vma(area(0x30_000, 0x32_000)) });
+    assert_eq!(space.mapped_bytes(), 0x12_000);
+    // Its middle, its end, and the whole of the other one.
+    for (start, end, left) in [(0x12_000, 0x14_000, 0x10_000), (0x1f_000, 0x20_000, 0xf_000), (0x30_000, 0x40_000, 0xd_000)] {
+        while space.unmap_vma_range_next(VirtAddr::new(start), VirtAddr::new(end)).unwrap().is_some() {}
+        assert_eq!(space.mapped_bytes(), left);
+    }
+    space.forget_areas(&|| ());
+    assert_eq!(space.mapped_bytes(), 0);
+}
+
+/// The registers of a device are never cached: `mprotect`, there and back, made them ordinary memory.
+#[test]
+fn the_registers_of_a_device_stay_out_of_the_cache() {
+    for caching in [PageFlags::NO_CACHE, PageFlags::WRITE_COMBINING] {
+        let space = UserAddressSpace::new(PhysAddr::new(0), 1);
+        let flags = PageFlags::USER_DATA | PageFlags::PINNED | caching;
+        let area = VmaDescriptor::new(at(0), at(4), RW | VmaFlags::IO, flags, VmaBacking::Device);
+        // SAFETY: a new descriptor, that the tree takes.
+        assert!(unsafe { space.insert_vma(Box::into_raw(Box::new(area))) });
+        for perm in [VmaFlags::NONE, READ, RW] {
+            assert_eq!(change(&space, 1, 3, perm, ProtectBy::Process), Ok(true));
+            assert!(space.every_vma_in(at(0), at(4), |area| area.page_flags.contains(caching | PageFlags::PINNED)), "{perm:?}");
+        }
+    }
 }

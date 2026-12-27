@@ -11,7 +11,7 @@ use crate::arch::x86_64::exceptions::ExceptionFrame;
 #[cfg(exophoenix_resurrection_test)]
 use crate::exophoenix::forge;
 use crate::exophoenix::{ssr, stage0, PhoenixState, PHOENIX_STATE};
-use crate::memory::dma::iommu::{AMD_IOMMU, INTEL_VTD};
+use crate::memory::dma::iommu::INTEL_VTD;
 
 #[cfg(exophoenix_resurrection_test)]
 static TEST_ARMED: AtomicBool = AtomicBool::new(false);
@@ -28,7 +28,6 @@ static RUNTIME_RECOVERY_COUNT: AtomicU64 = AtomicU64::new(0);
 static NMI_RECOVERY_ARMED: AtomicBool = AtomicBool::new(false);
 static NMI_DEADLOCK_BROKEN: AtomicBool = AtomicBool::new(false);
 static NMI_EXECUTED_ON_IST: AtomicBool = AtomicBool::new(false);
-static NMI_RECOVERY_COUNT: AtomicU64 = AtomicU64::new(0);
 #[cfg(exophoenix_resurrection_test)]
 static BOOT_TEST_STARTED: AtomicBool = AtomicBool::new(false);
 
@@ -59,8 +58,6 @@ fn lock_iommu_for_handoff() {
                 INTEL_VTD.flush_iotlb_for_iommu_domain(nic_dom, 0);
             }
         }
-    } else if AMD_IOMMU.is_initialized() && AMD_IOMMU.unit_count() > 0 {
-        core::sync::atomic::fence(Ordering::SeqCst);
     }
 }
 
@@ -144,10 +141,6 @@ pub fn nmi_executed_on_ist() -> bool {
 
 pub fn runtime_recovery_count() -> u64 {
     RUNTIME_RECOVERY_COUNT.load(Ordering::Acquire)
-}
-
-pub fn nmi_recovery_count() -> u64 {
-    NMI_RECOVERY_COUNT.load(Ordering::Acquire)
 }
 
 fn try_runtime_controlled_recovery(reason: &str, frame: &mut ExceptionFrame) -> bool {
@@ -240,7 +233,6 @@ pub fn handle_nmi(frame: &mut ExceptionFrame) -> bool {
         // Zero-lock NMI-safe recovery signaling: clear deadlock barrier so interrupted CPU
         // exits its `cli; pause` deadlock cleanly and completes full mirror heal + ExoLedger P0.
         NMI_DEADLOCK_BROKEN.store(true, Ordering::Release);
-        NMI_RECOVERY_COUNT.fetch_add(1, Ordering::AcqRel);
         set_handoff_flag(ssr::HANDOFF_B_ACTIVE);
         PHOENIX_STATE.store(PhoenixState::Restore as u8, Ordering::Release);
         return true;
@@ -297,8 +289,4 @@ pub extern "C" fn exophoenix_resurrection_landing_pad() -> ! {
     debug_str("[ExoPhoenix] Kernel A relancé depuis image saine\n");
     debug_str("[ExoPhoenix] RESURRECTION_OK\n");
     finish_resurrection_landing_pad()
-}
-
-pub fn recovery_succeeded() -> bool {
-    RECOVERY_SUCCEEDED.load(Ordering::Acquire)
 }

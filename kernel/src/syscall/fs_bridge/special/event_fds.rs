@@ -177,17 +177,17 @@ fn read_signalfd(blob: BlobId, buffer: u64, count: usize, block: bool, pid: u32)
     while done + RECORD <= count {
         // Waits for the first one only.
         let deadline = if block && done == 0 { None } else { Some(0) };
-        let (signal, info) = match wait::wait_for(process, mask, deadline) {
+        let info = match wait::wait_for(process, mask, deadline) {
             Ok(found) => found,
             Err(_) if done != 0 => break,
             Err(wait::WaitEnd::TimedOut) => return Err(FsBridgeError::WouldBlock),
             Err(wait::WaitEnd::Interrupted) => return Err(FsBridgeError::Interrupted),
         };
         let mut record = [0u8; RECORD];
-        for (at, word) in [(0, u32::from(signal)), (8, info.code as u32), (12, info.sender_pid), (16, info.sender_uid), (44, info.value_int as u32)] {
+        for (at, word) in [(0, info.signo), (8, info.code as u32), (12, info.sender_pid), (16, info.sender_uid), (40, info.status as u32)] {
             record[at..at + 4].copy_from_slice(&word.to_le_bytes());
         }
-        record[48..56].copy_from_slice(&info.value_ptr.to_le_bytes());
+        record[72..80].copy_from_slice(&info.address.to_le_bytes());
         copy_to_user((buffer + done as u64) as *mut u8, record.as_ptr(), RECORD).map_err(|_| FsBridgeError::Fault)?;
         done += RECORD;
     }

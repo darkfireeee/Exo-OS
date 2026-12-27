@@ -1,0 +1,206 @@
+# What ExoShield looks for in files (`servers/exo_shield/src/rules.rs` says how to write a rule).
+#
+# Only what is known for sure: a rule that is wrong takes a file from somebody who has done nothing. These lines come from the
+# public descriptions of each family.
+
+rule Test.EICAR
+about the file that everybody uses to try an antivirus: it does nothing
+in any
+text EICAR-STANDARD-ANTIVIRUS-TEST-FILE
+
+# ── Worms that take devices ─────────────────────────────────────────────────
+
+rule Linux.Mirai
+about a worm that takes cameras and routers, one after the other
+in program
+need 2
+text /bin/busybox MIRAI
+text MIRAI: applet not found
+text /dev/misc/watchdog
+text TSource Engine Query
+
+rule Linux.Gafgyt
+about a worm that floods others on command
+in program
+need 3
+text PONG!
+text HOLD Flooding
+text JUNK Flooding
+text UDP Flooding
+text TCP Flooding
+text BOGOMIPS
+text SCANNER ON
+
+rule Linux.Mozi
+about a worm whose members speak to each other
+in program
+need 2
+text Mozi.m
+text Mozi.a
+text /tmp/Mozi
+
+rule Linux.XorDDoS
+about a program that hides, and floods others
+in program
+need 2
+text BB2FA36AAA9541F0
+text /var/run/gcc.pid
+text /lib/libudev.so.6
+
+rule Linux.Tsunami
+about a program that takes its orders from a chat
+in program
+need 3
+text NOTICE %s :TSUNAMI
+text NOTICE %s :Unable to comply.
+text NOTICE %s :UNKNOWN
+text PRIVMSG %s :
+
+# ── Those that use the processor of others ──────────────────────────────────
+
+rule Miner.Stratum
+about works for the money of somebody else
+in program
+need 2
+text stratum+tcp://
+text stratum+ssl://
+text mining.subscribe
+text mining.authorize
+text cryptonight
+text randomx
+
+rule Miner.XMRig
+about works for the money of somebody else
+in program
+need 2
+text xmrig
+text donate-level
+text "algo":"rx/0"
+
+# ── Hostages ────────────────────────────────────────────────────────────────
+
+rule Ransom.Note
+about the letter of those who take files hostage
+in any
+need 3
+text your files have been encrypted
+text Your files have been encrypted
+text All your files are encrypted
+text to decrypt your files
+text .onion
+text Tor Browser
+text bitcoin address
+text private key will be destroyed
+
+rule Ransom.LinuxESXi
+about takes the disks of virtual machines hostage
+in program
+need 2
+text esxcli vm process kill
+text vim-cmd vmsvc/power.off
+text .vmdk
+text esxcli --formatter=csv
+
+# ── Shells given to somebody far away ───────────────────────────────────────
+
+rule Shell.DevTcp
+about gives a shell to somebody far away
+in script
+need 2
+text >& /dev/tcp/
+text bash -i
+text sh -i
+text 0>&1
+
+rule Shell.Python
+about gives a shell to somebody far away
+in script
+text socket.socket(
+text os.dup2(
+text .fileno()
+text pty.spawn(
+
+rule Shell.Perl
+about gives a shell to somebody far away
+in script
+text use Socket;
+text open(STDIN,">&S")
+text open(STDOUT,">&S")
+
+rule Shell.Netcat
+about gives a shell to somebody far away
+in script
+text mkfifo /tmp/
+text /bin/sh -i 2>&1
+text | nc
+
+rule Shell.PHP
+about a page that runs what a visitor sends
+in script
+need 2
+text eval(base64_decode($_
+text @eval($_POST[
+text system($_GET[
+text passthru($_REQUEST[
+
+rule Shell.Meterpreter
+about the tool of those who break in
+in any
+need 2
+text metsrv
+text stdapi_sys_process
+text mettle
+text core_channel_open
+
+# ── Those that hide ─────────────────────────────────────────────────────────
+
+rule Rootkit.Preload
+about hides files and programs from people
+in program
+need 3
+text /etc/ld.so.preload
+text readdir64
+text /proc/%s/cmdline
+text /proc/self/fd/
+text rootkit
+
+rule Rootkit.Diamorphine
+about hides in the kernel of Linux
+in program
+need 2
+text diamorphine
+text hacked_kill
+text hacked_getdents
+
+# ── Those that open the door ────────────────────────────────────────────────
+
+rule Drop.PipeToShell
+about brings a program and starts it without showing it
+in script
+need 3
+text /tmp/ || cd /var/run || cd /mnt
+text wget http://
+text curl -O http://
+text chmod 777
+text rm -rf .
+
+rule Steal.CloudKeys
+about looks for the keys of others
+in script
+need 4
+text .aws/credentials
+text .ssh/id_rsa
+text .docker/config.json
+text .kube/config
+text .git-credentials
+text .netrc
+
+rule Steal.Cookies
+about takes the sessions of a browser
+in program
+need 3
+text cookies.sqlite
+text Login Data
+text logins.json
+text key4.db
+text wallet.dat

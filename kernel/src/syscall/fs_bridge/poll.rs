@@ -1,196 +1,16 @@
 //! # syscall/fs_bridge/poll.rs
 
 #![allow(unused_imports)]
+use crate::security::shares::{Asker, Charge, Kind};
 use super::*;
 use alloc::vec::Vec;
 use core::mem::size_of;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
-use spin::Mutex as SpinMutex;
 
-use crate::fs::exofs::cache::BLOB_CACHE;
-use crate::fs::exofs::core::{BlobId, ExofsError, ObjectId};
-use crate::fs::exofs::path::path_component::{PathComponent, PathComponentBuf};
-use crate::fs::exofs::path::path_index::{
-    PathIndex, PathIndexHeader, PATH_INDEX_MAGIC, PATH_INDEX_VERSION,
-};
-use crate::fs::exofs::path::symlink::{
-    invalidate_symlink, is_valid_symlink_target, register_symlink, SYMLINK_MAX_DEPTH,
-};
+use crate::fs::exofs::core::BlobId;
 use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
-use crate::fs::exofs::syscall::object_store;
-use crate::ipc::core::types::{EndpointId, IpcError};
 use crate::syscall::validation::{copy_from_user, copy_to_user, read_user_typed, write_user_typed};
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Event-driven I/O wait hub & per-blob edge generation tracker
-// ─────────────────────────────────────────────────────────────────────────────
-
-static IO_WAIT_GEN: AtomicU64 = AtomicU64::new(0);
-/// Threads that wait, and what each one waits for. `None`: anything.
-static IO_WAITERS: Mutex<Vec<(u64, Option<BlobId>)>> = Mutex::new(Vec::new());
-static BLOB_EDGE_SEQ: Mutex<Vec<(BlobId, u64)>> = Mutex::new(Vec::new());
-
-/// Monotonic generation counter incremented on every kernel I/O readiness transition.
-#[inline]
-pub fn io_wait_gen() -> u64 {
-    IO_WAIT_GEN.load(Ordering::Acquire)
-}
-
-/// Returns the current edge generation for `blob_id` (used by `EPOLLET`).
-pub fn blob_edge_gen(blob_id: BlobId) -> u64 {
-    BLOB_EDGE_SEQ
-        .lock()
-        .iter()
-        .find(|(b, _)| *b == blob_id)
-        .map(|(_, seq)| *seq)
-        .unwrap_or(0)
-}
-
-/// Removes edge-tracking state when a blob is fully closed and reclaimed.
-pub fn remove_blob_edge(blob_id: &BlobId) {
-    let mut seqs = BLOB_EDGE_SEQ.lock();
-    if let Some(pos) = seqs.iter().position(|(b, _)| b == blob_id) {
-        seqs.swap_remove(pos);
-    }
-}
-
-/// Wakes the threads that wait for `blob_id`, or for anything (`epoll_wait`, `poll`, `select`). `None` wakes all.
-/// If `blob_id` is provided, also advances its per-blob edge sequence for `EPOLLET`.
-pub fn notify_io_event(blob_id: Option<BlobId>) {
-    if let Some(b) = blob_id {
-        let mut seqs = BLOB_EDGE_SEQ.lock();
-        if let Some((_, seq)) = seqs.iter_mut().find(|(id, _)| *id == b) {
-            *seq = seq.wrapping_add(1).max(1);
-        } else if seqs.len() < MAX_BLOB_EDGE_ENTRIES && seqs.try_reserve(1).is_ok() {
-            seqs.push((b, 1));
-        }
-    }
-    IO_WAIT_GEN.fetch_add(1, Ordering::AcqRel);
-    // A few at a time, to wake them without the lock and without memory.
-    loop {
-        let mut woken = [0u64; 16];
-        let count = take_waiters(&mut IO_WAITERS.lock(), blob_id, &mut woken);
-        woken[..count].iter().for_each(|&tcb| crate::scheduler::timer::sleep::wake_sleeping_tcb(tcb));
-        if count < woken.len() {
-            return;
-        }
-    }
-}
-
-/// Moves to `woken` the threads that an event of `blob_id` concerns, and returns how many.
-fn take_waiters(waiters: &mut Vec<(u64, Option<BlobId>)>, blob_id: Option<BlobId>, woken: &mut [u64]) -> usize {
-    let (mut i, mut count) = (0, 0);
-    while i < waiters.len() && count < woken.len() {
-        let (tcb, wanted) = waiters[i];
-        if blob_id.is_none() || wanted.is_none() || wanted == blob_id {
-            waiters.swap_remove(i);
-            woken[count] = tcb;
-            count += 1;
-        } else {
-            i += 1;
-        }
-    }
-    count
-}
-
-/// [`wait_for_io_event`] for a thread that only needs what [`notify_io_event`] says about `blob_id`. Without it, each
-/// byte in a pipe would wake every program that waits for something.
-pub fn wait_for_io_event_of(blob_id: BlobId, observed_gen: u64) -> Result<bool, FsBridgeError> {
-    wait_for_event(Some(blob_id), observed_gen, None, 1_000_000_000)
-}
-
-/// Event-driven wait on `IO_WAIT_HUB` until `IO_WAIT_GEN` changes from `observed_gen`,
-/// `deadline_ns` expires, or a signal interrupts the thread (`FsBridgeError::Interrupted`).
-///
-/// Returns `Ok(true)` if woken or before deadline, `Ok(false)` if `deadline_ns` has elapsed.
-pub fn wait_for_io_event(
-    observed_gen: u64,
-    deadline_ns: Option<u64>,
-    max_slice_ns: u64,
-) -> Result<bool, FsBridgeError> {
-    wait_for_event(None, observed_gen, deadline_ns, max_slice_ns)
-}
-
-/// [`wait_for_io_event`], only for what concerns `wanted` if there is one.
-pub fn wait_for_event(
-    wanted: Option<BlobId>,
-    observed_gen: u64,
-    deadline_ns: Option<u64>,
-    max_slice_ns: u64,
-) -> Result<bool, FsBridgeError> {
-    crate::arch::x86_64::smp::kernel_lock::be_alone();
-    if let Some(dl) = deadline_ns {
-        if crate::scheduler::timer::clock::monotonic_ns() >= dl {
-            return Ok(false);
-        }
-    }
-    let tcb = crate::scheduler::core::switch::current_thread_raw() as u64;
-    if tcb == 0 {
-        let slice = match deadline_ns {
-            Some(dl) => {
-                let now = crate::scheduler::timer::clock::monotonic_ns();
-                if now >= dl {
-                    return Ok(false);
-                }
-                (dl - now).min(max_slice_ns.min(1_000_000))
-            }
-            None => max_slice_ns.min(1_000_000),
-        };
-        if !crate::scheduler::timer::sleep::sleep_ns(slice) {
-            return Err(FsBridgeError::Interrupted);
-        }
-        return Ok(deadline_ns
-            .map(|dl| crate::scheduler::timer::clock::monotonic_ns() < dl)
-            .unwrap_or(true));
-    }
-
-    {
-        let mut waiters = IO_WAITERS.lock();
-        if IO_WAIT_GEN.load(Ordering::Acquire) != observed_gen {
-            return Ok(true);
-        }
-        if !waiters.iter().any(|&(waiter, _)| waiter == tcb) {
-            if waiters.try_reserve(1).is_ok() {
-                waiters.push((tcb, wanted));
-            }
-        }
-    }
-
-    let slice = match deadline_ns {
-        Some(dl) => {
-            let now = crate::scheduler::timer::clock::monotonic_ns();
-            if now >= dl {
-                let mut waiters = IO_WAITERS.lock();
-                if let Some(pos) = waiters.iter().position(|&(waiter, _)| waiter == tcb) {
-                    waiters.swap_remove(pos);
-                }
-                return Ok(false);
-            }
-            (dl - now).min(max_slice_ns)
-        }
-        None => max_slice_ns,
-    };
-
-    let ok = crate::scheduler::timer::sleep::sleep_ns_if(slice, || {
-        IO_WAIT_GEN.load(Ordering::Acquire) == observed_gen
-    });
-
-    {
-        let mut waiters = IO_WAITERS.lock();
-        if let Some(pos) = waiters.iter().position(|&(waiter, _)| waiter == tcb) {
-            waiters.swap_remove(pos);
-        }
-    }
-
-    if !ok {
-        return Err(FsBridgeError::Interrupted);
-    }
-
-    Ok(deadline_ns
-        .map(|dl| crate::scheduler::timer::clock::monotonic_ns() < dl)
-        .unwrap_or(true))
-}
 
 #[inline]
 pub fn set_fdset_bit(set: &mut [u8], fd: usize, present: bool) {
@@ -285,10 +105,28 @@ struct EpollWatch {
 }
 
 pub const MAX_EPOLL_WATCHES_PER_PID: usize = 512;
-pub const MAX_EPOLL_WATCHES_GLOBAL: usize = 8192;
-const MAX_BLOB_EDGE_ENTRIES: usize = 16384;
 
-static EPOLL_WATCHES: Mutex<Vec<EpollWatch>> = Mutex::new(Vec::new());
+/// A watch, and what it costs to its user.
+struct Kept {
+    watch: EpollWatch,
+    _place: Charge,
+}
+
+impl core::ops::Deref for Kept {
+    type Target = EpollWatch;
+
+    fn deref(&self) -> &EpollWatch {
+        &self.watch
+    }
+}
+
+impl core::ops::DerefMut for Kept {
+    fn deref_mut(&mut self) -> &mut EpollWatch {
+        &mut self.watch
+    }
+}
+
+static EPOLL_WATCHES: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
 
 pub fn remove_epoll_watches_for_fd(pid: u32, fd: u32) {
     let mut watches = EPOLL_WATCHES.lock();
@@ -325,7 +163,7 @@ pub fn epoll_has_ready_watch(ep_blob: BlobId, pid: u32) -> bool {
         let mut out = Vec::new();
         for w in watches.iter() {
             if w.pid == pid && w.ep_blob == ep_blob && w.armed && out.try_reserve(1).is_ok() {
-                out.push(*w);
+                out.push(w.watch);
             }
         }
         out
@@ -389,6 +227,7 @@ pub fn fs_epoll_ctl(
     } else {
         None
     };
+    let asker = Asker::of(pid);
     let mut watches = EPOLL_WATCHES.lock();
     let existing_pos = watches
         .iter()
@@ -398,9 +237,7 @@ pub fn fs_epoll_ctl(
             if existing_pos.is_some() {
                 return Err(FsBridgeError::Exists);
             }
-            if watches.len() >= MAX_EPOLL_WATCHES_GLOBAL {
-                return Err(FsBridgeError::NoSpace);
-            }
+            let place = asker.place(Kind::EpollWatches, watches.len()).ok_or(FsBridgeError::NoSpace)?;
             let pid_watches = watches.iter().filter(|w| w.pid == pid).count();
             if pid_watches >= MAX_EPOLL_WATCHES_PER_PID {
                 return Err(FsBridgeError::NoSpace);
@@ -411,7 +248,7 @@ pub fn fs_epoll_ctl(
             watches
                 .try_reserve(1)
                 .map_err(|_| FsBridgeError::NoMemory)?;
-            watches.push(EpollWatch {
+            watches.push(Kept { _place: place, watch: EpollWatch {
                 pid,
                 ep_blob: ep_entry.blob_id,
                 fd,
@@ -420,7 +257,7 @@ pub fn fs_epoll_ctl(
                 armed: true,
                 last_mask: 0,
                 last_edge_gen: 0,
-            });
+            } });
         }
         EPOLL_CTL_MOD => {
             let pos = existing_pos.ok_or(FsBridgeError::NotFound)?;
@@ -499,7 +336,7 @@ pub fn fs_epoll_wait_ns(
             for w in watches.iter() {
                 if w.pid == pid && w.ep_blob == ep_entry.blob_id {
                     if out.try_reserve(1).is_ok() {
-                        out.push(*w);
+                        out.push(w.watch);
                     }
                 }
             }
@@ -601,34 +438,6 @@ pub fn fs_epoll_wait_ns(
     }
 }
 
-/// `inotify_init1(flags)`; event production is a higher layer concern.
-#[inline]
-pub fn fs_inotify_init1(flags: u32, pid: u32) -> Result<i64, FsBridgeError> {
-    if !is_fs_ready() {
-        return Err(FsBridgeError::NotReady);
-    }
-    if flags & !(O_CLOEXEC | O_NONBLOCK) != 0 {
-        return Err(FsBridgeError::Invalid);
-    }
-    let blob_id = next_pseudo_blob(PSEUDO_INOTIFY_TAG);
-    ensure_blob_exists(blob_id)?;
-    let fd = OBJECT_TABLE
-        .open(blob_id, open_flags::O_RDONLY, 0, 0, pid as u64)
-        .map_err(exofs_to_bridge_error)?;
-    if process_has_fd_table(pid) {
-        if let Some(logical_fd) =
-            install_process_fd(pid, fd as u64, fd_table_flags(flags, open_flags::O_RDONLY))
-        {
-            Ok(logical_fd as i64)
-        } else {
-            let _ = OBJECT_TABLE.close(fd);
-            Err(FsBridgeError::NoMemory)
-        }
-    } else {
-        Ok(fd as i64)
-    }
-}
-
 /// `poll(fds, nfds, timeout)`.
 #[inline]
 pub fn fs_poll(fds_ptr: u64, nfds: usize, timeout: i32, pid: u32) -> Result<i64, FsBridgeError> {
@@ -657,13 +466,13 @@ pub fn fs_poll_ns(
         match timeout_ns {
             Some(0) => return Ok(0),
             Some(ns) => {
-                if !crate::scheduler::timer::sleep::sleep_ns(ns) {
+                if !crate::scheduler::timer::sleep::sleep_ns_if(ns, || !crate::scheduler::timer::sleep::is_interrupted()) {
                     return Err(FsBridgeError::Interrupted);
                 }
                 return Ok(0);
             }
             None => loop {
-                if !crate::scheduler::timer::sleep::sleep_ns(1_000_000_000) {
+                if !crate::scheduler::timer::sleep::sleep_ns_if(1_000_000_000, || !crate::scheduler::timer::sleep::is_interrupted()) {
                     return Err(FsBridgeError::Interrupted);
                 }
             },
@@ -845,32 +654,4 @@ pub fn fs_select_ns(
             .map_err(|_| FsBridgeError::Fault)?;
     }
     Ok(ready)
-}
-
-#[cfg(test)]
-mod wait_tests {
-    use super::*;
-
-    #[test]
-    fn an_event_wakes_those_it_concerns() {
-        let (a, b) = (BlobId([1; 32]), BlobId([2; 32]));
-        let all = || vec![(1, Some(a)), (2, None), (3, Some(b)), (4, Some(a)), (5, Some(b))];
-        let woken_by = |event| {
-            let (mut waiters, mut woken) = (all(), [0; 16]);
-            let count = take_waiters(&mut waiters, event, &mut woken);
-            let mut woken = woken[..count].to_vec();
-            woken.sort();
-            assert_eq!(waiters.len() + count, 5);
-            assert!(waiters.iter().all(|(thread, _)| !woken.contains(thread)));
-            woken
-        };
-        assert_eq!(woken_by(Some(a)), [1, 2, 4]);
-        assert_eq!(woken_by(Some(b)), [2, 3, 5]);
-        assert_eq!(woken_by(Some(BlobId([9; 32]))), [2]);
-        assert_eq!(woken_by(None), [1, 2, 3, 4, 5]);
-        // More threads than places: the others stay for the next turn.
-        let (mut waiters, mut woken) = (all(), [0; 2]);
-        assert_eq!(take_waiters(&mut waiters, None, &mut woken), 2);
-        assert_eq!(waiters.len(), 3);
-    }
 }

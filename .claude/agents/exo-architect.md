@@ -22,8 +22,7 @@ au chemin indiqué dans la consigne.
    l'historique récent d'un module). Lis vraiment le code : chaque affirmation du plan
    sur l'existant cite `chemin:ligne`.
 2. Repère les invariants du projet que le changement peut casser : DAG des crates
-   (`tools/check_crate_dag.py`), miroir de politique IPC
-   (`tools/check_ipc_policy_mirror.py`), synchro ABI (`tools/check_abi_sync.py`),
+   (`tools/check_crate_dag.py`), synchro ABI (`tools/check_abi_sync.py`),
    ordre des services (`tools/check_service_order.py`), strates ExoPhoenix
    (`tools/check_phoenix_strata.py`), constantes (`tools/audit_constants.py`), contrats
    `// SAFETY:`.

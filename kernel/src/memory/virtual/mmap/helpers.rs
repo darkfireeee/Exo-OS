@@ -4,6 +4,7 @@ use alloc::boxed::Box;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::memory::core::{PageFlags, VirtAddr, PAGE_SIZE};
+use crate::process::core::pcb::limits;
 use crate::memory::virt::address_space::UserAddressSpace;
 use crate::memory::virt::vma::VmaFlags;
 
@@ -46,10 +47,6 @@ pub type CurrentAsGetterFn = fn() -> *mut UserAddressSpace;
 
 static CURRENT_AS_FN: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 
-pub fn register_current_as_getter(f: CurrentAsGetterFn) {
-    CURRENT_AS_FN.store(f as *mut (), Ordering::Release);
-}
-
 pub(super) fn get_current_user_as() -> Option<*mut UserAddressSpace> {
     let ptr = CURRENT_AS_FN.load(Ordering::Acquire);
     if !ptr.is_null() {
@@ -75,14 +72,42 @@ pub(super) fn get_current_user_as() -> Option<*mut UserAddressSpace> {
     }
 }
 
+/// True if what is written at `address` by the current program is seen by others: shared memory.
+pub fn is_shared_here(address: u64) -> bool {
+    get_current_user_as().is_some_and(|space| {
+        // SAFETY: that of the current process, which lives as long as the system call.
+        let space = unsafe { &*space };
+        space.with_vma(VirtAddr::new(address), |area| area.is_shared()).unwrap_or(false)
+    })
+}
+
+/// The limit `resource` of the current program. Nothing before there is one.
+fn current_limit(resource: u32) -> u64 {
+    use crate::process::core::{pid::Pid, registry::PROCESS_REGISTRY};
+    let thread = crate::scheduler::core::switch::current_thread_raw();
+    // SAFETY: the thread that runs on this CPU.
+    let pid = unsafe { thread.as_ref() }.map(|thread| Pid(thread.pid.0));
+    pid.and_then(|pid| PROCESS_REGISTRY.find_by_pid(pid))
+        .map_or(u64::MAX, |program| program.limit_of(resource))
+}
+
+/// `RLIMIT_AS`: refuses `more` bytes of memory to the current program.
+pub(super) fn room_for_areas(user_as: &UserAddressSpace, more: u64) -> Result<(), MmapError> {
+    let total = user_as.mapped_bytes().saturating_add(more);
+    (total <= current_limit(limits::RLIMIT_AS)).then_some(()).ok_or(MmapError::OutOfVirtualMemory)
+}
+
+/// `RLIMIT_DATA`: the most that the heap of the current program (`brk`) holds.
+pub(super) fn room_for_heap(size: u64) -> Result<(), MmapError> {
+    (size <= current_limit(limits::RLIMIT_DATA)).then_some(()).ok_or(MmapError::OutOfVirtualMemory)
+}
+
 pub(super) const PROT_READ: u32 = 1;
 pub(super) const PROT_WRITE: u32 = 2;
 pub(super) const PROT_EXEC: u32 = 4;
 const KNOWN_PROT: u32 = PROT_READ | PROT_WRITE | PROT_EXEC;
 
 pub(super) const MAP_SHARED: u32 = 0x01;
-#[allow(dead_code)]
-pub(super) const MAP_PRIVATE: u32 = 0x02;
 pub(super) const MAP_FIXED: u32 = 0x10;
 pub(super) const MAP_ANON: u32 = 0x20;
 pub(super) const MAP_FIXED_NOREPLACE: u32 = 0x10_0000;
@@ -94,9 +119,6 @@ impl crate::memory::virt::page_table::FrameAllocatorForWalk for PtAllocOnly {
         flags: crate::memory::AllocFlags,
     ) -> Result<crate::memory::Frame, crate::memory::AllocError> {
         crate::memory::physical::allocator::buddy::alloc_pages(0, flags)
-    }
-    fn free_frame(&self, f: crate::memory::Frame) {
-        let _ = crate::memory::physical::allocator::buddy::free_pages(f, 0);
     }
 }
 
@@ -191,22 +213,6 @@ pub(super) fn rollback_shm_into_process(
         }
     }
     forget_pages(user_as, virt_base, n_pages);
-    free_removed_vma(user_as, virt_base);
-}
-
-pub(super) fn rollback_anon_pages(
-    user_as: &UserAddressSpace,
-    virt_base: VirtAddr,
-    n_pages: usize,
-) {
-    for i in 0..n_pages {
-        let v = VirtAddr::new(virt_base.as_u64().saturating_add((i * PAGE_SIZE) as u64));
-        if let Some(frame) = unsafe { user_as.unmap_page(v) } {
-            // Another thread of the program may already have used it.
-            forget_pages(user_as, v, 1);
-            let _ = crate::memory::physical::allocator::buddy::free_pages(frame, 0);
-        }
-    }
     free_removed_vma(user_as, virt_base);
 }
 

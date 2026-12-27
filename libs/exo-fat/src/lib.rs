@@ -41,6 +41,8 @@ pub enum Error {
     /// A name that the format cannot hold.
     BadName,
     ReadOnly,
+    /// More than the memory can hold.
+    NoMemory,
 }
 
 pub type Result<T> = core::result::Result<T, Error>;

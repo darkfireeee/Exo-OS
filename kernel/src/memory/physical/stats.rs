@@ -36,9 +36,3 @@ pub fn free_bytes() -> usize {
 pub fn total_bytes() -> usize {
     total_pages() * PAGE_SIZE
 }
-
-/// Returns the number of used (allocated) pages.
-#[inline]
-pub fn used_pages() -> usize {
-    total_pages().saturating_sub(free_pages())
-}

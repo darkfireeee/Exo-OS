@@ -104,12 +104,12 @@ pub(super) fn run_exo_doctor() {
     }
 
     // 5. Wayland Compositor Socket (S5B: exo_compositor Strate 2 + fb_server Strate 1)
-    if path_exists_probe(b"/run/wayland-0\0") && ipc_service_online(b"fb_server") {
+    if path_exists_probe(b"/run/user/wayland-0\0") && ipc_service_online(b"fb_server") {
         passed += 1;
         if ipc_service_online(b"exo_compositor") {
-            write_all(b"[PASS] 5. Wayland / Compositor    : /run/wayland-0 ready (exo_compositor -> fb_server)\n");
+            write_all(b"[PASS] 5. Wayland / Compositor    : /run/user/wayland-0 ready (exo_compositor -> fb_server)\n");
         } else {
-            write_all(b"[PASS] 5. Wayland / fb_server     : /run/wayland-0 ready\n");
+            write_all(b"[PASS] 5. Wayland / fb_server     : /run/user/wayland-0 ready\n");
         }
     } else {
         write_all(b"[WARN] 5. Wayland / Compositor    : compositor socket not ready\n");

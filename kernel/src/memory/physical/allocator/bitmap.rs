@@ -148,44 +148,6 @@ impl BitmapAllocator {
         Err(AllocError::OutOfMemory)
     }
 
-    /// Frees a previously allocated frame.
-    pub fn free_frame(&self, frame: Frame) {
-        if !self.initialized.load(Ordering::Acquire) {
-            return;
-        }
-
-        let mut inner = self.inner.lock();
-        let phys = frame.start_address();
-        if phys.as_u64() < inner.phys_start || phys.as_u64() >= inner.phys_end {
-            return;
-        }
-        let pfn = ((phys.as_u64() - inner.phys_start) / PAGE_SIZE as u64) as usize;
-        if pfn >= BOOTSTRAP_MAX_FRAMES {
-            return;
-        }
-        let word = pfn / 64;
-        let bit = pfn % 64;
-        debug_assert!(
-            (inner.bitmap[word] >> bit) & 1 == 1,
-            "free_frame: frame déjà libre (double-free)"
-        );
-        inner.bitmap[word] &= !(1u64 << bit);
-        inner.free_frames += 1;
-        if pfn < inner.next_hint {
-            inner.next_hint = pfn;
-        }
-    }
-
-    /// Returns the number of free frames.
-    pub fn free_frames(&self) -> usize {
-        self.inner.lock().free_frames
-    }
-
-    /// Checks if a frame is free.
-    pub fn is_free(&self, frame: Frame) -> bool {
-        self.tracked_is_free(frame).unwrap_or(false)
-    }
-
     /// End of the memory that this bitmap can give.
     pub fn window_end(&self) -> u64 {
         let inner = self.inner.lock();

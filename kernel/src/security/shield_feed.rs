@@ -1,38 +1,21 @@
-// kernel/src/security/shield_feed.rs
-//
-// ═══════════════════════════════════════════════════════════════════════════════
-// ShieldFeed — security event ring kernel → exo_shield (TIER 3.1)
-// ═══════════════════════════════════════════════════════════════════════════════
-//
-// The NGAV server `exo_shield` (Ring 1) is reactive: it processes EVENT_REPORT
-// and PMC_ANOMALY events sent to it. Without a feed, it is BLIND.
-//
-// This module provides the FEED: the kernel PUSHES (non-blocking, best-effort)
-// security events into a bounded ring; the server DRAINS them via the
-// `SYS_EXO_SHIELD_DRAIN` syscall and feeds them into its engine.
-//
-// DESIGN: ASYNCHRONOUS feed (ring + drain) rather than synchronous IPC per event —
-//   • push cost ≈ short lock + 40-byte copy (never IPC in hot-path);
-//   • no kernel→userspace deadlock (kernel never waits for the server);
-//   • best-effort: if ring is full (server lagging), we DROP and count
-//     (`DROPPED`) — kernel security (capability/zero_trust/exoledger) remains
-//     the authority; the shield is a complementary detection layer.
-//
-// RULE SHIELDFEED-01: `push` NEVER blocks and NEVER panics.
-// RULE SHIELDFEED-02: push sites are REAL security events (capability/IPC/syscall
-//   denials, exec) — already logged elsewhere (exoledger).
-// ═══════════════════════════════════════════════════════════════════════════════
+//! What the kernel tells `exo_shield` (`servers/exo_shield`): who was refused something, who has crashed, who has ended.
+//!
+//! The kernel does not wait for the server, and does not need it: it has refused already. An event is put in a list of 256,
+//! that the server empties by itself (`SYS_EXO_SHIELD_DRAIN`). When the list is full, the new event is lost, and counted.
+//! `push` never blocks and never panics.
 
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
 
 use crate::process::core::pid::PID_BITMAP_WORDS;
 
+/// Where `exo_shield` listens.
+pub const SHIELD_ENDPOINT: u64 = 10;
+
 /// Ring capacity (power of 2). 256 events awaiting drain.
 const RING_SIZE: usize = 256;
 
-/// Event category — mirrors `engine::EventType` on exo_shield side.
-/// Stable values (feed ABI).
+/// Event category: `judge::kind` in `exo_shield`.
 pub mod event_type {
     pub const PROCESS: u8 = 0;
     pub const SYSCALL: u8 = 1;
@@ -56,7 +39,7 @@ pub mod file_refusal {
     pub const NOT_SIGNED: u32 = 3;
 }
 
-/// Threat level — mirrors `engine::ThreatLevel` on exo_shield side.
+/// `judge.rs` in `exo_shield` says how many points each one is worth.
 pub mod severity {
     pub const LOW: u8 = 0;
     pub const MEDIUM: u8 = 1;
@@ -131,8 +114,6 @@ static TAIL: AtomicUsize = AtomicUsize::new(0);
 static SEQ: AtomicU64 = AtomicU64::new(0);
 /// Dropped events (ring full — server lagging or absent).
 static DROPPED: AtomicU64 = AtomicU64::new(0);
-/// Total pushed events.
-static PUSHED: AtomicU64 = AtomicU64::new(0);
 
 /// The processes that exo_shield has heard of, one bit each. Only their end is told: programs that start and end by
 /// thousands must not fill the ring.
@@ -167,7 +148,7 @@ fn share_of_one(severity: u8) -> usize {
 
 /// Pushes a security event to the shield. **Non-blocking, best-effort**:
 /// if ring is full, the newest event is DROPPED (counted), and the answer is false. Never panics
-/// (RULE SHIELDFEED-01). Safe from any non-NMI context.
+/// Safe from any non-NMI context.
 pub fn push(mut ev: ShieldEvent) -> bool {
     let mut ring = RING.lock();
     let head = HEAD.load(Ordering::Relaxed);
@@ -182,16 +163,32 @@ pub fn push(mut ev: ShieldEvent) -> bool {
     ev.seq = SEQ.fetch_add(1, Ordering::Relaxed);
     ring[head % RING_SIZE] = ev;
     HEAD.store(head.wrapping_add(1), Ordering::Release);
-    PUSHED.fetch_add(1, Ordering::Relaxed);
     true
+}
+
+/// Whether `exo_shield` would only throw this away: everything is refused to a program that it has confined, thousands of
+/// times a second if the program insists. What such a program does for its parent (a crash, a door) is still told.
+fn is_known_already(pid: u32, event_type: u8, severity: u8) -> bool {
+    use crate::security::zero_trust::{process_restrictions, restriction_flags::SANDBOX_FULL};
+    severity < severity::CRITICAL
+        && matches!(event_type, event_type::SYSCALL | event_type::IPC | event_type::CAPABILITY | event_type::FILESYSTEM)
+        && process_restrictions(pid) & SANDBOX_FULL != 0
 }
 
 /// Push shortcut (avoids constructing a `ShieldEvent` at call site).
 #[inline]
 pub fn push_event(pid: u32, event_type: u8, severity: u8, opcode: u32, arg0: u64, arg1: u64) {
-    if push(ShieldEvent::new(pid, event_type, severity, opcode, arg0, arg1)) {
+    if !is_known_already(pid, event_type, severity) && push(ShieldEvent::new(pid, event_type, severity, opcode, arg0, arg1)) {
         remember(pid);
     }
+}
+
+/// Who has started this process, if it can be judged for it: a program may have its children do what it does not want to be
+/// seen doing. 0 for `init`, and for the tests of conformity, whose children do everything that is wrong.
+pub fn parent_of(pid: u32) -> u64 {
+    use crate::process::core::{pid::Pid, registry::PROCESS_REGISTRY};
+    let parent = PROCESS_REGISTRY.find_by_pid(Pid(pid)).map(|pcb| pcb.shown_ppid());
+    parent.and_then(|parent| PROCESS_REGISTRY.find_by_pid(parent)).filter(|pcb| !pcb.is_root()).map_or(0, |pcb| pcb.pid.0.into())
 }
 
 /// Tells that `pid` was refused a file.
@@ -203,6 +200,7 @@ pub fn file_refused(pid: u32, why: u32, severity: u8) {
 
 /// Drains up to `out.len()` events into `out`. Returns the number of copied items.
 /// Called by drain syscall (exo_shield server).
+#[cfg(test)]
 pub fn drain(out: &mut [ShieldEvent]) -> usize {
     let n = peek(out);
     advance(n);
@@ -240,22 +238,9 @@ pub fn advance(count: usize) {
     TAIL.store(tail.wrapping_add(step), Ordering::Release);
 }
 
-/// Feed statistics snapshot.
-#[derive(Debug, Clone, Copy)]
-pub struct ShieldFeedStats {
-    pub pushed: u64,
-    pub dropped: u64,
-    pub pending: usize,
-}
-
-pub fn stats() -> ShieldFeedStats {
-    let head = HEAD.load(Ordering::Acquire);
-    let tail = TAIL.load(Ordering::Acquire);
-    ShieldFeedStats {
-        pushed: PUSHED.load(Ordering::Relaxed),
-        dropped: DROPPED.load(Ordering::Relaxed),
-        pending: head.wrapping_sub(tail),
-    }
+/// Events that found no room.
+pub fn dropped() -> u64 {
+    DROPPED.load(Ordering::Relaxed)
 }
 
 #[cfg(test)]
@@ -327,6 +312,31 @@ mod tests {
     }
 
     #[test]
+    fn a_confined_program_fills_nothing_but_hides_nothing_grave() {
+        use crate::security::zero_trust::{quarantine_process, release_process_quarantine};
+        const PID: u32 = 1250;
+        reset();
+        assert!(quarantine_process(PID));
+        let lost = dropped();
+        for _ in 0..10 * RING_SIZE {
+            push_event(PID, event_type::SYSCALL, severity::HIGH, 35, 0, 0);
+            push_event(PID, event_type::FILESYSTEM, severity::LOW, 2, 0, 0);
+        }
+        // A child that has itself confined first must not hide its crash from the count of its parent.
+        push_event(PID, event_type::MEMORY, severity::HIGH, 0xDE, 0, 7);
+        push_event(PID, event_type::SYSCALL, severity::CRITICAL, 1, 0, 0);
+        let mut out = [ShieldEvent::zero(); RING_SIZE];
+        let n = drain(&mut out);
+        let seen: Vec<_> = out[..n].iter().filter(|e| e.pid == PID).map(|e| (e.event_type, e.opcode)).collect();
+        assert_eq!(seen, [(event_type::MEMORY, 0xDE), (event_type::SYSCALL, 1)]);
+        assert_eq!(dropped(), lost);
+        assert!(release_process_quarantine(PID));
+        push_event(PID, event_type::SYSCALL, severity::HIGH, 35, 0, 0);
+        assert_eq!(drain(&mut out), 1);
+        forget(PID);
+    }
+
+    #[test]
     fn drain_empty_returns_zero() {
         reset();
         let mut out = [ShieldEvent::zero(); 4];
@@ -340,7 +350,7 @@ mod tests {
         for i in 0..(RING_SIZE + 32) {
             push_event(i as u32, event_type::MEMORY, severity::LOW, 0, 0, 0);
         }
-        assert!(stats().dropped >= 32, "les surplus doivent être comptés");
+        assert!(dropped() >= 32, "les surplus doivent être comptés");
         // Ring contains at most RING_SIZE events.
         let mut out = [ShieldEvent::zero(); RING_SIZE];
         let n = drain(&mut out);

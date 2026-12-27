@@ -104,7 +104,7 @@ pub fn start() {
     if !fs_bridge::is_fs_ready() {
         return;
     }
-    let _ = create_kthread(&KthreadParams { name: "journal", entry: work, arg: 0, target_cpu: 0, priority: Priority::NORMAL_MIN });
+    let _ = create_kthread(&KthreadParams { entry: work, arg: 0, target_cpu: 0, priority: Priority::NORMAL_MIN });
 }
 
 /// Writes what is left, before the machine is stopped on purpose.

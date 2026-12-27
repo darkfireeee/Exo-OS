@@ -14,8 +14,6 @@
 //! 2. (Alternative) Wake up from the halt loop via IPI wakeup
 //!    if the CPU was only in shallow sleep
 
-use super::super::apic::ipi;
-use super::super::cpu::tsc;
 use crate::arch::x86_64::cpu::topology::MAX_CPUS;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -40,30 +38,6 @@ const _: () = assert!(
     "CPU_ONLINE_MASK mal dimensionné pour MAX_CPUS"
 );
 
-/// Returns `true` if CPU `cpu_id` is online
-#[inline]
-pub fn cpu_is_online(cpu_id: u32) -> bool {
-    let id = cpu_id as usize;
-    if id >= MAX_CPUS {
-        return false;
-    }
-    let word = id / 64;
-    let bit = id % 64;
-    CPU_ONLINE_MASK[word].load(Ordering::Acquire) & (1u64 << bit) != 0
-}
-
-/// Marks a CPU as online
-#[inline]
-pub fn set_cpu_online(cpu_id: u32) {
-    let id = cpu_id as usize;
-    if id >= MAX_CPUS {
-        return;
-    }
-    let word = id / 64;
-    let bit = id % 64;
-    CPU_ONLINE_MASK[word].fetch_or(1u64 << bit, Ordering::AcqRel);
-}
-
 /// Marks a CPU as offline
 #[inline]
 pub fn set_cpu_offline(cpu_id: u32) {
@@ -76,87 +50,7 @@ pub fn set_cpu_offline(cpu_id: u32) {
     CPU_ONLINE_MASK[word].fetch_and(!(1u64 << bit), Ordering::AcqRel);
 }
 
-/// Returns the number of online CPUs
-pub fn online_cpu_count() -> u32 {
-    CPU_ONLINE_MASK
-        .iter()
-        .map(|w| w.load(Ordering::Relaxed).count_ones())
-        .sum()
-}
-
-/// Returns `true` if at least `count` CPUs are online.
-pub fn all_cpus_online(count: u32) -> bool {
-    online_cpu_count() >= count
-}
-
 // ── Online / Offline Transition ───────────────────────────────────────────────
-
-/// Attempts to bring a CPU online
-///
-/// If the CPU was in a halt loop, sends an IPI wakeup.
-/// If the CPU was cold, initiates the INIT+SIPI sequence.
-///
-/// Returns `true` if the CPU is online after 100ms.
-pub fn cpu_online(cpu_id: u32, lapic_id: u32) -> bool {
-    if cpu_is_online(cpu_id) {
-        return true;
-    }
-
-    // Attempt an IPI wakeup first (CPU in shallow halt)
-    ipi::send_ipi_wakeup(lapic_id);
-
-    let deadline = tsc::read_tsc() + tsc::tsc_ms_to_cycles(100);
-    while tsc::read_tsc() < deadline {
-        if cpu_is_online(cpu_id) {
-            return true;
-        }
-        tsc::tsc_delay_us(1000); // 1ms poll
-    }
-
-    // CPU not responding: full boot sequence
-    ipi::send_init_ipi(lapic_id as u8);
-    tsc::tsc_delay_ms(10);
-    ipi::send_startup_ipi(lapic_id as u8, super::init::TRAMPOLINE_PAGE);
-    tsc::tsc_delay_ms(1);
-    ipi::send_startup_ipi(lapic_id as u8, super::init::TRAMPOLINE_PAGE);
-
-    let deadline = tsc::read_tsc() + tsc::tsc_ms_to_cycles(200);
-    while tsc::read_tsc() < deadline {
-        if cpu_is_online(cpu_id) {
-            return true;
-        }
-        tsc::tsc_delay_us(1000);
-    }
-
-    false
-}
-
-/// Takes a CPU offline
-///
-/// Sends an IPI HOTPLUG to target CPU, then awaits its confirmation.
-/// Target CPU calls `hotplug_cpu_halt()` in response.
-///
-/// Returns `true` if the CPU is offline after 500ms.
-pub fn cpu_offline(cpu_id: u32, lapic_id: u32) -> bool {
-    if !cpu_is_online(cpu_id) {
-        return true;
-    }
-    if cpu_id == 0 {
-        return false;
-    } // BSP cannot take itself offline
-
-    ipi::send_ipi_cpu_hotplug(lapic_id);
-
-    let deadline = tsc::read_tsc() + tsc::tsc_ms_to_cycles(500);
-    while tsc::read_tsc() < deadline {
-        if !cpu_is_online(cpu_id) {
-            return true;
-        }
-        tsc::tsc_delay_us(1000);
-    }
-
-    false
-}
 
 /// Hotplug handler called by target AP upon receiving the IPI
 ///
@@ -178,9 +72,4 @@ pub fn hotplug_cpu_halt(cpu_id: u32) -> ! {
             core::arch::asm!("sti\n\thlt\n\tcli", options(nostack, nomem));
         }
     }
-}
-
-/// Returns the bitmask of online CPUs (first 64 CPUs)
-pub fn online_mask() -> u64 {
-    CPU_ONLINE_MASK[0].load(Ordering::Acquire)
 }

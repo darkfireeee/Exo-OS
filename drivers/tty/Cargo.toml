@@ -8,14 +8,5 @@ publish.workspace = true
 [lib]
 path = "src/lib.rs"
 
-[[bin]]
-name = "exo-tty"
-path = "src/main.rs"
-test = false
-bench = false
-
 [dependencies]
 exo_syscall_abi = { package = "exo-srv-rt", path = "../../libs/exo-srv-rt" }
-
-[features]
-default = []

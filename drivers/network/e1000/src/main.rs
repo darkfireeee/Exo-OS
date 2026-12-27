@@ -424,6 +424,7 @@ fn drive(card: &mut impl Card) -> ! {
     /// Vector, then number of the wave to acknowledge.
     const INTERRUPT: i64 = 9;
     let mut request = NetCtrlEnvelope::zeroed();
+    let mut server = syscall::OnlyFrom::new(syscall::SVC_NETWORK_SERVER);
     loop {
         let received = recv(&mut request);
         let payload = request.payload.as_ptr();
@@ -441,6 +442,7 @@ fn drive(card: &mut impl Card) -> ! {
             }
         } else if received > 0 {
             match request.msg_type {
+                kind if !server.accepts(request.sender_pid, kind == NET_CTRL_DRIVER_INIT) => {}
                 // SAFETY: each message is made of plain numbers, and fits in the payload.
                 NET_CTRL_DRIVER_INIT => card.use_pool(unsafe { payload.cast::<DriverInitMsg>().read_unaligned() }),
                 NET_CTRL_MAC_QUERY => card.tell_address(),

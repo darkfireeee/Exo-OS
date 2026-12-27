@@ -7,6 +7,7 @@ mod doctor_metrics;
 mod media_usb;
 mod phoenix_audit;
 mod pkg_compat;
+mod shield;
 mod wayland_probe;
 
 pub use calendar::cmd_calendar;
@@ -58,6 +59,15 @@ pub fn cmd_exo(rest: &[u8], state: &mut ShellState) {
         handle_exo_audit(args);
     } else if bytes_eq(subcmd, b"log") || bytes_eq(subcmd, b"logs") {
         print_exo_logs(args);
+    } else if bytes_eq(subcmd, b"shield") {
+        match crate::util::first_token(args) {
+            (b"scan", path) if !path.trim_ascii().is_empty() => shield::scan(&String::from_utf8_lossy(path.trim_ascii()), state),
+            (b"end", number) => shield::end(&String::from_utf8_lossy(number.trim_ascii()), state),
+            (b"activity", _) => shield::activity(state),
+            _ => shield::show(state),
+        }
+    } else if bytes_eq(subcmd, b"rights") {
+        crate::rights::show(args.trim_ascii(), state);
     } else if bytes_eq(subcmd, b"disk") {
         disk::handle_exo_disk(args);
     } else if bytes_eq(subcmd, b"mount") {
@@ -98,6 +108,11 @@ fn print_exo_help() {
     write_all(b"  search <term>         Search package registry\n");
     write_all(b"  audit [--verify-chain] Verify ExoLedger cryptographic integrity\n");
     write_all(b"  log [--filter <tag>]  Display recent system monitor logs\n");
+    write_all(b"  shield                What ExoShield has seen, and the programs that it holds\n");
+    write_all(b"  rights                What programs were given for ever, and exo rights forget NUMBER\n");
+    write_all(b"  shield activity       What each command has done with files and the network\n");
+    write_all(b"  shield end NUMBER     Ends a program that is held, and gives back the files that it has spoiled\n");
+    write_all(b"  shield scan PATH      Looks for known attacks in a file or a folder\n");
     write_all(b"  disk check|repair     Read the whole disk, name what is damaged, repair what can be\n");
     write_all(b"  wayland, gui, gpu     Inspect Wayland Compositor & VirtIO-GPU status\n");
     write_all(b"  help                  Show this help message\n");

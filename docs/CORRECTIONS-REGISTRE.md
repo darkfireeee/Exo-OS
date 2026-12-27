@@ -60,7 +60,7 @@ Sorties brutes : [avant](avancement/phoenix_pure_injection_2026-12-22/), [après
 - [x] **PHX-02 · CRITICAL · Exécuté — Un `.text` corrompu n'était pas réparé après une faute.**
   *Corrigé :* après une faute, `.text` et `.rodata` sont comparés au miroir et réparés avant qu'une autre tâche ne tourne (`golden_mirror::repair_after_fault()`). Si la réparation est impossible, arrêt franc.
 - [x] **PHX-03 · CRITICAL · Exécuté — Une corruption antérieure à la première bascule devient la référence.**
-  Le miroir est scellé à la première bascule (`handoff.rs:922`) en copiant le `.text` vivant (`golden_mirror.rs:249`). Un code déjà corrompu est donc scellé comme sain.
+  Le miroir est scellé à la première bascule (`handoff/`) en copiant le `.text` vivant (`golden_mirror.rs:249`). Un code déjà corrompu est donc scellé comme sain.
   *Correction :* sceller au démarrage, avant le premier processus utilisateur, et ajouter `heal-cold` comme test de non-régression.
   *Corrigé :* scellement en fin de `kernel_init()`, avant le premier processus utilisateur. Le message de démarrage n'affiche `OK` que si le miroir est complet. `heal-cold` sert de test de non-régression.
 - [x] **PHX-10 · CRITICAL · Exécuté (test unitaire) — Une référence abîmée était recopiée sur du code sain.**
@@ -108,7 +108,7 @@ Sorties brutes : [avant](avancement/phoenix_pure_injection_2026-12-22/), [après
 - [x] **PHX-06 · MAJOR · Exécuté — Un `panic!` Rust arrêtait directement la machine.**
   *Corrigé :* même traitement que PHX-01. `alloc_error_handler` arrête toujours la machine.
 - [ ] **PHX-07 · MAJOR · Lu — Le test F1 ne prouve pas la survie.**
-  `#UD` : la reprise est armée juste avant la faute (`fault_inject.rs:186`) et le gestionnaire saute l'instruction (`resurrection.rs:168`). Blocage : la boucle injectée attend un drapeau que le gestionnaire NMI positionne (`fault_inject.rs:260`), et la NMI est envoyée par le test lui-même.
+  `#UD` : la reprise est armée juste avant la faute (`fault_inject/`) et le gestionnaire saute l'instruction (`resurrection.rs:168`). Blocage : la boucle injectée attend un drapeau que le gestionnaire NMI positionne (`fault_inject/`), et la NMI est envoyée par le test lui-même.
   *Correction :* remplacer F1 par les cas du nouveau banc, déjà disponibles (§1).
 - [ ] **PHX-08 · MAJOR · Lu — Le chemin « reconstruction par la forge » ne peut pas réussir.**
   `register_ring1_driver_reload_hook` (`forge.rs:45`) n'est jamais appelé et la table des pilotes ne contient que `BlobId::ZERO` (`hardware_scan.rs:194`). `reconstruct_kernel_a()` échoue donc dès qu'un périphérique PCI existe.
@@ -193,7 +193,7 @@ Le workflow `ExoOS Audit` n'avait aucun succès sur ses 87 premières exécution
 - [x] **HW-02 · MAJOR · Exécuté — « Refus par défaut » très permissif.** Tout périphérique de classe stockage, réseau, affichage, audio, pont, entrée ou USB pouvait lire et écrire toute la mémoire.
   *Corrigé :* aucun appareil n'est plus laissé libre (`drivers/iommu/confine.rs`). Chacun n'atteint que les pages de son pilote, et rien tant qu'aucun pilote ne l'a pris. Avant de changer de mains, il est arrêté : le micrologiciel peut l'avoir laissé au travail. S'il sort de ses pages, il est coupé, son pilote est arrêté, et le journal le dit.
   *Preuve :* l'appareil hostile `edu` essaie le noyau, la mémoire d'ExoPhoenix et une page rendue (essai F7) ; NVMe, SATA, USB, son et réseau fonctionnent enfermés.
-  *Limite :* Intel VT-d seulement. Le code AMD-Vi existe, mais n'est jamais mis en marche : sur une machine AMD, les appareils ne sont pas enfermés. Un appareil VirtIO sans `iommu_platform` passe à côté de l'IOMMU.
+  *Limite :* Intel VT-d seulement. Il n'y a pas de pilote AMD-Vi : sur une machine AMD, les appareils ne sont pas enfermés. Un appareil VirtIO sans `iommu_platform` passe à côté de l'IOMMU.
 - [x] **HW-03 · MAJOR · Exécuté — Sans passthrough matériel (`ECAP.PT`), la traduction n'était jamais activée.** Seul `tes=0` dans le log le signalait.
   *Corrigé :* la traduction est toujours activée, elle n'a plus besoin de cette fonction. Essayé avec `pt=off`.
 - [x] **HW-23 · MINOR · Exécuté — Trois pilotes demandaient de la mémoire dans le mauvais sens.** USB, son et disques demandaient `0` en croyant dire « dans les deux sens » ; `0` veut dire « l'appareil ne fait que lire ». Sans effet tant que tout était permis ; une fois enfermé, le contrôleur USB était coupé à sa première écriture.
@@ -439,6 +439,177 @@ Le workflow `ExoOS Audit` n'avait aucun succès sur ses 87 premières exécution
   *Corrigé :* 256 Kio en réception, Reno, fragmentation. Essayé contre la pile TCP de Linux, à 20 ms et avec 1 % de pertes : de 0,7 à 8 Mo/s reçus.
 - [x] **NET-03 · MAJOR · Lu — La politique réseau livrée notait les refus sans rien bloquer.**
   *Corrigé :* `config/exonet/pacts.conf` est en mode `enforce`.
+
+---
+
+### Sécurité en tout point (décembre 2026)
+
+Tout le noyau, les serveurs, la crypto, ExoFS, l'espace des programmes et le démarrage ont été relus, l'attaque d'abord. Les attaques vivent dans `VAR-46`, `VAR-47`, `run_user_session_check.py` et `run_verified_boot.py`.
+
+**Plus de compte tout-puissant**
+
+- [x] **SEC-36 · CRITICAL · Exécuté — Tous les programmes tournaient avec l'utilisateur 0**, serveurs compris : un programme pouvait remplacer un serveur, l'arrêter, ou prendre son rôle.
+  *Corrigé :* chaque serveur a son utilisateur, la console celui d'une personne, et l'utilisateur 0 n'a plus aucun pouvoir dans un noyau normal. Le rôle d'un serveur est annoncé par `init` avant son lancement (`SYS_EXO_SERVICE_BEGIN`), et ne passe jamais à un autre programme.
+- [x] **SEC-37 · MAJOR · Exécuté — Changer le système demandait d'être `root`.**
+  *Corrigé :* `admin` donne un jeton à une commande, pour un seul droit (réglages, programmes, disque ou lecture du journal) et 15 minutes au plus. Mot de passe : Argon2id, et une attente après trois erreurs. Un programme de l'utilisateur lancé avec le jeton ne l'a pas.
+- [x] **SEC-38 · MAJOR · Exécuté — Bell-LaPadula et Biba étaient calculés sur des niveaux inventés.**
+  *Corrigé :* le niveau est enregistré avec chaque fichier, et vérifié à chaque ouverture : on ne lit pas plus secret que soi, on n'écrit pas plus sûr que soi (`fs_bridge/rights.rs`).
+- [x] **SEC-39 · MINOR · Exécuté — N'importe quel programme voyait la liste et le temps de travail de tous les autres.** *Corrigé :* un programme voit ceux de son utilisateur ; la console et le bureau montrent tout aux personnes.
+
+- [x] **SEC-48 · MAJOR · Exécuté — Sans `root`, plus personne ne pouvait lire le journal du système ni demander une bascule d'ExoPhoenix.** Trouvé par la vérification complète : 13 bancs supposaient une console toute-puissante, et certains tuaient un serveur sans remarquer que l'ordre était refusé.
+  *Corrigé :* `admin log` et `admin switch`. Les bancs demandent le mot de passe comme une personne, et exigent que le serveur redémarré ait un nouveau numéro.
+
+**Noyau**
+
+- [x] **CPU-17 · CRITICAL · Exécuté — Un programme pouvait faire revenir le noyau à une adresse impossible** (gestionnaire de signal, pile de `rt_sigreturn`), et l'arrêter. *Corrigé :* un seul point de retour, qui vérifie.
+- [x] **MEM-21 · CRITICAL · Exécuté — `clone` avec la mémoire partagée laissait un programme utiliser une mémoire déjà rendue**, et la mémoire partagée anonyme n'était jamais rendue. *Corrigé :* la mémoire a un compteur de propriétaires.
+- [x] **MEM-22 · MAJOR · Lu + test unitaire — Le code du noyau, protégé à son adresse, restait modifiable par la carte de toute la mémoire.** *Corrigé :* il est en lecture seule là aussi (`high_half.rs`, `memory_map.rs`).
+- [x] **MEM-23 · MAJOR · Exécuté — Les programmes étaient toujours aux mêmes adresses**, sans témoin de pile ni tables figées. *Corrigé :* places tirées au sort pour tout (programme, pile, `mmap`, zone de fil), témoins dans chaque programme, tables en lecture seule après le lancement, page de garde sous chaque pile. Le prix, mesuré : aucun. Les commandes étaient compilées sans optimisation, et corriger leurs propres adresses au départ leur prenait 2,4 ms ; compilées comme les serveurs, avec les mêmes vérifications, elles partent plus vite qu'avant (100 lancements : 94 ms, puis 331, puis 63).
+- [x] **SEC-40 · MAJOR · Exécuté — Un jeton retiré pouvait revenir à la vie, et en cacher d'autres**, dans la table des droits. *Corrigé :* une place rendue reste marquée. Test : `a_table_that_has_lost_tokens_still_finds_the_others`.
+- [x] **SEC-41 · MAJOR · Exécuté — Les tables partagées (messages, sockets, verrous, `epoll`) pouvaient être remplies par un seul programme.** *Corrigé :* un quota par programme, et les dernières places gardées pour les services.
+- [x] **SEC-42 · MAJOR · Lu — Sans générateur dans le processeur, les nombres « aléatoires » venaient de l'horloge seule.** *Corrigé :* un seul générateur, nourri aussi par `exo-boot` et par une graine gardée d'un démarrage à l'autre.
+- [x] **SEC-47 · MINOR · Exécuté — Un fichier qui n'est pas un programme répondait `EINVAL`** au lieu de `ENOEXEC`, et le shell lançait des scripts depuis `/tmp`, où rien ne doit se lancer. *Corrigé.*
+
+**Fichiers**
+
+- [x] **FS-45 · CRITICAL · Exécuté — Un dossier pouvait être ouvert en écriture et réécrit**, un lien donnait accès à un fichier du système, et un message mal formé bloquait un socket. *Corrigé.* Attaques : `VAR-46`.
+- [x] **FS-46 · MAJOR · Test unitaire — Les droits d'un objet ouvert par les appels d'ExoFS restaient après sa fermeture**, et l'ouvrir une seconde fois pour lire retirait à la première le droit d'écrire. *Corrigé :* les droits s'ajoutent tant que l'objet est ouvert, et partent avec le dernier fichier (`captable.rs`).
+- [x] **FS-47 · MAJOR · Exécuté — Avec les deux copies du catalogue abîmées, un dossier pouvait perdre son nom** alors que l'autre copie le connaissait : ses fichiers partaient dans `/lost+found`. *Corrigé :* entre deux identifiants, le bon est celui qu'un dossier cite. Test : chaque identifiant abîmé tour à tour.
+- [x] **FS-48 · MINOR · Lu — Les réglages signés n'étaient vérifiés qu'à l'ouverture POSIX.** *Corrigé :* les appels d'ExoFS les vérifient aussi.
+
+**ExoShield**
+
+- [x] **SEC-43 · MAJOR · Lu — La plus grande partie des 27 000 lignes d'ExoShield ne recevait aucune donnée** : l'antivirus avait zéro signature et personne ne lui donnait de fichier ; personne ne consultait son pare-feu, son filtre DNS ni son bac à sable. Seuls le suivi du comportement et le modèle appris entendaient les refus du noyau ; le modèle pouvait enfermer un programme sans que rien ne dise pourquoi. Les règles restantes punissaient aussi le shell pour les erreurs de ses enfants. *Corrigé :* environ 900 lignes, une règle par danger réel (`judge.rs`) : portes du réseau essayées une à une, plantages en série, shell branché sur le réseau, programme non signé. Les points s'oublient avec le temps, les serveurs ne sont jamais punis pour autrui, et `exo shield` montre pourquoi un programme est enfermé.
+- [x] **SEC-49 · MINOR · Exécuté — Un programme enfermé qui insistait faisait compter des milliers d'événements « perdus »**, ce qui faisait croire à une attaque cachée. *Corrigé :* le noyau ne répète plus à ExoShield ce qu'il sait déjà ; un plantage ou un acte grave est toujours dit. Test : `a_confined_program_fills_nothing_but_hides_nothing_grave`.
+
+**Serveur de chiffrement**
+
+- [x] **SEC-50 · MAJOR · Exécuté — Les clés d'avant une bascule d'ExoPhoenix pouvaient rester valables après elle.** Le noyau attendait 500 ms la réponse du serveur, puis retirait le jeton de son ordre : un serveur lent, ou une boîte de messages remplie exprès, et l'ordre d'oublier les clés était refusé.
+  *Corrigé :* l'ordre garde son jeton, et passe avant tout ce qui arrive après lui. Un serveur qui en laisse deux sans réponse, qui refuse, ou qu'on ne peut pas joindre est arrêté avec ses clés, et `init` en lance un autre (`renew_keys`, `handoff.rs`). Attaque : test F6 d'ExoPhoenix.
+
+**Réseau et pilotes**
+
+- [x] **SEC-44 · MAJOR · Test unitaire — Un programme entendait tous les inconnus du réseau** dès qu'il ouvrait un port UDP. *Corrigé :* il entend ceux à qui il a le droit d'écrire ; les autres seulement s'il a le droit d'écouter (`PolicyGate::may_hear`).
+- [x] **SEC-45 · MINOR · Lu — Les pilotes des cartes réseau obéissaient à tout service.** *Corrigé :* au serveur réseau seulement (`OnlyFrom`).
+- [x] **SEC-46 · MINOR · Lu — Le terminal du bureau affichait des adresses réseau inventées**, et un programme sans fin le bloquait. *Corrigé.*
+
+**Ce que les programmes font avec leurs droits**
+
+ExoShield n'entendait que les refus. Or un programme qui prend en otage les fichiers d'une personne utilise les droits de cette personne : rien ne lui est refusé. Banc : `scripts/qemu/run_ngav_check.py`, 27 attaques avec 60 fichiers chacune, dont quatre sur une clé USB.
+
+- [x] **SEC-51 · CRITICAL · Exécuté — Un rançongiciel prenait tous les fichiers d'une personne, sans une alerte.** *Corrigé :* le noyau compte ce que chaque commande fait avec tout ce qu'elle lance, et regarde trois petits morceaux de chaque fichier avant et après, dont deux à des endroits secrets (`kernel/src/security/activity`). Après six fichiers perdus, l'appel suivant attend le regard d'ExoShield, qui arrête la commande sur place ; une personne décide. Chiffrement sur place, à côté, dans un autre dossier, par la mémoire, par les appels d'ExoFS, par des enfants, en partie, déguisé en image ou en texte, vidage : toutes sont vues, sur le disque comme sur une clé USB.
+- [x] **SEC-52 · CRITICAL · Exécuté — Les fichiers perdus avant l'arrêt l'étaient pour toujours.** *Corrigé :* le noyau garde en mémoire ce que chaque fichier était, avec son propriétaire et ses niveaux (`activity/before.rs`). `exo shield end` arrête le programme et rend les fichiers.
+- [x] **SEC-53 · MAJOR · Exécuté — Rien ne regardait le contenu des fichiers.** *Corrigé :* une base de règles signée avec le système (`config/exoshield/rules`). Un fichier dangereux est fermé à tout le monde, même après un redémarrage ; un programme étranger au système attend ce contrôle avant de démarrer.
+- [x] **SEC-54 · MAJOR · Exécuté — Un programme pouvait lire tous les fichiers et les envoyer**, s'il avait le droit de sortir ou en passant par un autre programme de la machine. *Corrigé :* il est arrêté dès 64 Kio envoyés.
+- [x] **SEC-57 · MAJOR · Exécuté — Une attaque qui connaît les règles restait sous chaque seuil** : un peu de chiffrement, un peu de vidage, un peu d'envoi. *Corrigé :* un petit modèle appris sur 2 494 commandes réellement lancées dans Exo-OS (`tools/ngav`). Sur des commandes jamais vues, il trouve 97 % des attaques quand les règles en trouvent 75 %, sans retenir aucune des 2 041 commandes honnêtes. Limite : ces commandes sont celles d'un banc d'essai.
+- [x] **SEC-58 · MAJOR · Lu + exécuté — Un autre programme pouvait relancer celui qu'ExoShield retient**, avec `SIGCONT`. *Corrigé :* seule une personne le peut (`exo shield end`, ou `admin release` avec le mot de passe).
+- [x] **SEC-59 · MAJOR · Lu — Le bureau montrait une sécurité qui n'existait pas** : une « élévation administrateur » accordée d'un clic sans mot de passe, un pare-feu par application qui n'agissait sur rien, une clé matérielle imaginaire, des badges écrits en dur. *Corrigé :* tout cela est retiré. Les réglages disent ce qu'ExoShield retient et a vu, et qui a le droit de sortir sur le réseau.
+- [x] **SEC-60 · MAJOR · Lu — L'écran verrouillé s'ouvrait avec la touche Entrée.** *Corrigé :* il demande le mot de passe de l'administrateur, que `init` vérifie. Sans mot de passe choisi, il le dit.
+- [x] **SEC-61 · MAJOR · Lu — Au bureau, un programme retenu par ExoShield semblait planté**, sans explication. *Corrigé :* une fenêtre dit lequel et pourquoi, avec un bouton qui le termine et rend les fichiers.
+- [x] **SEC-55 · MAJOR · Exécuté — Sur un système signé, le mot de passe de l'administrateur était oublié aussitôt choisi** : `admin` ne servait à rien. *Corrigé :* il est gardé dans `/var/lib/exo`. Un fichier illisible n'est pas pris pour une absence de mot de passe.
+- [x] **SEC-56 · MINOR · Lu — Un programme nommé avec des caractères de commande pouvait changer l'écran de `exo shield`** et le journal. *Corrigé.*
+- [x] **MEM-24 · CRITICAL · Exécuté — Les pages des fichiers partagés par `mmap` n'étaient jamais rendues.** Un programme sans droit usait la mémoire de la machine, même après sa fin, et ralentissait le noyau à chaque page : l'attaque ne répondait plus en 90 s. *Corrigé :* elles reviennent dès que personne ne les montre, et une table triée les retrouve. Attaque : `VAR-48`, 23 s et toute la mémoire rendue.
+- [x] **SYS-12 · MAJOR · Exécuté — `SIGSTOP` n'arrêtait qu'un fil, et le parent n'en savait rien** : le shell restait bloqué. *Corrigé :* tous les fils s'arrêtent, `wait` le dit (`WUNTRACED`, `WCONTINUED`). Attaque : `VAR-49`.
+- [x] **SYS-13 · MINOR · Exécuté — `ls` d'un fichier répondait par une erreur.** *Corrigé.*
+
+**Zero Trust par fichier, réponses gardées, copies sur disque (26 décembre 2026)**
+
+- [x] **SEC-62 · CRITICAL · Exécuté — Un programme lancé par une personne avait tous ses fichiers.** *Corrigé :* il a ceux que la commande nomme et ceux qu'il fait. Pour un autre, il est arrêté et la personne répond : non, oui, le dossier, ou toujours. La liste est dans le noyau, fermée au démarrage du programme, et ne fait que rétrécir dans ce qu'il lance. Attaques : `VAR-50` pousse 45 portes, `run_given_files_check.py` a une personne qui répond. Voir [`docs-en/security/file-tokens.md`](../docs-en/security/file-tokens.md).
+- [x] **SEC-63 · MAJOR · Exécuté — Un programme ajouté par l'administrateur passait pour un programme du système** : il gardait le jeton de l'administrateur, et `exo_shield` ne le lisait pas avant son démarrage. *Corrigé :* seuls ceux de l'image du système ont cette confiance.
+- [x] **SEC-64 · MAJOR · Exécuté — Un travail honnête qui ressemble à une attaque était arrêté chaque fois.** *Corrigé :* `admin release N always`. La réponse vaut pour un contenu : l'empreinte du programme ou du script, et de ce qui l'a lancé. Un autre script du même nom est arrêté. `exo rights` les montre et les reprend.
+- [x] **SEC-65 · CRITICAL · Exécuté — Une coupure de courant avant la réponse faisait perdre les fichiers.** *Corrigé :* les copies partent dans le même enregistrement que les dégâts. Attaque : une coupure à chaque bloc de chaque enregistrement, dans le désordre et au milieu d'un bloc (`test_held.rs`), puis trois fois sur la machine.
+- [x] **SEC-66 · MAJOR · Exécuté — Ce qu'une personne avait réécrit après l'attaque était écrasé quand l'ancien fichier revenait.** *Corrigé :* l'ancien revient à côté, sous le nom `fichier.before`.
+- [x] **SEC-67 · MAJOR · Lu — La dix-septième commande retenue faisait oublier la première**, avec les copies de ses fichiers. *Corrigé :* c'est la nouvelle qui se termine, et ses fichiers reviennent.
+- [x] **SEC-68 · MINOR · Exécuté — Un numéro de processus qui ressert menait à l'ancienne commande** : la nouvelle n'était pas retenue. *Corrigé :* la dernière qui a ce numéro.
+- [x] **SEC-69 · MINOR · Lu — `ls -l` et `stat` montraient des droits, des jetons et des signatures inventés** à partir du genre de fichier. *Corrigé :* les vrais droits et le vrai propriétaire.
+- [x] **SYS-14 · MAJOR · Exécuté — `wait` d'un programme qui n'est pas l'enfant de celui qui attend ne répondait jamais.** *Corrigé :* `ECHILD`. Attaque : `VAR-49`.
+- [x] **SYS-15 · MAJOR · Exécuté — `kill -9` reçu juste avant de s'endormir n'arrêtait le programme qu'à la fin de son sommeil.** Rare (une fois sur douze sous charge), trouvé par `VAR-49`. *Corrigé :* un signal arrivé avant compte comme un signal arrivé pendant, pour `nanosleep`, `clock_nanosleep`, `poll` et les attentes de fichiers.
+- [x] **SEC-70 · MAJOR · Lu — Un fichier refait par une personne là où un programme avait fait le sien passait pour celui du programme** : même chemin, même numéro. *Corrigé :* quand un fichier disparaît, il n'est plus à personne. Attaque : `VAR-50`.
+- [x] **SEC-71 · CRITICAL · Lu, puis exécuté — Un programme pouvait emboîter les listes de fichiers sans fin** (`exo_files`), user la mémoire du noyau et sa pile quand elles partaient toutes. *Corrigé :* 32 au plus ; au-delà, rien du tout. Attaque : `VAR-50` en demande 200 000.
+- [x] **SEC-72 · MAJOR · Lu, puis exécuté — Une touche tapée avant la question y répondait.** Un script demandait un mot, puis ouvrait un fichier. *Corrigé :* une réponse ne compte qu'après 0,7 s sans aucune touche (un simple délai ne suffisait pas : sur une machine chargée, les touches arrivent en retard) ; de même pour un clic au bureau, qui montre maintenant le chemin entier.
+- [x] **SEC-73 · MAJOR · Lu — Une réponse « toujours » coupait toute surveillance de la commande** : un programme accepté pour ses envois pouvait ensuite chiffrer des fichiers. *Corrigé :* une réponse vaut pour une raison, et les copies sont gardées.
+- [x] **SEC-74 · MAJOR · Exécuté — Un enregistrement pendant la remise des fichiers oubliait les copies** ; une coupure à ce moment les perdait. *Corrigé :* chaque copie reste jusqu'au retour de son fichier.
+- [x] **SEC-75 · MINOR · Exécuté — Un fichier qui ne pouvait pas revenir était oublié** (disque plein, dossier disparu). *Corrigé :* il revient à côté si c'est possible, sinon il attend que la personne fasse de la place et recommence.
+- [x] **SEC-76 · MAJOR · Exécuté — Quand l'attaque avait effacé aussi les dossiers, les fichiers ne revenaient pas** : la remise cherchait un lien piégé sur un chemin qui n'existait plus. *Corrigé :* les dossiers sont refaits, réservés à leur propriétaire, et un lien mis à leur place est toujours refusé.
+
+**Code retiré**
+
+- [x] **Le noyau passe de 260 000 à 149 000 lignes.** Tout ce que rien n'appelait est parti, avec 13 bibliothèques externes ; le compilateur a fait la liste, et chaque test retiré a été rapproché de la fonction disparue qu'il testait. Sont partis aussi : les pilotes NVMe, SATA et VGA jamais lancés (le noyau a les siens), `fat_server`, `ext_server`, et 186 vieux scripts de débogage.
+
+**Limites connues**
+
+- Un programme qui peut lire un fichier et sortir sur le réseau peut l'envoyer : ExoShield le retient s'il en envoie beaucoup, pas pour un seul.
+- Les copies s'arrêtent à 4 Mio par fichier, 1 Mio sur une clé USB. Celles d'une clé restent en mémoire.
+- Les serveurs rangent encore des objets sous le numéro d'un processus. Il ne ressert qu'après 32 768 autres, et seuls les services peuvent leur écrire.
+- Une promesse de `pledge` faite après l'ouverture d'un socket ne ferme pas ce socket.
+- Un programme peut afficher une fausse question de mot de passe : rien ne la distingue de celle du shell.
+- Les clés de protection (`exoveil.rs`) et les piles fantômes (`exocage.rs`) ne protègent encore aucune page.
+
+### Ordonnanceur, processus, messages : tout ce qui est écrit sert-il ? (27 décembre 2026)
+
+Chaque module a été relu avec une question : qui l'appelle, et que se passe-t-il si un programme s'en sert contre le système ? Les
+attaques sont `VAR-51` (vies des programmes), `VAR-52` (mémoire), `VAR-53` (messages), `VAR-54` (fichiers) et `VAR-55` (appels qui durent).
+
+**Ordonnanceur et processus**
+
+- [x] **CPU-18 · CRITICAL · Exécuté — `SCHED_IDLE` faisait disparaître un programme pour toujours.** N'importe qui pouvait le demander pour un programme de la même personne, bureau compris ; `kill -9` n'y changeait rien. *Corrigé :* il passe en dernier, mais il passe. Attaque : `VAR-51 last`.
+- [x] **CPU-19 · CRITICAL · Exécuté — 256 programmes qui attendent leurs enfants figeaient la machine.** Le 257ᵉ tournait sans fin avec le verrou du noyau. *Corrigé :* la place de celui qui attend est sur sa propre pile, il n'y a plus de table à remplir. Attaque : `VAR-51 line`, 300 programmes à la file.
+- [x] **CPU-20 · CRITICAL · Lu — Un programme réveillé par un signal laissait sa place dans la file d'attente**, réutilisée après sa mort (écriture dans une mémoire rendue). *Corrigé :* chacun retire la sienne en partant.
+- [x] **CPU-21 · MAJOR · Lu — Un programme ajouté pouvait ralentir tous les autres** (`setpriority`, `sched_setaffinity`…). *Corrigé :* même règle que `kill` : il n'agit que sur sa propre commande.
+- [x] **CPU-22 · MINOR · Lu — `SCHED_DEADLINE` était accepté sans rien garantir.** *Corrigé :* refusé ; `scheduler_server` donne la plus haute priorité temps réel à la place.
+- [x] **CPU-23 · MAJOR · Exécuté — Un programme payait le temps où toute la machine était arrêtée.** Après un gel de 2 s de l'ordinateur hôte, celui qui avait le cœur attendait 2 s pour chacun des autres : 7,5 s mesurées avec cinq programmes par cœur. Un ordinateur portable mis en veille avec sa machine virtuelle aurait bloqué un programme par cœur pendant des heures. *Corrigé :* un relevé du temps coûte au plus 50 ms (`scheduler/core/switch/current.rs`), et une horloge qui recule ne coûte rien. *Trouvé par* VAR-30, qui a échoué une fois : 10,2 s d'attente.
+- [x] **CPU-24 · MINOR · Exécuté — Un programme pouvait rester sur un cœur qu'il venait de quitter** (`sched_setaffinity`). Il change de cœur en dormant 0,1 ms ; sur un ordinateur très chargé, ce sommeil était fini avant d'avoir commencé. *Corrigé :* il recommence, plus longtemps à chaque fois. *Trouvé par* VAR-42, une fois sur un audit.
+- [x] **SYS-16 · MAJOR · Exécuté — `SIG_DFL` voulait dire « meurs » pour tous les signaux** : après `signal(SIGCHLD, SIG_DFL)`, la fin d'un enfant tuait le parent. *Corrigé :* c'est l'action normale de chaque signal. Attaque : `VAR-51 default`.
+- [x] **SYS-17 · MAJOR · Exécuté — Un `execve` depuis un programme à plusieurs fils le marquait comme tué**, et un `kill -9` arrivé à ce moment était perdu. *Corrigé.* Attaque : `VAR-51 exec`.
+- [x] **SYS-18 · MAJOR · Lu — Chaque fil refusé coûtait 2,7 Kio au noyau, sans limite.** *Corrigé :* tout est rendu, et une personne qui a beaucoup de fils laisse de la place aux autres.
+- [x] **SYS-19 · MAJOR · Exécuté — Les signaux perdaient leur expéditeur, leur ordre et parfois leur destinataire** (envoyés à un fil qui les bloque). *Corrigé :* une file par fil, 4 Kio au lieu de 57 ; l'ordre de finir passe avant tout. Attaque : `VAR-51 stop order`.
+- [x] **SYS-20 · MINOR · Exécuté — `waitid`, `SA_RESTART`, `PR_SET_PDEATHSIG`, `SA_NOCLDWAIT`, `times` et les horloges de temps processeur répondaient au hasard ou rien.** *Corrigé.* Attaque : `VAR-51 look bury master limits time traps`.
+
+**Messages entre programmes**
+
+- [x] **IPC-05 · CRITICAL · Exécuté (test unitaire) — Un programme pouvait prendre les 128 boîtes aux lettres de la machine en attendant sur des numéros au hasard.** Plus aucun appel au réseau ou à la crypto n'avait de réponse. *Corrigé :* attendre n'ouvre plus rien, 16 boîtes au plus par serveur.
+- [x] **IPC-06 · MAJOR · Exécuté (test unitaire) — Les paquets envoyés à un socket local fermé restaient en mémoire pour toujours.** *Corrigé :* ils partent avec lui.
+- [x] **IPC-07 · MAJOR · Exécuté (test unitaire) — Rien ne limitait ce qui attend dans le noyau** : 153 Mo avec un seul programme. *Corrigé :* 64 Mio par utilisateur ; chaque serveur a le sien.
+- [x] **IPC-08 · MAJOR · Lu — Seize demandes de noms de sites bloquaient tous les appels aux serveurs pendant 15 s.** *Corrigé :* 4 par programme, 16 en tout.
+- [x] **IPC-09 · MAJOR · Exécuté (test unitaire) — `sendmsg` et `recvmsg` perdaient les paquets et les descripteurs** sur les sockets à paquets. *Corrigé.*
+- [x] **IPC-10 · MINOR · Exécuté (test unitaire) — `SO_RCVTIMEO`, `SO_SNDBUF`, un `eventfd` bloquant et les compteurs de `exo top` ne faisaient rien.** *Corrigé* ; `SO_PASSCRED`, qui n'existe pas, est refusé.
+- [x] **IPC-11 · MINOR — Des anneaux et une réserve de mémoire partagée que personne n'utilisait prenaient 22 Mio.** *Retirés.*
+
+**Mémoire**
+
+- [x] **MEM-25 · CRITICAL · Exécuté (test unitaire) — Un pilote pouvait donner à sa carte n'importe quelle adresse du noyau** (`dma_map`) : la carte lisait et écrivait alors le noyau. *Corrigé :* seulement la mémoire de son propre programme, 64 Mio au plus.
+- [x] **MEM-26 · CRITICAL · Exécuté (test unitaire) — La mémoire qu'une carte utilise encore pouvait être rendue, copiée par `fork` ou déplacée par `mremap`**, puis servir à un autre programme. *Corrigé :* elle attend que la carte ait fini.
+- [x] **MEM-27 · CRITICAL · Lu — Un seul `mmap` partagé d'un fichier d'un octet pouvait prendre toute la mémoire**, réserve du noyau comprise. *Corrigé :* les pages viennent quand on les touche, et la réserve est respectée.
+- [x] **MEM-28 · MAJOR · Exécuté (test unitaire) — Le serveur d'affichage et celui de mémoire pouvaient lire et modifier tous les programmes, `init` compris.** *Corrigé :* chacun ne touche que ce qu'il a lui-même donné, jamais `init` ni les serveurs de sécurité.
+- [x] **MEM-29 · MAJOR · Exécuté — `setrlimit` répondait oui et ne faisait rien.** *Corrigé :* fichiers ouverts, programmes, mémoire et tas sont tenus ; le reste est refusé. Attaque : `VAR-51 limits`.
+- [x] **MEM-30 · MAJOR · Lu — `mremap` perdait le contenu des pages fermées, et `brk` ne rendait rien.** *Corrigé.*
+- [x] **MEM-31 · MAJOR · Lu — Après un `fork`, un verrou en mémoire privée ne réveillait plus celui qui l'attendait.** *Corrigé.* Attaque : `VAR-52 word`.
+- [x] **MEM-32 · MINOR · Lu — `mprotect` sur les registres d'une carte les rendait ordinaires**, donc mis en cache. *Corrigé :* ils restent hors du cache, quels que soient les droits.
+- [x] **MEM-33 · MINOR — Mémoire d'échange, NUMA, AMD-Vi, clés de protection : 2 000 lignes qui ne tournaient jamais.** *Retirées.* Les documents disent qu'une machine AMD n'enferme pas ses cartes.
+
+**Fichiers**
+
+- [x] **FS-49 · CRITICAL · Exécuté (test unitaire) — Un fichier dont le contenu ressemble à une liste de noms passait pour un dossier** : un programme pouvait ainsi donner un nom à n'importe quel fichier et l'effacer. *Corrigé :* seule l'entrée du dossier parent dit ce qu'est un nom, même après une réparation du disque. Attaque : `VAR-54 folder`.
+- [x] **FS-50 · CRITICAL · Lu — Une seconde porte menait aux fichiers** (17 appels natifs, 501 à 520) : l'un arrêtait toutes les sauvegardes suivantes, un autre réécrivait un fichier sans qu'ExoShield le voie. *Corrigé :* il n'y a plus qu'une porte ; ce qui reste (500, 506, 519) passe par elle.
+- [x] **FS-51 · MAJOR · Exécuté (test unitaire) — `O_CREAT|O_EXCL` suivait un lien piégé.** *Corrigé.* Attaque : `VAR-54 link`.
+- [x] **FS-52 · MAJOR · Exécuté (test unitaire) — Les verrous de fichiers restaient après la mort du programme, et en libérer une partie les libérait tous.** *Corrigé :* `flock` et `fcntl` suivent POSIX. Attaque : `VAR-54 locks`.
+- [x] **FS-53 · MAJOR · Exécuté (test unitaire) — Quatre programmes qui ajoutent à un même fichier perdaient un cinquième des lignes.** *Corrigé :* chaque ajout se fait en un seul geste. Attaque : `VAR-54 lines`.
+- [x] **FS-54 · MAJOR · Exécuté (test unitaire) — Un seul `writev` pouvait prendre 1 Gio au noyau.** *Corrigé :* même limite que `write`.
+- [x] **FS-55 · MINOR — 9 000 lignes d'ExoFS que rien n'atteignait** (instantanés, relations, ramasse-miettes qui ne ramassait rien). *Retirées,* avec les tests qui ne testaient qu'elles. `inotify`, qui n'annonçait jamais rien, répond qu'il n'existe pas.
+
+**Sécurité : ce qui était écrit et n'existait pas**
+
+- [x] **SEC-77 · MAJOR · Lu — `access_control` était vide, alors que la documentation disait que tout accès passait par lui.** Le moteur Zero Trust ne jugeait qu'une sorte de ressource sur neuf, et ExoKairos annonçait des budgets et une signature absents. *Corrigé :* le code qui décide est gardé, le reste est retiré, et les documents disent où chaque chose est vraiment jugée.
+- [x] **SEC-78 · MAJOR · Lu — Le noyau notait chaque appel système deux fois dans un journal de 2,6 Mio que personne ne lisait**, sous un verrou commun à tous les processeurs. *Corrigé :* retiré. Les refus vont à ExoShield, les moments graves au registre chaîné (`exoledger.rs`), qui sont lus. `ptrace` reste refusé à tous. Avec lui partent 44 compteurs que rien ne lisait, dont sept sur le chemin de chaque appel.
+- [x] **SEC-79 · MINOR · Exécuté — Un fichier mis en quarantaine à tort ne pouvait qu'être effacé.** *Corrigé :* `admin release CHEMIN`, avec le mot de passe. L'accord vaut pour le contenu exact : une lettre de plus, et le fichier est refermé.
+- [x] **SEC-80 · MAJOR · Lu + attaque — Un programme faisait vérifier un contenu propre, puis écrivait l'attaque**, par une seconde ouverture du même fichier ou par sa mémoire (`mmap`). Le fichier passait pour sûr et pouvait démarrer. *Corrigé :* un fichier n'est connu que quand plus personne ne peut y écrire, et ce qui démarre est ce qui a été lu.
+- [x] **SEC-81 · CRITICAL · Exécuté — Un seul utilisateur pouvait empêcher tous les autres d'ouvrir un fichier ou de lancer un programme** : 4 096 fichiers ouverts pour toute la machine, et les 7/8 pour le premier venu. Même défaut pour les mémoires partagées (`memfd`), les surveillances `epoll`, les verrous et les fichiers sans nom. *Corrigé :* `security/shares.rs`, une seule règle : un utilisateur a au plus la moitié d'une table, et les programmes laissent le dernier huitième aux serveurs. Les fichiers ouverts passent à 65 536, dans une table qui grandit et que rien ne parcourt en entier. Attaque : VAR-54 `places`.
+- [x] **SEC-82 · MAJOR · Exécuté — ExoShield retenait un programme honnête qui reste ouvert longtemps** : 25 « longues journées » sur 65, dont l'audit de sécurité. *Corrigé :* 1 074 nouvelles traces réelles, modèle réentraîné : 0 commande honnête retenue sur 5 370, 99 % des attaques trouvées. Les règles en retiennent encore 15, qui ont vraiment lu des fichiers puis envoyé autant de données.
+- [x] **SEC-83 · MAJOR · Lu — Chaque octet écrit dans un tube ou un socket parcourait une liste commune**, sous un verrou commun : un utilisateur pouvait la remplir (16 384 lignes) et ralentir tout le monde. *Corrigé :* `fs_bridge/events.rs`, des compteurs que rien ne remplit et des listes d'attente séparées. Les sockets locaux se trouvent directement, et chaque utilisateur en a au plus 4 096.
+- [x] **SEC-84 · MAJOR · Lu — Un serveur que personne n'utilisait avait le droit d'écrire à tous les autres**, au nom de n'importe qui : `ipc_router`. Aucun programme ne s'y inscrivait, et il répétait les règles que le noyau applique déjà. *Corrigé :* retiré, avec sa copie des règles et l'outil qui comparait les deux. Le noyau écrit lui-même le vrai expéditeur de chaque message entre serveurs. Le numéro 2, qu'il occupait, n'est plus protégé d'office : un programme qui le recevrait un jour ne pouvait pas être confiné par ExoShield. Les serveurs de mémoire, de fichiers et de clés sont protégés par leur identité.
+- [x] **SEC-85 · CRITICAL · Exécuté — Un programme ordinaire figeait toute la machine avec un seul appel**, et pouvait recommencer sans fin. Un appel système tourne interruptions coupées et, le plus souvent, seul dans le noyau : pendant qu'il lisait 256 Mio de `/dev/zero`, les quatre cœurs s'arrêtaient 1,8 s. Au-delà de 10 s, ExoPhoenix le prenait pour un blocage. *Corrigé :* les appels qui peuvent durer s'arrêtent toutes les 2 ms entre deux morceaux (`make_room`, `scheduler/core/switch/room.rs`) et laissent entrer les interruptions, les autres cœurs et le programme dont c'est le tour. Attente des autres, avant et après : `/dev/zero` 1 832 et 18 ms ; `/dev/urandom` 1 493 et 25 ms ; `fsync` de 12 Mio 983 et 57 ms ; mémoire rendue, fin d'un programme ou `exec` avec 256 Mio, 175 à 348 et 17 ms ; ouverture d'un fichier de 48 Mio 1 681 et 23 ms. Un programme arrêté au milieu d'une telle lecture finit tout de suite. *Exprès en un seul morceau :* la copie d'un fichier par `mmap`, car le code vérifié doit être celui qui est copié. Attaque : VAR-55.
+- [x] **SEC-86 · MAJOR · Exécuté — Un script qui abîme des fichiers n'attendait pas ExoShield.** Le noyau voit la perte d'un fichier quand il est fermé. Avec `head > fichier`, c'est la fin de `head` qui le ferme : c'est un programme mourant qui devait attendre, et le script passait au fichier suivant. ExoShield le retenait à son tour suivant, parfois après la fin. *Corrigé :* tous les programmes de la même commande attendent. *Trouvé par* `given-for-ever`, qui échouait deux fois sur cinq.
+- [x] **SEC-87 · MINOR · Exécuté — Exo-OS demandait la permission pour rien** : pour un fichier d'une clé USB pourtant nommé dans la commande (`cat /mnt/usb/a.txt`), et pour un script qui crée un dossier dans un dossier qu'il vient de créer. On finit par répondre oui sans lire. *Corrigé :* les noms sont cherchés aussi sur les clés, et `mkdir` a ce que son script peut faire. Un fichier de la clé qui n'est pas nommé se demande toujours : essai ajouté à `usb-sticks`.
 
 ---
 

@@ -4,8 +4,9 @@
 // Represents a region of a process's virtual address space.
 // Layer 0 — no external dependency except `spin`.
 
-use crate::memory::core::{PageFlags, VirtAddr, VirtRange};
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use super::shared::SharedPages;
+use crate::memory::core::{Frame, PageFlags, VirtAddr};
+use alloc::sync::Arc;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // VMA FLAGS
@@ -26,14 +27,10 @@ impl VmaFlags {
     pub const STACK: VmaFlags = VmaFlags(1 << 5);
     pub const HEAP: VmaFlags = VmaFlags(1 << 6);
     pub const FIXED: VmaFlags = VmaFlags(1 << 7); // Fixed address (MAP_FIXED)
-    pub const GROWSDOWN: VmaFlags = VmaFlags(1 << 8); // Stack that grows downward
     pub const COW: VmaFlags = VmaFlags(1 << 9); // Active Copy-on-Write
     pub const LOCKED: VmaFlags = VmaFlags(1 << 10); // mlock
-    pub const HUGETLB: VmaFlags = VmaFlags(1 << 11); // Huge pages TLB
     pub const IO: VmaFlags = VmaFlags(1 << 12); // I/O mapping (non-cacheable)
-    pub const KERNEL: VmaFlags = VmaFlags(1 << 13); // Kernel VMA
     pub const DONTEXPAND: VmaFlags = VmaFlags(1 << 14); // Non-expandable
-    pub const WIPEONFORK: VmaFlags = VmaFlags(1 << 15); // Clear on fork
     pub const DONTCOPY: VmaFlags = VmaFlags(1 << 16); // Not copied on fork (SignalTcb)
     pub const EXEC_VERIFIED: VmaFlags = VmaFlags(1 << 17); // Verified code backing allowed to execute (S2)
     /// Shared mapping that the process may make writable by itself with `mprotect`.
@@ -44,10 +41,15 @@ impl VmaFlags {
     pub const COPY_OF_FILE: VmaFlags = VmaFlags(1 << 20);
     /// That copy could be written: it may not be what is in the file any more.
     pub const CHANGED_COPY: VmaFlags = VmaFlags(1 << 21);
+    /// Made by the memory server for the program.
+    pub const BY_MEMORY_SERVER: VmaFlags = VmaFlags(1 << 22);
+    /// A surface that the display server has granted to the program.
+    pub const BY_DISPLAY_SERVER: VmaFlags = VmaFlags(1 << 23);
 
     pub const fn contains(self, other: VmaFlags) -> bool {
         (self.0 & other.0) == other.0
     }
+    #[cfg(test)]
     pub const fn bits(self) -> u32 {
         self.0
     }
@@ -76,6 +78,30 @@ impl core::ops::BitOrAssign for VmaFlags {
 impl core::fmt::Debug for VmaFlags {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "VmaFlags({:#010x})", self.0)
+    }
+}
+
+/// The answer for a page of a shared mapping of a file that was not there from the start.
+pub enum FilePage {
+    Here(Frame),
+    /// The file ends before: the program may not touch this.
+    PastTheEnd,
+    NoMemory,
+}
+
+/// What a file shows in memory. It is kept as long as an area shows it.
+pub trait FilePages: Send + Sync {
+    /// Writes a whole page: what the file has at `offset`, and zeros after its end.
+    fn fill(&self, offset: u64, page: &mut [u8; crate::memory::core::PAGE_SIZE]);
+
+    /// The page at `offset` that everybody who maps the file sees. `give` provides a page full of zeros.
+    fn shared_page(&self, _offset: u64, _give: &dyn Fn() -> Option<Frame>) -> FilePage {
+        FilePage::PastTheEnd
+    }
+
+    /// Pages that this mapping makes the machine keep.
+    fn held_pages(&self) -> u64 {
+        0
     }
 }
 
@@ -137,17 +163,14 @@ pub struct VmaDescriptor {
     pub page_flags: PageFlags,
     pub backing: VmaBacking,
 
-    // ── Backing file (if VmaBacking::File) ───────────────────────────────────
-    /// Inode ID (0 = no file).
-    pub inode_id: u64,
-    /// Offset within the file.
+    // ── Where the pages come from ────────────────────────────────────────────
+    /// The file of a `File` area, or of a `Shared` one that has no `pages`.
+    pub file: Option<Arc<dyn FilePages>>,
+    /// Offset within the file, or within `pages`.
     pub file_offset: u64,
+    /// Where the pages of a `Shared` area come from. `None`: from a file, which has them all.
+    pub pages: Option<Arc<SharedPages>>,
 
-    // ── Statistics ──────────────────────────────────────────────────────────
-    pub pages_resident: AtomicU32,
-    pub pages_swapped: AtomicU32,
-    pub page_faults: AtomicU64,
-    pub cow_breaks: AtomicU32,
 
     // ── AVL tree (internal links) ────────────────────────────────────────────
     /// Next node (ascending address order).
@@ -178,12 +201,9 @@ impl VmaDescriptor {
             flags,
             page_flags,
             backing,
-            inode_id: 0,
+            file: None,
             file_offset: 0,
-            pages_resident: AtomicU32::new(0),
-            pages_swapped: AtomicU32::new(0),
-            page_faults: AtomicU64::new(0),
-            cow_breaks: AtomicU32::new(0),
+            pages: None,
             rb_left: core::ptr::null_mut(),
             rb_right: core::ptr::null_mut(),
             rb_height: 1,
@@ -197,35 +217,13 @@ impl VmaDescriptor {
         (self.end.as_u64() - self.start.as_u64()) as usize
     }
 
-    /// Returns the number of pages in the VMA.
-    #[inline]
-    pub fn n_pages(&self) -> usize {
-        self.size() / crate::memory::core::PAGE_SIZE
-    }
-
     /// Checks whether the virtual address falls within this VMA.
     #[inline]
     pub fn contains(&self, addr: VirtAddr) -> bool {
         addr.as_u64() >= self.start.as_u64() && addr.as_u64() < self.end.as_u64()
     }
 
-    /// Returns the virtual range of this VMA.
-    #[inline]
-    pub fn range(&self) -> VirtRange {
-        VirtRange::from_range(self.start, self.end)
-    }
 
-    /// Increments the page fault counter.
-    #[inline]
-    pub fn record_fault(&self) {
-        self.page_faults.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Increments the CoW break counter.
-    #[inline]
-    pub fn record_cow_break(&self) {
-        self.cow_breaks.fetch_add(1, Ordering::Relaxed);
-    }
 
     /// True if a write here is seen by other address spaces. The pages of a program
     /// (`File`) are not: each process loads its own.
@@ -236,10 +234,10 @@ impl VmaDescriptor {
 
     /// True if `mprotect` may give this VMA the permissions `perm`.
     pub fn may_get(&self, perm: VmaFlags, by: ProtectBy) -> bool {
+        // Device and DMA memory is only ever mapped writable, for its driver.
         // S2: only code that was verified, and not writable since, is executable.
         let exec = !perm.contains(VmaFlags::EXEC)
             || (self.flags | perm).contains(VmaFlags::EXEC_VERIFIED);
-        // Device and DMA memory is only ever mapped writable, for its driver.
         let object =
             self.flags.contains(VmaFlags::SHARED) || self.backing == VmaBacking::Shared;
         let write = !perm.contains(VmaFlags::WRITE)
@@ -272,35 +270,23 @@ impl VmaDescriptor {
         }
     }
 
-    /// Checks whether this VMA can be merged with `other` (adjacency + identical flags).
-    pub fn can_merge_with(&self, other: &VmaDescriptor) -> bool {
-        self.end == other.start
-            && self.flags == other.flags
-            && self.page_flags == other.page_flags
-            && self.backing == other.backing
-            && self.inode_id == other.inode_id
+    /// The part `start..end` of this area, not in any tree yet.
+    pub fn part(&self, start: VirtAddr, end: VirtAddr) -> Self {
+        let mut part = VmaDescriptor::new(start, end, self.flags, self.page_flags, self.backing);
+        part.file.clone_from(&self.file);
+        part.file_offset = self.offset_of(start);
+        part.pages.clone_from(&self.pages);
+        part
+    }
+
+    /// Where `address` is in the file, or in `pages`.
+    pub fn offset_of(&self, address: VirtAddr) -> u64 {
+        self.file_offset + (address.as_u64() - self.start.as_u64())
     }
 
     /// Clone only the VMA metadata, resetting intrusive tree links.
     pub fn clone_metadata(&self) -> Self {
-        let mut cloned = VmaDescriptor::new(
-            self.start,
-            self.end,
-            self.flags,
-            self.page_flags,
-            self.backing,
-        );
-        cloned.inode_id = self.inode_id;
-        cloned.file_offset = self.file_offset;
-        cloned.pages_resident.store(
-            self.pages_resident.load(Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
-        cloned.pages_swapped.store(
-            self.pages_swapped.load(Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
-        cloned
+        self.part(self.start, self.end)
     }
 }
 

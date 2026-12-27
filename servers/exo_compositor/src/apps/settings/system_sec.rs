@@ -1,17 +1,17 @@
-//! Settings pages: Network (§1.8), Accounts/ExoAuth (§1.9), Security/Storage (§1.10-1.11), Power & Dev (§1.13, §1.19).
+//! Settings pages: Network (§1.8), Accounts (§1.9), Security/Storage (§1.10-1.11), Power & Dev (§1.13, §1.19).
 
 use crate::apps::settings::{SettingsApp, SystemConfig};
 use crate::apps::AppAction;
 use crate::assets::FontSet;
 use crate::telemetry::TelemetryState;
-use exo_ui::widgets::{draw_badge, draw_button, draw_toggle};
+use exo_ui::widgets::{draw_button, draw_toggle};
 use exo_ui::{Canvas, Palette, Rect, Theme};
 
 impl SettingsApp {
     pub(crate) fn draw_network(&self, cv: &mut Canvas<'_>, c: Rect, mx: i32, my: i32, pal: &Palette, cfg: &SystemConfig, fonts: &FontSet, t: &TelemetryState) {
         let lang = cfg.lang;
         cv.draw_text(&fonts.lg_bold, c.x + 24, c.y + 18, lang.pick("Réseau (ExoNet)", "Network (ExoNet)"), pal.text_primary);
-        cv.draw_text(&fonts.sm, c.x + 24, c.y + 42, lang.pick("Interfaces réseau et politique NetCap par application", "Network interfaces and per-application NetCap firewall"), pal.text_secondary);
+        cv.draw_text(&fonts.sm, c.x + 24, c.y + 42, lang.pick("Interfaces réseau, et qui a le droit de sortir", "Network interfaces, and who may go out"), pal.text_secondary);
 
         let net_up = t.services.iter().any(|s| s.name == "network_server" && s.online);
         let iface = Rect::new(c.x + 24, c.y + 74, c.w - 48, 66);
@@ -32,31 +32,21 @@ impl SettingsApp {
         let diag_btn = Rect::new(iface.right() - 154, iface.y + 18, 140, 30);
         draw_button(cv, diag_btn, lang.pick("Tester ExoNet", "Test ExoNet"), net_up, diag_btn.contains(mx, my), pal, &fonts.sm);
 
-        cv.draw_text(&fonts.md, c.x + 24, c.y + 158, lang.pick("Pare-feu NetCap par application", "Per-application NetCap firewall"), pal.text_primary);
-        let apps = [
-            ("Terminal (exosh)", 0),
-            (lang.pick("Éditeur de texte", "Text Editor"), 1),
-            (lang.pick("Jeux 2D (hors ligne)", "2D Games (offline)"), 2),
-        ];
-        let mut y = c.y + 188;
-        for (name, idx) in apps {
-            let r = Rect::new(c.x + 24, y, c.w - 48, 46);
-            cv.fill_rounded_rect(r, 10, pal.card_bg);
-            cv.stroke_rounded_rect(r, 10, pal.border_subtle);
-            cv.draw_text(&fonts.md, r.x + 14, r.y + 13, name, pal.text_primary);
-            let pol = cfg.net_policies[idx];
-            let (lbl, col) = match pol {
-                1 => (lang.pick("Autoriser", "Allow"), pal.success),
-                2 => (lang.pick("Bloquer", "Block"), pal.danger),
-                _ => (lang.pick("Demander", "Ask"), pal.warning),
-            };
-            let btn = Rect::new(r.right() - 124, r.y + 9, 110, 28);
-            cv.fill_rounded_rect(btn, 7, if btn.contains(mx, my) { col.with_alpha(0x36) } else { col.with_alpha(0x20) });
-            cv.stroke_rounded_rect(btn, 7, col.with_alpha(0x90));
-            let tw = fonts.sm.measure_width(lbl);
-            cv.draw_text(&fonts.sm, btn.x + (btn.w - tw) / 2, btn.y + 6, lbl, col);
-            y += 54;
+        // Nothing to click: the policy is signed with the system, and the network server applies it.
+        let policy = Rect::new(c.x + 24, c.y + 158, c.w - 48, 92);
+        cv.fill_rounded_rect(policy, 12, pal.card_bg);
+        cv.stroke_rounded_rect(policy, 12, pal.border_subtle);
+        cv.draw_text(&fonts.md, policy.x + 14, policy.y + 12, lang.pick("Qui a le droit de sortir", "Who may go out"), pal.text_primary);
+        for (i, line) in [
+            lang.pick("Tout programme que la politique signée ne nomme pas est refusé, et le journal le dit.", "Any program that the signed policy does not name is refused, and the journal says so."),
+            lang.pick("Elle se change avant la construction du système : config/exonet/pacts.conf", "It is changed before the system is built: config/exonet/pacts.conf"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            cv.draw_text_ellipsis(&fonts.sm, policy.x + 14, policy.y + 40 + 20 * i as i32, line, policy.w - 28, pal.text_secondary);
         }
+        let y = c.y + 260;
 
         // Live ExoNet diagnostic panel (Loopback / Gateway / DNS / External Internet)
         let dcard = Rect::new(c.x + 24, y + 6, c.w - 48, 122);
@@ -66,7 +56,6 @@ impl SettingsApp {
         if let Some(ref rep) = self.last_net_diag {
             let rows = [
                 (rep.loopback_ok, format!("IP {} • Loopback : {}", rep.local_ip, rep.loopback_ms)),
-                (rep.gateway_ok, format!("Passerelle {} : {}", rep.gateway_ip, rep.gateway_ms)),
                 (rep.dns_ok, format!("DNS {} : {}", rep.dns_ip, rep.dns_detail)),
                 (rep.external_ok, format!("Internet externe : {}", rep.external_detail)),
             ];
@@ -94,7 +83,7 @@ impl SettingsApp {
         }
     }
 
-    pub(crate) fn click_network(&mut self, c: Rect, mx: i32, my: i32, cfg: &mut SystemConfig, _t: &TelemetryState) -> AppAction {
+    pub(crate) fn click_network(&mut self, c: Rect, mx: i32, my: i32) -> AppAction {
         let iface = Rect::new(c.x + 24, c.y + 74, c.w - 48, 66);
         if Rect::new(iface.right() - 154, iface.y + 18, 140, 30).contains(mx, my) {
             let rep = crate::net_diag::run_full_net_diagnostic();
@@ -102,40 +91,13 @@ impl SettingsApp {
             self.last_net_diag = Some(rep);
             return AppAction::StatusToast(toast);
         }
-        let mut y = c.y + 188;
-        for idx in 0..3 {
-            let r = Rect::new(c.x + 24, y, c.w - 48, 46);
-            if Rect::new(r.right() - 124, r.y + 9, 110, 28).contains(mx, my) {
-                // FIX-25: Require explicit ExoAuth admin elevation before altering NetCap policies.
-                if !cfg.admin_unlocked {
-                    return AppAction::RequestAdminElevation {
-                        reason: String::from(cfg.lang.pick(
-                            "Modifier la politique pare-feu NetCap par application",
-                            "Modify per-application NetCap firewall policy",
-                        )),
-                    };
-                }
-                cfg.net_policies[idx] = (cfg.net_policies[idx] + 1) % 3;
-                let state = match cfg.net_policies[idx] {
-                    1 => cfg.lang.pick("Autoriser", "Allow"),
-                    2 => cfg.lang.pick("Bloquer", "Block"),
-                    _ => cfg.lang.pick("Demander", "Ask"),
-                };
-                return AppAction::StatusToast(format!(
-                    "{}: {}",
-                    cfg.lang.pick("Politique NetCap enregistrée", "NetCap policy updated"),
-                    state
-                ));
-            }
-            y += 54;
-        }
         AppAction::None
     }
 
-    pub(crate) fn draw_accounts(&self, cv: &mut Canvas<'_>, c: Rect, mx: i32, my: i32, pal: &Palette, cfg: &SystemConfig, fonts: &FontSet, t: &TelemetryState) {
+    pub(crate) fn draw_accounts(&self, cv: &mut Canvas<'_>, c: Rect, mx: i32, my: i32, pal: &Palette, cfg: &SystemConfig, fonts: &FontSet) {
         let lang = cfg.lang;
-        cv.draw_text(&fonts.lg_bold, c.x + 24, c.y + 18, lang.pick("Comptes et ExoAuth", "Accounts & ExoAuth"), pal.text_primary);
-        cv.draw_text(&fonts.sm, c.x + 24, c.y + 42, lang.pick("Session utilisateur, élévation administrateur et verrouillage", "User session, admin elevation, and screen lock"), pal.text_secondary);
+        cv.draw_text(&fonts.lg_bold, c.x + 24, c.y + 18, lang.pick("Session", "Session"), pal.text_primary);
+        cv.draw_text(&fonts.sm, c.x + 24, c.y + 42, lang.pick("La personne à la console, et ce qui demande un mot de passe", "Whoever is at the console, and what needs a password"), pal.text_secondary);
 
         let ucard = Rect::new(c.x + 24, c.y + 74, c.w - 48, 86);
         cv.fill_rounded_rect(ucard, 12, pal.card_bg);
@@ -145,108 +107,69 @@ impl SettingsApp {
         let iw = fonts.lg_bold.measure_width(&init_ch);
         cv.draw_text(&fonts.lg_bold, ucard.x + 40 - iw / 2, ucard.y + 32, &init_ch, exo_ui::Color::WHITE);
         cv.draw_text(&fonts.lg_bold, ucard.x + 78, ucard.y + 18, &cfg.username, pal.text_primary);
-        cv.draw_text(&fonts.sm, ucard.x + 78, ucard.y + 44, lang.pick("Propriétaire • Session locale active", "Owner • Active local session"), pal.text_secondary);
+        cv.draw_text(&fonts.sm, ucard.x + 78, ucard.y + 44, lang.pick("Session locale, sans aucun droit sur le système", "Local session, without any right on the system"), pal.text_secondary);
 
         let lock_btn = Rect::new(ucard.right() - 180, ucard.y + 26, 164, 34);
         draw_button(cv, lock_btn, lang.pick("Verrouiller (Super+L)", "Lock Screen (Super+L)"), false, lock_btn.contains(mx, my), pal, &fonts.sm);
 
-        // Admin elevation card
-        let acard = Rect::new(c.x + 24, c.y + 176, c.w - 48, 76);
+        let acard = Rect::new(c.x + 24, c.y + 176, c.w - 48, 112);
         cv.fill_rounded_rect(acard, 12, pal.card_bg);
         cv.stroke_rounded_rect(acard, 12, pal.border_subtle);
-        cv.draw_text(&fonts.md, acard.x + 14, acard.y + 14, lang.pick("Élévation Administrateur (ExoAuth)", "Admin Elevation (ExoAuth)"), pal.text_primary);
-        cv.draw_text(&fonts.sm, acard.x + 14, acard.y + 38, lang.pick("Aucune action sensible sans autorisation explicite", "Explicit authorization required for privileged changes"), pal.text_secondary);
-        let elev_btn = Rect::new(acard.right() - 170, acard.y + 21, 154, 34);
-        draw_button(
-            cv,
-            elev_btn,
-            if cfg.admin_unlocked { lang.pick("Verrouiller admin", "Drop admin") } else { lang.pick("Déverrouiller admin", "Unlock admin") },
-            !cfg.admin_unlocked,
-            elev_btn.contains(mx, my),
-            pal,
-            &fonts.sm,
-        );
-
-        let usb_up = t.services.iter().any(|s| s.name == "usb_server" && s.online);
-        let hw_card = Rect::new(c.x + 24, c.y + 268, c.w - 48, 66);
-        cv.fill_rounded_rect(hw_card, 12, pal.card_bg);
-        cv.stroke_rounded_rect(hw_card, 12, pal.border_subtle);
-        cv.draw_text(&fonts.md, hw_card.x + 14, hw_card.y + 12, lang.pick("Clé USB Ancre / ExoAuth matériel", "Hardware USB Anchor / ExoAuth Key"), pal.text_primary);
-        cv.draw_text(
-            &fonts.sm,
-            hw_card.x + 14,
-            hw_card.y + 36,
-            if usb_up {
-                lang.pick("Contrôleur USB actif • Prêt à détecter une clé FIDO/ExoAuth", "USB stack active • Ready to detect FIDO/ExoAuth key")
-            } else {
-                lang.pick("Contrôleur USB inactif • Session locale ExoAuth utilisée", "USB stack idle • Local ExoAuth session active")
-            },
-            pal.text_secondary,
-        );
-        let hw_btn = Rect::new(hw_card.right() - 170, hw_card.y + 18, 154, 30);
-        draw_button(cv, hw_btn, lang.pick("Vérifier USB / Clé", "Probe USB / Key"), false, hw_btn.contains(mx, my), pal, &fonts.sm);
+        cv.draw_text(&fonts.md, acard.x + 14, acard.y + 14, lang.pick("Aucun compte ne peut tout faire", "No account may do everything"), pal.text_primary);
+        for (i, line) in [
+            lang.pick("Dans la console, `admin` donne un seul droit à une seule commande, contre un mot de passe.", "In the console, `admin` gives one right to one command, for a password."),
+            lang.pick("Le même mot de passe ouvre cet écran quand il est verrouillé.", "The same password opens this screen when it is locked."),
+            lang.pick("Pour le choisir ou le changer : admin --password", "To choose it or to change it: admin --password"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            cv.draw_text_ellipsis(&fonts.sm, acard.x + 14, acard.y + 38 + 20 * i as i32, line, acard.w - 28, pal.text_secondary);
+        }
     }
 
-    pub(crate) fn click_accounts(&self, c: Rect, mx: i32, my: i32, cfg: &mut SystemConfig, t: &TelemetryState) -> AppAction {
+    pub(crate) fn click_accounts(&self, c: Rect, mx: i32, my: i32) -> AppAction {
         let ucard = Rect::new(c.x + 24, c.y + 74, c.w - 48, 86);
-        if Rect::new(ucard.right() - 180, ucard.y + 26, 164, 34).contains(mx, my) {
-            return AppAction::LockScreen;
-        }
-        let acard = Rect::new(c.x + 24, c.y + 176, c.w - 48, 76);
-        if Rect::new(acard.right() - 170, acard.y + 21, 154, 34).contains(mx, my) {
-            if cfg.admin_unlocked {
-                cfg.admin_unlocked = false;
-                return AppAction::StatusToast(String::from("Privilèges administrateur relâchés"));
-            }
-            return AppAction::RequestAdminElevation {
-                reason: String::from("Autoriser la modification des réglages administrateur"),
-            };
-        }
-        let hw_card = Rect::new(c.x + 24, c.y + 268, c.w - 48, 66);
-        if Rect::new(hw_card.right() - 170, hw_card.y + 18, 154, 30).contains(mx, my) {
-            let usb_up = t.services.iter().any(|s| s.name == "usb_server" && s.online);
-            return AppAction::StatusToast(String::from(if usb_up {
-                cfg.lang.pick(
-                    "Bus USB sondé : aucune clé matérielle ExoAuth branchée",
-                    "USB bus probed: no ExoAuth hardware key attached",
-                )
-            } else {
-                cfg.lang.pick(
-                    "Service USB inactif — authentification locale active",
-                    "USB service idle — local authentication active",
-                )
-            }));
-        }
-        AppAction::None
+        if Rect::new(ucard.right() - 180, ucard.y + 26, 164, 34).contains(mx, my) { AppAction::LockScreen } else { AppAction::None }
+    }
+
+    /// The button that ends the first program that is held.
+    fn end_button(c: Rect) -> Rect {
+        Rect::new(c.right() - 24 - 14 - 250, c.y + 84, 250, 28)
     }
 
     pub(crate) fn draw_security_storage(&self, cv: &mut Canvas<'_>, c: Rect, mx: i32, my: i32, pal: &Palette, cfg: &SystemConfig, fonts: &FontSet, t: &TelemetryState) {
         let lang = cfg.lang;
         cv.draw_text(&fonts.lg_bold, c.x + 24, c.y + 18, lang.pick("Sécurité et Stockage", "Security & Storage"), pal.text_primary);
-        cv.draw_text(&fonts.sm, c.x + 24, c.y + 42, lang.pick("Protections actives, journal ExoLedger et instantanés ExoFS", "Active protections, ExoLedger audit log, and ExoFS snapshots"), pal.text_secondary);
+        cv.draw_text(&fonts.sm, c.x + 24, c.y + 42, lang.pick("Ce qu'ExoShield a vu, et le volume ExoFS", "What ExoShield has seen, and the ExoFS volume"), pal.text_secondary);
 
-        let scard = Rect::new(c.x + 24, c.y + 74, c.w - 48, 114);
+        let scard = Rect::new(c.x + 24, c.y + 74, c.w - 48, 150);
         cv.fill_rounded_rect(scard, 12, pal.card_bg);
         cv.stroke_rounded_rect(scard, 12, pal.border_subtle);
-        cv.draw_text(&fonts.md, scard.x + 14, scard.y + 12, "ExoShield • ExoCordon • ExoLedger", pal.text_primary);
-        let mut bx = scard.x + 14;
-        bx += draw_badge(cv, bx, scard.y + 44, "KPTI + SMAP + SMEP", pal.success, &fonts.sm) + 8;
-        bx += draw_badge(cv, bx, scard.y + 44, "IOMMU VT-d", pal.success, &fonts.sm) + 8;
-        draw_badge(cv, bx, scard.y + 44, lang.pick("118 règles IPC", "118 IPC rules"), pal.accent, &fonts.sm);
+        let shield = &t.shield;
+        let (text, color) = match (shield.is_there, shield.held.first()) {
+            (false, _) => (lang.pick("ExoShield ne répond pas", "ExoShield does not answer").to_string(), pal.danger),
+            (true, None) => (lang.pick("ExoShield : rien n'est retenu", "ExoShield: nothing is held").to_string(), pal.success),
+            (true, Some(held)) => (format!("ExoShield {} « {} »", lang.pick("retient", "holds"), held.name), pal.warning),
+        };
+        cv.draw_text_ellipsis(&fonts.md, scard.x + 14, scard.y + 14, &text, scard.w - 292, color);
+        if !shield.held.is_empty() {
+            let button = Self::end_button(c);
+            draw_button(cv, button, lang.pick("Terminer et rendre les fichiers", "End it and give the files back"), true, button.contains(mx, my), pal, &fonts.sm);
+        }
+        for (i, (name, why)) in shield.alerts.iter().take(4).enumerate() {
+            let line = format!("{name} {}", crate::telemetry::shield::reason(*why, lang));
+            cv.draw_text_ellipsis(&fonts.sm, scard.x + 14, scard.y + 44 + 19 * i as i32, &line, scard.w - 28, pal.text_secondary);
+        }
         cv.draw_text(
             &fonts.sm,
             scard.x + 14,
-            scard.y + 80,
-            &format!(
-                "{} {} {}",
-                lang.pick("Journal ExoLedger :", "ExoLedger Audit Log:"),
-                t.exoledger_entries.max(0),
-                lang.pick("entrées vérifiées par BLAKE3", "BLAKE3-verified entries")
-            ),
-            pal.text_secondary,
+            scard.y + 124,
+            &format!("{} {}", lang.pick("Entrées du journal d'audit du noyau :", "Entries of the audit log of the kernel:"), t.exoledger_entries.max(0)),
+            pal.text_muted,
         );
 
-        let fcard = Rect::new(c.x + 24, c.y + 204, c.w - 48, 126);
+        let fcard = Rect::new(c.x + 24, c.y + 240, c.w - 48, 70);
         cv.fill_rounded_rect(fcard, 12, pal.card_bg);
         cv.stroke_rounded_rect(fcard, 12, pal.border_subtle);
         let used = t.exofs_used_kb / 1024;
@@ -262,21 +185,11 @@ impl SettingsApp {
         cv.fill_rounded_rect(bar, 5, pal.border_subtle);
         let fw = ((bar.w as u64 * used) / tot).clamp(12, bar.w as u64) as i32;
         cv.fill_rounded_rect(Rect::new(bar.x, bar.y, fw, 10), 5, pal.accent);
-        cv.draw_text(
-            &fonts.sm,
-            fcard.x + 14,
-            fcard.y + 66,
-            &format!("{} {}", t.exofs_snapshots.len(), lang.pick("instantané(s) immuable(s) disponible(s)", "immutable snapshot(s) available")),
-            pal.text_secondary,
-        );
-        let btn = Rect::new(fcard.x + 14, fcard.y + 88, 186, 28);
-        draw_button(cv, btn, lang.pick("Créer un instantané", "Create Snapshot"), true, btn.contains(mx, my), pal, &fonts.sm);
     }
 
-    pub(crate) fn click_security_storage(&self, c: Rect, mx: i32, my: i32, _cfg: &SystemConfig) -> AppAction {
-        let fcard = Rect::new(c.x + 24, c.y + 204, c.w - 48, 126);
-        if Rect::new(fcard.x + 14, fcard.y + 88, 186, 28).contains(mx, my) {
-            return AppAction::CreateSnapshot(String::from("settings"));
+    pub(crate) fn click_security_storage(&self, c: Rect, mx: i32, my: i32, t: &TelemetryState) -> AppAction {
+        if let Some(held) = t.shield.held.first().filter(|_| Self::end_button(c).contains(mx, my)) {
+            return AppAction::EndHeld(held.pid);
         }
         AppAction::None
     }
@@ -341,11 +254,7 @@ impl SettingsApp {
         if cfg.dev_mode {
             let dev_box = Rect::new(c.x + 24, c.y + 340, c.w - 48, 108);
             if Rect::new(dev_box.x + 14, dev_box.y + 62, 224, 32).contains(mx, my) {
-                if !cfg.admin_unlocked {
-                    return AppAction::RequestAdminElevation {
-                        reason: String::from("Test de résurrection du noyau ExoPhoenix"),
-                    };
-                }
+                // The kernel decides: it refuses on a system that is not made for tests.
                 return AppAction::TriggerPhoenixSwitch;
             }
             if Rect::new(dev_box.x + 250, dev_box.y + 62, 200, 32).contains(mx, my) {

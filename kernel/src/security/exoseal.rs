@@ -39,11 +39,6 @@ pub const DEGRADED_NO_PKS: u32 = 1 << 0;
 pub const DEGRADED_NO_CET: u32 = 1 << 1;
 pub const DEGRADED_NO_NIC_IOMMU: u32 = 1 << 2;
 
-#[inline]
-pub fn degraded_flags() -> u32 {
-    EXOSEAL_DEGRADED_FLAGS.load(Ordering::Acquire)
-}
-
 fn record_degraded_hardware_status() {
     let mut mask = 0u32;
     if !exoveil::pks_available() {
@@ -388,22 +383,9 @@ pub fn nic_rmrr_mapped_pages() -> u64 {
 }
 
 #[inline]
-pub fn nic_domain_id() -> u32 {
-    NIC_DOMAIN_ID.load(Ordering::Acquire)
-}
-
-#[inline]
 pub fn active_nic_domain_id() -> Option<IommuDomainId> {
     let id = NIC_DOMAIN_ID.load(Ordering::Acquire);
     (id != 0).then_some(IommuDomainId(id))
-}
-
-#[inline]
-pub fn nic_dma_window() -> (u64, u64) {
-    (
-        NIC_DMA_BASE.load(Ordering::Acquire),
-        NIC_DMA_END.load(Ordering::Acquire),
-    )
 }
 
 #[cfg(test)]

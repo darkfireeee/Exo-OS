@@ -138,6 +138,7 @@ impl PathIndexTree {
     }
 
     /// Number of active entries.
+    #[cfg(test)]
     #[inline]
     pub fn len(&self) -> usize {
         self.count
@@ -261,6 +262,7 @@ impl PathIndexTree {
     ///
     /// # Errors
     /// - [`ExofsError::ObjectNotFound`] if entry does not exist.
+    #[cfg(test)]
     pub fn update_oid(&mut self, comp: &PathComponent, new_oid: ObjectId) -> ExofsResult<()> {
         if self.buckets.len() != TREE_BUCKETS {
             return Err(ExofsError::ObjectNotFound);
@@ -283,29 +285,10 @@ impl PathIndexTree {
         Err(ExofsError::ObjectNotFound)
     }
 
-    /// Returns an iterator over occupied entries.
-    pub fn iter(&self) -> TreeIter<'_> {
-        TreeIter { tree: self, idx: 0 }
-    }
-
-    /// Collects all entries into a Vec sorted by hash.
-    ///
-    /// # OOM-02
-    pub fn sorted_entries(&self) -> ExofsResult<Vec<TreeEntryRef<'_>>> {
-        let mut out: Vec<TreeEntryRef<'_>> = Vec::new();
-        for b in &self.buckets {
-            if b.is_occupied() {
-                out.try_reserve(1).map_err(|_| ExofsError::NoMemory)?;
-                out.push(TreeEntryRef { entry: b });
-            }
-        }
-        out.sort_unstable_by_key(|e| e.entry.hash);
-        Ok(out)
-    }
-
     /// Rebuilds table without tombstones (compaction).
     ///
     /// Creates a fresh table and re-inserts all valid entries.
+    #[cfg(test)]
     pub fn compact(&mut self) -> ExofsResult<()> {
         let mut fresh = PathIndexTree::new_with_key(self.key);
         for b in &self.buckets {
@@ -315,53 +298,6 @@ impl PathIndexTree {
             }
         }
         *self = fresh;
-        Ok(())
-    }
-
-    /// `true` if compaction is recommended (> 30% tombstones).
-    pub fn should_compact(&self) -> bool {
-        self.tombstones > TREE_BUCKETS / 3
-    }
-
-    /// Clears the table.
-    pub fn clear(&mut self) {
-        for b in &mut self.buckets {
-            *b = TreeEntry::empty();
-        }
-        self.count = 0;
-        self.tombstones = 0;
-    }
-
-    /// Loads entries from an ordered slice (by hash) — used by PathIndex::from_bytes.
-    ///
-    /// Entries must already be validated (magic + checksum checked by caller).
-    pub fn load_sorted(&mut self, entries: &[(u64, ObjectId, &[u8], u8)]) -> ExofsResult<()> {
-        if entries.is_empty() {
-            return Ok(());
-        }
-        self.ensure_buckets()?;
-        for &(hash, ref oid, name, kind) in entries {
-            let safe_hash = Self::safe_hash(hash);
-            let start = (safe_hash as usize) & (TREE_BUCKETS - 1);
-            let mut idx = start;
-            let mut inserted = false;
-            for _ in 0..TREE_BUCKETS {
-                let b = &self.buckets[idx];
-                if b.is_empty() || b.is_deleted() {
-                    self.write_entry(idx, safe_hash, oid.clone(), name, kind);
-                    self.count = self
-                        .count
-                        .checked_add(1)
-                        .ok_or(ExofsError::OffsetOverflow)?;
-                    inserted = true;
-                    break;
-                }
-                idx = idx.wrapping_add(1) & (TREE_BUCKETS - 1);
-            }
-            if !inserted {
-                return Err(ExofsError::NoSpace);
-            }
-        }
         Ok(())
     }
 
@@ -408,33 +344,6 @@ impl Default for PathIndexTree {
     fn default() -> Self {
         Self::new()
     }
-}
-
-// ── Iterator ─────────────────────────────────────────────────────────────────
-
-/// Iterator over occupied entries of [`PathIndexTree`].
-pub struct TreeIter<'a> {
-    tree: &'a PathIndexTree,
-    idx: usize,
-}
-
-impl<'a> Iterator for TreeIter<'a> {
-    type Item = &'a TreeEntry;
-    fn next(&mut self) -> Option<Self::Item> {
-        while self.idx < TREE_BUCKETS {
-            let b = &self.tree.buckets[self.idx];
-            self.idx = self.idx.wrapping_add(1);
-            if b.is_occupied() {
-                return Some(b);
-            }
-        }
-        None
-    }
-}
-
-/// Reference wrapper for sorted collection.
-pub struct TreeEntryRef<'a> {
-    pub entry: &'a TreeEntry,
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -513,16 +422,6 @@ mod tests {
         t.compact().test_unwrap();
         assert_eq!(t.len(), 9);
         assert_eq!(t.tombstones, 0);
-    }
-    #[test]
-    fn test_iter_count() {
-        let mut t = PathIndexTree::new();
-        for i in 0u8..5 {
-            let name = [b'x' + i];
-            let c = validate_component(&name).test_unwrap();
-            t.insert(&c, fake_oid(i), 0).test_unwrap();
-        }
-        assert_eq!(t.iter().count(), 5);
     }
     #[test]
     fn test_update_oid() {

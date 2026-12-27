@@ -24,11 +24,10 @@
 
 use core::fmt;
 use core::mem;
-use core::sync::atomic::{AtomicU64, Ordering};
 
 use alloc::vec::Vec;
 
-use super::numbers::{E2BIG, EFAULT, EINVAL, ENOMEM};
+use super::numbers::{E2BIG, EFAULT, EINVAL};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Address range constants
@@ -47,38 +46,9 @@ pub const STRING_MAX: usize = 65536;
 /// Maximum size of an I/O buffer in a single syscall (256 MiB)
 pub const IO_BUF_MAX: usize = 256 * 1024 * 1024;
 
-/// Maximum number of argv/envp parameters in execve
-pub const ARGV_MAX: usize = 1024;
-
 // ─────────────────────────────────────────────────────────────────────────────
 // Instrumentation counters
 // ─────────────────────────────────────────────────────────────────────────────
-
-static VALIDATION_COUNT: AtomicU64 = AtomicU64::new(0);
-static VALIDATION_FAULT_COUNT: AtomicU64 = AtomicU64::new(0);
-static COPY_FROM_USER_BYTES: AtomicU64 = AtomicU64::new(0);
-static COPY_TO_USER_BYTES: AtomicU64 = AtomicU64::new(0);
-
-/// Returns total number of validations performed
-#[inline]
-pub fn validation_count() -> u64 {
-    VALIDATION_COUNT.load(Ordering::Relaxed)
-}
-/// Returns number of validation faults (EFAULT raised)
-#[inline]
-pub fn validation_fault_count() -> u64 {
-    VALIDATION_FAULT_COUNT.load(Ordering::Relaxed)
-}
-/// Returns total bytes copied from userspace
-#[inline]
-pub fn copy_from_user_bytes_total() -> u64 {
-    COPY_FROM_USER_BYTES.load(Ordering::Relaxed)
-}
-/// Returns total bytes copied to userspace
-#[inline]
-pub fn copy_to_user_bytes_total() -> u64 {
-    COPY_TO_USER_BYTES.load(Ordering::Relaxed)
-}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // UserPtr<T> — typed pointer from user space
@@ -111,13 +81,8 @@ impl<T> UserPtr<T> {
         }
     }
 
-    /// Returns the raw address without validation.
-    #[inline]
-    pub fn as_raw(&self) -> u64 {
-        self.addr
-    }
-
     /// Returns `true` if the pointer is null.
+    #[cfg(test)]
     #[inline]
     pub fn is_null(&self) -> bool {
         self.addr == 0
@@ -131,20 +96,11 @@ impl<T> UserPtr<T> {
     /// - Aligned to `align_of::<T>()`
     /// - Range `[addr, addr + size_of::<T>())` does not exceed `USER_ADDR_MAX`
     pub fn validate(&self) -> Result<ValidatedUserPtr<T>, SyscallError> {
-        VALIDATION_COUNT.fetch_add(1, Ordering::Relaxed);
         validate_user_range(self.addr, mem::size_of::<T>(), mem::align_of::<T>())?;
         Ok(ValidatedUserPtr {
             addr: self.addr,
             _phantom: core::marker::PhantomData,
         })
-    }
-
-    /// Validates a nullable pointer (`NULL` is accepted → returns `None`).
-    pub fn validate_nullable(&self) -> Result<Option<ValidatedUserPtr<T>>, SyscallError> {
-        if self.addr == 0 {
-            return Ok(None);
-        }
-        self.validate().map(Some)
     }
 }
 
@@ -193,73 +149,13 @@ impl<T: Copy> ValidatedUserPtr<T> {
     }
 }
 
-impl<T> ValidatedUserPtr<T> {
-    /// Returns the validated address.
-    #[inline]
-    pub fn as_raw(&self) -> u64 {
-        self.addr
+/// A buffer of a program, from a system call: at most `max` bytes, all of them in the memory of the program.
+pub fn check_user_buffer(ptr: u64, len: usize, max: usize) -> Result<(), SyscallError> {
+    if len > max {
+        record_fault();
+        return Err(SyscallError::TooBig);
     }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// UserBuf — validated userspace byte slice
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Represents a fully validated user buffer (address + length).
-pub struct UserBuf {
-    addr: u64,
-    len: usize,
-}
-
-impl UserBuf {
-    /// Validates a buffer (address + length) in user space.
-    ///
-    /// - `ptr`: starting address (from a syscall register)
-    /// - `len`: size in bytes
-    /// - `max`: maximum allowed upper bound (`IO_BUF_MAX`, `PATH_MAX`, etc.)
-    pub fn validate(ptr: u64, len: usize, max: usize) -> Result<Self, SyscallError> {
-        VALIDATION_COUNT.fetch_add(1, Ordering::Relaxed);
-        if len > max {
-            record_fault();
-            return Err(SyscallError::TooBig);
-        }
-        validate_user_range(ptr, len, 1)?;
-        Ok(Self { addr: ptr, len })
-    }
-
-    /// Copies the user buffer content into `dst`.
-    ///
-    /// `dst` must have length exactly equal to `self.len`.
-    pub fn read_into(&self, dst: &mut [u8]) -> Result<(), SyscallError> {
-        if dst.len() != self.len {
-            return Err(SyscallError::Invalid);
-        }
-        copy_from_user(dst.as_mut_ptr(), self.addr as *const u8, self.len)
-    }
-
-    /// Copies `src` into the user buffer.
-    pub fn write_from(&self, src: &[u8]) -> Result<(), SyscallError> {
-        if src.len() > self.len {
-            return Err(SyscallError::TooBig);
-        }
-        copy_to_user(self.addr as *mut u8, src.as_ptr(), src.len())
-    }
-
-    /// Returns the validated length.
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.len
-    }
-    /// Returns true if the buffer is empty.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-    /// Returns the validated address.
-    #[inline]
-    pub fn addr(&self) -> u64 {
-        self.addr
-    }
+    validate_user_range(ptr, len, 1)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -288,7 +184,6 @@ impl UserStr {
     /// - [`SyscallError::TooBig`]  if no '\0' before `max` bytes
     /// - [`SyscallError::Invalid`] if string contains invalid bytes
     pub fn from_user(ptr: u64, max: usize) -> Result<Self, SyscallError> {
-        VALIDATION_COUNT.fetch_add(1, Ordering::Relaxed);
         if ptr == 0 || ptr >= USER_ADDR_MAX {
             record_fault();
             return Err(SyscallError::Fault);
@@ -318,7 +213,6 @@ impl UserStr {
                 };
                 if let Some(nul_pos) = kernel_slice.iter().position(|&b| b == 0) {
                     buf.extend_from_slice(&kernel_slice[..nul_pos]);
-                    COPY_FROM_USER_BYTES.fetch_add((offset + nul_pos + 1) as u64, Ordering::Relaxed);
                     return Ok(Self { buf });
                 }
                 buf.extend_from_slice(kernel_slice);
@@ -384,18 +278,6 @@ pub enum SyscallError {
     Invalid,
     /// Size or length exceeds allowed limit
     TooBig,
-    /// Permission denied (missing capability or permission)
-    Access,
-    /// Resource not found
-    NotFound,
-    /// Resource busy or lock unavailable
-    Busy,
-    /// Interrupted by signal
-    Interrupted,
-    /// Out of memory during kernel copy/validation
-    NoMemory,
-    /// Operation not supported
-    NotSupported,
 }
 
 impl SyscallError {
@@ -406,12 +288,6 @@ impl SyscallError {
             SyscallError::Fault => EFAULT,
             SyscallError::Invalid => EINVAL,
             SyscallError::TooBig => E2BIG,
-            SyscallError::Access => -13,     // EACCES
-            SyscallError::NotFound => -2,    // ENOENT
-            SyscallError::Busy => -16,       // EBUSY
-            SyscallError::Interrupted => -4, // EINTR
-            SyscallError::NoMemory => ENOMEM,
-            SyscallError::NotSupported => -38, // ENOSYS
         }
     }
 }
@@ -422,12 +298,6 @@ impl fmt::Display for SyscallError {
             SyscallError::Fault => "bad address (EFAULT)",
             SyscallError::Invalid => "invalid argument (EINVAL)",
             SyscallError::TooBig => "argument too large (E2BIG)",
-            SyscallError::Access => "permission denied (EACCES)",
-            SyscallError::NotFound => "not found (ENOENT)",
-            SyscallError::Busy => "resource busy (EBUSY)",
-            SyscallError::Interrupted => "interrupted (EINTR)",
-            SyscallError::NoMemory => "out of memory (ENOMEM)",
-            SyscallError::NotSupported => "not supported (ENOSYS)",
         };
         f.write_str(s)
     }
@@ -654,7 +524,6 @@ pub fn copy_from_user(dst: *mut u8, src: *const u8, len: usize) -> Result<(), Sy
             core::ptr::write(dst.add(i), byte);
         }
     }
-    COPY_FROM_USER_BYTES.fetch_add(len as u64, Ordering::Relaxed);
     Ok(())
 }
 
@@ -678,14 +547,12 @@ pub fn copy_to_user(dst: *mut u8, src: *const u8, len: usize) -> Result<(), Sysc
             core::ptr::write_volatile(dst.add(i), byte);
         }
     }
-    COPY_TO_USER_BYTES.fetch_add(len as u64, Ordering::Relaxed);
     Ok(())
 }
 
 /// Internal increment of validation fault counter.
 #[inline(always)]
 fn record_fault() {
-    VALIDATION_FAULT_COUNT.fetch_add(1, Ordering::Relaxed);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -741,7 +608,6 @@ pub fn resolve_user_read_u32_and_phys(uaddr: u64) -> Result<(u32, u64), SyscallE
         // SAFETY: `uaddr` is 4-byte aligned (verified above, so within a single 4K page)
         // and `resolve_user_page` resolved its present user mapping into the physmap alias.
         let val = unsafe { core::ptr::read_volatile(kernel_src) };
-        COPY_FROM_USER_BYTES.fetch_add(4, Ordering::Relaxed);
         Ok((val, phys.as_u64()))
     }
     #[cfg(not(target_os = "none"))]
@@ -799,23 +665,6 @@ pub fn user_piece(address: u64, len: usize, write: bool) -> Result<(*mut u8, usi
     }
 }
 
-/// Validates a buffer `(ptr, len)` and copies data into a kernel `Vec`.
-///
-/// `max` is the allowed size limit (e.g. `IO_BUF_MAX` for `read()`).
-pub fn read_user_buf_to_vec(
-    ptr: u64,
-    len: usize,
-    max: usize,
-) -> Result<alloc::vec::Vec<u8>, SyscallError> {
-    let buf = UserBuf::validate(ptr, len, max)?;
-    let mut vec = Vec::new();
-    vec.try_reserve_exact(len)
-        .map_err(|_| SyscallError::NoMemory)?;
-    vec.resize(len, 0);
-    buf.read_into(&mut vec)?;
-    Ok(vec)
-}
-
 /// Validates a null-terminated C file path from userspace.
 ///
 /// Maximum length: [`PATH_MAX`] (4096 bytes).
@@ -842,6 +691,7 @@ pub fn validate_flags(raw: u64, allowed_mask: u64) -> Result<u64, SyscallError> 
 }
 
 /// Validates a PID (must be > 0 and < 4194304).
+#[cfg(test)]
 #[inline]
 pub fn validate_pid(raw: u64) -> Result<u32, SyscallError> {
     if raw == 0 || raw >= 4194304 {

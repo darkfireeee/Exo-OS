@@ -27,7 +27,7 @@ rejoue un seul.
 | Groupe | Contenu |
 |---|---|
 | `audits` | Invariants, numéros d'appels système, routes IPC, dépendances, chiffres cités par la documentation |
-| `host` | 20 suites de tests unitaires, noyau et serveurs. Aussi lancées par la CI à chaque push |
+| `host` | 18 suites de tests unitaires, noyau et serveurs. Aussi lancées par la CI à chaque push |
 | `wifi` | La partie logicielle du Wi-Fi contre le vrai `hostapd`, sans carte (si `gcc` et le paquet Python `cryptography` sont là) |
 | `images` | Les trois images : normale (`pure`), conformité (`compat`), injection de fautes |
 | `qemu` | Le système en marche : voir ci-dessous |
@@ -52,12 +52,18 @@ Tout est mesuré sous QEMU (émulation TCG). **Rien n'est vérifié sur une vrai
 | Date | Réglée par trois serveurs authentifiés ; ni un menteur ni un intermédiaire ne la change | `time` |
 | Messages | Un message réveille tout de suite son destinataire, même sur un autre cœur ; celui qui attend le réseau est prévenu ; le travail du noyau pour chacun est compté et borné | `ipc-speed`, `security-audit` (VAR-39, VAR-40) |
 | Mémoire | Toute la mémoire sert, au-delà de 4 Gio aussi ; un programme peut en prendre la plus grande part et faire un `fork` ; ce qu'il rend sert tout de suite aux autres | `memory`, `security-audit` (VAR-45) |
-| Sécurité | 50 paliers d'attaque sur quatre cœurs, dont `mprotect`, droits des fichiers par toutes les portes, quarantaine, droits IPC, programmes et fils simultanés | `security-audit` |
-| Place du noyau | Différente à chaque démarrage, dans la moitié haute ; rien n'est à la fois modifiable et exécutable ; la table d'un programme n'a que l'entrée du noyau | `kernel-place`, `security-audit` (VAR-36) |
+| Sécurité | 59 paliers d'attaque sur quatre cœurs, dont `mprotect`, droits des fichiers par toutes les portes, quarantaine, droits IPC, programmes et fils simultanés | `security-audit` |
+| Vie des programmes | Un programme de dernière priorité avance toujours, 300 programmes peuvent s'attendre, une bombe de 6 000 programmes laisse travailler les autres, les limites (`setrlimit`) sont tenues | `security-audit` (VAR-51) |
+| Limites entre programmes | Aucun ne prend toute la mémoire, toutes les boîtes aux lettres ou tout ce qui attend dans le noyau ; rien ne reste d'un socket, d'un verrou ou d'un programme disparu | `security-audit` (VAR-52 à VAR-54) |
+| Longs appels | Un appel qui travaille sur des centaines de mégaoctets laisse avancer les autres programmes, sur tous les cœurs, et s'arrête si on tue le programme | `security-audit` (VAR-55) |
+| Attaques sur les fichiers | Une commande qui prend en otage, vide ou envoie les fichiers d'une personne est retenue, sur le disque comme sur une clé USB, et une personne récupère tous ses fichiers, même si le courant est coupé avant sa réponse ; un fichier dangereux est fermé à tous | `shield` |
+| Fichiers donnés | Un programme n'a que les fichiers que la commande nomme et ceux qu'il fait. Pour un autre, il est arrêté et la personne répond : non, oui, le dossier, ou toujours pour ce programme et pas un autre | `given-files`, `given-for-ever`, `VAR-50` |
+| Session | Une personne à la console ne peut rien changer au système ; `admin` ouvre un seul droit à la fois, avec un mot de passe ; un programme de la personne ne profite pas du jeton | `user-session` |
+| Place du noyau | Différente à chaque démarrage, dans la moitié haute ; rien n'est à la fois modifiable et exécutable, et son code n'est modifiable par aucune adresse ; la table d'un programme n'a que l'entrée du noyau | `kernel-place`, `security-audit` (VAR-36) |
 | Processeur | Les programmes et leurs fils se répartissent sur tous les cœurs, et changent de cœur plutôt que d'attendre ; plusieurs cœurs travaillent ensemble dans le noyau : mémoire, fichiers déjà lus, tubes, sockets, messages | `security-audit` (VAR-30, VAR-42 à VAR-44), `load` |
 | Shell | Mêmes résultats que `sh` et que les commandes de Linux, pour ce qui est connu ; le reste est refusé | `shell`, `coreutils` |
 | Arrêt | `poweroff` et `reboot` enregistrent tout ; le journal dit si la machine s'est mal arrêtée | `stop-and-journal` |
-| Démarrage | Un noyau modifié ou non signé est refusé par `exo-boot` | `verified-boot` |
+| Démarrage | Un noyau modifié ou non signé est refusé par `exo-boot` ; un disque chiffré ne s'ouvre qu'avec son mot de passe, et un seul bit changé se voit | `verified-boot` |
 | POSIX | Bibliothèque standard Rust, musl, fichiers, Wayland | `compliance` |
 
 ## Règles de travail
@@ -78,7 +84,7 @@ Les défauts connus sont ci-dessous. Les fonctions absentes sont dans
 | Numéro | Sujet |
 |---|---|
 | SEC-13, FS-31 | Partages `memfd` déjà ouverts après un scellement ; mémoire des `mmap` partagés jamais rendue |
-| FS-22, FS-23, FS-25 | Chiffrement, instantanés, compression |
+| FS-23 | Instantanés |
 | HW-08 | Protection matérielle du flot de contrôle (CET) coupée |
 | PHX-05, PHX-07 à PHX-09 | Kernel B ne tourne pas ; test F1 peu probant ; reconstruction par la forge ; limites de la mise à mort |
 | Réseau | Pas de mTLS, pas de fragments en IPv6, clés publiques de test à remplacer, pas de barrière dans les pilotes |

@@ -5,12 +5,11 @@
 //
 // LAYER 0 — zero external dependencies.
 
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use spin::Mutex;
 
 use crate::memory::core::constants::PAGE_SIZE;
 use crate::memory::core::types::PhysAddr;
-use crate::memory::dma::core::descriptor::SgEntry;
 use crate::memory::dma::core::types::{
     DmaDirection, DmaError, DmaMapFlags, IommuDomainId, IovaAddr,
 };
@@ -46,8 +45,6 @@ pub struct DmaMapping {
     pub flags: DmaMapFlags,
     /// Owning IOMMU domain.
     pub domain: IommuDomainId,
-    /// Reference count (for shared persistent buffers).
-    ref_count: AtomicUsize,
     /// Reserved.
     _pad: [u8; 4],
 }
@@ -68,31 +65,10 @@ impl DmaMapping {
             direction,
             flags,
             domain,
-            ref_count: AtomicUsize::new(1),
             _pad: [0u8; 4],
         }
     }
 
-    #[inline]
-    pub fn iova_end(&self) -> IovaAddr {
-        IovaAddr::new(self.iova_base.as_u64() + self.size as u64)
-    }
-    #[inline]
-    pub fn phys_end(&self) -> PhysAddr {
-        PhysAddr::new(self.phys_base.as_u64() + self.size as u64)
-    }
-    #[inline]
-    pub fn inc_ref(&self) -> usize {
-        self.ref_count.fetch_add(1, Ordering::Relaxed) + 1
-    }
-    #[inline]
-    pub fn dec_ref(&self) -> usize {
-        self.ref_count.fetch_sub(1, Ordering::Release) - 1
-    }
-    #[inline]
-    pub fn ref_count(&self) -> usize {
-        self.ref_count.load(Ordering::Relaxed)
-    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -115,9 +91,6 @@ pub struct IovaAllocator {
     inner: Mutex<IovaAllocatorInner>,
     /// Passthrough mode: no IOMMU translation (IOVA == PhysAddr).
     passthrough: AtomicUsize, // 0=IOMMU active, 1=passthrough
-    stats_allocs: AtomicU64,
-    stats_frees: AtomicU64,
-    stats_bytes: AtomicU64,
 }
 
 // SAFETY: IovaAllocator is protected by Mutex.
@@ -164,9 +137,6 @@ impl IovaAllocator {
                 count: 0,
             }),
             passthrough: AtomicUsize::new(1), // passthrough by default (before IOMMU init)
-            stats_allocs: AtomicU64::new(0),
-            stats_frees: AtomicU64::new(0),
-            stats_bytes: AtomicU64::new(0),
         }
     }
 
@@ -220,9 +190,6 @@ impl IovaAllocator {
         if self.is_passthrough() {
             // Passthrough mode: IOVA = PhysAddr directly.
             let iova = IovaAddr::new(phys.as_u64());
-            self.stats_allocs.fetch_add(1, Ordering::Relaxed);
-            self.stats_bytes
-                .fetch_add(size_aligned as u64, Ordering::Relaxed);
             return Ok(iova);
         }
 
@@ -353,9 +320,6 @@ impl IovaAllocator {
                     INTEL_VTD.flush_iotlb_for_iommu_domain(domain, iova.as_u64());
                 }
             }
-            let _ = IOMMU_DOMAINS.with_domain(domain, |d| {
-                d.stats.mappings_created.fetch_add(1, Ordering::Relaxed);
-            });
         }
 
         // Record active mapping in the table.
@@ -395,9 +359,6 @@ impl IovaAllocator {
         inner.count += 1;
         drop(inner);
 
-        self.stats_allocs.fetch_add(1, Ordering::Relaxed);
-        self.stats_bytes
-            .fetch_add(size_aligned as u64, Ordering::Relaxed);
         Ok(iova)
     }
 
@@ -411,38 +372,26 @@ impl IovaAllocator {
         use crate::memory::dma::iommu::page_table::iommu_unmap_levels;
 
         if self.is_passthrough() {
-            self.stats_frees.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
 
         let removed = {
             let mut inner = self.inner.lock();
-            let mut found = None;
-            for slot in inner.active.iter_mut() {
-                if let Some(ref m) = slot {
-                    if m.iova_base == iova && m.domain == domain {
-                        let rc = m.dec_ref();
-                        if rc == 0 {
-                            let info = (m.iova_base, m.size, m.flags, m.domain);
-                            *slot = None;
-                            inner.count -= 1;
-                            found = Some(Some(info));
-                        } else {
-                            found = Some(None);
-                        }
-                        break;
-                    }
-                }
+            let slot = inner
+                .active
+                .iter_mut()
+                .find(|slot| slot.as_ref().is_some_and(|m| m.iova_base == iova && m.domain == domain));
+            let found = slot.and_then(Option::take);
+            if found.is_some() {
+                inner.count -= 1;
             }
             found
         };
 
-        let Some(entry_opt) = removed else {
+        let Some(mapping) = removed else {
             return Err(DmaError::InvalidParams);
         };
-        let Some((m_iova, m_size, m_flags, m_domain)) = entry_opt else {
-            return Ok(());
-        };
+        let (m_iova, m_size, m_flags, m_domain) = (mapping.iova_base, mapping.size, mapping.flags, mapping.domain);
 
         let slpt_root = if m_flags.contains(DmaMapFlags::BYPASS_IOMMU) {
             None
@@ -480,8 +429,6 @@ impl IovaAllocator {
                 if d.iova_limit != 0 {
                     d.free_iova(m_iova, m_size);
                 }
-                d.stats.mappings_freed.fetch_add(1, Ordering::Relaxed);
-                d.stats.tlb_invalidations.fetch_add(1, Ordering::Relaxed);
             });
         } else {
             // SAFETY: CPL 0; flush_iotlb_domain verifies its own VT-d guard.
@@ -490,32 +437,7 @@ impl IovaAllocator {
             }
         }
 
-        self.stats_frees.fetch_add(1, Ordering::Relaxed);
         Ok(())
-    }
-
-    /// Maps a scatter-gather list into contiguous IOVA.
-    pub fn map_sg(
-        &self,
-        entries: &[SgEntry],
-        direction: DmaDirection,
-        flags: DmaMapFlags,
-        domain: IommuDomainId,
-        out_iovas: &mut [IovaAddr],
-    ) -> Result<usize, DmaError> {
-        if entries.len() > out_iovas.len() {
-            return Err(DmaError::InvalidParams);
-        }
-        let mut mapped = 0usize;
-        for (entry, iova_out) in entries.iter().zip(out_iovas.iter_mut()) {
-            if entry.is_empty() {
-                break;
-            }
-            let iova = self.map(entry.phys, entry.len as usize, direction, flags, domain)?;
-            *iova_out = iova;
-            mapped += 1;
-        }
-        Ok(mapped)
     }
 
     /// Synchronizes CPU cache for a mapping (for_cpu or for_device).
@@ -532,15 +454,6 @@ impl IovaAllocator {
     #[inline]
     pub fn sync_for_device(&self, _iova: IovaAddr, _size: usize) {
         core::sync::atomic::fence(Ordering::Release);
-    }
-
-    /// IOVA allocator statistics.
-    pub fn stats(&self) -> (u64, u64, u64) {
-        (
-            self.stats_allocs.load(Ordering::Relaxed),
-            self.stats_frees.load(Ordering::Relaxed),
-            self.stats_bytes.load(Ordering::Relaxed),
-        )
     }
 }
 

@@ -26,7 +26,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 pub use exo_wire::net::{
     NetMsg, NetReply, NET_FLAG_USE_DATA_WINDOW, NET_OP_ACCEPT, NET_OP_BIND, NET_OP_CLOSE,
     NET_OP_CONNECT, NET_OP_GETPEERNAME, NET_OP_GETSOCKNAME, NET_OP_GETSOCKOPT, NET_OP_HANDSHAKE,
-    NET_OP_LISTEN, NET_OP_OPEN, NET_OP_POLL, NET_OP_RECVFROM, NET_OP_RECVMSG, NET_OP_SENDMSG,
+    NET_OP_LISTEN, NET_OP_OPEN, NET_OP_POLL, NET_OP_RECVFROM,
     NET_OP_SENDTO, NET_OP_SETSOCKOPT, NET_OP_SHUTDOWN, NET_OP_SOCKETPAIR,
 };
 
@@ -41,7 +41,6 @@ pub(super) const AF_UNIX: i32 = exo_abi::AF_UNIX as i32;
 pub(super) const AF_INET: u16 = exo_abi::AF_INET;
 pub(super) const AF_INET6: u16 = 10;
 pub(super) const SOCK_STREAM: i32 = exo_abi::SOCK_STREAM;
-pub(super) const SOCK_DGRAM: i32 = exo_abi::SOCK_DGRAM;
 pub(super) const IOV_MAX: u64 = 1024;
 pub(super) const NET_HANDLE_TAG: u32 = 0x4000_0000;
 pub(super) const NET_HANDLE_TAG_MASK: u32 = 0xf000_0000;

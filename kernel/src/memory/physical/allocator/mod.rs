@@ -5,8 +5,6 @@
 
 pub mod bitmap;
 pub mod buddy;
-pub mod numa_aware;
-pub mod numa_hints;
 pub mod slab;
 pub mod slub;
 
@@ -14,27 +12,11 @@ pub mod slub;
 // MAIN RE-EXPORTS
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub use numa_hints::{cpu_numa_node, numa_distance, set_numa_topology, NumaNode, SizeClass};
+pub use bitmap::BOOTSTRAP_BITMAP;
 
-pub use bitmap::{BitmapAllocator, BOOTSTRAP_BITMAP};
+pub use buddy::{alloc_page, alloc_pages, free_page, free_pages, BUDDY};
 
-pub use buddy::{alloc_page, alloc_pages, free_page, free_pages, GlobalBuddyAllocator, BUDDY};
-
-pub use numa_aware::{
-    get_current_policy, set_current_policy, NumaAllocContext, NumaAllocator, NumaPolicy,
-    PageAllocator, NUMA_ALLOCATOR, NUMA_STATS,
-};
-
-pub use slab::{
-    alloc as slab_alloc, free as slab_free, init_all as slab_init_all, register_slab_page_provider,
-    size_class_for, SizeClassInfo, SlabCache, SlabCacheStats, SlabPageProvider, N_SIZE_CLASSES,
-    SIZE_CLASSES, SLAB_CACHES,
-};
-
-pub use slub::{
-    alloc as slub_alloc, free as slub_free, init_all as slub_init_all, SlubCache, SlubCacheStats,
-    SLUB_CACHES,
-};
+pub use slub::init_all as slub_init_all;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // GLOBAL ALLOCATOR INIT
@@ -44,12 +26,9 @@ use crate::memory::core::{Frame, PhysAddr, PAGE_SIZE};
 
 /// Initialization order of allocators (called from memory::init()).
 ///
-/// 1. EmergencyPool (already initialized before anything else — EMERGENCY-01 RULE)
 /// 2. BitmapAllocator (early boot)
 /// 3. BuddyAllocator  (after physmap init)
-/// 4. SlabAllocator   (after buddy)
-/// 5. SlubAllocator   (optional, replaces slab in production)
-/// 6. NumaAllocator   (after ACPI topology)
+/// 4. SlubAllocator   (after buddy)
 pub fn init_phase1_bitmap(phys_start: PhysAddr, phys_end: PhysAddr) {
     // SAFETY: Single-CPU, before SMP init, called only once.
     unsafe {
@@ -87,12 +66,7 @@ pub unsafe fn init_phase2b_buddy_free_region(start: PhysAddr, end: PhysAddr) {
     give(run, end);
 }
 
-/// Initializes SLUB/Slab after buddy is operational.
-pub fn init_phase3_slab_slub() {
-    slab_init_all();
+/// Initializes SLUB once the buddy allocator is ready.
+pub fn init_phase3_slub() {
     slub_init_all();
-}
-
-pub fn init_phase4_numa(active_nodes_mask: u8) {
-    NUMA_ALLOCATOR.init(active_nodes_mask);
 }

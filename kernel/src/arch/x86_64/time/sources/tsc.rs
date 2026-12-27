@@ -35,13 +35,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 // ── MSR addresses ────────────────────────────────────────────────────────────
 
 const MSR_IA32_TSC_ADJUST: u32 = 0x0000_003B;
-#[allow(dead_code)]
-const MSR_IA32_TSC_AUX: u32 = 0xC000_0103;
 /// Max leaf for standard CPUID (leaf 0).
 const CPUID_MAX_STD_LEAF: u32 = 0x0000_0000;
-/// CPUID extended features.
-#[allow(dead_code)]
-const CPUID_EXTENDED_FEAT: u32 = 0x8000_0007;
 
 // ── TSC capabilities ──────────────────────────────────────────────────────────
 
@@ -65,18 +60,6 @@ pub struct TscCapabilities {
 }
 
 impl TscCapabilities {
-    /// Initial value (all false, to initialize by calling `detect()`).
-    pub const fn uninit() -> Self {
-        TscCapabilities {
-            invariant: false,
-            rdtscp: false,
-            tsc_deadline: false,
-            tsc_adjust_nonzero: false,
-            tsc_adjust_value: 0,
-            hypervisor: false,
-            hypervisor_type: HypervisorType::None,
-        }
-    }
 
     /// Detects all TSC capabilities for the current CPU.
     pub fn detect() -> Self {
@@ -125,18 +108,6 @@ pub enum HypervisorType {
     Unknown,
 }
 
-impl HypervisorType {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            HypervisorType::None => "none",
-            HypervisorType::KvmLinux => "KVM/Linux",
-            HypervisorType::HyperV => "Hyper-V",
-            HypervisorType::VMware => "VMware",
-            HypervisorType::Unknown => "unknown-hypervisor",
-        }
-    }
-}
-
 // ── Globals ───────────────────────────────────────────────────────────────────
 
 /// TSC capabilities initialized once at boot.
@@ -167,24 +138,11 @@ pub fn init_tsc_source() {
     TSC_CAPS_ADJUST.store(caps.tsc_adjust_value as u64, Ordering::Relaxed);
 }
 
-/// Indicates whether RDTSCP is usable on the current CPU.
-///
-/// Before `init_tsc_source()`, returns `false` deliberately: the
-/// serialized RDTSC path is available across all x86_64 and avoids executing an
-/// optional instruction before CPUID has been propagated to atomics.
-#[inline(always)]
-pub fn rdtscp_available() -> bool {
-    TSC_SOURCE_INIT_DONE.load(Ordering::Relaxed) && TSC_CAPS_RDTSCP.load(Ordering::Relaxed)
-}
-
 // ── TSC ClockSource source ────────────────────────────────────────────────────
 
 pub struct TscSource;
 
 impl ClockSource for TscSource {
-    fn name(&self) -> &'static str {
-        "TSC"
-    }
 
     fn rating(&self) -> u32 {
         let r = TSC_CAPS_RATING.load(Ordering::Relaxed);
@@ -198,18 +156,6 @@ impl ClockSource for TscSource {
         } else {
             r
         }
-    }
-
-    fn read(&self) -> u64 {
-        if TSC_CAPS_RDTSCP.load(Ordering::Relaxed) {
-            rdtscp_read()
-        } else {
-            rdtsc_read()
-        }
-    }
-
-    fn freq_hz(&self) -> u64 {
-        crate::arch::x86_64::cpu::tsc::tsc_hz()
     }
 
     fn available(&self) -> bool {
@@ -230,26 +176,6 @@ pub fn rdtsc_read() -> u64 {
             "rdtsc",
             out("eax") lo,
             out("edx") hi,
-            options(nostack, nomem)
-        );
-    }
-    ((hi as u64) << 32) | lo as u64
-}
-
-/// TSC read via RDTSCP (serializing + IA32_TSC_AUX in ECX).
-/// Guarantees that all preceding instructions are completed before reading.
-#[inline]
-pub fn rdtscp_read() -> u64 {
-    let lo: u32;
-    let hi: u32;
-    let _aux: u32; // TSC_AUX (CPU ID), ignored here — used by percpu::sync.
-                   // SAFETY: RDTSCP available if check_rdtscp() == true.
-    unsafe {
-        core::arch::asm!(
-            "rdtscp",
-            out("eax") lo,
-            out("edx") hi,
-            out("ecx") _aux,
             options(nostack, nomem)
         );
     }
@@ -283,23 +209,6 @@ pub fn read_ordered_with_cpu() -> (u64, u32) {
         }
         core::hint::spin_loop();
     }
-}
-
-/// Read with pre/post LFENCE for full serialization (precise measurement).
-#[inline]
-pub fn rdtsc_serialized() -> u64 {
-    // SAFETY: LFENCE serializes pipeline, no memory effect; always
-    // available on x86_64 (SSE2 baseline).
-    unsafe {
-        core::arch::asm!("lfence", options(nostack, nomem));
-    }
-    let t = rdtsc_read();
-    // SAFETY: LFENCE serializes pipeline, no memory effect; always
-    // available on x86_64 (SSE2 baseline).
-    unsafe {
-        core::arch::asm!("lfence", options(nostack, nomem));
-    }
-    t
 }
 
 // ── Capabilities detection ────────────────────────────────────────────────────
@@ -473,27 +382,6 @@ pub fn read_tsc_adjust_msr() -> i64 {
     raw as i64
 }
 
-/// Writes IA32_TSC_ADJUST to neutralize BIOS offset.
-/// Ring 0 (kernel) only. Never call from userspace.
-pub fn write_tsc_adjust_msr(value: i64) {
-    if !cpuid_tsc_adjust_supported() {
-        return;
-    }
-    let raw = value as u64;
-    let lo = raw as u32;
-    let hi = (raw >> 32) as u32;
-    // SAFETY: x86_64 hardware write without memory side-effects (Ring 0).
-    unsafe {
-        core::arch::asm!(
-            "wrmsr",
-            in("ecx") MSR_IA32_TSC_ADJUST,
-            in("eax") lo,
-            in("edx") hi,
-            options(nostack, nomem)
-        );
-    }
-}
-
 /// Checks whether IA32_TSC_ADJUST is supported (CPUID 0x7.0 EBX bit 1).
 pub fn cpuid_tsc_adjust_supported() -> bool {
     let max_leaf: u32;
@@ -534,55 +422,9 @@ pub fn cpuid_tsc_adjust_supported() -> bool {
     (ebx & (1 << 1)) != 0
 }
 
-// ── CPUID leaf 0x15 availability ──────────────────────────────────────────────
-
-/// Checks whether CPUID leaf 0x15 is available for nominal calibration.
-pub fn cpuid_tsc_available() -> bool {
-    let max_leaf: u32;
-    // SAFETY: CPUID is a non-privileged instruction without memory effects;
-    // preamble xchg rbx preserves LLVM reserved register.
-    unsafe {
-        core::arch::asm!(
-            "xchg {tmp:r}, rbx",
-            "cpuid",
-            "xchg {tmp:r}, rbx",
-            inout("eax") 0u32 => max_leaf,
-            inout("ecx") 0u32 => _,
-            out("edx") _,
-            tmp = inout(reg) 0u64 => _,
-            options(nostack, nomem)
-        );
-    }
-    max_leaf >= 0x15
-}
-
 // ── Public API ────────────────────────────────────────────────────────────────
 
 /// Returns current TSC rating (from globals).
 pub fn tsc_rating() -> u32 {
     TscSource.rating()
-}
-
-/// Returns `true` if TSC is invariant (from globals if init done).
-pub fn tsc_is_invariant() -> bool {
-    if TSC_SOURCE_INIT_DONE.load(Ordering::Relaxed) {
-        TSC_CAPS_INVARIANT.load(Ordering::Relaxed)
-    } else {
-        check_tsc_invariant()
-    }
-}
-
-/// Returns `true` if running under hypervisor.
-pub fn tsc_under_hypervisor() -> bool {
-    TSC_CAPS_HYPERVISOR.load(Ordering::Relaxed)
-}
-
-/// Returns IA32_TSC_ADJUST value read at boot.
-pub fn tsc_adjust_value() -> i64 {
-    TSC_CAPS_ADJUST.load(Ordering::Relaxed) as i64
-}
-
-/// Returns TSC frequency in Hz.
-pub fn tsc_freq_hz() -> u64 {
-    crate::arch::x86_64::cpu::tsc::tsc_hz()
 }

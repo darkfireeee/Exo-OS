@@ -6,6 +6,7 @@
 //!
 //! RECUR-01 / OOM-02 / ARITH-02 — ExofsError exclusively.
 
+use crate::security::shares::{Asker, Charge, Kind};
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -15,8 +16,6 @@ use core::sync::atomic::{AtomicU64, Ordering};
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub const MAX_LOCKS_PER_OBJECT: usize = 256;
-pub const MAX_OBJECTS_LOCKED: usize = 1024;
-pub const LOCK_TABLE_MAGIC: u32 = 0x4C_4B_54_42; // "LKTB"
 pub const LOCK_RANGE_MAX: u64 = u64::MAX / 2;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -30,15 +29,6 @@ pub enum LockKind {
     Read = 0,
     Write = 1,
     Unlock = 2,
-}
-
-/// Supported `fcntl` command.
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FcntlCmd {
-    GetLk = 0,  // F_GETLK
-    SetLk = 1,  // F_SETLK
-    SetLkW = 2, // F_SETLKW (non-blocking in this kernel — treated as SetLk)
 }
 
 /// Byte-range lock entry.
@@ -78,6 +68,8 @@ const _: () = assert!(core::mem::size_of::<LockInfo>() == 40);
 struct ObjectLockSlot {
     object_id: u64,
     locks: Vec<ByteRangeLock>,
+    /// What it costs to the user whose program has locked it first.
+    _place: Charge,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -95,7 +87,18 @@ pub struct FcntlLockTable {
 unsafe impl Sync for FcntlLockTable {}
 unsafe impl Send for FcntlLockTable {}
 
+/// The locks of `fcntl`: of a program, on ranges of bytes.
 pub static FCNTL_LOCK_TABLE: FcntlLockTable = FcntlLockTable::new_const();
+/// The locks of `flock`: of an open file, whoever holds it, and apart from the former ones. `pid` is the number of the
+/// open file.
+pub static FLOCK_TABLE: FcntlLockTable = FcntlLockTable::new_const();
+
+/// The number under which the locks of a content are kept.
+pub fn lock_object(blob: &crate::fs::exofs::core::BlobId) -> u64 {
+    let mut first = [0u8; 8];
+    first.copy_from_slice(&blob.0[..8]);
+    u64::from_le_bytes(first)
+}
 
 impl FcntlLockTable {
     pub const fn new_const() -> Self {
@@ -181,32 +184,66 @@ impl FcntlLockTable {
             return Err(ExofsError::InvalidArgument);
         }
 
+        let asker = Asker::of(crate::fs::exofs::syscall::object_fd::entry::current_owner_pid() as u32);
         self.lock_acquire();
-        let result = self.acquire_inner(lock);
+        let result = self.acquire_inner(lock, asker);
         self.lock_release();
         result
     }
 
-    fn acquire_inner(&self, lock: ByteRangeLock) -> ExofsResult<()> {
-        // SAFETY: exclusive access guaranteed by atomic lock acquired beforehand.
+    /// `locks` without the bytes `[start, end)` of this holder: what is before and after stays.
+    fn without(locks: &[ByteRangeLock], pid: u64, tid: u64, start: u64, end: u64) -> ExofsResult<Vec<ByteRangeLock>> {
+        let mut kept = Vec::new();
+        // One lock is cut in two at most, and one is added by the caller.
+        kept.try_reserve(locks.len() + 2).map_err(|_| ExofsError::NoMemory)?;
+        for lock in locks {
+            let lock_end = lock.start.saturating_add(lock.length);
+            if lock.pid != pid || lock.tid != tid || lock_end <= start || lock.start >= end {
+                kept.push(*lock);
+                continue;
+            }
+            if lock.start < start {
+                kept.push(ByteRangeLock { length: start - lock.start, ..*lock });
+            }
+            if lock_end > end {
+                kept.push(ByteRangeLock { start: end, length: lock_end - end, ..*lock });
+            }
+        }
+        Ok(kept)
+    }
+
+    fn acquire_inner(&self, lock: ByteRangeLock, asker: Asker) -> ExofsResult<()> {
+        // SAFETY: the spinlock is held by the caller.
         let slots = unsafe { &mut *self.slots.get() };
 
         if let Some(idx) = Self::find_slot(slots, lock.object_id) {
-            if let Some(_) = Self::has_conflict(&slots[idx].locks, &lock) {
+            if Self::has_conflict(&slots[idx].locks, &lock).is_some() {
                 return Err(ExofsError::PermissionDenied);
             }
-            if slots[idx].locks.len() >= MAX_LOCKS_PER_OBJECT {
+            // What this holder had on these bytes is replaced; what touches them and says the same is one lock.
+            let mut new = lock;
+            let mut end = lock.start.saturating_add(lock.length);
+            let mut kept = Self::without(&slots[idx].locks, lock.pid, lock.tid, new.start, end)?;
+            kept.retain(|other| {
+                let other_end = other.start.saturating_add(other.length);
+                let joins = other.pid == new.pid
+                    && other.tid == new.tid
+                    && other.kind == new.kind
+                    && (other_end == new.start || other.start == end);
+                if joins {
+                    new.start = new.start.min(other.start);
+                    end = end.max(other_end);
+                }
+                !joins
+            });
+            new.length = end - new.start;
+            if kept.len() >= MAX_LOCKS_PER_OBJECT {
                 return Err(ExofsError::QuotaExceeded);
             }
-            slots[idx]
-                .locks
-                .try_reserve(1)
-                .map_err(|_| ExofsError::NoMemory)?;
-            slots[idx].locks.push(lock);
+            kept.push(new);
+            slots[idx].locks = kept;
         } else {
-            if slots.len() >= MAX_OBJECTS_LOCKED {
-                return Err(ExofsError::QuotaExceeded);
-            }
+            let place = asker.place(Kind::LockedFiles, slots.len()).ok_or(ExofsError::QuotaExceeded)?;
             slots.try_reserve(1).map_err(|_| ExofsError::NoMemory)?;
             let mut v: Vec<ByteRangeLock> = Vec::new();
             v.try_reserve(1).map_err(|_| ExofsError::NoMemory)?;
@@ -214,50 +251,54 @@ impl FcntlLockTable {
             slots.push(ObjectLockSlot {
                 object_id: lock.object_id,
                 locks: v,
+                _place: place,
             });
             self.count.fetch_add(1, Ordering::Relaxed);
         }
         Ok(())
     }
 
-    /// Releases locks of a pid/tid over a range of an object.
-    /// RECUR-01: while.
-    pub fn release(
-        &self,
-        object_id: u64,
-        pid: u64,
-        tid: u64,
-        start: u64,
-        length: u64,
-    ) -> ExofsResult<()> {
+    /// Gives back `length` bytes from `start`; all of them if `length` is 0.
+    pub fn release(&self, object_id: u64, pid: u64, tid: u64, start: u64, length: u64) -> ExofsResult<()> {
+        let (start, end) = match length {
+            0 => (0, u64::MAX),
+            _ => (start, start.saturating_add(length)),
+        };
         self.lock_acquire();
-        // SAFETY: exclusive access guaranteed by atomic lock acquired beforehand.
+        // SAFETY: the spinlock is held until `lock_release`.
+        let slots = unsafe { &mut *self.slots.get() };
+        let mut result = Ok(());
+        if let Some(idx) = Self::find_slot(slots, object_id) {
+            match Self::without(&slots[idx].locks, pid, tid, start, end) {
+                Ok(kept) if kept.len() > MAX_LOCKS_PER_OBJECT => result = Err(ExofsError::QuotaExceeded),
+                Ok(kept) if kept.is_empty() => {
+                    slots.remove(idx);
+                    self.count.fetch_sub(1, Ordering::Relaxed);
+                }
+                Ok(kept) => slots[idx].locks = kept,
+                Err(error) => result = Err(error),
+            }
+        }
+        self.lock_release();
+        result
+    }
+
+    /// Everything that this holder has on this content, without allocating: it ends, or closes the file.
+    pub fn release_holder(&self, object_id: u64, pid: u64) {
+        self.lock_acquire();
+        // SAFETY: the spinlock is held until `lock_release`.
         let slots = unsafe { &mut *self.slots.get() };
         if let Some(idx) = Self::find_slot(slots, object_id) {
-            let v = &mut slots[idx].locks;
-            let mut i = 0usize;
-            while i < v.len() {
-                let l = &v[i];
-                let matches_owner = l.pid == pid && l.tid == tid;
-                let over = length == 0 || Self::overlaps(start, length, l.start, l.length);
-                if matches_owner && over {
-                    v.remove(i);
-                    // do not increment i — alternative swap-remove
-                } else {
-                    i = i.wrapping_add(1);
-                }
-            }
+            slots[idx].locks.retain(|lock| lock.pid != pid);
             if slots[idx].locks.is_empty() {
                 slots.remove(idx);
                 self.count.fetch_sub(1, Ordering::Relaxed);
             }
         }
         self.lock_release();
-        Ok(())
     }
 
-    /// Releases ALL locks for a pid (upon process termination).
-    /// RECUR-01: while.
+    #[cfg(test)]
     pub fn release_all_pid(&self, pid: u64) {
         self.lock_acquire();
         // SAFETY: exclusive access guaranteed by atomic lock acquired beforehand.
@@ -311,17 +352,8 @@ impl FcntlLockTable {
         result
     }
 
-    /// Clears all locks.
-    pub fn clear(&self) {
-        self.lock_acquire();
-        // SAFETY: exclusive access guaranteed by atomic lock acquired beforehand.
-        let slots = unsafe { &mut *self.slots.get() };
-        slots.clear();
-        self.count.store(0, core::sync::atomic::Ordering::Relaxed);
-        self.lock_release();
-    }
-
     /// Returns the number of currently locked objects.
+    #[cfg(test)]
     pub fn locked_object_count(&self) -> usize {
         self.lock_acquire();
         // SAFETY: exclusive access guaranteed by atomic lock acquired beforehand.
@@ -331,6 +363,7 @@ impl FcntlLockTable {
     }
 
     /// Returns the number of active locks on an object.
+    #[cfg(test)]
     pub fn lock_count_for(&self, object_id: u64) -> usize {
         self.lock_acquire();
         // SAFETY: exclusive access guaranteed by atomic lock acquired beforehand.
@@ -342,21 +375,6 @@ impl FcntlLockTable {
         };
         self.lock_release();
         n
-    }
-
-    /// Returns total number of active locks across all objects.
-    pub fn total_lock_count(&self) -> usize {
-        self.lock_acquire();
-        // SAFETY: exclusive access guaranteed by atomic lock acquired beforehand.
-        let slots = unsafe { &*self.slots.get() };
-        let mut total = 0usize;
-        let mut i = 0usize;
-        while i < slots.len() {
-            total = total.saturating_add(slots[i].locks.len());
-            i = i.wrapping_add(1);
-        }
-        self.lock_release();
-        total
     }
 }
 
@@ -386,6 +404,7 @@ pub fn make_lock(
 
 /// Returns true if two ranges overlap.
 /// ARITH-02: saturating_add.
+#[cfg(test)]
 pub fn ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bool {
     let a_end = a_start.saturating_add(a_len);
     let b_end = b_start.saturating_add(b_len);
@@ -394,6 +413,7 @@ pub fn ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> boo
 
 /// Returns total size of a union of two ranges (without holes).
 /// ARITH-02: saturating_add/sub.
+#[cfg(test)]
 pub fn union_range_size(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> u64 {
     let a_end = a_start.saturating_add(a_len);
     let b_end = b_start.saturating_add(b_len);

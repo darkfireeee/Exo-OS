@@ -162,11 +162,8 @@ pub struct InterfaceInner {
 pub struct Config {
     /// Random seed.
     ///
-    /// It is strongly recommended that the random seed is different on each boot,
-    /// to avoid problems with TCP port/sequence collisions.
-    ///
-    /// The seed doesn't have to be cryptographically secure.
-    pub random_seed: u64,
+    /// It must be different on each boot, and secret: the sequence numbers of the connections come from it.
+    pub random_seed: [u64; 2],
 
     /// Set the Hardware address the interface will use.
     ///
@@ -188,7 +185,7 @@ pub struct Config {
 impl Config {
     pub fn new(hardware_addr: HardwareAddress) -> Self {
         Config {
-            random_seed: 0,
+            random_seed: [0; 2],
             hardware_addr,
             #[cfg(feature = "medium-ieee802154")]
             pan_id: None,

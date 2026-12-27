@@ -25,7 +25,6 @@ pub const HARD_WATCHDOG_MS: u64 = 250;
 pub struct IrqVector(pub u8);
 
 impl IrqVector {
-    pub const MIN_HW: u8 = 0;
     pub const VECTOR_IRQ_BASE: u8 = 32;
     pub const VECTOR_RESERVED_END: u8 = 96;
     pub const VECTOR_EXOPHOENIX_START: u8 = 0xF0;
@@ -48,7 +47,6 @@ impl IrqVector {
 pub struct IrqOwnerPid(pub u32);
 
 impl IrqOwnerPid {
-    pub const NONE: Self = Self(0);
 
     #[inline(always)]
     pub const fn is_valid(self) -> bool {
@@ -88,24 +86,6 @@ pub struct IrqRouteRegistration {
     pub active_low: bool,
     pub level: bool,
     pub source_kind: IrqSourceKind,
-}
-
-impl IrqRouteRegistration {
-    pub const fn new(
-        gsi: u32,
-        dest_apic: u8,
-        active_low: bool,
-        level: bool,
-        source_kind: IrqSourceKind,
-    ) -> Self {
-        Self {
-            gsi,
-            dest_apic,
-            active_low,
-            level,
-            source_kind,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug)]

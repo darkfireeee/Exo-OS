@@ -16,6 +16,5 @@ pub mod kernel_lock;
 pub mod percpu;
 pub mod ready;
 
-pub use hotplug::{cpu_is_online, cpu_offline, cpu_online};
-pub use init::{ap_entry, smp_boot_aps, smp_boot_complete, smp_cpu_count};
-pub use percpu::{init_percpu_for_ap, init_percpu_for_bsp, per_cpu, per_cpu_mut, PerCpuData};
+pub use init::{smp_boot_complete, smp_cpu_count};
+pub use percpu::per_cpu;

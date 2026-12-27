@@ -1,3 +1,4 @@
+pub mod admin;
 pub mod fs;
 pub mod proc;
 pub mod net;
@@ -6,6 +7,7 @@ pub mod exo;
 pub mod tls;
 pub mod tlsserve;
 
+pub use admin::cmd_admin;
 pub use fs::*;
 pub use proc::*;
 pub use net::*;

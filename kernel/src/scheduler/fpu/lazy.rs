@@ -72,22 +72,6 @@ pub unsafe fn cr0_ts_is_set() -> bool {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// mark_fpu_not_loaded() — called after each context switch
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Marks FPU as not loaded for next thread.
-/// Called from `switch.rs` after `context_switch_asm()` returns.
-///
-/// RULE SWITCH-02 (DOC3): this function is the "mark AFTER" the save.
-///
-/// # Safety
-/// Modifies CR0.TS in Ring 0.
-#[inline(always)]
-pub unsafe fn mark_fpu_not_loaded() {
-    cr0_set_ts();
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
 // #NM Handler — Device Not Available
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -124,32 +108,6 @@ pub unsafe fn handle_nm_exception(tcb: &mut ThreadControlBlock) {
     // Restore FPU state or initialize for the first time.
     super::save_restore::xrstor_for(tcb);
     // xrstor_for already sets FPU_LOADED = true in TCB.
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Query helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// True if this thread used FPU in its current timeslice.
-#[inline(always)]
-pub fn is_fpu_used(tcb: &ThreadControlBlock) -> bool {
-    // FPU_LOADED = true means FPU was loaded during last switch.
-    // Indicates this thread uses FPU.
-    tcb.fpu_loaded()
-}
-
-/// True if Lazy FPU is initialized on this CPU.
-#[inline(always)]
-pub fn is_initialized() -> bool {
-    #[cfg(target_os = "none")]
-    {
-        // SAFETY: kernel ring0; CR0.TS is canonical per-CPU state.
-        unsafe { cr0_ts_is_set() }
-    }
-    #[cfg(not(target_os = "none"))]
-    {
-        FPU_LAZY_INITIALIZED.load(Ordering::Relaxed)
-    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

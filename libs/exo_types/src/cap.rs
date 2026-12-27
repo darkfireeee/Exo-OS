@@ -88,8 +88,7 @@ impl Rights {
 #[repr(u16)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CapabilityType {
-    /// Connection to the IPC directory service.
-    IpcBroker = 1,
+    // 1 was the message router: this number does not serve again.
     /// Memory allocation via memory_server.
     MemoryServer = 2,
     /// Ring 1 PCI driver. BDF encoded in `CapToken.object_id[0..3]`.
@@ -112,7 +111,6 @@ impl CapabilityType {
     /// Converts from the u16 discriminant — returns `None` if unknown.
     pub fn from_u16(v: u16) -> Option<Self> {
         match v {
-            1 => Some(Self::IpcBroker),
             2 => Some(Self::MemoryServer),
             3 => Some(Self::DriverPci),
             4 => Some(Self::SysDeviceAdmin),
@@ -234,23 +232,23 @@ mod tests {
 
     #[test]
     fn valid_token_passes() {
-        let token = make_valid_token(CapabilityType::IpcBroker);
-        assert!(verify_cap_token(&token, CapabilityType::IpcBroker));
+        let token = make_valid_token(CapabilityType::MemoryServer);
+        assert!(verify_cap_token(&token, CapabilityType::MemoryServer));
     }
 
     #[test]
     #[should_panic(expected = "SECURITY: CapToken invalide")]
     fn wrong_type_panics() {
-        let token = make_valid_token(CapabilityType::MemoryServer);
-        verify_cap_token(&token, CapabilityType::IpcBroker);
+        let token = make_valid_token(CapabilityType::CryptoServer);
+        verify_cap_token(&token, CapabilityType::MemoryServer);
     }
 
     #[test]
     #[should_panic(expected = "SECURITY: CapToken invalide")]
     fn zero_generation_panics() {
-        let mut token = make_valid_token(CapabilityType::IpcBroker);
+        let mut token = make_valid_token(CapabilityType::MemoryServer);
         token.generation = 0; // revoked
-        verify_cap_token(&token, CapabilityType::IpcBroker);
+        verify_cap_token(&token, CapabilityType::MemoryServer);
     }
 
     #[test]
@@ -260,10 +258,12 @@ mod tests {
 
     #[test]
     fn capability_type_roundtrip() {
-        for v in [1u16, 2, 3, 4, 5, 6, 7, 8, 9] {
-            assert!(CapabilityType::from_u16(v).is_some());
+        for v in 2u16..=9 {
+            assert_eq!(CapabilityType::from_u16(v).map(|kind| kind as u16), Some(v));
         }
-        assert!(CapabilityType::from_u16(0).is_none());
-        assert!(CapabilityType::from_u16(10).is_none());
+        // 1 was the message router.
+        for v in [0, 1, 10] {
+            assert!(CapabilityType::from_u16(v).is_none());
+        }
     }
 }

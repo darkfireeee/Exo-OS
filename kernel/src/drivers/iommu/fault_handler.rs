@@ -40,17 +40,6 @@ fn harvest_vtd_hardware_faults() {
             .map(|d| d.0)
             .unwrap_or(0);
 
-        if domain_id != 0 {
-            let _ = IOMMU_DOMAINS.with_domain(
-                crate::memory::dma::core::types::IommuDomainId(domain_id),
-                |dom| {
-                    dom.stats
-                        .page_faults
-                        .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                },
-            );
-        }
-
         crate::security::exoledger::exo_ledger_append_p0(
             crate::security::exoledger::ActionTag::IommuFault {
                 domain_id,

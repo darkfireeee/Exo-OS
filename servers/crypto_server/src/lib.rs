@@ -7,12 +7,10 @@
 
 extern crate blake3;
 
+pub mod derive;
 pub mod dispatch;
 pub mod keystore;
 pub mod owners;
-pub mod pki;
-pub mod tls;
-pub mod tls_handler;
 pub mod tls_server_key;
 pub mod verify;
 pub mod wire;

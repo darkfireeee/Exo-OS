@@ -29,8 +29,6 @@ pub enum WalkResult {
         entry: PageTableEntry,
         level: PageTableLevel,
     },
-    /// Error during intermediate level allocation.
-    AllocError(AllocError),
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -41,7 +39,6 @@ pub enum WalkResult {
 /// directly on the buddy allocator (dependency inversion).
 pub trait FrameAllocatorForWalk {
     fn alloc_frame(&self, flags: AllocFlags) -> Result<Frame, AllocError>;
-    fn free_frame(&self, frame: Frame);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -158,43 +155,6 @@ impl PageTableWalker {
         let entry = &mut pt[idx];
         let new_entry = PageTableEntry::from_page_flags(frame, flags);
         *entry = new_entry;
-        Ok(())
-    }
-
-    /// Maps a 2 MiB huge page at the PD level.
-    ///
-    /// Used for kernel physmap: intermediate tables are created
-    /// normally, but the leaf is a PD entry with the PS bit.
-    pub fn map_huge_2m<A: FrameAllocatorForWalk>(
-        &mut self,
-        virt: VirtAddr,
-        phys: PhysAddr,
-        flags: PageFlags,
-        alloc: &A,
-    ) -> Result<(), AllocError> {
-        const HUGE_2M: u64 = 2 * 1024 * 1024;
-        if (virt.as_u64() & (HUGE_2M - 1)) != 0 || !phys.is_aligned(HUGE_2M) {
-            return Err(AllocError::InvalidParams);
-        }
-
-        let table_flags = flags.clear(PageFlags::HUGE_PAGE);
-        let huge_flags = flags.set(PageFlags::HUGE_PAGE);
-        // SAFETY: pml4_phys is a valid PML4.
-        let pml4 = unsafe { phys_to_table_mut(self.pml4_phys) };
-
-        let l3_phys = self.ensure_table(pml4, virt.p4_index(), alloc, table_flags)?;
-        // SAFETY: l3_phys points to a valid or freshly allocated PDPT.
-        let pdpt = unsafe { phys_to_table_mut(l3_phys) };
-
-        let l2_phys = self.ensure_table(pdpt, virt.p3_index(), alloc, table_flags)?;
-        // SAFETY: l2_phys points to a valid or freshly allocated PD.
-        let pd = unsafe { phys_to_table_mut(l2_phys) };
-
-        let entry = &mut pd[virt.p2_index()];
-        if entry.is_present() && !entry.is_huge() {
-            return Err(AllocError::InvalidParams);
-        }
-        *entry = PageTableEntry::from_page_flags(Frame::containing(phys), huge_flags);
         Ok(())
     }
 
@@ -354,6 +314,12 @@ impl PageTableWalker {
         Ok(())
     }
 
+    /// An entry that says something of its page, and goes where the page goes: present, closed with its content
+    /// (`PROT_NONE`), or closed before anything was there (a guard).
+    fn holds_something(entry: PageTableEntry) -> bool {
+        entry.is_present() || entry.is_prot_none() || crate::memory::integrity::guard_pages::is_guard_pte(entry.raw())
+    }
+
     /// Moves a 4 KiB leaf PTE from `src` to `dst` without copying the frame.
     ///
     /// Destination intermediate levels are allocated before modifying
@@ -374,11 +340,12 @@ impl PageTableWalker {
         };
         // SAFETY: the pointer comes from leaf_entry_ptr() and points to a 4 KiB PTE.
         let old_entry = unsafe { *src_entry_ptr };
-        if !old_entry.is_present() {
+        if !Self::holds_something(old_entry) {
             return Ok(false);
         }
 
-        let page_flags = old_entry.to_page_flags();
+        // A closed entry may not say that it is for the program: the tables on the way are.
+        let page_flags = old_entry.to_page_flags() | PageFlags::USER | PageFlags::WRITABLE;
 
         // SAFETY: pml4_phys is a valid PML4.
         let pml4 = unsafe { phys_to_table_mut(self.pml4_phys) };
@@ -396,7 +363,7 @@ impl PageTableWalker {
         let pt = unsafe { phys_to_table_mut(l1_phys) };
 
         let dst_entry = &mut pt[dst.p1_index()];
-        if dst_entry.is_present() {
+        if dst_entry.is_present() || dst_entry.is_prot_none() {
             return Err(AllocError::InvalidParams);
         }
 
@@ -522,5 +489,22 @@ impl PageTableWalker {
         if leaf_flags.contains(PageFlags::USER) {
             entry.set_flag(PageTableEntry::FLAG_USER);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `mremap` of closed pages left their content behind.
+    #[test]
+    fn closed_pages_move_with_what_they_hold() {
+        let frame = Frame::containing(PhysAddr::new(0x20_000));
+        let user = PageFlags::USER | PageFlags::NO_EXECUTE;
+        let holds = PageTableWalker::holds_something;
+        assert!(holds(PageTableEntry::from_page_flags(frame, user | PageFlags::PRESENT)));
+        assert!(holds(PageTableEntry::from_page_flags(frame, user | PageFlags::PROT_NONE)));
+        assert!(holds(PageTableEntry::from_raw(crate::memory::integrity::guard_pages::GUARD_PTE_VALUE)));
+        assert!(!holds(PageTableEntry::from_raw(0)));
     }
 }

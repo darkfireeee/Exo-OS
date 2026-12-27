@@ -34,6 +34,7 @@ fn errno(error: Error) -> i64 {
         Error::TooLarge => EFBIG,
         Error::BadName => EINVAL,
         Error::ReadOnly => EROFS,
+        Error::NoMemory => ENOMEM,
     }
 }
 

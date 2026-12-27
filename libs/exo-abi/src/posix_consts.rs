@@ -252,19 +252,6 @@ impl ExofsPathResolveResult {
 const _: () = assert!(core::mem::size_of::<ExofsPathResolveResult>() == 104);
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct ExofsOpenArgs {
-    pub flags: u32,
-    pub mode: u32,
-    pub epoch_id: u64,
-    pub owner_uid: u64,
-    pub size_hint: u64,
-    pub _reserved: [u64; 2],
-}
-
-const _: () = assert!(core::mem::size_of::<ExofsOpenArgs>() == 48);
-
-#[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PciBarInfo {
     pub kind: u8,

@@ -20,7 +20,7 @@ kernel/src/exophoenix/
 ├── ssr.rs              # SSR mapping, layout checks, recovery metadata constants
 ├── stage0/             # APIC routing, hardware scan, CPU features, core isolation
 ├── interrupts.rs       # Lock-free IPI handlers (0xF1/0xF2/0xF3) and per-core ACKs
-├── handoff.rs          # Release/Acquire handoff flag protocol & ACK collection
+├── handoff/           # Release/Acquire handoff flag protocol & ACK collection
 ├── isolate.rs          # Core isolation and DMA quiescence
 ├── forge.rs            # Kernel A verification and reconstruction orchestration
 ├── golden_mirror.rs    # RO Golden RAM Mirror (<= 8 MiB) & CR0.WP=0 physical self-healing
@@ -28,7 +28,7 @@ kernel/src/exophoenix/
 ├── task_kill.rs        # Real Ring 0 fault: kill the faulting task, or halt with an explicit reason
 ├── resurrection.rs     # Controlled-test recovery landing pads (#UD) & hardware #NMI (IST_NMI)
 ├── sentinel.rs         # Kernel B monitoring loop
-└── fault_inject.rs     # Gated by #[cfg(feature = "phoenix-fault-injection")] (excluded in pure builds)
+└── fault_inject/     # Gated by #[cfg(feature = "phoenix-fault-injection")] (excluded in pure builds)
 ```
 
 ### `PhoenixState` Machine (`kernel/src/exophoenix/mod.rs`)
@@ -118,14 +118,13 @@ Other `PhoenixRecovery` variants available to libraries: `Stateless`, `Transacti
 To avoid synchronous ExoFS disk I/O and decryption on the switch hot path (under `cli`, zero heap allocation), `kernel/src/exophoenix/golden_mirror.rs` maintains a bounded read-only RAM mirror excluded from IOMMU DMA domains:
 
 - **Budget**: `GOLDEN_MIRROR_MAX_BYTES = 8 MiB` (~2.69 MiB used in practice).
-- **Contents**: full RO copy of Kernel A `.text` (~1.43 MiB), full `.rodata` (~106 KiB), and all **7 Stratum 1 `#![no_std]` ELF binaries**:
+- **Contents**: full RO copy of Kernel A `.text` (~1.43 MiB), full `.rodata` (~106 KiB), and all **6 Stratum 1 `#![no_std]` ELF binaries**:
   1. `/sbin/exo-init-server`
-  2. `/sbin/exo-ipc-router`
-  3. `/sbin/exo-memory-server`
-  4. `/sbin/exo-vfs-server`
-  5. `/sbin/exo-crypto-server`
-  6. `/sbin/exo-device-server`
-  7. `/sbin/exo-fb-server`
+  2. `/sbin/exo-memory-server`
+  3. `/sbin/exo-vfs-server`
+  4. `/sbin/exo-crypto-server`
+  5. `/sbin/exo-device-server`
+  6. `/sbin/exo-fb-server`
 - **Sealed at boot**: `kernel_init()` seals the mirror right after the filesystem phase, before the first user process. Sealing at the first switch used to turn any earlier `.text` corruption into the trusted reference. The boot log prints `stage ok PHOENIX MIRROR` only when `.text`, `.rodata` and the 7 binaries are all sealed.
 - **Uncached full BLAKE3 verification (`t1 → t2`)**: on **every** switch, recomputes BLAKE3 over the entire RO mirror **and** the entire live `.text` (`__text_start..__text_end`) and `.rodata` (`__rodata_start..__rodata_end`) sections:
   - Nominal cycle (`HEALED=0`): **`4,300,654` bytes (~4.10 MiB)**.
@@ -149,7 +148,7 @@ To avoid synchronous ExoFS disk I/O and decryption on the switch hot path (under
   - Limit: no watch on a single-CPU machine (the boot log says so).
 - **Kernel loop with interrupts on (`stall_watch.rs`)**: the timer of the processor still runs. When it finds the same task in the kernel for 10 s, without a system call, a context switch or a return to user mode, the timer interrupt returns into `stalled_entry()` too. This works on a single CPU. A task that cannot be killed (kernel lock held, kernel thread) is reported once and left alone, since it may still finish; until then the system stays stuck.
 - **Hardware `#NMI` (`IST_NMI`)**: `do_nmi()` executes on a dedicated TSS `IST_NMI` stack.
-- **Fault injection isolation**: `fault_inject.rs` and runtime landing-pad arming helpers are strictly gated behind `#[cfg(feature = "phoenix-fault-injection")]` — never compiled into default, `make release`, or `EXO_PROFILE=pure` binaries.
+- **Fault injection isolation**: `fault_inject/` and runtime landing-pad arming helpers are strictly gated behind `#[cfg(feature = "phoenix-fault-injection")]` — never compiled into default, `make release`, or `EXO_PROFILE=pure` binaries.
 - **Post-restore crypto reseed (`PHOENIX_WAKE_ENTROPY`)**: `servers/crypto_server/src/dispatch.rs` implements the `PHOENIX_WAKE_ENTROPY` handler, gated on Ring 0-minted `IPC_SEND | IPC_MANAGE` capabilities and `sender_pid == 0`. Ring 3 spoofing attempts are rejected with `CRYPTO_ERR_CAP` and audited in `ExoLedger`.
 
 ---

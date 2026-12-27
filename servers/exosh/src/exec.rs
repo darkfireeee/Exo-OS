@@ -15,7 +15,7 @@ const BUILTINS: &[&str] = &[
     "help", "exo", "pwd", "cd", "ls", "touch", "tree",
     "stat", "history", "time", "dd", "sync", "meminfo", "syscall-stat", "ipc-stat",
     "shutdown", "poweroff", "reboot", "ping", "tcping", "netrate", "resolve", "tlsget", "tlsserve",
-    "bench", "top", "ps", "kill", "clear", "beep", "chime", "calendar", "cal", "exo-calendar",
+    "bench", "top", "ps", "kill", "clear", "beep", "chime", "calendar", "cal", "exo-calendar", "admin",
 ];
 
 pub fn is_builtin(name: &[u8]) -> bool {
@@ -26,6 +26,8 @@ pub fn is_builtin(name: &[u8]) -> bool {
 pub fn run_builtin(cmd: &[u8], rest: &[u8], state: &mut ShellState) {
     if bytes_eq(cmd, b"help") {
         cmd_help();
+    } else if bytes_eq(cmd, b"admin") {
+        cmd_admin(rest, state);
     } else if bytes_eq(cmd, b"exo") {
         cmd_exo(rest, state);
     } else if bytes_eq(cmd, b"pwd") {
@@ -235,7 +237,11 @@ pub fn run_external_with_pledge(
         print_errno(b"fork", child);
         return Ok(());
     }
+    let has_group = !state.script.is_child;
     if child == 0 {
+        if has_group {
+            crate::shell::join_group(0, 0);
+        }
         restore_signals();
         // Apply redirections
         if has_stdin {
@@ -316,6 +322,8 @@ pub fn run_external_with_pledge(
             }
         }
 
+        let words: std::vec::Vec<&[u8]> = arg_storage[..argc].iter().map(|word| cstr_prefix(word)).collect();
+        crate::rights::give_to_command(&exec_path[..exec_len], &words, state.cwd());
         let mut rc = unsafe {
             syscall::syscall3(
                 syscall::SYS_EXECVE,
@@ -348,7 +356,10 @@ pub fn run_external_with_pledge(
         }
     }
 
-    set_tty_foreground(child as u32);
+    if has_group {
+        crate::shell::join_group(child, 0);
+        set_tty_foreground(child as u32);
+    }
     let mut status = 0i32;
     let wait_rc = loop {
         let rc = unsafe {
@@ -356,17 +367,29 @@ pub fn run_external_with_pledge(
                 syscall::SYS_WAIT4,
                 child as u64,
                 &mut status as *mut i32 as u64,
-                0,
+                if has_group { crate::shell::UNTRACED } else { 0 },
                 0,
             )
         };
+        let is_stopped = rc > 0 && status & 0xFF == crate::shell::STOPPED;
+        if is_stopped {
+            take_back_terminal();
+            if crate::rights::goes_on_after_a_question(child, status) {
+                set_tty_foreground(child as u32);
+                continue;
+            }
+        }
         if rc != -4 {
             break rc;
         }
     };
-    set_tty_foreground(0);
+    if has_group {
+        take_back_terminal();
+    }
     if wait_rc < 0 {
         print_errno(b"wait4", wait_rc);
+    } else if status & 0xFF == crate::shell::STOPPED {
+        crate::shell::note_stopped(child, String::from_utf8_lossy(line.trim_ascii()).into_owned(), state);
     } else {
         state.last_status = if (status & 0x7f) == 0 { (status >> 8) & 0xff } else { 128 + (status & 0x7f) };
     }

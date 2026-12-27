@@ -12,10 +12,6 @@ use crate::memory::{phys_to_virt, AllocFlags, Frame, PhysAddr, VirtAddr, PAGE_SI
 use crate::process::auxv::{build_auxv, AuxvParams};
 use crate::process::lifecycle::exec::ElfLoadError;
 
-use super::registry::{
-    DynamicLoaderHandoff, InterpreterPath, LoadedElfImage, DYNAMIC_LOADER_PATH_MAX,
-};
-
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StackAuxvConfig<'a> {
     pub phdr_vaddr: u64,
@@ -24,45 +20,15 @@ pub struct StackAuxvConfig<'a> {
     pub interp_base: u64,
     pub vdso_ehdr_vaddr: u64,
     pub signal_tcb_vaddr: u64,
-    pub seed_hint: u64,
+    /// User that the program runs for: the real one, then the one that counts. Then its groups.
+    pub uids: [u32; 2],
+    pub gids: [u32; 2],
     pub execfn: &'a str,
     pub secure: u64,
 }
 
-#[inline]
-pub fn generate_random_16(seed_hint: u64) -> [u8; 16] {
-    let mut out = [0u8; 16];
-    if crate::security::crypto::rng_fill(&mut out).is_ok() {
-        return out;
-    }
-    crate::security::crypto::rng_init();
-    if crate::security::crypto::rng_fill(&mut out).is_ok() {
-        return out;
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    {
-        let tsc = crate::arch::x86_64::cpu::tsc::read_tsc();
-        let mut z = tsc.wrapping_add(seed_hint.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        let r0 = z ^ (z >> 27);
-        z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        z = (z ^ (z >> 30)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        let r1 = z ^ (z >> 31);
-        out[0..8].copy_from_slice(&r0.to_le_bytes());
-        out[8..16].copy_from_slice(&r1.to_le_bytes());
-        out
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        out[0..8].copy_from_slice(&seed_hint.to_le_bytes());
-        out[8..16].copy_from_slice(&(!seed_hint).to_le_bytes());
-        out
-    }
-}
-
-#[inline]
-pub fn build_initial_cap_token(random_16: &[u8; 16], seed_hint: u64) -> [u8; 64] {
+/// Names the program, and gives no right by itself: random numbers only, none of the kernel.
+pub fn build_initial_cap_token() -> [u8; 64] {
     let mut cap = [0u8; 64];
     // CapToken (libs/exo_types/src/cap.rs, 48 bytes padded to 64 bytes on stack):
     // [0..8]   generation: u64 = 1 (active, non-revoked)
@@ -71,51 +37,10 @@ pub fn build_initial_cap_token(random_16: &[u8; 16], seed_hint: u64) -> [u8; 64]
     // [44..46] type_id: u16 = 5 (CapabilityType::ExoFsAccess)
     // [46..48] _pad: [u8; 2] = 0
     cap[0..8].copy_from_slice(&1u64.to_le_bytes());
-    cap[8..24].copy_from_slice(random_16);
-    cap[24..32].copy_from_slice(&seed_hint.to_le_bytes());
+    crate::security::crypto::rng_fill(&mut cap[8..40]);
     cap[40..44].copy_from_slice(&0x1Fu32.to_le_bytes());
     cap[44..46].copy_from_slice(&5u16.to_le_bytes());
     cap
-}
-
-pub const DYNAMIC_LOADER_HANDOFF_MAGIC: u64 = 0x5845_4f4c_4459_4e01; // "XEOLDYN\1"
-pub const DYNAMIC_LOADER_HANDOFF_VERSION: u32 = 1;
-pub const DYNAMIC_LOADER_HANDOFF_STACK_GAP: u64 = 16 * 1024;
-
-pub fn build_dynamic_handoff(
-    executable_path: &str,
-    interpreter_path: &InterpreterPath,
-    executable: &LoadedElfImage,
-    interpreter: &LoadedElfImage,
-    executable_stack_top: u64,
-) -> DynamicLoaderHandoff {
-    let mut handoff = DynamicLoaderHandoff {
-        magic: DYNAMIC_LOADER_HANDOFF_MAGIC,
-        version: DYNAMIC_LOADER_HANDOFF_VERSION,
-        flags: 0,
-        executable_base: executable.base,
-        executable_entry: executable.entry_point,
-        executable_phdr: executable.phdr_vaddr,
-        executable_phnum: executable.phnum,
-        executable_phent: executable.phent,
-        executable_dynamic: executable.dynamic_vaddr,
-        executable_dynamic_count: executable.dynamic_count,
-        interpreter_base: interpreter.base,
-        interpreter_entry: interpreter.entry_point,
-        page_size: PAGE_SIZE as u64,
-        executable_stack_top,
-        executable_path_len: 0,
-        interpreter_path_len: interpreter_path.len as u32,
-        executable_path: [0; DYNAMIC_LOADER_PATH_MAX],
-        interpreter_path: [0; DYNAMIC_LOADER_PATH_MAX],
-    };
-
-    let exe = executable_path.as_bytes();
-    let exe_len = exe.len().min(DYNAMIC_LOADER_PATH_MAX);
-    handoff.executable_path[..exe_len].copy_from_slice(&exe[..exe_len]);
-    handoff.executable_path_len = exe_len as u32;
-    handoff.interpreter_path[..interpreter_path.len].copy_from_slice(interpreter_path.as_bytes());
-    handoff
 }
 
 /// Allocates and maps user stack pages (all ZEROED, USER_DATA).
@@ -276,23 +201,6 @@ pub fn push_stack_u64(
     write_stack_u64(stack_frames, stack_base, *sp, value)
 }
 
-pub fn build_initial_process_stack(
-    stack_frames: &[Frame; USER_STACK_BOOTSTRAP_PAGES],
-    stack_base: u64,
-    stack_top: u64,
-    argv: &[&str],
-    envp: &[&str],
-) -> Result<u64, ElfLoadError> {
-    build_initial_process_stack_with_auxv(
-        stack_frames,
-        stack_base,
-        stack_top,
-        argv,
-        envp,
-        &StackAuxvConfig::default(),
-    )
-}
-
 pub fn build_initial_process_stack_with_auxv(
     stack_frames: &[Frame; USER_STACK_BOOTSTRAP_PAGES],
     stack_base: u64,
@@ -337,12 +245,13 @@ pub fn build_initial_process_stack_with_auxv(
     };
 
     // Push 16-byte AT_RANDOM cookie and 64-byte initial CapToken (AT_CAP_TOKEN = 52)
-    let random_16 = generate_random_16(auxv_cfg.seed_hint ^ sp);
+    let mut random_16 = [0; 16];
+    crate::security::crypto::rng_fill(&mut random_16);
     sp = (sp.checked_sub(16).ok_or(ElfLoadError::InvalidElf)?) & !15u64;
     write_stack_bytes(stack_frames, stack_base, sp, &random_16)?;
     let random_ptr = sp;
 
-    let cap_token_bytes = build_initial_cap_token(&random_16, auxv_cfg.seed_hint);
+    let cap_token_bytes = build_initial_cap_token();
     sp = (sp.checked_sub(64).ok_or(ElfLoadError::InvalidElf)?) & !15u64;
     write_stack_bytes(stack_frames, stack_base, sp, &cap_token_bytes)?;
     let cap_token_ptr = sp;
@@ -355,8 +264,8 @@ pub fn build_initial_process_stack_with_auxv(
         vdso_ehdr_vaddr: auxv_cfg.vdso_ehdr_vaddr,
         signal_tcb_vaddr: auxv_cfg.signal_tcb_vaddr,
         cap_token: cap_token_ptr,
-        uid: 0,
-        gid: 0,
+        uids: auxv_cfg.uids,
+        gids: auxv_cfg.gids,
         random_ptr,
         platform_ptr,
         execfn_ptr,

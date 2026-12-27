@@ -453,32 +453,6 @@ pub unsafe fn exo_rt_init_from_stack(
     }
 }
 
-/// Optional `_start` entry point (enabled by the `crt0` feature).
-#[cfg(all(feature = "crt0", target_arch = "x86_64"))]
-core::arch::global_asm!(
-    ".global _start",
-    "_start:",
-    "xor rbp, rbp",
-    "mov rdi, rsp",
-    "and rsp, -16",
-    "call {rt_entry}",
-    "ud2",
-    rt_entry = sym exo_rt_crt0_entry,
-);
-
-#[cfg(feature = "crt0")]
-extern "C" {
-    fn main(argc: isize, argv: *const *const u8, envp: *const *const u8) -> i32;
-}
-
-#[cfg(feature = "crt0")]
-#[no_mangle]
-pub unsafe extern "C" fn exo_rt_crt0_entry(sp: *const usize) -> ! {
-    let (argc, argv, envp) = unsafe { exo_rt_init_from_stack(sp) };
-    let code = unsafe { main(argc as isize, argv, envp) };
-    exo_syscall::process::exit_group(code);
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // 5. PhoenixSafe Contract (SSR)
 // ─────────────────────────────────────────────────────────────────────────────

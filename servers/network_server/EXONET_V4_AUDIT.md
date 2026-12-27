@@ -25,7 +25,7 @@ This file records the implementation mapping against:
 | `ipc_rx_ring`, `ipc_pkt_ring` | `servers/network_server/src/virtio_device.rs` |
 | `ipc_tx_ring` / release batches | `servers/network_server/src/driver_link.rs` |
 | `ns_released_buf` | `servers/network_server/src/virtio_device.rs` |
-| `socket_slots` | `servers/network_server/src/socket_table.rs` |
+| `socket_slots` | `servers/network_server/src/socket_table/` |
 | `NS_SendDriverInit` | `servers/network_server/src/driver_link.rs` |
 | `VN_ProcessReleases` | `drivers/network/virtio_net/src/net.rs` |
 | `Phoenix_*` | `servers/network_server/src/isolation.rs` |

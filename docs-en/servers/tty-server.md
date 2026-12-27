@@ -26,10 +26,10 @@
 
 | Peer / Layer | Direction & Exact Contract |
 | :--- | :--- |
-| **Ring 0 `fs_bridge` (`kernel/src/syscall/fs_bridge/special/tty_bridge.rs`, `file_ops.rs`)** | `read()` / `ioctl()` on `/dev/pts/0` & `/dev/tty` invoke `ipc::rpc::call_raw` framing `RawCallHeader` (`magic = "EXOC"`, bit-63 ephemeral `reply_ep`) + 216-byte `TtyRequestWire`; `write()` invokes `tty_send` sending bare `TtyRequestWire` (`reply_endpoint = 0`). |
+| **Ring 0 `fs_bridge` (`kernel/src/syscall/fs_bridge/special/tty_bridge.rs`, `file_ops/`)** | `read()` / `ioctl()` on `/dev/pts/0` & `/dev/tty` invoke `ipc::rpc::call_raw` framing `RawCallHeader` (`magic = "EXOC"`, bit-63 ephemeral `reply_ep`) + 216-byte `TtyRequestWire`; `write()` invokes `tty_send` sending bare `TtyRequestWire` (`reply_endpoint = 0`). |
 | **Input Stream (`input_server`, Endpoint `11`)** | `tty_server` registers `tty_input_stream` (`(self_pid << 32) \| 0x5454_5902`) and attaches via `INPUT_MSG_ATTACH` (`20 ms` timeout). `input_server` routes keyboard events only (`SVC_TTY_SERVER`) and suppresses attach reply. |
 | **Display & Audio (`fb_server` ep `20`, `audio_server` ep `16`)** | Forwards console output to `fb_server` via `FB_MSG_WRITE` (`4 ms` timeout, bounded retry) and emits `AUDIO_MSG_BEEP` (`800 Hz`, `100 ms`, `4 ms` timeout) on BEL (`0x07`) without ever blocking. |
-| **IPC Policy (`ipc_policy.rs` / `exocordon.rs`)** | `TtyServer` has 7 bidirectional edges: `InitServer`, `InputServer`, `FbServer`, `VfsServer`, `ExoShield`, `Exosh`, and `AudioServer` (plus Ring 0 kernel `fs_bridge` proxying user `/dev/pts/0` syscalls). |
+| **IPC Policy (`ipc_policy.rs`)** | `TtyServer` has 7 bidirectional edges: `InitServer`, `InputServer`, `FbServer`, `VfsServer`, `ExoShield`, `Exosh`, and `AudioServer` (plus Ring 0 kernel `fs_bridge` proxying user `/dev/pts/0` syscalls). |
 
 ---
 

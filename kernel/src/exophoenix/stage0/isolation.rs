@@ -9,8 +9,7 @@ use crate::arch::x86_64;
 use crate::arch::x86_64::memory_iface::KERNEL_FAULT_ALLOC;
 use crate::memory::core::{phys_to_virt, AllocFlags, PageFlags, PhysAddr, VirtAddr, PAGE_SIZE};
 use crate::memory::dma::iommu::domain::{DomainType, PciBdf, IOMMU_DOMAINS};
-use crate::memory::dma::iommu::{AMD_IOMMU, IDENTITY_DOMAIN_ID, INTEL_VTD};
-use crate::memory::integrity::{register_guard_region, GuardRegionKind};
+use crate::memory::dma::iommu::{IDENTITY_DOMAIN_ID, INTEL_VTD};
 use crate::memory::physical::allocator::buddy;
 use crate::memory::virt::address_space::kernel::KERNEL_AS;
 use crate::memory::virt::address_space::tlb;
@@ -93,12 +92,6 @@ pub fn setup_b_stack_with_guard_page() -> u64 {
         }
     }
 
-    let _ = register_guard_region(
-        stack_base,
-        B_STACK_SIZE as u64,
-        GuardRegionKind::KernelStack { cpu_id: 0 },
-    );
-
     B_STACK_GUARD_VA.store(guard_page, Ordering::Release);
     B_STACK_TOP.store(stack_top, Ordering::Release);
     stack_top
@@ -132,11 +125,6 @@ pub fn deactivate_exophoenix_vectors() {
     EXOPHOENIX_VECTORS_ACTIVE.store(false, Ordering::Release);
 }
 
-#[inline(always)]
-pub fn exophoenix_vectors_active() -> bool {
-    EXOPHOENIX_VECTORS_ACTIVE.load(Ordering::Acquire)
-}
-
 pub fn stage0_iommu_attach_all_to_blocked_domain(blocked_domain_id: u32) {
     let _ = IOMMU_DOMAINS.with_domain(
         crate::memory::dma::core::types::IommuDomainId(blocked_domain_id),
@@ -158,7 +146,6 @@ pub trait IommuDriver {
 }
 
 pub struct IntelIommuDriver;
-pub struct AmdIommuDriver;
 
 impl IommuDriver for IntelIommuDriver {
     fn is_available(&self) -> bool {
@@ -173,23 +160,6 @@ impl IommuDriver for IntelIommuDriver {
         // SAFETY: Stage0 kernel ring0; flush is idempotent and bounded to blocked domain.
         unsafe {
             INTEL_VTD.flush_iotlb_domain(blocked_domain_id as u16, 0);
-        }
-    }
-}
-
-impl IommuDriver for AmdIommuDriver {
-    fn is_available(&self) -> bool {
-        AMD_IOMMU.is_initialized() && AMD_IOMMU.unit_count() > 0
-    }
-
-    fn configure_deny_by_default(&self, blocked_domain_id: u32) {
-        stage0_iommu_attach_all_to_blocked_domain(blocked_domain_id);
-    }
-
-    fn flush_iotlb(&self, blocked_domain_id: u32) {
-        // SAFETY: CPL 0, issues AMD-Vi INVAL_IOMMU_PAGES + COMPLETION_WAIT (FIX-19).
-        unsafe {
-            AMD_IOMMU.flush_domain_and_devtab(blocked_domain_id as u16);
         }
     }
 }
@@ -234,14 +204,10 @@ pub fn setup_iommu_stage0(pool_r3_size_bytes: u64) {
     IOMMU_BLOCKED_DOMAIN_ID.store(blocked_domain_id, Ordering::Release);
 
     let intel = IntelIommuDriver;
-    let amd = AmdIommuDriver;
 
     if intel.is_available() {
         intel.configure_deny_by_default(blocked_domain_id);
         intel.flush_iotlb(blocked_domain_id);
-    } else if amd.is_available() {
-        amd.configure_deny_by_default(blocked_domain_id);
-        amd.flush_iotlb(blocked_domain_id);
     } else {
         stage0_iommu_attach_all_to_blocked_domain(blocked_domain_id);
     }
@@ -308,8 +274,6 @@ pub fn init_pool_r3_from_stage0_size(pool_r3_size_bytes: u64) -> bool {
     POOL_R3_ALLOC_BYTES.store(alloc_bytes, Ordering::Release);
     POOL_R3_ALLOC_ORDER.store(order as u8, Ordering::Release);
 
-    let _ = register_guard_region(base, alloc_bytes, GuardRegionKind::Generic);
-
     update_iommu_protected_regions(base, alloc_bytes);
     let blocked_domain = IOMMU_BLOCKED_DOMAIN_ID.load(Ordering::Acquire);
     if INTEL_VTD.is_initialized() {
@@ -317,15 +281,9 @@ pub fn init_pool_r3_from_stage0_size(pool_r3_size_bytes: u64) -> bool {
         unsafe {
             INTEL_VTD.flush_iotlb_domain(blocked_domain as u16, 0);
         }
-    } else if AMD_IOMMU.is_initialized() {
-        core::sync::atomic::fence(Ordering::SeqCst);
     }
 
     true
-}
-
-pub fn pool_r3_size_bytes() -> u64 {
-    POOL_R3_SIZE_BYTES.load(Ordering::Acquire)
 }
 
 pub fn set_pool_r3_size_bytes(val: u64) {
@@ -338,18 +296,6 @@ pub fn pool_r3_base_phys() -> u64 {
 
 pub fn pool_r3_alloc_bytes() -> u64 {
     POOL_R3_ALLOC_BYTES.load(Ordering::Acquire)
-}
-
-pub fn facs_ro_marked() -> bool {
-    FACS_RO_MARKED.load(Ordering::Acquire)
-}
-
-pub fn iommu_policy_ready() -> bool {
-    IOMMU_POLICY_READY.load(Ordering::Acquire)
-}
-
-pub fn iommu_acs_root_ports() -> u32 {
-    IOMMU_ACS_ROOT_PORTS.load(Ordering::Acquire)
 }
 
 pub fn blocked_domain_id() -> u32 {

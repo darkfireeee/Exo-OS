@@ -4,15 +4,9 @@
 // ZERO-TRUST PROCESS STATE — Persistent per-process security state (TIER 1.1)
 // ═══════════════════════════════════════════════════════════════════════════════
 //
-// The `policy.rs` engine is REAL (Bell-LaPadula/Biba MLS, restrictions, per-
-// resource rules) but remained INERT for syscalls: dispatch reconstructed a
-// fresh `SecurityContext::new_normal` (restrictions=0, fixed trust) on each call,
-// ignoring the actual state of the process → de facto "TRUST_ALL" behavior.
-//
-// This module holds this actual state and constructs the context consulted at each
-// syscall (`dispatch.rs`):
+// What `verify.rs` looks at before each system call:
 //   • sandbox/pledge restrictions persisted per PID (harden-only);
-//   • trust level derived from system state (init/Ring 1/normal).
+//   • whether the process is distrusted (quarantine).
 //
 // STORAGE: lock-free array indexed by PID (`[AtomicU64; MAX_TRACKED_PIDS]`).
 //   - Default (slot=0) = NO restriction → identical to previous behavior
@@ -28,8 +22,7 @@
 
 use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
-use super::context::{restriction_flags, PrincipalId, SecurityContext, TrustLevel};
-use super::verify::ring1_trusted_mask;
+use super::context::{restriction_flags, TrustLevel};
 use crate::syscall::numbers;
 
 /// Number of trackable PIDs without lock. Covers the entirety of Exo-OS PID space
@@ -69,6 +62,13 @@ pub fn restrict_process(pid: u32, flags: u64) -> bool {
     true
 }
 
+/// Takes back one that only lasts for a while.
+pub fn lift_restriction(pid: u32, flag: u64) {
+    if let Some(restrictions) = PROCESS_RESTRICTIONS.get(pid as usize) {
+        restrictions.fetch_and(!flag, Ordering::Release);
+    }
+}
+
 /// FIX-07 (RULE PLEDGE-01): Applies irreversible `exo_pledge()` restrictions to `pid`,
 /// persisting them in `PROCESS_BASE_PLEDGE` so a subsequent quarantine/release cycle
 /// can never weaken pledged restrictions.
@@ -88,6 +88,12 @@ pub fn record_pledge_restrictions(pid: u32, flags: u64) -> bool {
 /// Active restrictions of process `pid` (0 = none).
 #[inline]
 pub fn process_restrictions(pid: u32) -> u64 {
+    all_restrictions(pid) & !restriction_flags::AWAITS_A_LOOK
+}
+
+/// With `AWAITS_A_LOOK`: it takes no right away, it only makes the next call wait.
+#[inline(always)]
+pub fn all_restrictions(pid: u32) -> u64 {
     let idx = pid as usize;
     if idx >= MAX_TRACKED_PIDS {
         return 0;
@@ -95,10 +101,15 @@ pub fn process_restrictions(pid: u32) -> u64 {
     PROCESS_RESTRICTIONS[idx].load(Ordering::Acquire)
 }
 
+/// The next call of this process waits for `exo_shield`.
+pub fn awaits_a_look(pid: u32) -> bool {
+    all_restrictions(pid) & restriction_flags::AWAITS_A_LOOK != 0
+}
+
 /// Sets or clears an explicit trust override for `pid` (used by exo_shield quarantine).
-/// Protects kernel (`0`), init (`1`), and `ipc_router` (`2`).
+/// The kernel (0) and `init` (1) cannot be distrusted. Any other number may be that of a program one day.
 pub fn set_process_trust(pid: u32, trust: Option<TrustLevel>) -> bool {
-    if pid <= 2 {
+    if pid <= 1 {
         return false;
     }
     let idx = pid as usize;
@@ -122,7 +133,7 @@ pub fn is_distrusted(pid: u32) -> bool {
 
 /// Enforces kernel-side Zero-Trust quarantine for `pid` on behalf of `exo_shield`.
 pub fn quarantine_process(pid: u32) -> bool {
-    if pid <= 2 || (pid as usize) >= MAX_TRACKED_PIDS {
+    if pid <= 1 || (pid as usize) >= MAX_TRACKED_PIDS {
         return false;
     }
     if crate::security::ipc_policy::service_class_of(crate::process::core::pid::Pid(pid))
@@ -148,7 +159,7 @@ pub fn quarantine_process(pid: u32) -> bool {
 /// FIX-07 (RULE PLEDGE-01): Restores `PROCESS_BASE_PLEDGE` rather than clearing to 0,
 /// preserving irreversible `exo_pledge()` restrictions across quarantine release.
 pub fn release_process_quarantine(pid: u32) -> bool {
-    if pid <= 2 || (pid as usize) >= MAX_TRACKED_PIDS {
+    if pid <= 1 || (pid as usize) >= MAX_TRACKED_PIDS {
         return false;
     }
     let idx = pid as usize;
@@ -206,33 +217,14 @@ pub fn trust_for_pid(pid: u32) -> TrustLevel {
             _ => {}
         }
     }
-    if pid < 64 && (ring1_trusted_mask() & (1u64 << pid)) != 0 {
-        return TrustLevel::Trusted;
-    }
-    if pid >= 64
-        && crate::security::ipc_policy::can_inject_src_pid(crate::process::core::pid::Pid(pid))
-    {
+    if crate::security::ipc_policy::can_inject_src_pid(crate::process::core::pid::Pid(pid)) {
         return TrustLevel::Trusted;
     }
     TrustLevel::Normal
 }
 
-/// Constructs the ACTUAL `SecurityContext` of the calling process: trust level
-/// derived from system state + persisted restrictions. Replaces the inert
-/// `new_normal` previously hardcoded in dispatch (TIER 1.1).
-pub fn context_for_caller(pid: u32, tid: u32) -> SecurityContext {
-    let principal = PrincipalId {
-        uid: 0,
-        gid: 0,
-        pid,
-        tid,
-        ns_id: 0,
-    };
-    SecurityContext::for_process(principal, trust_for_pid(pid), process_restrictions(pid))
-}
-
 /// Mask of restrictions that FORBID syscall `nr`. If caller holds
-/// one of these restrictions, the syscall is rejected by `policy::check_restrictions`.
+/// one of these restrictions, the syscall is rejected by `verify::verify_syscall`.
 ///
 /// Mapping (Linux-compat numbers, cf. [`crate::syscall::numbers`]):
 ///   - process creation (fork/clone/vfork) → `NO_FORK | NO_PROCESS_CREATE`
@@ -274,6 +266,8 @@ pub fn syscall_restriction_mask(nr: u64) -> u64 {
         | numbers::SYS_EXO_IPC_CREATE
         | numbers::SYS_EXO_IPC_DESTROY
         | numbers::SYS_EXO_IPC_LOOKUP
+        | numbers::SYS_EXO_IPC_RECV
+        | numbers::SYS_EXO_IPC_RECV_NB
         | numbers::SYS_EXOPHOENIX_TEST
         | numbers::SYS_PHOENIX_FORCE => SANDBOX_FULL,
         numbers::SYS_IRQ_REGISTER..=numbers::SYS_IOPORT_WRITE => SANDBOX_FULL,
@@ -293,13 +287,8 @@ pub fn syscall_restriction_mask(nr: u64) -> u64 {
         | numbers::SYS_GETDENTS
         | numbers::SYS_GETDENTS64
         | numbers::SYS_EXOFS_PATH_RESOLVE
-        | numbers::SYS_EXOFS_OBJECT_OPEN
-        | numbers::SYS_EXOFS_OBJECT_READ
         | numbers::SYS_EXOFS_OBJECT_STAT
-        | numbers::SYS_EXOFS_GET_CONTENT_HASH
-        | numbers::SYS_EXOFS_RELATION_QUERY
-        | numbers::SYS_EXOFS_OPEN_BY_PATH
-        | numbers::SYS_EXOFS_READDIR => NO_FS,
+        | numbers::SYS_EXOFS_OPEN_BY_PATH => NO_FS,
         numbers::SYS_CREAT
         | numbers::SYS_UNLINK
         | numbers::SYS_UNLINKAT
@@ -328,58 +317,37 @@ pub fn syscall_restriction_mask(nr: u64) -> u64 {
         | numbers::SYS_FUTIMESAT
         | numbers::SYS_UTIMENSAT
         | numbers::SYS_MKNOD
-        | numbers::SYS_MKNODAT
-        | numbers::SYS_EXOFS_OBJECT_WRITE
-        | numbers::SYS_EXOFS_OBJECT_CREATE
-        | numbers::SYS_EXOFS_OBJECT_DELETE
-        | numbers::SYS_EXOFS_OBJECT_SET_META
-        | numbers::SYS_EXOFS_SNAPSHOT_CREATE
-        | numbers::SYS_EXOFS_SNAPSHOT_MOUNT
-        | numbers::SYS_EXOFS_RELATION_CREATE
-        | numbers::SYS_EXOFS_GC_TRIGGER
-        | numbers::SYS_EXOFS_EPOCH_COMMIT => NO_FS | FS_READONLY,
+        | numbers::SYS_MKNODAT => NO_FS | FS_READONLY,
         _ => 0,
     }
 }
 
-/// Translates a bitmask of **pledge promises** (OpenBSD-like, `pledge_flags`) into
-/// **zero-trust restrictions**: any capacity NOT promised becomes an enforced
-/// restriction at the syscall boundary (cf. `syscall_restriction_mask`). TIER 2.10 —
-/// bridge between userspace `pledge()` API and TIER 1.1 enforcement.
-///
-/// Mapping (missing promise → restriction):
-///   - `PROC` (process creation) absent → `NO_FORK | NO_PROCESS_CREATE`
-///   - `EXEC` absent                    → `NO_EXEC`
-///   - `INET` (network) absent           → `NO_NETWORK`
-///
-/// Only actually enforced capabilities are mapped (fork/exec/network);
-/// other pledges (rpath/wpath/…) will be added when per-syscall FS/IO
-/// enforcement exists. Conservative: never restricts more than known flags.
+/// What a program gives up when it makes these `promises`: all that is not promised and that the kernel can refuse.
 pub fn pledge_promises_to_restrictions(promises: u64) -> u64 {
-    use crate::security::isolation::pledge::pledge_flags;
+    use crate::security::zero_trust::promises;
     use restriction_flags::*;
     let mut r = 0u64;
-    if promises & pledge_flags::PROC == 0 {
+    if promises & promises::PROC == 0 {
         r |= NO_FORK | NO_PROCESS_CREATE;
     }
-    if promises & pledge_flags::EXEC == 0 {
+    if promises & promises::EXEC == 0 {
         r |= NO_EXEC;
     }
-    if promises & (pledge_flags::INET | pledge_flags::UNIX) == 0 {
+    if promises & (promises::INET | promises::UNIX) == 0 {
         r |= NO_NETWORK;
     }
-    if promises & pledge_flags::INET == 0 {
+    if promises & promises::INET == 0 {
         r |= NO_INET;
     }
-    if promises & (pledge_flags::RPATH | pledge_flags::WPATH | pledge_flags::CPATH) == 0 {
+    if promises & (promises::RPATH | promises::WPATH | promises::CPATH) == 0 {
         r |= NO_FS;
-    } else if promises & (pledge_flags::WPATH | pledge_flags::CPATH) == 0 {
+    } else if promises & (promises::WPATH | promises::CPATH) == 0 {
         r |= FS_READONLY;
     }
-    if promises & pledge_flags::UNIX_ABSTRACT == 0 {
+    if promises & promises::UNIX_ABSTRACT == 0 {
         r |= NO_UNIX_ABSTRACT;
     }
-    if promises & pledge_flags::DLOPEN == 0 {
+    if promises & promises::DLOPEN == 0 {
         r |= NO_DLOPEN;
     }
     r
@@ -463,6 +431,9 @@ mod tests {
         assert!(syscall_restriction_mask(numbers::SYS_SOCKET) & NO_NETWORK != 0);
         // Benign syscall (read=0) is never filtered by this mechanism.
         assert_eq!(syscall_restriction_mask(numbers::SYS_READ), 0);
+        // What is quarantined does not listen either: listening takes a box of the machine.
+        assert!(syscall_restriction_mask(numbers::SYS_EXO_IPC_RECV) & SANDBOX_FULL != 0);
+        assert!(syscall_restriction_mask(numbers::SYS_EXO_IPC_RECV_NB) & SANDBOX_FULL != 0);
     }
 
     /// `trust_for_pid`: init = System, unknown = Normal.
@@ -476,31 +447,31 @@ mod tests {
     /// all promises → nothing to restrict.
     #[test]
     fn pledge_maps_absent_promises_to_restrictions() {
-        use crate::security::isolation::pledge::pledge_flags;
+        use crate::security::zero_trust::promises;
         use restriction_flags::*;
 
         // STDIO alone (not PROC/EXEC/INET) → fork+exec+network restricted.
-        let r = pledge_promises_to_restrictions(pledge_flags::STDIO);
+        let r = pledge_promises_to_restrictions(promises::STDIO);
         assert!(r & NO_FORK != 0 && r & NO_PROCESS_CREATE != 0);
         assert!(r & NO_EXEC != 0);
         assert!(r & NO_NETWORK != 0);
 
         // PROC|EXEC|INET|RPATH|WPATH|CPATH|UNIX_ABSTRACT|DLOPEN promised → no restriction.
         let none = pledge_promises_to_restrictions(
-            pledge_flags::PROC
-                | pledge_flags::EXEC
-                | pledge_flags::INET
-                | pledge_flags::RPATH
-                | pledge_flags::WPATH
-                | pledge_flags::CPATH
-                | pledge_flags::UNIX_ABSTRACT
-                | pledge_flags::DLOPEN,
+            promises::PROC
+                | promises::EXEC
+                | promises::INET
+                | promises::RPATH
+                | promises::WPATH
+                | promises::CPATH
+                | promises::UNIX_ABSTRACT
+                | promises::DLOPEN,
         );
         assert_eq!(none, 0);
 
         // Missing UNIX_ABSTRACT / DLOPEN → restricted by default (S2/S3).
         let base_no_abs = pledge_promises_to_restrictions(
-            pledge_flags::PROC | pledge_flags::EXEC | pledge_flags::UNIX | pledge_flags::RPATH,
+            promises::PROC | promises::EXEC | promises::UNIX | promises::RPATH,
         );
         assert_eq!(base_no_abs & NO_NETWORK, 0);
         assert!(base_no_abs & NO_UNIX_ABSTRACT != 0);
@@ -508,13 +479,13 @@ mod tests {
 
         // RPATH without WPATH/CPATH → FS_READONLY only (not NO_FS).
         let ro = pledge_promises_to_restrictions(
-            pledge_flags::PROC | pledge_flags::EXEC | pledge_flags::INET | pledge_flags::RPATH,
+            promises::PROC | promises::EXEC | promises::INET | promises::RPATH,
         );
         assert_eq!(ro & NO_FS, 0);
         assert!(ro & FS_READONLY != 0);
 
         // INET alone → network allowed, fork/exec restricted.
-        let net_only = pledge_promises_to_restrictions(pledge_flags::INET);
+        let net_only = pledge_promises_to_restrictions(promises::INET);
         assert_eq!(net_only & NO_NETWORK, 0);
         assert!(net_only & NO_FORK != 0 && net_only & NO_EXEC != 0);
     }
@@ -523,7 +494,7 @@ mod tests {
     /// and lifting quarantine restores prior `exo_pledge()` restrictions (RULE PLEDGE-01).
     #[test]
     fn fix07_quarantine_blocks_escape_syscalls_and_release_preserves_pledge() {
-        use super::super::verify::{verify_syscall, AccessError};
+        use super::super::verify::{verify_syscall, Refused};
         use restriction_flags::*;
 
         const P_VAR08: u32 = 718;
@@ -537,20 +508,19 @@ mod tests {
 
         // 2. exo_shield quarantines the PID.
         assert!(quarantine_process(P_VAR08));
-        let ctx_q = context_for_caller(P_VAR08, P_VAR08);
-        assert_eq!(verify_syscall(&ctx_q, numbers::SYS_EXO_IPC_SEND), Err(AccessError::Denied));
-        assert_eq!(verify_syscall(&ctx_q, numbers::SYS_MMAP), Err(AccessError::Denied));
-        assert_eq!(verify_syscall(&ctx_q, numbers::SYS_KILL), Err(AccessError::Denied));
-        assert_eq!(verify_syscall(&ctx_q, numbers::SYS_PRCTL), Err(AccessError::Denied));
-        assert_eq!(verify_syscall(&ctx_q, numbers::SYS_PTRACE), Err(AccessError::Denied));
-        assert_eq!(verify_syscall(&ctx_q, numbers::SYS_DMA_ALLOC), Err(AccessError::Denied));
+        assert_eq!(verify_syscall(P_VAR08, numbers::SYS_EXO_IPC_SEND), Err(Refused));
+        assert_eq!(verify_syscall(P_VAR08, numbers::SYS_MMAP), Err(Refused));
+        assert_eq!(verify_syscall(P_VAR08, numbers::SYS_KILL), Err(Refused));
+        assert_eq!(verify_syscall(P_VAR08, numbers::SYS_PRCTL), Err(Refused));
+        assert_eq!(verify_syscall(P_VAR08, numbers::SYS_PTRACE), Err(Refused));
+        assert_eq!(verify_syscall(P_VAR08, numbers::SYS_DMA_ALLOC), Err(Refused));
 
         // It can still end: nothing else frees what it holds, nor wakes its parent.
-        assert!(verify_syscall(&ctx_q, numbers::SYS_EXIT).is_ok());
-        assert!(verify_syscall(&ctx_q, numbers::SYS_EXIT_GROUP).is_ok());
+        assert!(verify_syscall(P_VAR08, numbers::SYS_EXIT).is_ok());
+        assert!(verify_syscall(P_VAR08, numbers::SYS_EXIT_GROUP).is_ok());
         // Nothing more: neither writing, nor ending someone else.
-        assert_eq!(verify_syscall(&ctx_q, numbers::SYS_WRITE), Err(AccessError::Denied));
-        assert_eq!(verify_syscall(&ctx_q, numbers::SYS_TGKILL), Err(AccessError::Denied));
+        assert_eq!(verify_syscall(P_VAR08, numbers::SYS_WRITE), Err(Refused));
+        assert_eq!(verify_syscall(P_VAR08, numbers::SYS_TGKILL), Err(Refused));
 
         // 3. Release quarantine -> SANDBOX_FULL lifted, but prior pledge MUST survive!
         assert!(release_process_quarantine(P_VAR08));
@@ -558,10 +528,9 @@ mod tests {
         assert_eq!(r_after & SANDBOX_FULL, 0, "quarantine bit lifted");
         assert_ne!(r_after & NO_NETWORK, 0, "PLEDGE-01: NO_NETWORK must survive release");
         assert_ne!(r_after & NO_EXEC, 0, "PLEDGE-01: NO_EXEC must survive release");
-        let ctx_after = context_for_caller(P_VAR08, P_VAR08);
-        assert_eq!(verify_syscall(&ctx_after, numbers::SYS_SOCKET), Err(AccessError::Denied));
-        assert_eq!(verify_syscall(&ctx_after, numbers::SYS_EXECVE), Err(AccessError::Denied));
-        assert!(verify_syscall(&ctx_after, numbers::SYS_MMAP).is_ok());
+        assert_eq!(verify_syscall(P_VAR08, numbers::SYS_SOCKET), Err(Refused));
+        assert_eq!(verify_syscall(P_VAR08, numbers::SYS_EXECVE), Err(Refused));
+        assert!(verify_syscall(P_VAR08, numbers::SYS_MMAP).is_ok());
 
         reset(&[P_VAR08]);
     }

@@ -103,10 +103,10 @@ pub enum AppAction {
     OpenFilesNewWindow(String),
     OpenSettingsCategory(usize),
     RequestFilePicker { app_name: String },
-    RequestAdminElevation { reason: String },
+    /// A program that `exo_shield` holds: end it, and give the files back.
+    EndHeld(u32),
     ShowContextMenu { x: i32, y: i32, items: Vec<ContextMenuItem> },
     TriggerPhoenixSwitch,
-    CreateSnapshot(String),
     RunBenchAll,
     RunBenchModule(BenchCategory),
     ExportBenchReport,
@@ -132,7 +132,6 @@ pub mod ctx_cmd {
     pub const FILES_RENAME: u32 = 2004;
     pub const FILES_TRASH: u32 = 2005;
     pub const FILES_OPEN_TERM: u32 = 2006;
-    pub const FILES_SNAPSHOT: u32 = 2007;
     pub const FILES_REFRESH: u32 = 2008;
     pub const FILES_RESTORE: u32 = 2009;
     pub const FILES_DELETE_PERM: u32 = 2010;

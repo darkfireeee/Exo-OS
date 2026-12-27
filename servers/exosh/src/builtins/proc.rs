@@ -53,7 +53,35 @@ pub fn cmd_top() {
     write_all(b"process list unavailable\n");
 }
 
+/// The list, for the processes that the shell is about to make: the kernel shows everybody to the shell of the console, and
+/// not to its children, that become other programs.
+static FOR_CHILDREN: std::sync::Mutex<Vec<syscall::ExoProcessInfo>> = std::sync::Mutex::new(Vec::new());
+
+pub fn list_for_children() {
+    let mut entries = vec![syscall::ExoProcessInfo::zeroed(); 64];
+    let count = process_list_snapshot(&mut entries);
+    entries.truncate(usize::try_from(count).unwrap_or(0));
+    if let Ok(mut list) = FOR_CHILDREN.lock() {
+        *list = entries;
+    }
+}
+
+/// Once they are made: the next command asks again.
+pub fn forget_list() {
+    if let Ok(mut list) = FOR_CHILDREN.lock() {
+        list.clear();
+    }
+}
+
 pub fn process_list_snapshot(entries: &mut [syscall::ExoProcessInfo]) -> i64 {
+    if let Ok(list) = FOR_CHILDREN.lock() {
+        if !list.is_empty() {
+            let count = list.len().min(entries.len());
+            entries[..count].copy_from_slice(&list[..count]);
+            return count as i64;
+        }
+    }
+    // SAFETY: the kernel writes at most the number of entries that it is told.
     unsafe {
         syscall::syscall3(
             syscall::SYS_EXO_PROCESS_LIST,
@@ -281,20 +309,19 @@ pub fn cmd_ipc_stat() {
     }
 }
 
-/// Only `init` may stop the machine, after the servers: it is asked by a signal.
-fn ask_init(label: &[u8], signal: u64) {
-    // SAFETY: `SYS_KILL` takes only integers.
-    let rc = unsafe { syscall::syscall2(syscall::SYS_KILL, 1, signal) };
+/// Only `init` may stop the machine, after the servers.
+fn ask_init(label: &[u8], restart: bool) {
+    let rc = syscall::request_power_action(restart);
     if rc < 0 {
         print_errno(label, rc);
     }
 }
 
 pub fn cmd_shutdown() {
-    ask_init(b"shutdown", SIGTERM);
+    ask_init(b"shutdown", false);
 }
 
 pub fn cmd_reboot() {
-    ask_init(b"reboot", SIGINT);
+    ask_init(b"reboot", true);
 }
 

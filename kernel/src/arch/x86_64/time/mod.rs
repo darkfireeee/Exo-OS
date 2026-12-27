@@ -10,7 +10,6 @@
 //   ├── ktime.rs          — Monotonic seqlock clock (ktime_get_ns) — universal primitive
 //   ├── sources/          — Clock sources abstraction (HPET, PM Timer, TSC, PIT)
 //   ├── calibration/      — Multi-source TSC calibration with real-time window
-//   ├── drift/            — TSC drift correction (software PLL ±500 ppm)
 //   └── percpu/           — Per-CPU TSC offsets for SMP
 //
 // ## Critical Rules
@@ -23,7 +22,6 @@
 //   `time_init()` replaces Phase 2c of kernel_init():
 //     - init_hpet_post_memory()     → HPET UC remapping + counter activation
 //     - calibrate_tsc()             → multi-source window + fallback chain
-//     - pll_init(hz)                → software PLL initialized
 //     - init_ktime(tsc_now, 0, hz)  → seqlock activated
 //     - clock::init(hz)             → scheduler clock compatibility shim
 //     - init_bsp_percpu()           → BSP offset = 0
@@ -32,7 +30,6 @@
 // ── Submodules ────────────────────────────────────────────────────────────────
 
 pub mod calibration;
-pub mod drift;
 pub mod ktime;
 pub mod rtc;
 pub mod percpu;
@@ -41,12 +38,6 @@ pub mod sources;
 // ── Fundamental Re-exports ────────────────────────────────────────────────────
 
 // Universal clock primitive — the sole path for accessing time within the kernel.
-pub use ktime::{
-    ktime_contention_count, ktime_deadline_ms, ktime_deadline_ns, ktime_deadline_us,
-    ktime_elapsed_ns, ktime_elapsed_us, ktime_get_ns, ktime_get_wall_ns, ktime_initialized,
-    ktime_not_past, ktime_past, ktime_rtoffset_ns, ktime_snapshot, ktime_tsc_hz, set_wall_time,
-    tsc_offset, KtimeSnapshot,
-};
 
 // ── Initialization ────────────────────────────────────────════════════════────
 
@@ -59,10 +50,9 @@ pub use ktime::{
 ///    Must be done after `hybrid::init()` (buddy allocator operational for map_4k_page).
 /// 2. **TSC calibration**: multi-source window with full fallback chain.
 ///    Writes to port 0xE9 the source used to facilitate diagnostics.
-/// 3. **Software PLL**: initialization with calibrated frequency.
-/// 4. **Per-CPU BSP**: BSP (CPU 0) TSC offset = 0 (absolute reference).
-/// 5. **KtimeState seqlock**: activates the monotonic clock.
-/// 6. **Scheduler clock shim**: compatibility with existing consumers.
+/// 3. **Per-CPU BSP**: BSP (CPU 0) TSC offset = 0 (absolute reference).
+/// 4. **KtimeState seqlock**: activates the monotonic clock.
+/// 5. **Scheduler clock shim**: compatibility with existing consumers.
 ///
 /// # Safety
 /// - Must be called ONCE from BSP.
@@ -76,19 +66,16 @@ pub unsafe fn time_init() {
     // ── Step 2: TSC calibration via real-time window ──────────────────────────
     let tsc_hz = calibration::calibrate_tsc();
 
-    // ── Step 3: Software PLL initialized with calibrated frequency ────────────
-    drift::drift_init(tsc_hz);
-
-    // ── Step 4: BSP offset = 0 (SMP reference) ────────────────────────────────
+    // ── Step 3: BSP offset = 0 (SMP reference) ────────────────────────────────
     percpu::init_bsp_percpu();
 
-    // ── Step 5: Read anchor TSC ───────────────────────────────────────────────
+    // ── Step 4: Read anchor TSC ───────────────────────────────────────────────
     let tsc_now = rdtscp_init();
 
-    // ── Step 6: Initialize ktime seqlock ──────────────────────────────────────
+    // ── Step 5: Initialize ktime seqlock ──────────────────────────────────────
     ktime::init_ktime(tsc_now, 0, tsc_hz);
 
-    // ── Step 6b: Seed wall-clock offset from CMOS RTC (UTC) ───────────────────
+    // ── Step 5b: Seed wall-clock offset from CMOS RTC (UTC) ───────────────────
     // Without a battery, it starts again from an old date: certificates would all seem to come from
     // the future, and nothing could ask the right time.
     let date = rtc::now().unwrap_or(0).max(NOT_BEFORE);
@@ -97,7 +84,7 @@ pub unsafe fn time_init() {
         ktime::set_wall_time(date.saturating_mul(1_000_000_000));
     }
 
-    // ── Step 7: Scheduler clock compatibility shim ────────────────────────────
+    // ── Step 6: Scheduler clock compatibility shim ────────────────────────────
     crate::scheduler::timer::clock::init(tsc_hz);
 
     // ── Diagnostic log ────────────────────────────────────────────────────────

@@ -27,7 +27,7 @@ use super::support::{install_mock_disk, reset_state, MockBlockDevice};
 use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
 use crate::fs::exofs::core::{DiskOffset, ExofsError, ExofsResult};
 use crate::fs::exofs::epoch::epoch_barriers::register_nvme_flush_fn;
-use crate::fs::exofs::prepare_mount_device;
+use crate::fs::exofs::lifecycle::prepare_mount_device;
 use crate::fs::exofs::recovery::boot_recovery::{boot_recovery_sequence, BlockDevice};
 use crate::fs::exofs::storage::partition_scan::scan_root;
 use crate::fs::exofs::storage::virtio_adapter;

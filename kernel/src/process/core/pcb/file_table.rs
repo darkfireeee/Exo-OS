@@ -12,7 +12,7 @@ use spin::Once;
 use crate::scheduler::sync::spinlock::SpinLock;
 
 pub type ForkDupHandleHook = fn(handle: u64) -> Option<u64>;
-pub type CloseHandleHook = fn(handle: u64);
+pub type CloseHandleHook = fn(pid: u32, handle: u64);
 
 static FORK_DUP_HANDLE_HOOK: Once<ForkDupHandleHook> = Once::new();
 static CLOSE_HANDLE_HOOK: Once<CloseHandleHook> = Once::new();
@@ -27,11 +27,11 @@ pub fn register_close_handle_hook(hook: CloseHandleHook) {
 
 /// Closes all the descriptors of a program that ends, without allocation. The table is free each time a
 /// file is closed: closing a connection waits for another program.
-pub fn close_all_files(files: &SpinLock<OpenFileTable>) {
+pub fn close_all_files(pid: u32, files: &SpinLock<OpenFileTable>) {
     loop {
         let Some(taken) = files.lock().take_any() else { return };
         if let Some(close) = CLOSE_HANDLE_HOOK.get() {
-            close(taken.handle);
+            close(pid, taken.handle);
         }
     }
 }
@@ -39,8 +39,6 @@ pub fn close_all_files(files: &SpinLock<OpenFileTable>) {
 /// A file descriptor: opaque (managed by fs/ via integer handle).
 #[derive(Copy, Clone, Debug)]
 pub struct FileDescriptor {
-    /// File descriptor number (0=stdin, 1=stdout, 2=stderr, 3+...).
-    pub fd: i32,
     /// Opaque handle to fs/ entry (index in vfs table).
     pub handle: u64,
     /// O_CLOEXEC, O_NONBLOCK flags...
@@ -62,10 +60,6 @@ pub struct OpenFileTable {
 }
 
 impl OpenFileTable {
-    /// Creates an empty table with standard fds (0, 1, 2) pre-reserved (but empty).
-    pub fn new(fd_limit: usize) -> Self {
-        Self::try_new(fd_limit).expect("OpenFileTable::new: allocation échouée")
-    }
 
     /// Fallible variant used by kernel paths that must remain OOM-safe.
     pub fn try_new(fd_limit: usize) -> Option<Self> {
@@ -86,20 +80,22 @@ impl OpenFileTable {
         })
     }
 
+    /// `RLIMIT_NOFILE`: what is open above stays, nothing new goes there.
+    pub fn set_limit(&mut self, limit: usize) {
+        self.fd_limit = limit;
+    }
+
     /// Installs the stdin/stdout/stderr triplet.
     pub fn install_std_fds(&mut self, stdin: u64, stdout: u64, stderr: u64) {
         self.descriptors[0] = Some(FileDescriptor {
-            fd: 0,
             handle: stdin,
             flags: 0,
         });
         self.descriptors[1] = Some(FileDescriptor {
-            fd: 1,
             handle: stdout,
             flags: 1,
         });
         self.descriptors[2] = Some(FileDescriptor {
-            fd: 2,
             handle: stderr,
             flags: 1,
         });
@@ -123,7 +119,7 @@ impl OpenFileTable {
         if self.descriptors[idx].is_none() {
             self.open_count.fetch_add(1, Ordering::Relaxed);
         }
-        self.descriptors[idx] = Some(FileDescriptor { fd, handle, flags });
+        self.descriptors[idx] = Some(FileDescriptor { handle, flags });
         if idx == self.next_hint {
             while self.next_hint < self.descriptors.len()
                 && self.descriptors[self.next_hint].is_some()
@@ -145,7 +141,6 @@ impl OpenFileTable {
             if idx < self.descriptors.len() {
                 if self.descriptors[idx].is_none() {
                     self.descriptors[idx] = Some(FileDescriptor {
-                        fd: idx as i32,
                         handle,
                         flags,
                     });
@@ -159,7 +154,6 @@ impl OpenFileTable {
                     return -1;
                 }
                 self.descriptors.push(Some(FileDescriptor {
-                    fd: idx as i32,
                     handle,
                     flags,
                 }));
@@ -169,10 +163,9 @@ impl OpenFileTable {
             }
         }
         // Rescan from 0 in case there are gaps before start.
-        for idx in 3..start {
+        for idx in 3..start.min(limit) {
             if idx < self.descriptors.len() && self.descriptors[idx].is_none() {
                 self.descriptors[idx] = Some(FileDescriptor {
-                    fd: idx as i32,
                     handle,
                     flags,
                 });
@@ -238,40 +231,12 @@ impl OpenFileTable {
         Ok(closed_handles)
     }
 
-    /// Closes all open descriptors of the process.
-    #[allow(clippy::result_unit_err)]
-    pub fn close_all(&mut self) -> Result<Vec<u64>, ()> {
-        let mut closed_handles = Vec::new();
-        let close_count = self
-            .descriptors
-            .iter()
-            .filter(|slot| slot.is_some())
-            .count();
-        closed_handles
-            .try_reserve_exact(close_count)
-            .map_err(|_| ())?;
-        for slot in &mut self.descriptors {
-            if let Some(fd_entry) = slot.take() {
-                closed_handles.push(fd_entry.handle);
-                self.close_count.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        self.next_hint = 3;
-        Ok(closed_handles)
-    }
-
     /// Takes any descriptor out of the table.
     fn take_any(&mut self) -> Option<FileDescriptor> {
         let taken = self.descriptors.iter_mut().find_map(Option::take)?;
         self.close_count.fetch_add(1, Ordering::Relaxed);
         self.next_hint = 3;
         Some(taken)
-    }
-
-    /// Clones table for fork() (handles are duplicated).
-    pub fn clone_for_fork(&self) -> Self {
-        self.try_clone_for_fork()
-            .expect("OpenFileTable::clone_for_fork: allocation échouée")
     }
 
     /// Fallible clone of the table for fork().
@@ -283,9 +248,15 @@ impl OpenFileTable {
         while idx < self.descriptors.len() {
             let mut desc = self.descriptors[idx];
             if let (Some(h), Some(d)) = (hook, desc.as_mut()) {
-                if let Some(new_handle) = h(d.handle) {
-                    d.handle = new_handle;
-                }
+                let Some(handle) = h(d.handle) else {
+                    // Those that the child has already got.
+                    if let Some(close) = CLOSE_HANDLE_HOOK.get() {
+                        // The copies hold no lock: the child has never run.
+                        descriptors.iter().flatten().for_each(|copied: &FileDescriptor| close(0, copied.handle));
+                    }
+                    return None;
+                };
+                d.handle = handle;
             }
             descriptors.push(desc);
             idx += 1;

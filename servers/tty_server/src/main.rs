@@ -192,6 +192,11 @@ impl TtyOps for KernelTtyOps {
         unsafe { syscall::syscall2(syscall::SYS_KILL, pid as u64, sig as u64) }
     }
 
+    fn send_group_signal(&mut self, group: u32, sig: u32) -> i64 {
+        // SAFETY: only numbers. A negative one is that of a group.
+        unsafe { syscall::syscall2(syscall::SYS_KILL, -i64::from(group) as u64, sig as u64) }
+    }
+
     fn send_raw_call_reply(&mut self, reply_ep: u64, cookie: u64, reply: &syscall::TtyReply) -> i64 {
         send_raw_call_reply(reply_ep, cookie, reply)
     }
@@ -300,7 +305,11 @@ pub extern "C" fn _start() -> ! {
     }
 
     let mut recv_buf = [0u8; syscall::IPC_KERNEL_MAX_MSG_SIZE];
+    let mut input_watch = syscall::ServerWatch::new(syscall::INPUT_SERVER_ENDPOINT);
     loop {
+        if input_watch.has_restarted() {
+            input_endpoint = None;
+        }
         if input_endpoint.is_none() {
             input_endpoint = register_input_stream(self_pid);
         }

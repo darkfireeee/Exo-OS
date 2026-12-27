@@ -3,11 +3,11 @@
 // Address translations, alignment assertions, utilities.
 // Layer 0 — no external dependencies.
 
-use super::constants::{HUGE_PAGE_SHIFT, HUGE_PAGE_SIZE, PAGE_SHIFT, PAGE_SIZE};
+use super::constants::{HUGE_PAGE_SIZE, PAGE_SIZE};
 use super::layout::{
-    kernel_slide, KERNEL_HEAP_SIZE, KERNEL_HEAP_START, KERNEL_IMAGE_MAX_SIZE, PHYS_MAP_BASE, PHYS_MAP_SIZE,
-};
-use super::types::{Frame, Page, PhysAddr, VirtAddr};
+    kernel_slide, KERNEL_IMAGE_MAX_SIZE, PHYS_MAP_BASE, PHYS_MAP_SIZE};
+
+use super::types::{PhysAddr, VirtAddr};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // PHYSICAL ↔ VIRTUAL TRANSLATIONS (via the kernel physmap region)
@@ -90,70 +90,6 @@ pub const fn is_aligned(value: usize, align: usize) -> bool {
     (value & (align - 1)) == 0
 }
 
-/// Rounds down to page boundary.
-#[inline(always)]
-pub const fn page_align_down(value: usize) -> usize {
-    align_down(value, PAGE_SIZE)
-}
-
-/// Rounds up to page boundary.
-#[inline(always)]
-pub const fn page_align_up(value: usize) -> usize {
-    align_up(value, PAGE_SIZE)
-}
-
-/// Number of pages required to cover `size` bytes.
-#[inline(always)]
-pub const fn pages_for(size: usize) -> usize {
-    (size + PAGE_SIZE - 1) >> PAGE_SHIFT
-}
-
-/// Number of huge pages (2 MiB) required to cover `size` bytes.
-#[inline(always)]
-pub const fn huge_pages_for(size: usize) -> usize {
-    (size + HUGE_PAGE_SIZE - 1) >> HUGE_PAGE_SHIFT
-}
-
-/// Bytes → pages (rounded up).
-#[inline(always)]
-pub const fn bytes_to_pages(bytes: usize) -> usize {
-    pages_for(bytes)
-}
-
-/// Pages → bytes.
-#[inline(always)]
-pub const fn pages_to_bytes(pages: usize) -> usize {
-    pages << PAGE_SHIFT
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// CALCULATIONS ON FRAMES / PAGES
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Returns the Frame containing physical address `addr`.
-#[inline(always)]
-pub const fn frame_containing(addr: PhysAddr) -> Frame {
-    Frame::containing(addr)
-}
-
-/// Returns the Page containing virtual address `addr`.
-#[inline(always)]
-pub const fn page_containing(addr: VirtAddr) -> Page {
-    Page::containing(addr)
-}
-
-/// Returns the physical address of a PFN.
-#[inline(always)]
-pub const fn pfn_to_phys(pfn: u64) -> PhysAddr {
-    PhysAddr::new(pfn << PAGE_SHIFT as u64)
-}
-
-/// Returns the PFN of a physical address (rounded down).
-#[inline(always)]
-pub const fn phys_to_pfn(addr: PhysAddr) -> u64 {
-    addr.as_u64() >> PAGE_SHIFT as u64
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // x86_64 CANONICALIZATION
 // ─────────────────────────────────────────────────────────────────────────────
@@ -174,196 +110,10 @@ pub const fn is_canonical(addr: u64) -> bool {
     extended == addr
 }
 
-/// Checks if a pointer is usable as a canonical kernel address.
-#[inline(always)]
-pub const fn is_kernel_canonical(addr: u64) -> bool {
-    is_canonical(addr) && addr >= 0xFFFF_8000_0000_0000
-}
-
 /// Checks if a pointer is usable as a canonical user address.
 #[inline(always)]
 pub const fn is_user_canonical(addr: u64) -> bool {
     is_canonical(addr) && addr < 0x0000_8000_0000_0000
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// ADDRESS RANGES
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Physical address range [start, end).
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub struct PhysRange {
-    pub start: PhysAddr,
-    pub end: PhysAddr,
-}
-
-impl PhysRange {
-    /// Creates a range [start, start + size).
-    #[inline(always)]
-    pub const fn new(start: PhysAddr, size: usize) -> Self {
-        PhysRange {
-            start,
-            end: PhysAddr::new(start.as_u64() + size as u64),
-        }
-    }
-
-    /// Creates a range [start, end).
-    #[inline(always)]
-    pub const fn from_range(start: PhysAddr, end: PhysAddr) -> Self {
-        PhysRange { start, end }
-    }
-
-    /// Size in bytes.
-    #[inline(always)]
-    pub const fn size(self) -> usize {
-        (self.end.as_u64() - self.start.as_u64()) as usize
-    }
-
-    /// Number of pages in the range (rounded up).
-    #[inline(always)]
-    pub fn page_count(self) -> usize {
-        pages_for(self.size())
-    }
-
-    /// Checks if the range contains `addr`.
-    #[inline(always)]
-    pub const fn contains(self, addr: PhysAddr) -> bool {
-        addr.as_u64() >= self.start.as_u64() && addr.as_u64() < self.end.as_u64()
-    }
-
-    /// Checks if the range is empty.
-    #[inline(always)]
-    pub const fn is_empty(self) -> bool {
-        self.start.as_u64() >= self.end.as_u64()
-    }
-
-    /// Checks if two ranges overlap.
-    #[inline(always)]
-    pub const fn overlaps(self, other: PhysRange) -> bool {
-        self.start.as_u64() < other.end.as_u64() && other.start.as_u64() < self.end.as_u64()
-    }
-
-    /// Alignment of start downwards to a page.
-    #[inline(always)]
-    pub fn page_aligned(self) -> PhysRange {
-        PhysRange {
-            start: self.start.page_align_down(),
-            end: self.end.page_align_up(),
-        }
-    }
-}
-
-/// Virtual address range [start, end).
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub struct VirtRange {
-    pub start: VirtAddr,
-    pub end: VirtAddr,
-}
-
-impl VirtRange {
-    /// Creates a range [start, start + size).
-    #[inline(always)]
-    pub const fn new(start: VirtAddr, size: usize) -> Self {
-        VirtRange {
-            start,
-            end: unsafe { VirtAddr::new_unchecked(start.as_u64() + size as u64) },
-        }
-    }
-
-    /// Creates a range [start, end).
-    #[inline(always)]
-    pub const fn from_range(start: VirtAddr, end: VirtAddr) -> Self {
-        VirtRange { start, end }
-    }
-
-    /// Size in bytes.
-    #[inline(always)]
-    pub const fn size(self) -> usize {
-        (self.end.as_u64() - self.start.as_u64()) as usize
-    }
-
-    /// Number of pages in the range.
-    #[inline(always)]
-    pub fn page_count(self) -> usize {
-        pages_for(self.size())
-    }
-
-    /// Checks if the range contains `addr`.
-    #[inline(always)]
-    pub const fn contains(self, addr: VirtAddr) -> bool {
-        addr.as_u64() >= self.start.as_u64() && addr.as_u64() < self.end.as_u64()
-    }
-
-    /// Checks if the two ranges overlap.
-    #[inline(always)]
-    pub const fn overlaps(self, other: VirtRange) -> bool {
-        self.start.as_u64() < other.end.as_u64() && other.start.as_u64() < self.end.as_u64()
-    }
-
-    /// Aligns boundaries to pages.
-    #[inline(always)]
-    pub fn page_aligned(self) -> VirtRange {
-        VirtRange {
-            start: self.start.page_align_down(),
-            end: self.end.page_align_up(),
-        }
-    }
-
-    /// Checks if the range is entirely in kernel space.
-    #[inline(always)]
-    pub const fn is_kernel(self) -> bool {
-        self.start.is_kernel() && self.end.is_kernel()
-    }
-
-    /// Checks if the range is entirely in user space.
-    #[inline(always)]
-    pub const fn is_user(self) -> bool {
-        self.start.is_user() && self.end.is_user()
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// KERNEL HEAP HELPERS
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Checks if a virtual address belongs to the kernel heap.
-#[inline(always)]
-pub fn in_kernel_heap(addr: VirtAddr) -> bool {
-    addr >= KERNEL_HEAP_START
-        && addr.as_u64() < KERNEL_HEAP_START.as_u64() + KERNEL_HEAP_SIZE as u64
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// INLINE TESTS (verifiable in debug mode)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Executes consistency assertions for the address module at boot.
-pub fn assert_invariants() {
-    // PAGE_SIZE / PAGE_SHIFT consistency
-    debug_assert_eq!(1usize << PAGE_SHIFT, PAGE_SIZE);
-    // HUGE_PAGE_SIZE / HUGE_PAGE_SHIFT consistency
-    debug_assert_eq!(1usize << HUGE_PAGE_SHIFT, HUGE_PAGE_SIZE);
-    // The physmap starts in kernel space
-    debug_assert!(PHYS_MAP_BASE.is_kernel());
-    // align_down(0, PAGE_SIZE) == 0
-    debug_assert_eq!(page_align_down(0), 0);
-    // align_up(1, PAGE_SIZE) == PAGE_SIZE
-    debug_assert_eq!(page_align_up(1), PAGE_SIZE);
-    // align_up(PAGE_SIZE, PAGE_SIZE) == PAGE_SIZE
-    debug_assert_eq!(page_align_up(PAGE_SIZE), PAGE_SIZE);
-    // pages_for(0) == 0
-    debug_assert_eq!(pages_for(0), 0);
-    // pages_for(1) == 1
-    debug_assert_eq!(pages_for(1), 1);
-    // pages_for(PAGE_SIZE) == 1
-    debug_assert_eq!(pages_for(PAGE_SIZE), 1);
-    // pages_for(PAGE_SIZE + 1) == 2
-    debug_assert_eq!(pages_for(PAGE_SIZE + 1), 2);
-    // canonicalize preserves canonical addresses
-    debug_assert_eq!(canonicalize(0xFFFF_8000_0000_0000), 0xFFFF_8000_0000_0000);
-    debug_assert_eq!(canonicalize(0x0000_7FFF_FFFF_FFFF), 0x0000_7FFF_FFFF_FFFF);
-    // A non-canonical address must be detected
-    debug_assert!(!is_canonical(0x0001_0000_0000_0000));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

@@ -21,7 +21,7 @@ use core::sync::atomic::Ordering;
 // Types
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Options for waitpid (WNOHANG, WUNTRACED, WCONTINUED).
+/// What a call waits for. The numbers are those of Linux.
 #[derive(Copy, Clone, Default, Debug)]
 pub struct WaitOptions(pub u32);
 
@@ -30,10 +30,12 @@ impl WaitOptions {
     pub const WNOHANG: u32 = 1 << 0;
     /// Reported when a child is stopped (SIGSTOP).
     pub const WUNTRACED: u32 = 1 << 1;
+    /// Reported when a child has ended. `wait4` always asks for it, `waitid` only if the program does.
+    pub const WEXITED: u32 = 1 << 2;
     /// Reported when a child resumes (SIGCONT).
-    pub const WCONTINUED: u32 = 1 << 2;
-    /// Wait for any child (pid=-1).
-    pub const WALL: u32 = 1 << 3;
+    pub const WCONTINUED: u32 = 1 << 3;
+    /// Only to look: the child can still be waited for.
+    pub const WNOWAIT: u32 = 1 << 24;
 
     pub fn has(self, flag: u32) -> bool {
         self.0 & flag != 0
@@ -72,8 +74,6 @@ pub enum WaitError {
     WouldBlock,
     /// Wait interrupted by signal (EINTR).
     Interrupted,
-    /// Invalid requested PID.
-    InvalidPid,
 }
 
 impl WaitResult {
@@ -101,30 +101,7 @@ impl WaitResult {
 // WaitTable — waiting parents table
 // ─────────────────────────────────────────────────────────────────────────────
 
-use crate::scheduler::sync::spinlock::SpinLock;
 use crate::scheduler::sync::wait_queue::WaitQueue;
-
-/// Entry in waiting parents table.
-#[allow(dead_code)]
-struct WaitEntry {
-    /// Waiting parent PID.
-    parent_pid: u32,
-    /// Awaited child PID (0 = any child of parent).
-    child_pid: u32,
-    /// Result posted by SIGCHLD / exit().
-    result_pid: core::sync::atomic::AtomicU32,
-    result_code: core::sync::atomic::AtomicU32,
-}
-
-/// Active wait table — max 512 simultaneous entries.
-#[allow(dead_code)]
-struct WaitTable {
-    entries: SpinLock<[Option<WaitEntry>; 512]>,
-    queue: WaitQueue,
-}
-
-// SAFETY: WaitTable accessible across multiple CPUs, protected by SpinLock.
-unsafe impl Sync for WaitTable {}
 
 static WAIT_TABLE: WaitQueue = WaitQueue::new();
 
@@ -136,7 +113,7 @@ static WAIT_TABLE: WaitQueue = WaitQueue::new();
 ///
 /// # Arguments
 /// * `caller_pid` — calling process PID.
-/// * `wait_pid` — PID to wait for (−0 = any child).
+/// * `wait_pid` — which children, as for `waitpid`: see `is_asked`.
 /// * `opts` — wait flags.
 /// * `caller_tcb` — calling thread TCB (for blocking).
 pub fn do_waitpid(
@@ -145,51 +122,35 @@ pub fn do_waitpid(
     opts: WaitOptions,
     caller_tcb: &crate::scheduler::core::task::ThreadControlBlock,
 ) -> Result<WaitResult, WaitError> {
-    // Fast scan: look for an already Zombie child in the registry.
-    let result = reap_zombie_child(caller_pid, wait_pid, opts);
-    if let Some(r) = result {
+    let ended = || opts.has(WaitOptions::WEXITED).then(|| ended_child(caller_pid, wait_pid, opts.has(WaitOptions::WNOWAIT))).flatten();
+    let news = || ended().or_else(|| stopped_child(caller_pid, wait_pid, opts));
+    if let Some(r) = news() {
         return Ok(r);
     }
-    // No Zombie child found.
-    if opts.has(WaitOptions::WNOHANG) {
-        // Check if at least one child exists.
-        if has_children(caller_pid) {
-            return Err(WaitError::WouldBlock);
-        } else {
+    loop {
+        // One that is not there, or is the child of somebody else, will never say anything.
+        if !has_children(caller_pid, wait_pid) {
             return Err(WaitError::NoChild);
         }
-    }
-    // Block — wait for notification via SIGCHLD/wait_queue.
-    // NOTE: wait_queue uses EmergencyPool (RULE WAITQ-01).
-    // Loop: spurious wakeups are tolerated.
-    loop {
-        // Attempt to reap immediately before interrupting on pending signal
-        if let Some(r) = reap_zombie_child(caller_pid, wait_pid, opts) {
-            return Ok(r);
+        if opts.has(WaitOptions::WNOHANG) {
+            return Err(WaitError::WouldBlock);
         }
-        // Check pending signal (EINTR if non-SIGCHLD signal).
+        // Any signal but SIGCHLD.
         if caller_tcb.has_signal_pending() {
             return Err(WaitError::Interrupted);
         }
-        // Put self on wait in WAIT_TABLE.
-        // SAFETY: WaitQueue EmergencyPool (WAITQ-01); caller_tcb current TCB, no active &mut alias.
-        unsafe {
-            WAIT_TABLE.wait_interruptible(caller_tcb as *const _ as *mut _);
-        }
-        // Retry.
-        if let Some(r) = reap_zombie_child(caller_pid, wait_pid, opts) {
+        // SAFETY: the thread that calls. Nothing else is in the kernel since `news`: whoever ends will find it here.
+        unsafe { WAIT_TABLE.wait(core::ptr::NonNull::from(caller_tcb), || false) };
+        // Another child may have woken it up.
+        if let Some(r) = news() {
             return Ok(r);
-        }
-        if !has_children(caller_pid) {
-            return Err(WaitError::NoChild);
         }
     }
 }
 
-/// Wakes up all waiting parents (called by SIGCHLD delivery).
-pub fn wake_waiting_parents(child_pid: Pid, parent_pid: Pid) {
-    let _ = (child_pid, parent_pid);
-    WAIT_TABLE.notify_all();
+/// Wakes the threads of `parent` that wait for a child.
+pub fn wake_waiting_parent(parent: Pid) {
+    WAIT_TABLE.notify(|waiter| waiter.pid.0 == parent.0);
 }
 
 #[derive(Clone, Copy)]
@@ -198,40 +159,32 @@ struct ZombieCandidate {
     code: u32,
 }
 
-fn reap_zombie_child(parent_pid: Pid, wait_pid: i32, opts: WaitOptions) -> Option<WaitResult> {
-    let candidate = scan_zombie_children(parent_pid, wait_pid, opts)?;
-    let pcb_box = PROCESS_REGISTRY.remove(candidate.pid).ok()?;
-
-    if pcb_box.ppid() != parent_pid || pcb_box.state() != ProcessState::Zombie {
-        let _ = PROCESS_REGISTRY.insert(pcb_box);
+/// A child that was stopped or goes on, if the parent asks for it. Told once.
+fn stopped_child(parent_pid: Pid, wait_pid: i32, opts: WaitOptions) -> Option<WaitResult> {
+    use crate::process::signal::delivery::CONTINUED;
+    if !opts.has(WaitOptions::WUNTRACED) && !opts.has(WaitOptions::WCONTINUED) {
         return None;
     }
-
-    let addr_space_ptr = pcb_box.address_space.load(Ordering::Acquire);
-    let pcb_flags = pcb_box.flags.load(Ordering::Acquire);
-    let is_vfork_shared = pcb_flags & crate::process::core::pcb::process_flags::VFORK_SHARED_AS != 0;
-    if alloc::sync::Arc::strong_count(&pcb_box.files) == 1 {
-        crate::process::core::pcb::close_all_files(&pcb_box.files);
-    }
-    pcb_box.set_state(ProcessState::Dead);
-    drop(pcb_box);
-
-    if addr_space_ptr != 0 && !is_vfork_shared {
-        // SAFETY: `addr_space_ptr` stays allocated until `free_addr_space` below,
-        // and any in-flight remote AS borrower will decrement `remote_refs` to 0.
-        unsafe {
-            (*(addr_space_ptr as *const crate::memory::virt::UserAddressSpace))
-                .wait_remote_unpinned();
+    PROCESS_REGISTRY.find(|pcb| {
+        if pcb.ppid() != parent_pid || !is_asked(pcb, parent_pid, wait_pid) {
+            return None;
         }
-        crate::memory::virt::address_space::fork_impl::KERNEL_AS_CLONER
-            .free_addr_space(addr_space_ptr);
+        let news = pcb.stop_news.load(Ordering::Acquire);
+        let (wanted, wstatus, reason) = match news {
+            0 => return None,
+            CONTINUED => (WaitOptions::WCONTINUED, CONTINUED, WaitReason::Continued),
+            signal => (WaitOptions::WUNTRACED, signal << 8 | 0x7F, WaitReason::Stopped),
+        };
+        let is_told = opts.has(wanted) && (opts.has(WaitOptions::WNOWAIT) || pcb.stop_news.compare_exchange(news, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok());
+        is_told.then_some(WaitResult { pid: pcb.pid, wstatus, reason })
+    })
+}
+
+fn ended_child(parent_pid: Pid, wait_pid: i32, stays: bool) -> Option<WaitResult> {
+    let candidate = scan_zombie_children(parent_pid, wait_pid)?;
+    if !stays && !collect(candidate.pid, parent_pid) {
+        return None;
     }
-    // FIX-SEC-T1.1: reset zero-trust restriction state to zero BEFORE
-    // recycling PID — a future process reusing this number must start without
-    // restrictions inherited from the deceased.
-    crate::security::zero_trust::clear_process_restrictions(candidate.pid.0);
-    crate::security::shield_feed::forget(candidate.pid.0);
-    PID_ALLOCATOR.free(candidate.pid.0);
 
     let raw_code = candidate.code;
     let wait_res = if raw_code & 0x8000_0000 != 0 {
@@ -244,14 +197,37 @@ fn reap_zombie_child(parent_pid: Pid, wait_pid: i32, opts: WaitOptions) -> Optio
     Some(wait_res)
 }
 
+/// Takes a dead child of `parent` away, with all that was left of it. Its number may serve again.
+pub(super) fn collect(pid: Pid, parent: Pid) -> bool {
+    let Ok(pcb) = PROCESS_REGISTRY.remove(pid) else { return false };
+    if pcb.ppid() != parent || pcb.state() != ProcessState::Zombie {
+        let _ = PROCESS_REGISTRY.insert(pcb);
+        return false;
+    }
+    let addr_space_ptr = pcb.address_space.load(Ordering::Acquire);
+    if alloc::sync::Arc::strong_count(&pcb.files) == 1 {
+        crate::process::core::pcb::close_all_files(pcb.pid.0, &pcb.files);
+    }
+    if let Some(parent) = PROCESS_REGISTRY.find_by_pid(parent) {
+        parent.children_ns.fetch_add(pcb.time_used_ns() + pcb.children_ns.load(Ordering::Acquire), Ordering::AcqRel);
+    }
+    pcb.set_state(ProcessState::Dead);
+    drop(pcb);
+    crate::memory::virt::address_space::fork_impl::KERNEL_AS_CLONER.leave_addr_space(addr_space_ptr, &|| ());
+    // The next process that has this number starts without restrictions, and without a past.
+    crate::security::zero_trust::clear_process_restrictions(pid.0);
+    crate::security::shield_feed::forget(pid.0);
+    PID_ALLOCATOR.free(pid.0);
+    true
+}
+
 /// Scans registry to find a Zombie child of parent.
 fn scan_zombie_children(
     parent_pid: Pid,
     wait_pid: i32,
-    _opts: WaitOptions,
 ) -> Option<ZombieCandidate> {
     let zombie = |pcb: &ProcessControlBlock| {
-        let is_ours = pcb.ppid.load(Ordering::Relaxed) == parent_pid.0 && pcb.state() == ProcessState::Zombie;
+        let is_ours = pcb.ppid() == parent_pid && pcb.state() == ProcessState::Zombie && is_asked(pcb, parent_pid, wait_pid);
         is_ours.then(|| ZombieCandidate { pid: pcb.pid, code: pcb.exit_code.load(Ordering::Acquire) })
     };
     if wait_pid > 0 {
@@ -261,7 +237,17 @@ fn scan_zombie_children(
     }
 }
 
-/// Checks if parent has at least one active child.
-fn has_children(parent_pid: Pid) -> bool {
-    PROCESS_REGISTRY.find(|pcb| (pcb.ppid.load(Ordering::Relaxed) == parent_pid.0).then_some(())).is_some()
+/// What `wait_pid` means: a child, all of them (-1), those of a group (`-group`), or of the group of the parent (0).
+fn is_asked(child: &ProcessControlBlock, parent_pid: Pid, wait_pid: i32) -> bool {
+    match wait_pid {
+        -1 => true,
+        0 => PROCESS_REGISTRY.find_by_pid(parent_pid).is_some_and(|parent| parent.pgroup_id() == child.pgroup_id()),
+        1.. => child.pid.0 == wait_pid as u32,
+        _ => child.pgroup_id() == wait_pid.unsigned_abs(),
+    }
+}
+
+/// Whether the parent has a child, dead or alive, among those that it waits for.
+fn has_children(parent_pid: Pid, wait_pid: i32) -> bool {
+    PROCESS_REGISTRY.find(|pcb| (pcb.ppid() == parent_pid && is_asked(pcb, parent_pid, wait_pid)).then_some(())).is_some()
 }

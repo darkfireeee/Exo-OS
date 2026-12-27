@@ -96,27 +96,9 @@ impl PcrBank {
         data[32..32 + mlen].copy_from_slice(&measurement[..mlen]);
         self.pcr[index] = blake3_hash(&data[..32 + mlen]);
     }
-
-    fn read(&self, index: usize) -> Option<&[u8; 32]> {
-        if index >= 8 {
-            None
-        } else {
-            Some(&self.pcr[index])
-        }
-    }
 }
 
 static PCR_BANK: spin::Mutex<PcrBank> = spin::Mutex::new(PcrBank::new());
-
-/// Reads a simulated PCR register.
-pub fn read_pcr(index: usize) -> Option<[u8; 32]> {
-    PCR_BANK.lock().read(index).copied()
-}
-
-/// Extends a PCR with a measurement.
-pub fn extend_pcr(index: usize, measurement: &[u8]) {
-    PCR_BANK.lock().extend(index, measurement);
-}
 
 /// FIX-17: Measures the loaded kernel `.text` and `.rodata` BLAKE3 digests into
 /// simulated PCR[0] and PCR[1] at early boot and records an `ExoLedger` boot-measurement
@@ -145,11 +127,6 @@ pub fn measure_boot_sections(text_hash: &[u8; 32], rodata_hash: &[u8; 32]) {
             ]),
         },
     );
-}
-
-/// Returns true if early boot PCR[0..1] measurements were recorded.
-pub fn is_boot_measured() -> bool {
-    BOOT_MEASURED.load(Ordering::Acquire)
 }
 
 #[cfg(test)]

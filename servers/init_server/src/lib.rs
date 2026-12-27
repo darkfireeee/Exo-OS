@@ -4,7 +4,7 @@
 //! isolation checkpointing, watchdog, protocol authorization, and canonical service
 //! table for `init_server` (PID 1).
 
-pub mod boot_info;
+pub mod admin;
 pub mod dependency;
 pub mod isolation;
 pub mod phx03;

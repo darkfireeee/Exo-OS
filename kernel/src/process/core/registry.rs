@@ -16,7 +16,7 @@
 //   the PCB cannot be freed while active references exist (refcounting).
 // ═══════════════════════════════════════════════════════════════════════════════
 
-use super::pcb::{Credentials, ProcessControlBlock};
+use super::pcb::ProcessControlBlock;
 use super::pid::Pid;
 use crate::scheduler::sync::spinlock::SpinLock;
 use alloc::boxed::Box;
@@ -125,8 +125,6 @@ pub struct ProcessRegistry {
     inserts: AtomicUsize,
     /// Total number of removals.
     removes: AtomicUsize,
-    /// Number of lookups (debugging instrumentation).
-    lookups: AtomicUsize,
 }
 
 // SAFETY: pointed slots are accessed exclusively or via atomics.
@@ -142,7 +140,6 @@ pub static PROCESS_REGISTRY: ProcessRegistry = ProcessRegistry {
     count: AtomicUsize::new(0),
     inserts: AtomicUsize::new(0),
     removes: AtomicUsize::new(0),
-    lookups: AtomicUsize::new(0),
 };
 
 impl ProcessRegistry {
@@ -258,7 +255,6 @@ impl ProcessRegistry {
     where
         F: FnOnce(&ProcessControlBlock) -> R,
     {
-        self.lookups.fetch_add(1, Ordering::Relaxed);
         let idx = pid.0 as usize;
         if idx == 0 || idx > self.capacity {
             return None;
@@ -286,7 +282,6 @@ impl ProcessRegistry {
     /// Returns a validated raw pointer or null.
     /// The pointer remains valid as long as the PCB is in the table.
     pub fn find_by_pid(&self, pid: Pid) -> Option<&ProcessControlBlock> {
-        self.lookups.fetch_add(1, Ordering::Relaxed);
         let idx = pid.0 as usize;
         if idx == 0 || idx > self.capacity {
             return None;
@@ -333,49 +328,6 @@ impl ProcessRegistry {
             f(unsafe { &*raw })
         })
     }
-
-    /// Accesses a process's credentials and applies a mutating closure.
-    ///
-    /// Returns `Some(R)` if process exists, `None` otherwise.
-    /// Closure receives `&mut Credentials` for atomic modification.
-    ///
-    /// # Example
-    /// ```rust
-    /// PROCESS_REGISTRY.with_creds_mut_by_pid(pid, |c| { c.euid = 0; });
-    /// ```
-    pub fn with_creds_mut_by_pid<F, R>(&self, pid: Pid, f: F) -> Option<R>
-    where
-        F: FnOnce(&mut Credentials) -> R,
-    {
-        let pcb = self.find_by_pid(pid)?;
-        // SAFETY: SpinLock<Credentials> — short lock (few instructions),
-        // no allocation or system call inside.
-        let mut creds = pcb.creds.lock();
-        let out = f(&mut creds);
-        pcb.euid_atomic.store(creds.euid, Ordering::Release);
-        Some(out)
-    }
-
-    /// Registry statistics for monitoring system.
-    pub fn stats(&self) -> RegistryStats {
-        RegistryStats {
-            current_count: self.count.load(Ordering::Relaxed),
-            total_inserts: self.inserts.load(Ordering::Relaxed),
-            total_removes: self.removes.load(Ordering::Relaxed),
-            total_lookups: self.lookups.load(Ordering::Relaxed),
-            capacity: self.capacity,
-        }
-    }
-}
-
-/// Statistics exported by the registry.
-#[derive(Debug, Clone, Copy)]
-pub struct RegistryStats {
-    pub current_count: usize,
-    pub total_inserts: usize,
-    pub total_removes: usize,
-    pub total_lookups: usize,
-    pub capacity: usize,
 }
 
 /// Initializes the global registry.

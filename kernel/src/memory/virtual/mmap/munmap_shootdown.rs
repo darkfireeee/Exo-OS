@@ -1,13 +1,38 @@
 //! `munmap` and batched synchronous SMP TLB shootdown + frame reclaim.
 
-use alloc::boxed::Box;
-use core::sync::atomic::Ordering;
 
 use crate::memory::core::{VirtAddr, PAGE_SIZE};
 use crate::memory::virt::address_space::UserAddressSpace;
-use crate::memory::virt::vma::VmaBacking;
+use crate::memory::virt::vma::{SharedPages, VmaBacking};
 
 use super::{get_current_user_as, MmapError};
+
+/// What a table of pages covers.
+const TABLE: u64 = 1 << 21;
+
+/// Where to stop, before `end`, to let others in: after two tables of pages. What was reserved and never used has no
+/// table, and costs nothing.
+pub(super) fn end_of_piece(user_as: &UserAddressSpace, from: u64, end: u64) -> u64 {
+    const TABLES: usize = 2;
+    /// Steps over what has no table.
+    const STEPS: usize = 1024;
+    let _tables = user_as.lock_pt();
+    let walker = crate::memory::virt::page_table::PageTableWalker::new(user_as.pml4_phys());
+    let (mut cursor, mut found) = (from, 0);
+    for _ in 0..STEPS {
+        if cursor >= end || found == TABLES {
+            break;
+        }
+        let next = walker.next_table(VirtAddr::new(cursor));
+        if next == cursor {
+            found += 1;
+            cursor = (cursor / TABLE + 1) * TABLE;
+        } else {
+            cursor = next;
+        }
+    }
+    cursor.min(end)
+}
 
 /// Unmaps the virtual region `[addr, addr + align_up(len))` in the current process.
 pub fn do_munmap(addr: u64, len: usize) -> Result<(), MmapError> {
@@ -16,24 +41,12 @@ pub fn do_munmap(addr: u64, len: usize) -> Result<(), MmapError> {
     do_munmap_range_in_as(user_as, addr, len)
 }
 
-/// Unmaps a full VMA starting at `addr` in an explicit address space.
-pub fn do_munmap_in_as(user_as: &UserAddressSpace, addr: u64) -> Result<(), MmapError> {
-    if addr < PAGE_SIZE as u64 || !addr.is_multiple_of(PAGE_SIZE as u64) {
-        return Err(MmapError::InvalidAddress);
-    }
-
-    user_as.stats.munmap_calls.fetch_add(1, Ordering::Relaxed);
-
-    let removed_vma = user_as
-        .remove_vma(VirtAddr::new(addr))
-        .ok_or(MmapError::NotMapped)?;
-    let (vma_start, vma_end, vma_backing) = unsafe {
-        let vma = &*removed_vma;
-        (vma.start, vma.end, vma.backing)
-    };
-    let _ = unsafe { Box::from_raw(removed_vma) };
-    unmap_and_shootdown_range(user_as, vma_start, vma_end, vma_backing);
-    Ok(())
+/// [`do_munmap`], that calls `pause` between two pieces. Only for a program that asks for nothing else: another thread
+/// may get the addresses of a piece as soon as it is gone.
+pub fn do_munmap_in_pieces(addr: u64, len: usize, pause: &dyn Fn()) -> Result<(), MmapError> {
+    let user_as = get_current_user_as().ok_or(MmapError::NoAddressSpace)?;
+    // SAFETY: that of the current process, which lives as long as the system call.
+    unmap_range(unsafe { &*user_as }, addr, len, pause)
 }
 
 /// Unmaps `[addr, addr + align_up(len))` in an explicit address space,
@@ -43,6 +56,10 @@ pub fn do_munmap_range_in_as(
     addr: u64,
     len: usize,
 ) -> Result<(), MmapError> {
+    unmap_range(user_as, addr, len, &|| ())
+}
+
+fn unmap_range(user_as: &UserAddressSpace, addr: u64, len: usize, pause: &dyn Fn()) -> Result<(), MmapError> {
     if addr < PAGE_SIZE as u64 || !addr.is_multiple_of(PAGE_SIZE as u64) {
         return Err(MmapError::InvalidAddress);
     }
@@ -60,19 +77,23 @@ pub fn do_munmap_range_in_as(
         return Err(MmapError::InvalidAddress);
     }
 
-    user_as.stats.munmap_calls.fetch_add(1, Ordering::Relaxed);
-
-    let range_end = VirtAddr::new(end_raw);
     let mut cursor = addr;
     while cursor < end_raw {
-        match user_as.unmap_vma_range_next(VirtAddr::new(cursor), range_end) {
-            Ok(Some((sub_start, sub_end, vma_backing))) => {
-                unmap_and_shootdown_range(user_as, sub_start, sub_end, vma_backing);
-                cursor = sub_end.as_u64();
+        let piece = end_of_piece(user_as, cursor, end_raw);
+        while cursor < piece {
+            match user_as.unmap_vma_range_next(VirtAddr::new(cursor), VirtAddr::new(piece)) {
+                Ok(Some(removed)) => {
+                    unmap_and_shootdown_range(user_as, removed.start, removed.end, removed.backing);
+                    cursor = removed.end.as_u64();
+                    if let Some(pages) = removed.pages {
+                        SharedPages::leave(pages, pause);
+                    }
+                }
+                Ok(None) => cursor = piece,
+                Err(_) => return Err(MmapError::AllocFailed),
             }
-            Ok(None) => break,
-            Err(_) => return Err(MmapError::AllocFailed),
         }
+        pause();
     }
     Ok(())
 }
@@ -85,8 +106,6 @@ pub(super) fn unmap_and_shootdown_range(
     vma_backing: VmaBacking,
 ) {
     const BATCH: usize = 64; // 64 × 4 KiB = 256 KiB per batch
-    /// What a table of pages covers.
-    const TABLE: u64 = 1 << 21;
 
     let mut cursor = range_start.as_u64();
     while cursor < range_end.as_u64() {

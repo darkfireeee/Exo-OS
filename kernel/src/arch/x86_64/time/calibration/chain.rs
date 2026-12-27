@@ -12,7 +12,6 @@ static LAST_TSC_HZ: AtomicU64 = AtomicU64::new(0);
 static LAST_SOURCE: AtomicU8 = AtomicU8::new(CalibSource::None as u8);
 static LAST_RATING: AtomicU32 = AtomicU32::new(0);
 static CALIB_SEQ: AtomicU32 = AtomicU32::new(0);
-static RECALIB_COUNT: AtomicU32 = AtomicU32::new(0);
 static LAST_CONFIDENCE: AtomicU8 = AtomicU8::new(0);
 static SOURCES_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
@@ -44,53 +43,6 @@ impl CalibSource {
             CalibSource::None => 0,
         }
     }
-
-    #[inline(always)]
-    pub fn is_measured(self) -> bool {
-        matches!(
-            self,
-            CalibSource::Hpet | CalibSource::PmTimer | CalibSource::Pit
-        )
-    }
-
-    #[inline(always)]
-    pub fn is_trusted(self) -> bool {
-        matches!(
-            self,
-            CalibSource::Hpet
-                | CalibSource::PmTimer
-                | CalibSource::Cpuid15
-                | CalibSource::Hypervisor
-        )
-    }
-
-    #[inline(always)]
-    pub fn tag(self) -> &'static [u8] {
-        match self {
-            CalibSource::Hpet => b"HPET",
-            CalibSource::PmTimer => b"PMT",
-            CalibSource::Cpuid15 => b"CPUID15",
-            CalibSource::Cpuid16 => b"CPUID16",
-            CalibSource::Pit => b"PIT",
-            CalibSource::Fallback3G => b"FB3G",
-            CalibSource::Hypervisor => b"KVM-TSC",
-            CalibSource::None => b"NONE",
-        }
-    }
-
-    #[inline(always)]
-    fn from_u8(v: u8) -> Self {
-        match v {
-            0 => CalibSource::Hpet,
-            1 => CalibSource::PmTimer,
-            2 => CalibSource::Cpuid15,
-            3 => CalibSource::Cpuid16,
-            4 => CalibSource::Pit,
-            5 => CalibSource::Fallback3G,
-            6 => CalibSource::Hypervisor,
-            _ => CalibSource::None,
-        }
-    }
 }
 
 /// Enriched result of a TSC calibration.
@@ -106,18 +58,6 @@ pub struct CalibratedTsc {
     pub seq: u32,
 }
 
-impl CalibratedTsc {
-    #[inline(always)]
-    pub fn is_production_grade(&self) -> bool {
-        self.confidence >= 80 && self.source.is_measured()
-    }
-
-    #[inline(always)]
-    pub fn needs_recalibration(&self) -> bool {
-        !self.source.is_measured()
-    }
-}
-
 /// Boot-time TSC calibration (`time_init`). Also recalibrates the LAPIC timer, whose
 /// early-boot calibration used the provisional TSC frequency; this must happen before
 /// `scheduler::init` arms the tick. Runtime recalibration (`recalibrate_tsc`) leaves the
@@ -126,31 +66,6 @@ pub fn calibrate_tsc() -> u64 {
     let result = run_calibration_chain();
     commit_calibration_result(&result);
     crate::arch::x86_64::apic::local_apic::recalibrate_lapic_timer();
-    result.tsc_hz
-}
-
-pub fn calibrate_tsc_detail() -> CalibratedTsc {
-    let result = run_calibration_chain();
-    commit_calibration_result(&result);
-    result
-}
-
-pub fn recalibrate_tsc() -> u64 {
-    let old_hz = LAST_TSC_HZ.load(Ordering::Acquire);
-    RECALIB_COUNT.fetch_add(1, Ordering::Relaxed);
-
-    let result = run_calibration_chain();
-
-    if old_hz > 0 {
-        let lo = old_hz / 2;
-        let hi = old_hz.saturating_add(old_hz / 2);
-        if result.tsc_hz < lo || result.tsc_hz > hi {
-            e9_tag(b"RECAL-REJECT");
-            return old_hz;
-        }
-    }
-
-    commit_calibration_result(&result);
     result.tsc_hz
 }
 
@@ -318,58 +233,6 @@ fn ensure_sources_initialized() {
     {
         sources::init_sources();
     }
-}
-
-pub fn last_calibration_result() -> Option<CalibratedTsc> {
-    let hz = LAST_TSC_HZ.load(Ordering::Acquire);
-    if hz == 0 {
-        return None;
-    }
-    let seq = CALIB_SEQ.load(Ordering::Relaxed);
-    let source = CalibSource::from_u8(LAST_SOURCE.load(Ordering::Relaxed));
-    Some(CalibratedTsc {
-        tsc_hz: hz,
-        source,
-        confidence: LAST_CONFIDENCE.load(Ordering::Relaxed),
-        variance_hz2: 0,
-        valid_samples: if source.is_measured() {
-            window::N_SAMPLES as u8
-        } else {
-            0
-        },
-        duration_tsc_cycles: 0,
-        tsc_invariant: cpu_tsc::tsc_invariant(),
-        seq,
-    })
-}
-
-pub fn calibration_stats() -> (u64, u32, u8, u32) {
-    (
-        LAST_TSC_HZ.load(Ordering::Relaxed),
-        CALIB_SEQ.load(Ordering::Relaxed),
-        LAST_CONFIDENCE.load(Ordering::Relaxed),
-        RECALIB_COUNT.load(Ordering::Relaxed),
-    )
-}
-
-pub fn last_source_rating() -> u32 {
-    LAST_RATING.load(Ordering::Relaxed)
-}
-
-pub fn calibrated_with_hpet() -> bool {
-    CalibSource::from_u8(LAST_SOURCE.load(Ordering::Relaxed)) == CalibSource::Hpet
-}
-
-pub fn calibrated_with_real_measurement() -> bool {
-    CalibSource::from_u8(LAST_SOURCE.load(Ordering::Relaxed)).is_measured()
-}
-
-pub fn should_recalibrate() -> bool {
-    !calibrated_with_real_measurement()
-}
-
-pub fn recalibration_count() -> u32 {
-    RECALIB_COUNT.load(Ordering::Relaxed)
 }
 
 #[inline(always)]

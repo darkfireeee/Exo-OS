@@ -12,7 +12,7 @@
 //
 // Layer 0: no scheduler/process/ipc/fs dependencies.
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // CR4 / EFLAGS.AC bits
@@ -20,44 +20,6 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// CR4 bit 21 — SMAP.
 pub const CR4_SMAP_BIT: u64 = 1 << 21;
-/// EFLAGS / RFLAGS bit 18 — Alignment Check / Access Control (SMAP).
-pub const RFLAGS_AC_BIT: u64 = 1 << 18;
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Statistics
-// ─────────────────────────────────────────────────────────────────────────────
-
-#[repr(C)]
-pub struct SmapStats {
-    pub enable_count: AtomicU64,
-    pub disable_count: AtomicU64,
-    pub stac_count: AtomicU64,
-    pub clac_count: AtomicU64,
-    pub violation_count: AtomicU64,
-    pub redundant_enable: AtomicU64,
-}
-
-impl Default for SmapStats {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl SmapStats {
-    const fn new() -> Self {
-        Self {
-            enable_count: AtomicU64::new(0),
-            disable_count: AtomicU64::new(0),
-            stac_count: AtomicU64::new(0),
-            clac_count: AtomicU64::new(0),
-            violation_count: AtomicU64::new(0),
-            redundant_enable: AtomicU64::new(0),
-        }
-    }
-}
-
-unsafe impl Sync for SmapStats {}
-pub static SMAP_STATS: SmapStats = SmapStats::new();
 
 static SMAP_ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -103,7 +65,6 @@ pub unsafe fn stac() {
         return;
     }
     crate::arch::x86_64::stac_raw();
-    SMAP_STATS.stac_count.fetch_add(1, Ordering::Relaxed);
 }
 
 /// `CLAC` — closes the SMAP access window (RFLAGS.AC = 0).
@@ -116,7 +77,6 @@ pub unsafe fn clac() {
         return;
     }
     crate::arch::x86_64::clac_raw();
-    SMAP_STATS.clac_count.fetch_add(1, Ordering::Relaxed);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -134,120 +94,12 @@ pub unsafe fn enable_smap() {
     let cr4 = read_cr4();
     if cr4 & CR4_SMAP_BIT != 0 {
         SMAP_ACTIVE.store(true, Ordering::Release);
-        SMAP_STATS.redundant_enable.fetch_add(1, Ordering::Relaxed);
         return;
     }
     // Ensure AC = 0 before enabling SMAP to avoid opening a window.
     crate::arch::x86_64::clac_raw();
     write_cr4(cr4 | CR4_SMAP_BIT);
-    SMAP_STATS.enable_count.fetch_add(1, Ordering::Relaxed);
     SMAP_ACTIVE.store(true, Ordering::Release);
-}
-
-/// Temporarily disables SMAP — debug usage only.
-///
-/// # Safety
-/// CPL 0.
-pub unsafe fn disable_smap() -> bool {
-    let cr4 = read_cr4();
-    if cr4 & CR4_SMAP_BIT == 0 {
-        return false;
-    }
-    write_cr4(cr4 & !CR4_SMAP_BIT);
-    SMAP_STATS.disable_count.fetch_add(1, Ordering::Relaxed);
-    SMAP_ACTIVE.store(false, Ordering::Release);
-    true
-}
-
-/// Returns `true` if SMAP is active on this CPU.
-///
-/// # Safety
-/// CPL 0.
-#[inline]
-pub unsafe fn smap_active() -> bool {
-    read_cr4() & CR4_SMAP_BIT != 0
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// User copy RAII guard
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// RAII guard: executes `stac()` upon construction and `clac()` on drop.
-///
-/// Usage:
-/// ```ignore
-/// let _guard = unsafe { SmapAccessGuard::new() };
-/// // copy from / to user space
-/// // guard dropped -> automatic clac
-/// ```
-pub struct SmapAccessGuard {
-    _private: (),
-}
-
-impl SmapAccessGuard {
-    /// # Safety
-    /// CPL 0. The SMAP window is open as long as this guard lives.
-    #[inline]
-    pub unsafe fn new() -> Self {
-        stac();
-        SmapAccessGuard { _private: () }
-    }
-}
-
-impl Drop for SmapAccessGuard {
-    #[inline]
-    fn drop(&mut self) {
-        // SAFETY: clac() restores EFLAGS.AC to 0; protects SMAP after the critical section.
-        unsafe { clac() };
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// copy_from_user / copy_to_user — safe wrappers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Copies `count` bytes from `user_src` to `kernel_dst` while opening
-/// the SMAP window for the duration of the copy.
-///
-/// # Safety
-/// - `kernel_dst` must be a valid kernel pointer.
-/// - `user_src` must be a valid and accessible user address (<= 47 bits).
-/// - `count` must be within the bounds of both buffers.
-pub unsafe fn copy_from_user(kernel_dst: *mut u8, user_src: *const u8, count: usize) {
-    let _guard = SmapAccessGuard::new();
-    core::ptr::copy_nonoverlapping(user_src, kernel_dst, count);
-    // Guard dropped here -> automatic clac.
-}
-
-/// Copies `count` bytes from `kernel_src` to `user_dst`.
-///
-/// # Safety
-/// Same as copy_from_user.
-pub unsafe fn copy_to_user(user_dst: *mut u8, kernel_src: *const u8, count: usize) {
-    let _guard = SmapAccessGuard::new();
-    core::ptr::copy_nonoverlapping(kernel_src, user_dst, count);
-}
-
-/// Zeroes `count` bytes at `user_dst`.
-///
-/// # Safety
-/// CPL 0, `user_dst` user-valid.
-pub unsafe fn zero_user(user_dst: *mut u8, count: usize) {
-    let _guard = SmapAccessGuard::new();
-    core::ptr::write_bytes(user_dst, 0, count);
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Violation handler
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Called by the fault handler during an SMAP #PF (kernel accesses user without STAC).
-/// Returns `false` -> unrecoverable.
-#[inline]
-pub fn smap_handle_violation(fault_addr: u64, rip: u64) -> bool {
-    SMAP_STATS.violation_count.fetch_add(1, Ordering::Relaxed);
-    let _ = (fault_addr, rip);
-    false
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

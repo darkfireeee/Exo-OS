@@ -134,7 +134,7 @@ qemu-system-x86_64 \
 | `make fmt` | `cargo fmt` inside `kernel/` |
 | `make test` | `audit_constants.py --fail-on-warn`, `check_service_order.py`, `check_phoenix_strata.py`, then kernel host unit tests (`cargo test --locked --lib -Z panic-abort-tests --target x86_64-unknown-linux-gnu`) |
 | `make test-exofs` | Filtered kernel host tests for `fs::exofs::` |
-| `make test-drivers` | Host tests for `drivers/input/ps2`, `drivers/tty`, `drivers/display/vga`, and `drivers/storage/virtio_blk` *(does **not** run `exo-nvme` or `exo-ahci`; run those manually with `cargo test --manifest-path`)* |
+| `make test-drivers` | Host tests for `drivers/input/ps2`, `drivers/tty` and `drivers/storage/virtio_blk` |
 | `make test-loader` | Host tests for `loader/Cargo.toml` |
 | `make test-userspace` | Workspace tests inside `userspace/` |
 | `make qemu-shell-smoke` | Automated QMP shell smoke test (`scripts/qemu/shell_smoke_qmp.sh`) |

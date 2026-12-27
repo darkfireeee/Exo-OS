@@ -89,33 +89,6 @@ const _: () = assert!(
     "PerCpuData.preempt_shadow must stay at GS:0x30"
 );
 
-impl PerCpuData {
-    #[allow(dead_code)]
-    const fn zeroed() -> Self {
-        Self {
-            kernel_rsp: 0,
-            user_rsp: 0,
-            cpu_id: 0,
-            lapic_id: 0,
-            current_tcb: 0,
-            idle_rsp: 0,
-            preempt_shadow: 0,
-            irq_depth: 0,
-            kpti_kernel_cr3: 0,
-            kpti_user_cr3: 0,
-            syscall_scratch: 0,
-            online: false,
-            bsp: false,
-            nmi_in_progress: false,
-            ctx_switch_count: 0,
-            irq_counts: [0u64; 256],
-            last_switch_tsc: 0,
-            last_tick_tsc: 0,
-            _pad: [],
-        }
-    }
-}
-
 // ── Global Per-CPU Data Table ─────────────────────────────────────────────────
 
 /// Static table — one PerCpuData per potential CPU
@@ -250,15 +223,6 @@ pub extern "C" fn arch_set_preempt_count_shadow(depth: i32) {
             );
         }
     }
-}
-
-/// Returns a reference to per-CPU data of current CPU
-///
-/// # Safety
-/// Must be called from the context of this CPU only.
-#[inline]
-pub fn current_per_cpu() -> &'static PerCpuData {
-    per_cpu(current_cpu_id() as usize)
 }
 
 /// Writes current TCB pointer into `gs:[0x20]`.
@@ -435,6 +399,7 @@ pub unsafe fn set_kernel_rsp(kstack_top: u64) {
 ///
 /// # Safety
 /// GS must already point to a valid per-CPU area.
+#[cfg(test)]
 #[inline(always)]
 pub unsafe fn read_kernel_rsp() -> u64 {
     #[cfg(test)]
@@ -529,35 +494,6 @@ pub fn init_percpu_for_ap(cpu_id: u32, kernel_stack_top: u64, lapic_id: u32) {
         msr::write_msr(msr::MSR_KERNEL_GS_BASE, 0);
     }
     ONLINE_CPU_COUNT.fetch_add(1, Ordering::Release);
-}
-
-// ── Preemption ────────────────────────────────────────────────────────────────
-
-/// Disables preemption (increments preempt_count)
-#[inline]
-#[deprecated(note = "utiliser scheduler::core::preempt::PreemptGuard")]
-pub fn preempt_disable() {
-    crate::scheduler::core::preempt::preempt_disable_for_arch_compat();
-}
-
-/// Enables preemption (decrements preempt_count)
-#[inline]
-#[deprecated(note = "utiliser le Drop de scheduler::core::preempt::PreemptGuard")]
-pub fn preempt_enable() {
-    crate::scheduler::core::preempt::preempt_enable_for_arch_compat();
-}
-
-/// Returns `true` if preemption is disabled on current CPU
-#[inline]
-#[deprecated(note = "utiliser scheduler::core::preempt::is_preempt_disabled")]
-pub fn preempt_is_disabled() -> bool {
-    preempt_is_disabled_canonical()
-}
-
-/// Canonical read of preemption state.
-#[inline]
-pub fn preempt_is_disabled_canonical() -> bool {
-    crate::scheduler::core::preempt::is_preempt_disabled()
 }
 
 // ── P2-7 Preparation: kernel_rsp template test ───────────────────────────────

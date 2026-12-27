@@ -23,7 +23,7 @@ use super::topology::nr_cpus;
 use crate::arch::x86_64::smp::ready::is_ready;
 use crate::scheduler::core::runqueue::run_queue;
 use crate::scheduler::core::switch::{notify_cpu_reschedule, CURRENT_THREAD_PER_CPU};
-use crate::scheduler::core::task::{CpuId, SchedPolicy, TaskState, ThreadControlBlock};
+use crate::scheduler::core::task::{CpuId, TaskState, ThreadControlBlock};
 
 /// Processor of the servers, of the interrupts of devices and of the threads of the kernel.
 pub const FIRST: CpuId = CpuId(0);
@@ -59,7 +59,7 @@ fn runs_somewhere(thread: NonNull<ThreadControlBlock>) -> bool {
 }
 
 fn is_ordinary(thread: &ThreadControlBlock) -> bool {
-    !thread.is_kthread() && !thread.is_idle() && matches!(thread.policy, SchedPolicy::Normal | SchedPolicy::Batch)
+    !thread.is_kthread() && !thread.is_idle() && thread.policy.is_fair()
 }
 
 /// Gives another processor to a thread that is in no queue, and does not run.
@@ -201,13 +201,19 @@ pub unsafe fn obey_affinity(thread: NonNull<ThreadControlBlock>) {
 /// For the current thread, that goes back to its program: one that may not run here any more sleeps for an instant,
 /// and wakes elsewhere.
 pub fn leave_forbidden_processor(current: &ThreadControlBlock) {
-    // Long enough not to be over before it has started.
-    const INSTANT_NS: u64 = 100_000;
-    if is_ordinary(current) && !current.allowed_on(current.current_cpu()) {
-        // Otherwise a signal has come: it is dealt with first, and this is done on the next way back.
-        if !crate::scheduler::timer::sleep::sleep_ns(INSTANT_NS) {
-            current.request_preemption();
+    // On a busy computer, a short sleep may be over before it has started: the next one is longer.
+    const INSTANTS_NS: [u64; 4] = [100_000, 1_000_000, 10_000_000, 50_000_000];
+    for instant in INSTANTS_NS {
+        if !is_ordinary(current) || current.allowed_on(current.current_cpu()) {
+            return;
         }
+        if !crate::scheduler::timer::sleep::sleep_ns(instant) {
+            break;
+        }
+    }
+    if is_ordinary(current) && !current.allowed_on(current.current_cpu()) {
+        // A signal has come: it is dealt with first, and this is done on the next way back.
+        current.request_preemption();
     }
 }
 
@@ -242,7 +248,7 @@ pub fn takes_over(woken: &ThreadControlBlock, cpu: usize) -> bool {
     let current = CURRENT_THREAD_PER_CPU[cpu].load(Ordering::Acquire) as *const ThreadControlBlock;
     // SAFETY: the thread that has a processor is alive.
     let is_server_at_work = unsafe { current.as_ref() }.is_some_and(|current| current.is_server() && current.state() == TaskState::Running);
-    !is_server_at_work || !matches!(woken.policy, SchedPolicy::Normal | SchedPolicy::Batch)
+    !is_server_at_work || !woken.policy.is_fair()
 }
 
 /// The turn of a thread is the time that it has had, against the clock of its processor. Each processor has its own:

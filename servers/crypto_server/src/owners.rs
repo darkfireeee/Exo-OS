@@ -4,7 +4,7 @@
 use exo_syscall_abi as syscall;
 
 use crate::dispatch::DispatchHooks;
-use crate::{keystore, tls, tls_server_key, verify};
+use crate::{keystore, tls_server_key, verify};
 
 /// Set for the kernel, that is known by its token.
 const KERNEL: u64 = 1 << 63;
@@ -44,7 +44,6 @@ pub fn forget_lost(hooks: &DispatchHooks) -> u32 {
         last.get().1
     };
     keystore::revoke_owners(&is_lost)
-        + tls::close_owners(&is_lost)
         + verify::drop_owners(&is_lost)
         + u32::from(tls_server_key::revoke_owner_if(&is_lost))
 }

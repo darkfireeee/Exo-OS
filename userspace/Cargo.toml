@@ -25,8 +25,10 @@ lto       = "fat"
 codegen-units = 1
 panic     = "abort"
 
+# The profile of the image, as for the servers: the checks of a debug build, in code that is not slow. The library of the
+# commands is built with it too, and each command starts by it.
 [profile.dev]
-opt-level = 0
+opt-level = 2
 debug     = true
 panic     = "abort"
 codegen-units = 1

@@ -22,16 +22,16 @@ pub fn syscall_table_stat(nr: usize) -> u64 {
     }
 }
 
-#[inline]
-pub fn syscall_stats_for(nr: u64) -> u64 {
-    syscall_table_stat(nr as usize)
-}
-
 #[inline(always)]
 pub(crate) fn stat_inc(nr: u64) {
     if (nr as usize) < SYSCALL_TABLE_SIZE {
         SYSCALL_STATS[nr as usize].fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// Nobody looks into another program, not even its parent.
+pub fn sys_ptrace(_a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
+    crate::syscall::numbers::EPERM
 }
 
 pub fn sys_enosys(_a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
@@ -78,4 +78,3 @@ pub fn current_pid_u32() -> u32 {
             .0
     }
 }
-

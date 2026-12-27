@@ -15,7 +15,6 @@
 //   Writer: seq++ (odd = write in progress) -> update data -> seq++
 //
 // RULE ARCH-TIME-04: ktime NEVER regresses.
-//   If drift correction lowers tsc_hz, ns_base is adjusted in compensation.
 // ════════════════════════════════════════════════════════════════════════════
 
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -34,7 +33,7 @@ struct KtimeState {
     tsc_base: AtomicU64,
     /// Nanoseconds at the last anchor point (ns_base).
     ns_base: AtomicU64,
-    /// Current TSC frequency in Hz (updated by drift correction).
+    /// TSC frequency in Hz, measured at the start.
     tsc_hz: AtomicU64,
     /// Padding to complete the cache line (64 - 4×8 = 32 bytes).
     _pad: [u8; 32],
@@ -142,7 +141,7 @@ pub(crate) unsafe fn init_ktime(tsc_now: u64, ns_start: u64, tsc_hz: u64) {
     KTIME_STATE.seq.store(2, Ordering::Release);
 }
 
-/// Updates the clock anchor point (called by drift correction).
+/// Moves the anchor of the clock, after a switch between Kernel A and Kernel B.
 ///
 /// RULE TIME-ANCHOR-01: DO NOT call ktime_get_ns() here.
 ///   -> Read HPET and TSC directly to avoid circular dependency.
@@ -151,8 +150,6 @@ pub(crate) fn update_ktime_anchor(tsc_now: u64, ns_now: u64, new_tsc_hz: u64) {
     // Monotonicity check (RULE ARCH-TIME-04).
     let ns_current = KTIME_STATE.ns_base.load(Ordering::Relaxed);
     if ns_now < ns_current {
-        // Never step the clock backwards — use at least ns_current.
-        let _ = ns_current; // Guard is verified upstream by apply_drift_correction().
         return;
     }
 
@@ -243,51 +240,6 @@ pub unsafe fn set_wall_time(epoch_unix_ns: u64) {
     WALL_STATE.seq.fetch_add(1, Ordering::Release);
 }
 
-// ── Relative durations ───────────────────────────────────────────────────────
-
-/// Elapsed time in ns since `start_ns` (obtained via `ktime_get_ns()`).
-#[inline(always)]
-pub fn ktime_elapsed_ns(start_ns: u64) -> u64 {
-    ktime_get_ns().wrapping_sub(start_ns)
-}
-
-/// Elapsed time in µs since `start_ns`.
-#[inline(always)]
-pub fn ktime_elapsed_us(start_ns: u64) -> u64 {
-    ktime_elapsed_ns(start_ns) / 1_000
-}
-
-/// Returns `true` if `deadline_ns` is reached or exceeded.
-#[inline(always)]
-pub fn ktime_past(deadline_ns: u64) -> bool {
-    ktime_get_ns() >= deadline_ns
-}
-
-/// Returns `false` if `deadline_ns` has not yet been reached.
-/// Use in timeout loops: `while ktime_not_past(dl) { ... }`.
-#[inline(always)]
-pub fn ktime_not_past(deadline_ns: u64) -> bool {
-    ktime_get_ns() < deadline_ns
-}
-
-/// Constructs an absolute deadline from now + duration in ns.
-#[inline(always)]
-pub fn ktime_deadline_ns(duration_ns: u64) -> u64 {
-    ktime_get_ns().saturating_add(duration_ns)
-}
-
-/// Constructs an absolute deadline from now + duration in µs.
-#[inline(always)]
-pub fn ktime_deadline_us(duration_us: u64) -> u64 {
-    ktime_deadline_ns(duration_us.saturating_mul(1_000))
-}
-
-/// Constructs an absolute deadline from now + duration in ms.
-#[inline(always)]
-pub fn ktime_deadline_ms(duration_ms: u64) -> u64 {
-    ktime_deadline_ns(duration_ms.saturating_mul(1_000_000))
-}
-
 // ── Per-CPU TSC offset management ─────────────────────────────────────────────
 
 /// Maximum number of logical CPUs (identical to smp::topology::MAX_CPUS).
@@ -326,64 +278,7 @@ pub fn tsc_offset(cpu_id: usize) -> i64 {
     }
 }
 
-/// Returns `true` if the TSC offset of the given CPU is available.
-pub fn tsc_offset_valid(cpu_id: usize) -> bool {
-    cpu_id < MAX_CPUS && TSC_OFFSET_VALID[cpu_id].load(Ordering::Relaxed)
-}
-
-/// Invalidates all offsets (used for reset on SMP reboot).
-///
-/// # Safety
-/// Must be called exclusively by the BSP during the single-core phase of SMP initialization.
-pub unsafe fn reset_tsc_offsets() {
-    for i in 0..MAX_CPUS {
-        TSC_OFFSETS[i].store(0, Ordering::Relaxed);
-        TSC_OFFSET_VALID[i].store(false, Ordering::Relaxed);
-    }
-    TSC_OFFSET_VALID[0].store(true, Ordering::Relaxed); // BSP: offset 0 valid.
-}
-
 // ── Diagnostic accessors ──────────────────────────────────────────────────────
-
-/// Current TSC frequency in KtimeState (Hz).
-#[inline(always)]
-pub fn ktime_tsc_hz() -> u64 {
-    KTIME_STATE.tsc_hz.load(Ordering::Relaxed)
-}
-
-/// `true` if ktime is initialized (`init_ktime()` was called).
-#[inline(always)]
-pub fn ktime_initialized() -> bool {
-    KTIME_STATE.seq.load(Ordering::Relaxed) >= 2
-}
-
-/// Number of seqlock retries since boot (contention indicator).
-pub fn ktime_contention_count() -> u64 {
-    KTIME_RETRIES.load(Ordering::Relaxed)
-}
-
-/// Immutable snapshot of ktime state for debug/profiling.
-pub struct KtimeSnapshot {
-    pub seq: u64,
-    pub tsc_base: u64,
-    pub ns_base: u64,
-    pub tsc_hz: u64,
-    pub retries: u64,
-    pub wall_off: u64,
-    pub offsets_cpu0: i64,
-}
-
-pub fn ktime_snapshot() -> KtimeSnapshot {
-    KtimeSnapshot {
-        seq: KTIME_STATE.seq.load(Ordering::Relaxed),
-        tsc_base: KTIME_STATE.tsc_base.load(Ordering::Relaxed),
-        ns_base: KTIME_STATE.ns_base.load(Ordering::Relaxed),
-        tsc_hz: KTIME_STATE.tsc_hz.load(Ordering::Relaxed),
-        retries: KTIME_RETRIES.load(Ordering::Relaxed),
-        wall_off: WALL_STATE.rtoffset_ns.load(Ordering::Relaxed),
-        offsets_cpu0: TSC_OFFSETS[0].load(Ordering::Relaxed),
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -446,4 +341,3 @@ impl WallState {
 }
 
 static WALL_STATE: WallState = WallState::new();
-static KTIME_RETRIES: AtomicU64 = AtomicU64::new(0);

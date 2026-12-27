@@ -3,7 +3,7 @@
 - **Code de référence :** `main` à `07bce8ca` (23 décembre 2026), avant ces corrections.
 - **Usage :** cocher une ligne quand elle est corrigée, avec le commit en face. Même principe que
   [CORRECTIONS-REGISTRE.md](CORRECTIONS-REGISTRE.md).
-- **Tests :** chaque ligne cochée a au moins un test dans `kernel/src/fs/exofs/tests/test_save.rs` ou dans le fichier corrigé,
+- **Tests :** chaque ligne cochée a au moins un test dans `kernel/src/fs/exofs/tests/test_save/` ou dans le fichier corrigé,
   vu en échec avant la correction (FS-29 et FS-30 : en la retirant). Exception : FS-27 (`mmap`), corrigé après lecture, car les
   tests sur PC n'ont pas de mémoire physique.
 - **Vérifié le 23 décembre 2026 sur `979d1875` :** `make test-exofs` 1 584 tests, `make test` 1 825, plus de 80 000 coupures
@@ -167,12 +167,13 @@ Rien n'est perdu à cause d'elles, mais elles manquent. Chacune demande une déc
   *Limite :* un fichier plus grand que le plus grand trou est refusé, même s'il reste assez de place en tout. Rien ne rassemble les morceaux libres.
 - [x] **FS-21 · Lu — Aucune somme de contrôle sur le contenu des fichiers.**
   *Corrigé :* CRC32C de chaque fichier, dans un champ libre du catalogue ; un fichier abîmé donne une erreur au lieu d'un faux contenu. Les disques d'avant restent lisibles, sans contrôle tant que le fichier n'est pas réécrit. Ne protège pas d'une modification voulue : voir SEC-05.
-- [ ] **FS-22 · Lu — Chiffrement inutilisable.** Rien ne déverrouille un volume (`unlock_encrypted_volume` sans appelant), et la
-  même suite chiffrante sert pour deux versions d'un même fichier. **À corriger avant toute activation.**
+- [x] **FS-22 · Exécuté — Chiffrement inutilisable.** Rien ne déverrouillait un volume, et la même suite chiffrante servait pour deux versions d'un même fichier.
+  *Corrigé :* l'ancien chiffrement, fichier par fichier, est retiré. Le disque entier est chiffré sous ExoFS (`exofs_hal/encrypted_disk.rs`, `libs/exo-fscrypt`), bloc par bloc avec sa place : noms, tailles et blocs libres compris. `exo-boot` demande le mot de passe, le noyau ne le voit jamais. Sans la clé, le disque n'est pas touché. Attaques : mauvais mot de passe, abandon, un bit changé, indicateur effacé (`run_verified_boot.py`, cas `enc*`).
+  *Limite :* une copie plus ancienne du disque, ou d'un bloc à sa place, est acceptée.
 - [ ] **FS-23 · Lu — Instantanés et relations entre objets en mémoire seulement**, perdus au redémarrage.
 - [x] **FS-24 · Exécuté — Droits et dates des fichiers en mémoire seulement**, perdus au redémarrage. Aucune date à l'écriture, le numéro du processus à la place du propriétaire, et un fichier `0600` lisible par un autre utilisateur.
   *Corrigé :* `exofs/syscall/attributes.rs`, une liste enregistrée dans le même commit que les fichiers. Coupure simulée à chaque écriture : jamais le contenu d'une version avec les droits d'une autre. Attaque VAR-28.
-- [ ] **FS-25 · Lu — Compression, déduplication et arbres d'extents non branchés.**
+- [x] **FS-25 · Lu — Compression, déduplication et arbres d'extents non branchés.** *Corrigé :* ce code, que rien n'appelait, est retiré.
 
 ## 3. Limites de conception
 

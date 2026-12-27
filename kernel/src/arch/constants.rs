@@ -48,14 +48,8 @@ pub const USER_STACK_TOP: u64 = crate::memory::core::layout::USER_STACK_TOP.as_u
 /// First canonical high-half kernel virtual address.
 pub const KERNEL_BASE: u64 = crate::memory::core::layout::PHYS_MAP_BASE.as_u64();
 
-/// ExoKairos budget accounting window, in nanoseconds.
+/// How long the shortest tokens of ExoKairos last, in nanoseconds.
 pub const KAIROS_WINDOW_NS: u64 = 1_000_000_000;
-
-/// ExoKairos throttles once the current window reaches 100% of budget.
-pub const KAIROS_THROTTLE_PCT: u64 = 100;
-
-/// ExoKairos kills once two full windows of budget have been consumed.
-pub const KAIROS_KILL_PCT: u64 = 200;
 
 const _: () = assert!(
     PHYSMAP_INITIAL_COVERAGE == 0x4000_0000,
@@ -103,13 +97,3 @@ const _: () = assert!(
 );
 
 const _: () = assert!(KAIROS_WINDOW_NS > 0, "KAIROS_WINDOW_NS must be non-zero");
-
-const _: () = assert!(
-    KAIROS_THROTTLE_PCT == 100,
-    "KAIROS_THROTTLE_PCT must represent one full window"
-);
-
-const _: () = assert!(
-    KAIROS_KILL_PCT == 200,
-    "KAIROS_KILL_PCT must represent two full windows"
-);

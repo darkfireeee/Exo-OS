@@ -4,13 +4,11 @@
 // POSIX signal definitions and default actions (Exo-OS Layer 1.5)
 // ═══════════════════════════════════════════════════════════════════════════════
 
-use core::fmt;
-
 // ─────────────────────────────────────────────────────────────────────────────
 // POSIX signal numbers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// POSIX signal (Linux x86_64 numbers).
+/// Signals that the kernel sends, or treats in a way of their own. The others only have a default action, below.
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
 #[repr(u8)]
 pub enum Signal {
@@ -19,100 +17,25 @@ pub enum Signal {
     SIGQUIT = 3,
     SIGILL = 4,
     SIGTRAP = 5,
-    SIGABRT = 6, // = SIGIOT
     SIGBUS = 7,
     SIGFPE = 8,
     SIGKILL = 9,
-    SIGUSR1 = 10,
     SIGSEGV = 11,
-    SIGUSR2 = 12,
     SIGPIPE = 13,
     SIGALRM = 14,
-    SIGTERM = 15,
-    SIGSTKFLT = 16,
     SIGCHLD = 17,
     SIGCONT = 18,
     SIGSTOP = 19,
     SIGTSTP = 20,
-    SIGTTIN = 21,
-    SIGTTOU = 22,
-    SIGURG = 23,
-    SIGXCPU = 24,
-    SIGXFSZ = 25,
-    SIGVTALRM = 26,
-    SIGPROF = 27,
     SIGWINCH = 28,
-    SIGIO = 29, // = SIGPOLL
-    SIGPWR = 30,
-    SIGSYS = 31,
 }
 
 impl Signal {
-    pub const NSIG: usize = 64;
-    pub const SIGRTMIN: u8 = 32;
     pub const SIGRTMAX: u8 = 63;
-
-    #[inline(always)]
-    pub fn from_u8(n: u8) -> Option<Self> {
-        if n == 0 || n > 31 {
-            return None;
-        }
-        // SAFETY: n is in [1..31], a valid discriminant of Signal.
-        Some(unsafe { core::mem::transmute::<u8, Signal>(n) })
-    }
 
     #[inline(always)]
     pub fn number(self) -> u8 {
         self as u8
-    }
-
-    /// True if this signal is a real-time signal (SIGRT*).
-    #[inline(always)]
-    pub fn is_realtime(n: u8) -> bool {
-        (Self::SIGRTMIN..=Self::SIGRTMAX).contains(&n)
-    }
-
-    /// Can this signal be blocked?
-    #[inline(always)]
-    pub fn is_blockable(self) -> bool {
-        !matches!(self, Signal::SIGKILL | Signal::SIGSTOP)
-    }
-
-    /// Can this signal be ignored?
-    #[inline(always)]
-    pub fn is_ignorable(self) -> bool {
-        !matches!(self, Signal::SIGKILL | Signal::SIGSTOP)
-    }
-}
-
-impl fmt::Display for Signal {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let name = match self {
-            Signal::SIGHUP => "SIGHUP",
-            Signal::SIGINT => "SIGINT",
-            Signal::SIGQUIT => "SIGQUIT",
-            Signal::SIGILL => "SIGILL",
-            Signal::SIGTRAP => "SIGTRAP",
-            Signal::SIGABRT => "SIGABRT",
-            Signal::SIGBUS => "SIGBUS",
-            Signal::SIGFPE => "SIGFPE",
-            Signal::SIGKILL => "SIGKILL",
-            Signal::SIGUSR1 => "SIGUSR1",
-            Signal::SIGSEGV => "SIGSEGV",
-            Signal::SIGUSR2 => "SIGUSR2",
-            Signal::SIGPIPE => "SIGPIPE",
-            Signal::SIGALRM => "SIGALRM",
-            Signal::SIGTERM => "SIGTERM",
-            Signal::SIGCHLD => "SIGCHLD",
-            Signal::SIGCONT => "SIGCONT",
-            Signal::SIGSTOP => "SIGSTOP",
-            Signal::SIGTSTP => "SIGTSTP",
-            Signal::SIGTTIN => "SIGTTIN",
-            Signal::SIGTTOU => "SIGTTOU",
-            Signal::SIGSYS => "SIGSYS",
-            _ => "SIG???",
-        };
-        write!(f, "{name}")
     }
 }
 
@@ -191,15 +114,11 @@ impl SigAction {
         restorer: 0,
     };
 
+    pub const SA_NOCLDWAIT: u32 = 1 << 1;
     pub const SA_RESTART: u32 = 1 << 28;
     pub const SA_NODEFER: u32 = 1 << 30;
-    pub const SA_SIGINFO: u32 = 1 << 2;
     pub const SA_ONSTACK: u32 = 1 << 27; // 0x0800_0000 (matches Linux x86_64 & SignalTcb)
     pub const SA_RESETHAND: u32 = 1 << 31;
-
-    pub fn is_user_handler(&self) -> bool {
-        self.kind == SigActionKind::User && self.handler != 0
-    }
 }
 
 /// Default actions table for signals 1..31.

@@ -2,28 +2,17 @@
 
 #![allow(unused_imports)]
 use super::*;
+use crate::process::core::pcb::limits::{Limit, LimitError, MOST_FILES, RLIMIT_NOFILE};
 use crate::process::core::pid::Pid;
 use crate::process::core::registry::PROCESS_REGISTRY;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::mem::size_of;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use spin::Mutex;
+use core::sync::atomic::Ordering;
 use spin::Mutex as SpinMutex;
 
-use crate::fs::exofs::cache::BLOB_CACHE;
-use crate::fs::exofs::core::{BlobId, ExofsError, ObjectId};
-use crate::fs::exofs::path::path_component::{PathComponent, PathComponentBuf};
-use crate::fs::exofs::path::path_index::{
-    PathIndex, PathIndexHeader, PATH_INDEX_MAGIC, PATH_INDEX_VERSION,
-};
-use crate::fs::exofs::path::symlink::{
-    invalidate_symlink, is_valid_symlink_target, register_symlink, SYMLINK_MAX_DEPTH,
-};
-use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
-use crate::fs::exofs::syscall::object_store;
-use crate::ipc::core::types::{EndpointId, IpcError};
-use crate::syscall::validation::{copy_from_user, copy_to_user, read_user_typed, write_user_typed};
+use crate::fs::exofs::core::BlobId;
+use crate::fs::exofs::syscall::object_fd::OBJECT_TABLE;
+use crate::syscall::validation::{copy_to_user, read_user_typed, write_user_typed};
 
 static DIR_PATHS: SpinMutex<Option<alloc::collections::BTreeMap<BlobId, Vec<u8>>>> = SpinMutex::new(None);
 
@@ -176,7 +165,7 @@ pub fn fs_fchdir(fd: u32, pid: u32) -> Result<i64, FsBridgeError> {
         Some(_) => return Err(FsBridgeError::NotDir),
         None => {}
     }
-    if !blob_is_directory_by_id(&entry.blob_id) {
+    if !entry.is_folder {
         return Err(FsBridgeError::NotDir);
     }
     let path = dir_path_for_blob(&entry.blob_id).unwrap_or_else(|| alloc::vec![b'/']);
@@ -193,51 +182,28 @@ pub fn fs_umask(mask: u32, pid: u32) -> Result<i64, FsBridgeError> {
     Ok(old as i64)
 }
 
-/// `getrlimit(resource, rlim)`.
+/// `getrlimit(resource, rlim)`: what holds for this program.
 #[inline]
 pub fn fs_getrlimit(resource: u32, rlim_ptr: u64, pid: u32) -> Result<i64, FsBridgeError> {
-    if !is_fs_ready() {
-        return Err(FsBridgeError::NotReady);
-    }
-    let _ = pid;
-    if resource >= RLIMIT_NLIMITS {
-        return Err(FsBridgeError::Invalid);
-    }
-    if rlim_ptr == 0 {
-        return Err(FsBridgeError::Fault);
-    }
-    let limit = if resource == RLIMIT_NOFILE {
-        LinuxRlimit {
-            rlim_cur: 65_536,
-            rlim_max: 65_536,
-        }
-    } else {
-        LinuxRlimit {
-            rlim_cur: u64::MAX,
-            rlim_max: u64::MAX,
-        }
-    };
-    write_user_typed(rlim_ptr, limit).map_err(|_| FsBridgeError::Fault)?;
+    let program = PROCESS_REGISTRY.find_by_pid(Pid(pid)).ok_or(FsBridgeError::Invalid)?;
+    let limit = program.limits.get(resource).ok_or(FsBridgeError::Invalid)?;
+    write_user_typed(rlim_ptr, LinuxRlimit { rlim_cur: limit.soft, rlim_max: limit.hard })
+        .map_err(|_| FsBridgeError::Fault)?;
     Ok(0)
 }
 
-/// `setrlimit(resource, rlim)`.
+/// `setrlimit(resource, rlim)`: done, or refused.
 #[inline]
 pub fn fs_setrlimit(resource: u32, rlim_ptr: u64, pid: u32) -> Result<i64, FsBridgeError> {
-    if !is_fs_ready() {
-        return Err(FsBridgeError::NotReady);
-    }
-    let _ = pid;
-    if resource >= RLIMIT_NLIMITS {
-        return Err(FsBridgeError::Invalid);
-    }
-    if rlim_ptr == 0 {
-        return Err(FsBridgeError::Fault);
-    }
-    let limit = read_user_typed::<LinuxRlimit>(rlim_ptr).map_err(|_| FsBridgeError::Fault)?;
-    if limit.rlim_cur > limit.rlim_max {
-        return Err(FsBridgeError::Invalid);
+    let program = PROCESS_REGISTRY.find_by_pid(Pid(pid)).ok_or(FsBridgeError::Invalid)?;
+    let asked = read_user_typed::<LinuxRlimit>(rlim_ptr).map_err(|_| FsBridgeError::Fault)?;
+    let new = Limit { soft: asked.rlim_cur, hard: asked.rlim_max };
+    program.limits.set(resource, new, program.is_root()).map_err(|error| match error {
+        LimitError::Invalid => FsBridgeError::Invalid,
+        LimitError::NotAllowed => FsBridgeError::OpNotPermitted,
+    })?;
+    if resource == RLIMIT_NOFILE {
+        program.files.lock().set_limit(new.soft.min(MOST_FILES) as usize);
     }
     Ok(0)
 }
-

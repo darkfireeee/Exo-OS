@@ -34,7 +34,7 @@ use spin::Once;
 use core::sync::atomic::AtomicUsize;
 
 pub use crate::memory::virt::address_space::fork_impl::{
-    AddrSpaceCloneError, AddressSpaceCloner, ClonedAddressSpace,
+    AddressSpaceCloner, ClonedAddressSpace,
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -56,8 +56,6 @@ impl ForkFlags {
     pub const CLONE_NEWPID: u32 = 1 << 3;
     /// vfork operation (parent blocked until exec).
     pub const VFORK: u32 = 1 << 4;
-    /// POSIX thread (CLONE_THREAD).
-    pub const CLONE_THREAD: u32 = 1 << 5;
 
     pub fn set(self, flag: u32) -> Self {
         Self(self.0 | flag)
@@ -100,7 +98,7 @@ pub fn wait_for_vfork_completion(
 ) -> Result<(), ()> {
     while !vfork_completion_reached(child_pid) {
         // SAFETY: the TCB of the caller, which runs.
-        let woken = unsafe { VFORK_WAIT_QUEUE.wait_interruptible(caller_tcb as *mut _) };
+        let woken = unsafe { VFORK_WAIT_QUEUE.wait(core::ptr::NonNull::from(&mut *caller_tcb), || vfork_completion_reached(child_pid)) };
         if !woken {
             // A signal is pending: it has to wait, since the child still uses this memory. The
             // queue does not block with a pending signal, a timer does: without it, the child
@@ -132,57 +130,31 @@ pub enum ForkError {
     UnsupportedFlag,
 }
 
-#[inline]
-fn rollback_child_allocations(
-    cloned_as: &ClonedAddressSpace,
-    pid_raw: u32,
-    tid_raw: u32,
-    owns_addr_space: bool,
-) {
-    if owns_addr_space {
-        if let Some(cl) = ADDR_SPACE_CLONER.get() {
-            cl.free_addr_space(cloned_as.addr_space_ptr);
-        }
-    }
-    PID_ALLOCATOR.free(pid_raw);
+fn rollback_child_allocations(cloned_as: &ClonedAddressSpace, pid_raw: u32, tid_raw: u32) {
+    rollback_child_process_resources(cloned_as, pid_raw);
     TID_ALLOCATOR.free(tid_raw);
 }
 
-fn rollback_child_process_resources(
-    cloned_as: &ClonedAddressSpace,
-    pid_raw: u32,
-    owns_addr_space: bool,
-) {
-    if owns_addr_space {
-        if let Some(cl) = ADDR_SPACE_CLONER.get() {
-            cl.free_addr_space(cloned_as.addr_space_ptr);
-        }
+fn rollback_child_process_resources(cloned_as: &ClonedAddressSpace, pid_raw: u32) {
+    if let Some(cloner) = ADDR_SPACE_CLONER.get() {
+        cloner.leave_addr_space(cloned_as.addr_space_ptr, &|| ());
     }
     PID_ALLOCATOR.free(pid_raw);
 }
 
+/// `vfork` copies the memory as `fork` does, and its parent waits: the child of `init` must not touch the memory
+/// of `init`. Only `CLONE_VM` shares it.
 #[inline]
-fn vfork_shares_address_space(flags: ForkFlags) -> bool {
-    // FIX #25: VFORK NO LONGER SHARES address space. Treated as a
-    // "blocking fork": separate CoW clone (like fork) + parent suspended until
-    // child's execve (`wait_for_vfork_completion`, triggered by the VFORK
-    // flag in dispatch.rs, independent of this sharing choice).
-    //
-    // Reason: sharing AS exposed live parent memory (init) to
-    // child's execve — co-scheduling race #25 then directly corrupted
-    // init's AS. With a separate CoW clone + blocked parent, init's AS
-    // is protected by CoW AND init does not execute during execve,
-    // reliably closing the race window (covers all of execve, unlike
-    // a fixed sleep). Only CLONE_VM (threads) still shares AS.
+fn shares_address_space(flags: ForkFlags) -> bool {
     flags.has(ForkFlags::CLONE_VM)
 }
 
-#[inline]
-fn cloned_address_space_for_vfork(parent_cr3: u64, parent_space_ptr: usize) -> ClonedAddressSpace {
-    ClonedAddressSpace {
-        cr3: parent_cr3,
-        addr_space_ptr: parent_space_ptr,
+fn share_address_space(cr3: u64, addr_space_ptr: usize) -> ClonedAddressSpace {
+    if addr_space_ptr != 0 {
+        // SAFETY: the memory of the process that calls: alive.
+        unsafe { (*(addr_space_ptr as *const crate::memory::virt::UserAddressSpace)).share() };
     }
+    ClonedAddressSpace { cr3, addr_space_ptr }
 }
 
 #[inline]
@@ -196,27 +168,12 @@ fn clone_parent_address_space(
         .map_err(|_| ForkError::AddressSpaceCloneFailed)
 }
 
-#[inline]
-fn update_child_addr_space_pid(
-    cloned_as: &ClonedAddressSpace,
-    child_pid: Pid,
-    owns_addr_space: bool,
-) {
-    if owns_addr_space && cloned_as.addr_space_ptr != 0 {
-        let child_as = unsafe {
-            &mut *(cloned_as.addr_space_ptr as *mut crate::memory::virt::UserAddressSpace)
-        };
-        child_as.pid = child_pid.0 as u64;
+/// The number that the flushes of the other processors use.
+fn name_address_space(copy: &ClonedAddressSpace, child_pid: Pid) {
+    if copy.addr_space_ptr != 0 {
+        // SAFETY: a copy that was just made: nobody else has it.
+        unsafe { (*(copy.addr_space_ptr as *mut crate::memory::virt::UserAddressSpace)).pid = child_pid.0 as u64 };
     }
-}
-
-#[inline]
-fn child_process_flags(flags: ForkFlags) -> u32 {
-    let mut bits = process_flags::FORKED;
-    if vfork_shares_address_space(flags) {
-        bits |= process_flags::VFORK_SHARED_AS;
-    }
-    bits
 }
 
 #[cfg(all(target_arch = "x86_64", debug_assertions, exo_kernel_trace))]
@@ -423,8 +380,6 @@ pub struct ForkContext<'a> {
 pub struct ForkResult {
     /// Created child PID.
     pub child_pid: Pid,
-    /// Child main thread TID.
-    pub child_tid: Tid,
 }
 
 /// Performs a POSIX fork(): duplicates current process.
@@ -446,7 +401,7 @@ pub fn do_fork(ctx: &ForkContext<'_>) -> Result<ForkResult, ForkError> {
         return Err(ForkError::UnsupportedFlag);
     }
 
-    if !crate::process::oom::may_create_thread(parent_pcb.pid) {
+    if !crate::process::oom::may_create_thread(parent_pcb) {
         return Err(ForkError::PidExhausted);
     }
 
@@ -472,11 +427,10 @@ pub fn do_fork(ctx: &ForkContext<'_>) -> Result<ForkResult, ForkError> {
     let parent_cr3 = parent.sched_tcb.cr3_phys;
     let parent_space_ptr = parent_pcb.address_space.load(Ordering::Acquire);
 
-    let shares_address_space = vfork_shares_address_space(ctx.flags);
-    let owns_addr_space = !shares_address_space;
+    let shares_address_space = shares_address_space(ctx.flags);
     fork_trace(b"fork: clone-as begin\n");
     let cloned_as = if shares_address_space {
-        cloned_address_space_for_vfork(parent_cr3, parent_space_ptr)
+        share_address_space(parent_cr3, parent_space_ptr)
     } else {
         clone_parent_address_space(*cloner, parent_cr3, parent_space_ptr).inspect_err(|_| {
             PID_ALLOCATOR.free(child_pid_raw);
@@ -490,13 +444,15 @@ pub fn do_fork(ctx: &ForkContext<'_>) -> Result<ForkResult, ForkError> {
         fork_debug_cloned(b"fork_dbg: cloned", &cloned_as);
     }
 
-    update_child_addr_space_pid(&cloned_as, child_pid, owns_addr_space);
+    if !shares_address_space {
+        name_address_space(&cloned_as, child_pid);
+    }
     fork_trace(b"fork: child-as pid\n");
     #[cfg(all(target_arch = "x86_64", debug_assertions, exo_kernel_trace))]
     fork_debug_parent(b"fork_dbg: after_child_as_pid", parent, parent_pcb);
 
     // RULE PROC-08: Flush parent TLB BEFORE return (pages turned read-only CoW).
-    if owns_addr_space {
+    if !shares_address_space {
         cloner.flush_tlb_after_fork(parent_cr3);
     }
     fork_trace(b"fork: tlb\n");
@@ -512,7 +468,7 @@ pub fn do_fork(ctx: &ForkContext<'_>) -> Result<ForkResult, ForkError> {
 
     let child_thread = ProcessThread::new(child_tid, child_pid, cloned_as.cr3, policy, priority)
         .ok_or_else(|| {
-            rollback_child_allocations(&cloned_as, child_pid_raw, child_tid_raw, owns_addr_space);
+            rollback_child_allocations(&cloned_as, child_pid_raw, child_tid_raw);
             ForkError::OutOfMemory
         })?;
     #[cfg(all(target_arch = "x86_64", debug_assertions, exo_kernel_trace))]
@@ -569,10 +525,6 @@ pub fn do_fork(ctx: &ForkContext<'_>) -> Result<ForkResult, ForkError> {
         child.sched_tcb.user_gs_base = parent.sched_tcb.user_gs_base;
         child.addresses.tls_base = tls_base;
         child.tls_gs_base.store(tls_base, Ordering::Release);
-        child
-            .tls_block
-            .store(parent.tls_block.load(Ordering::Acquire), Ordering::Release);
-        child.tls_size = parent.tls_size;
         if ctx.clear_child_tid != 0 {
             child
                 .clear_child_tid
@@ -610,9 +562,7 @@ pub fn do_fork(ctx: &ForkContext<'_>) -> Result<ForkResult, ForkError> {
                     rollback_child_allocations(
                         &cloned_as,
                         child_pid_raw,
-                        child_tid_raw,
-                        owns_addr_space,
-                    );
+                        child_tid_raw);
                     return Err(ForkError::OutOfMemory);
                 }
             }
@@ -626,8 +576,7 @@ pub fn do_fork(ctx: &ForkContext<'_>) -> Result<ForkResult, ForkError> {
 
     let mut child_pcb = ProcessControlBlock::try_new(
         child_pid,
-        parent_pcb.pid, // ppid = parent pid
-        child_pid,      // tgid = child pid (new process group leader thread)
+        parent_pcb.pid,
         ThreadId(child_tid_raw as u64),
         parent_creds,
         fd_limit,
@@ -639,7 +588,7 @@ pub fn do_fork(ctx: &ForkContext<'_>) -> Result<ForkResult, ForkError> {
         unsafe {
             drop(Box::from_raw(child_thread_ptr));
         }
-        rollback_child_allocations(&cloned_as, child_pid_raw, child_tid_raw, owns_addr_space);
+        rollback_child_allocations(&cloned_as, child_pid_raw, child_tid_raw);
         ForkError::OutOfMemory
     })?;
     fork_trace(b"fork: pcb\n");
@@ -655,50 +604,34 @@ pub fn do_fork(ctx: &ForkContext<'_>) -> Result<ForkResult, ForkError> {
     child_pcb.set_name_bytes(&parent_pcb.name_snapshot());
     child_pcb.set_image_id(parent_pcb.image_id());
     child_pcb.swap_umask(parent_pcb.umask());
+    if let Some(story) = crate::security::activity::of_child(parent_pcb, child_pid) {
+        child_pcb.story.call_once(|| story);
+    }
+    let given_files = parent_pcb.given_files.lock().clone();
+    *child_pcb.given_files.lock() = given_files;
     let working_directory = parent_pcb.working_directory.lock().clone();
     *child_pcb.working_directory.lock() = working_directory;
     child_pcb.set_main_thread_ptr(child_thread_ptr);
 
-    // Copy namespaces.
-    child_pcb.pid_ns.clone_from(&parent_pcb.pid_ns);
-    child_pcb.mnt_ns.clone_from(&parent_pcb.mnt_ns);
-    child_pcb.net_ns.clone_from(&parent_pcb.net_ns);
-    child_pcb.uts_ns.clone_from(&parent_pcb.uts_ns);
-    child_pcb.user_ns.clone_from(&parent_pcb.user_ns);
     child_pcb.set_pgroup_id(parent_pcb.pgroup_id());
     child_pcb.set_session_id(parent_pcb.session_id());
 
-    // FIX-SEC-T0.2: child INHERITS parent capability table (caps =
-    // open ExoFS objects + delegated rights). Without this, a fork would lose all
-    // access and `check_object_cap` would deny any post-fork operation. inherit_from
-    // copies all non-free slots under write_lock (generation-based revocation
-    // preserved). RULE SEC-CAP-02.
-    // FIX-SEC-T1.0: LEAST-PRIVILEGE inheritance — child inherits operational
-    // rights (read/write/…) but NOT privileged FS rights
-    // (gc/import/snapshot/admin = PRIVILEGED_RIGHTS): these only propagate
-    // through explicit grant/delegation. Prevents any fork (shell, app)
-    // from inheriting init's FS admin.
-    *child_pcb.cap_table = crate::security::capability::CapTable::inherit_from_masked(
-        &parent_pcb.cap_table,
-        crate::security::capability::Rights::from_bits_truncate(
-            crate::fs::exofs::core::rights::PRIVILEGED_RIGHTS,
-        ),
-        crate::security::capability::CapObjectType::FileInode,
-    );
+    // The child has the tokens of its parent: the places that it was given. Generation-based revocation holds for both.
+    *child_pcb.cap_table = crate::security::capability::CapTable::inherit_from(&parent_pcb.cap_table);
 
     // FIX-SEC-T1.1: child inherits AT LEAST zero-trust restrictions
     // (sandbox/pledge) from parent — a sandboxed process cannot escape them
     // via fork (RULE ZT-03 / SAND-03). No-op if parent is not restricted.
     crate::security::zero_trust::inherit_restrictions(parent_pcb.pid.0, child_pid.0);
 
-    // FIX-25: Inherit NO_NEW_PRIVS, NO_DUMP, and personality across fork (pdeathsig stays 0).
+    // FIX-25: Inherit NO_NEW_PRIVS and NO_DUMP across fork (pdeathsig stays 0).
     let inherited_sec_flags = parent_pcb.flags.load(Ordering::Acquire)
         & (process_flags::NO_NEW_PRIVS | process_flags::NO_DUMP);
-    child_pcb.set_personality(parent_pcb.personality());
+    child_pcb.limits.copy_from(&parent_pcb.limits);
 
     // Mark FORKED + inherited security flags.
     child_pcb.flags.fetch_or(
-        child_process_flags(ctx.flags) | inherited_sec_flags,
+        process_flags::FORKED | inherited_sec_flags,
         Ordering::Release,
     );
     child_pcb.set_state(ProcessState::Running);
@@ -721,11 +654,12 @@ pub fn do_fork(ctx: &ForkContext<'_>) -> Result<ForkResult, ForkError> {
     #[cfg(all(target_arch = "x86_64", debug_assertions, exo_kernel_trace))]
     fork_debug_parent(b"fork_dbg: after_child_setup", parent, parent_pcb);
 
+    parent_pcb.flags.fetch_or(process_flags::HAS_MADE_CHILDREN, Ordering::Release);
     // 5. Insert child into registry.
     // NOTE: If insert fails, child_pcb drop calls `cleanup_all_threads()`
     // which already frees `child_thread_ptr` and `child_tid_raw`.
     PROCESS_REGISTRY.insert(child_pcb).map_err(|_| {
-        rollback_child_process_resources(&cloned_as, child_pid_raw, owns_addr_space);
+        rollback_child_process_resources(&cloned_as, child_pid_raw);
         ForkError::RegistryError
     })?;
     fork_trace(b"fork: registry\n");
@@ -740,7 +674,7 @@ pub fn do_fork(ctx: &ForkContext<'_>) -> Result<ForkResult, ForkError> {
         if ctx.target_cpu as usize >= MAX_CPUS {
             // Invalid CPU — child_pcb removal and drop frees thread and tid.
             let _ = PROCESS_REGISTRY.remove(child_pid);
-            rollback_child_process_resources(&cloned_as, child_pid_raw, owns_addr_space);
+            rollback_child_process_resources(&cloned_as, child_pid_raw);
             return Err(ForkError::InvalidCpu);
         }
         // SAFETY: cpu verified, child_thread_ptr valid.
@@ -759,42 +693,15 @@ pub fn do_fork(ctx: &ForkContext<'_>) -> Result<ForkResult, ForkError> {
     // path and publish immediate effects (init/service bookkeeping, setpgid,
     // explicit vfork wait) before forced preemption. Scheduler tick and cooperative
     // blocking points will then take over without imposing a fragile child-first policy.
-    // FIX-APP-07 (Security_Application_Audit §GAP-07): initialize exokairos budget
-    // for child process immediately after enqueue.
-    // Without wiring, a forked process had no time limit —
-    // complete bypass of exokairos throttle/kill.
-    // FIX-APP-07: ExoKairos budgets for child process.
-    // init_process_budget() does not exist in v0.2.0 — initialization
-    // of exokairos budgets happens implicitly via init_kernel_secret()
-    // at boot. Here we log the fork event in audit for traceability.
-    {
-        use crate::security::audit::logger::{log_event, AuditCategory, AuditOutcome};
-        log_event(
-            AuditCategory::Process,
-            child_pid.0,
-            0u32,
-            0u16,
-            crate::syscall::numbers::SYS_CLONE as u32,
-            0i32,
-            AuditOutcome::Allow,
-            [0u8; 8],
-        );
-        // ExoLedger: immutable trace in addition to audit ring buffer.
-        crate::security::exoledger::exo_ledger_append(
-            crate::security::exoledger::ActionTag::Custom {
-                tag: 0x666F_726B, // b"fork"
-                data: child_pid.0 as u64,
-            },
-        );
-    }
+    crate::security::exoledger::exo_ledger_append(crate::security::exoledger::ActionTag::Custom {
+        tag: 0x666F_726B, // b"fork"
+        data: child_pid.0 as u64,
+    });
     fork_trace(b"fork: enqueue\n");
     #[cfg(all(target_arch = "x86_64", debug_assertions, exo_kernel_trace))]
     fork_debug_parent(b"fork_dbg: before_return", parent, parent_pcb);
 
-    Ok(ForkResult {
-        child_pid,
-        child_tid,
-    })
+    Ok(ForkResult { child_pid })
 }
 
 #[cfg(test)]
@@ -820,7 +727,6 @@ mod tests {
         let pcb = ProcessControlBlock::new(
             pid,
             Pid::INIT,
-            pid,
             ThreadId(pid.0 as u64),
             Credentials::ROOT,
             32,

@@ -50,7 +50,7 @@ Rien de tout cela n'a encore été essayé sur un vrai PC.
 | Élément | État | Priorité | Détail |
 |---|---|---|---|
 | USB | ◐ | 1 | Claviers, souris, concentrateurs (HW-15) et clés (HW-22) sur contrôleur xHCI. Pas de son ni de réseau ; pas de contrôleur d'avant 2012 (EHCI, UHCI) |
-| IOMMU | ◐ | 1 | Intel VT-d : chaque appareil est enfermé dans les pages de son pilote (HW-02, HW-03). AMD-Vi : code jamais mis en marche. Rien d'essayé sur vrai matériel |
+| IOMMU | ◐ | 1 | Intel VT-d : chaque appareil est enfermé dans les pages de son pilote (HW-02, HW-03). AMD-Vi : pas de pilote, aucun appareil n'est enfermé sur une machine AMD. Rien d'essayé sur vrai matériel |
 | Mise en veille, batterie, température | ❌ | 2 | Seulement arrêt et redémarrage |
 | Économie d'énergie du processeur | 🔌 | 2 | `scheduler/energy` : la fréquence n'est jamais changée |
 | Son | ◐ | 2 | Bips et sons système. Les applications ne peuvent pas jouer de son ; ni micro, ni volume |
@@ -63,7 +63,7 @@ Rien de tout cela n'a encore été essayé sur un vrai PC.
 | Élément | État | Priorité | Détail |
 |---|---|---|---|
 | Fichier en plusieurs morceaux, défragmentation | ❌ | 2 | FS-42 : un fichier est d'un seul tenant. Sur un disque usé, un gros fichier peut être refusé alors qu'il reste de la place |
-| Chiffrement du disque | 🔌 | 2 | FS-22 : rien ne déverrouille un volume |
+| Chiffrement du disque | ✅ | — | Disque entier, mot de passe demandé par `exo-boot`, sur une image faite avec `exofs-mkroot --password-file`. Manquent le changement de mot de passe et le chiffrement d'un disque déjà installé |
 | Monter un disque (`mount`) | ❌ | 2 | Aucun appel système |
 | FAT et exFAT | ✅ | | Clés USB, dans `/mnt/usb` (HW-22) |
 | ext4, NTFS | 🔌 | 2 | Un début de lecture d'ext4 existe (`exo-fs-formats`) ; son serveur répond toujours « aucun volume » et n'est pas lancé |
@@ -86,13 +86,13 @@ Rien de tout cela n'a encore été essayé sur un vrai PC.
 | Protection matérielle des retours (CET) | ❌ | 2 | HW-08 |
 | Puce TPM | ❌ | 2 | Les mesures de démarrage sont simulées en mémoire |
 | Clés de protection de la mémoire (ExoVeil, PKS) | 🔌 | 2 | Les droits sont réglés, mais aucune page n'a de clé : rien n'est protégé |
-| ExoShield : pare-feu, intrusions, DNS, programmes lancés | 🔌 | 2 | Le noyau ne lui dit rien des connexions ni des programmes qui démarrent. Il entend les refus : appels, messages, mémoire, fichiers, clés (SEC-32) |
-| Contrôle des appels indirects (`cfg.rs`), `safe_stack.rs`, `isolation/` | 🔌 | 3 | Écrits, jamais appelés. À brancher ou à retirer |
+| ExoShield | ◐ | 2 | Fait : ce que chaque commande fait de ses droits (prise en otage de fichiers, vidage, vol), fichiers rendus après une attaque, règles signées sur le contenu, modèle appris sur de vraies commandes, refus répétés, portes du réseau, plantages en série. copies gardées sur disque avec les fichiers abîmés, réponses gardées par programme. Manque : règles tenues à jour par le réseau, copies des fichiers d'une clé USB sur disque |
+| Jetons (CapToken) pour les fichiers d'une personne | ✅ | 2 | Un programme n'a que les fichiers nommés dans la commande et ceux qu'il fait ; pour le reste, la personne répond. Manque : suivre ce qu'un programme a lu |
 | `pledge` : promesses `id`, `shm`, `signal`, `tty`, `dns` | ❌ | 3 | Acceptées, sans effet. Fichiers, réseau, `fork` et `exec` sont appliqués |
 | Second noyau (Kernel B) | 🔌 | 2 | PHX-05 : le noyau se répare lui-même, le second ne tourne pas |
 | Reconstruction par la forge | 🔌 | 2 | PHX-08 |
 | Ménage après une tâche tuée, plafond de fautes | ❌ | 2 | PHX-09 |
-| Comptes utilisateurs | ❌ | 2 | Pas de connexion ni de mot de passe : tout tourne en `uid 0`. La séparation se fait par service |
+| Comptes utilisateurs | 🔌 | 2 | Un utilisateur par serveur, un pour la console, `admin` pour changer le système avec un mot de passe. Manquent plusieurs personnes et l'ouverture de session |
 | Isolement choisi par un programme (`seccomp`, `landlock`) | ❌ | 3 | |
 
 ## 7. Compatibilité Linux

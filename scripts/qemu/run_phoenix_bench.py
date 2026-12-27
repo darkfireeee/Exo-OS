@@ -4,7 +4,7 @@ Automated ExoPhoenix 3-Strata O(1) Invariance & SLA Benchmark Runner (Spec §6.2
 
 Executes two configurations via `SYS_PHOENIX_FORCE (523)` inside QEMU:
   - Cas A: Baseline Strate 1 only (Strate 2 quiescent)
-  - Cas B: Full Strate 2 load (active Wayland /run/wayland-0 + loopback TCP + concurrent workers)
+  - Cas B: Full Strate 2 load (active Wayland /run/user/wayland-0 + loopback TCP + concurrent workers)
 
 Acceptance Criteria:
   1. Absolute SLA (when KVM + --release): S0_TOTAL_US <= 100_000 us, S1_TOTAL_US <= 1_000_000 us

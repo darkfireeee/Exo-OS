@@ -74,8 +74,3 @@ pub fn remap_and_mask() {
         io_wait();
     }
 }
-
-#[inline]
-pub fn is_masked() -> bool {
-    PIC_MASKED.load(Ordering::Acquire)
-}

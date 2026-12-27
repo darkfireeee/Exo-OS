@@ -302,8 +302,7 @@ fn hidden_tables() -> Result<(), String> {
         std::hint::black_box(table);
         0
     })?;
-    // SAFETY: `cpuid` exists on every x86_64 processor.
-    let has_umip = unsafe { core::arch::x86_64::__cpuid_count(7, 0) }.ecx & 1 << 2 != 0;
+    let has_umip = core::arch::x86_64::__cpuid_count(7, 0).ecx & 1 << 2 != 0;
     let status = wait(pid);
     if has_umip && status & 0x7F != SIGSEGV {
         return Err(format!("a program reads where the table of interrupts is: status {status:#x}"));
@@ -352,8 +351,7 @@ pub fn faults_under_interrupts() -> Result<(), String> {
 
 /// A program closes all its memory to itself, with the protection keys of the processor.
 fn closed_to_itself() -> Result<(), String> {
-    // SAFETY: `cpuid` exists on every x86_64 processor.
-    let can = unsafe { core::arch::x86_64::__cpuid_count(7, 0) }.ecx & 1 << 4 != 0;
+    let can = core::arch::x86_64::__cpuid_count(7, 0).ecx & 1 << 4 != 0;
     if !can {
         return Ok(());
     }

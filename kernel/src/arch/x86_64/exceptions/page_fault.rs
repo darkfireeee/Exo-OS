@@ -1,8 +1,7 @@
 #![allow(unused_imports, dead_code)]
-use super::*;
 use super::frame::*;
-use core::sync::atomic::{AtomicU64, Ordering};
-use crate::arch::x86_64::{apic, halt_cpu, idt, memory_iface, paging, read_cr2, read_cr3, smp};
+use core::sync::atomic::Ordering;
+use crate::arch::x86_64::{read_cr3, smp};
 
 /// The tables of the program that the current thread has, for the kernel and for itself. `None` without KPTI.
 fn both_tables(source_cr3: u64) -> Option<(crate::memory::core::PhysAddr, crate::memory::core::PhysAddr)> {
@@ -172,7 +171,6 @@ pub fn debug_user_page_fault(
     out(b"\n");
 }
 
-
 /// No page for the current program: either it dies, or another one does and this one runs its
 /// instruction again after letting the others run.
 fn make_room_or_die() {
@@ -185,7 +183,7 @@ fn make_room_or_die() {
     // SAFETY: the thread that runs on this CPU, alive during the handler.
     let tcb = unsafe { &*(tcb_raw as *const crate::scheduler::core::task::ThreadControlBlock) };
     if relieve(Pid(tcb.pid.0)) == Relief::KillCaller {
-        queue_signal_for_current(crate::process::signal::Signal::SIGKILL);
+        queue_signal_for_current(crate::process::signal::Signal::SIGKILL, 0);
     }
     tcb.request_preemption();
 }
@@ -218,11 +216,9 @@ pub unsafe extern "C" fn do_page_fault(frame: *mut ExceptionFrame) {
     // SAFETY: `frame` is a non-null pointer passed by the ASM stub, 16-byte aligned,
     // unique for this exception context.
     let frame = unsafe { &mut *frame };
-    EXC_COUNTERS[14].fetch_add(1, Ordering::Relaxed);
     if crate::arch::x86_64::user_store::gave_up(frame) {
         return;
     }
-    crate::arch::x86_64::paging::inc_page_fault();
 
     // CR2 contains the virtual address that caused the fault.
     let address = crate::arch::x86_64::read_cr2();
@@ -350,7 +346,6 @@ unsafe fn page_fault_alone(frame: &mut ExceptionFrame, fault_addr_raw: u64) {
                     // PROCESS_REGISTRY during the handler.
                     let user_as = unsafe { &*(as_ptr as *const UserAddressSpace) };
                     user_as_for_fault = user_as as *const UserAddressSpace;
-                    user_as.record_fault();
                     if let Some(vma) = user_as.find_vma(fault_addr) {
                         ctx = ctx.with_vma(vma);
                         user_vma_found = true;
@@ -421,7 +416,7 @@ unsafe fn page_fault_alone(frame: &mut ExceptionFrame, fault_addr_raw: u64) {
             // Memory access violation.
             let _ = addr;
             if frame.from_userspace() {
-                // Notify ExoShield NGAV of the memory access violation.
+                // Tells `exo_shield`.
                 let tcb_seg = current_tcb_raw_checked();
                 let seg_pid = if tcb_seg != 0 {
                     // SAFETY: tcb_seg != 0 checked; pointer published by scheduler for this CPU.
@@ -439,20 +434,12 @@ unsafe fn page_fault_alone(frame: &mut ExceptionFrame, fault_addr_raw: u64) {
                 let is_handled = crate::process::core::registry::PROCESS_REGISTRY
                     .find_by_pid(crate::process::core::pid::Pid(seg_pid))
                     .is_some_and(|pcb| crate::process::signal::delivery::is_handled(pcb, crate::process::signal::Signal::SIGSEGV));
-                let severity = if is_handled {
-                    crate::security::shield_feed::severity::LOW
-                } else {
-                    crate::security::shield_feed::severity::CRITICAL
-                };
-                crate::security::shield_feed::push_event(
-                    seg_pid,
-                    crate::security::shield_feed::event_type::MEMORY,
-                    severity,
-                    0xDE, // pseudo-opcode: SIGSEGV
-                    fault_addr_raw,
-                    0,
-                );
-                queue_signal_for_current(crate::process::signal::Signal::SIGSEGV);
+                if !is_handled {
+                    use crate::security::shield_feed::{event_type, parent_of, push_event, severity};
+                    const CRASH: u32 = 0xDE;
+                    push_event(seg_pid, event_type::MEMORY, severity::LOW, CRASH, fault_addr_raw, parent_of(seg_pid));
+                }
+                queue_signal_for_current(crate::process::signal::Signal::SIGSEGV, fault_addr_raw);
                 exception_return_to_user(frame);
             } else {
                 kernel_fault_exception("#PF kernel : accès invalide", frame);
@@ -474,4 +461,3 @@ unsafe fn page_fault_alone(frame: &mut ExceptionFrame, fault_addr_raw: u64) {
         }
     }
 }
-

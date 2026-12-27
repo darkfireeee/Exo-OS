@@ -3,7 +3,7 @@
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::process::core::pid::Pid;
 use crate::process::signal::default::SigHandlerTable;
@@ -13,17 +13,17 @@ use crate::security::capability::table::CapTable;
 
 use super::types::try_box_new;
 use super::{
-    process_flags, types, Credentials, OpenFileTable, ProcessControlBlock, ProcessState,
+    process_flags, types, types::ROOT_IS_A_USER, Credentials, OpenFileTable, ProcessControlBlock, ProcessState,
     DEFAULT_UMASK, PROCESS_NAME_LEN,
 };
 
 impl ProcessControlBlock {
     /// Creates a new PCB for `fork()` / `create_process()`.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         pid: Pid,
         ppid: Pid,
-        tgid: Pid,
         main_thread: ThreadId,
         creds: Credentials,
         fd_limit: usize,
@@ -33,7 +33,6 @@ impl ProcessControlBlock {
         Self::try_new(
             pid,
             ppid,
-            tgid,
             main_thread,
             creds,
             fd_limit,
@@ -48,7 +47,6 @@ impl ProcessControlBlock {
     pub fn try_new(
         pid: Pid,
         ppid: Pid,
-        tgid: Pid,
         main_thread: ThreadId,
         creds: Credentials,
         fd_limit: usize,
@@ -65,16 +63,15 @@ impl ProcessControlBlock {
             name: SpinLock::new([0u8; PROCESS_NAME_LEN]),
             image_id: SpinLock::new([0u8; 32]),
             ppid: AtomicU32::new(ppid.0),
-            tgid,
             sid: AtomicU32::new(0),
             pgid: AtomicU32::new(pid.0),
             state: AtomicU32::new(ProcessState::Creating as u32),
             flags: AtomicU32::new(0),
             exit_code: AtomicU32::new(0),
+            stop_news: AtomicU32::new(0),
             umask: AtomicU32::new(DEFAULT_UMASK),
             working_directory: SpinLock::new(None),
             pdeathsig: AtomicU32::new(0),
-            personality: AtomicU32::new(0),
             thread_count: AtomicU32::new(1),
             max_threads: AtomicU32::new(types::DEFAULT_MAX_THREADS_PER_PROCESS),
             main_thread,
@@ -82,26 +79,21 @@ impl ProcessControlBlock {
             creds: SpinLock::new(creds),
             euid_atomic: AtomicU32::new(creds.euid),
             files,
+            limits: super::limits::Limits::new(),
             address_space: AtomicUsize::new(addr_space),
             as_lock: SpinLock::new(()),
             cr3: AtomicU64::new(cr3),
             brk_current: AtomicU64::new(0),
             brk_start: AtomicU64::new(0),
-            utime_ns: AtomicU64::new(0),
-            stime_ns: AtomicU64::new(0),
-            major_faults: AtomicU64::new(0),
-            minor_faults: AtomicU64::new(0),
-            io_read_bytes: AtomicU64::new(0),
-            io_write_bytes: AtomicU64::new(0),
+            past_ns: AtomicU64::new(0),
+            children_ns: AtomicU64::new(0),
             sig_handlers: SpinLock::new(SigHandlerTable::new()),
             signal_tcb_vaddr: AtomicU64::new(0),
             main_thread_rawptr: AtomicPtr::new(core::ptr::null_mut()),
-            pid_ns: 0,
-            mnt_ns: 0,
-            net_ns: 0,
-            uts_ns: 0,
-            user_ns: 0,
+            next_service: AtomicU8::new(crate::security::ServiceClass::Unknown as u8),
             cap_table,
+            story: spin::Once::new(),
+            given_files: SpinLock::new(None),
         })
     }
 
@@ -212,11 +204,6 @@ impl ProcessControlBlock {
     }
 
     #[inline(always)]
-    pub fn is_zombie(&self) -> bool {
-        self.state() == ProcessState::Zombie
-    }
-
-    #[inline(always)]
     pub fn is_exiting(&self) -> bool {
         self.flags.load(Ordering::Relaxed) & process_flags::EXITING != 0
     }
@@ -264,14 +251,15 @@ impl ProcessControlBlock {
         self.pdeathsig.store(sig, Ordering::Release);
     }
 
-    #[inline(always)]
-    pub fn personality(&self) -> u32 {
-        self.personality.load(Ordering::Acquire)
-    }
-
-    #[inline(always)]
-    pub fn set_personality(&self, persona: u32) -> u32 {
-        self.personality.swap(persona, Ordering::AcqRel)
+    /// Time that the process has had on the processors.
+    pub fn time_used_ns(&self) -> u64 {
+        // The list stays locked: nobody frees a thread meanwhile.
+        let threads = self.threads.lock();
+        let time_of = |&thread: &*mut crate::process::core::tcb::ProcessThread| {
+            // SAFETY: a thread leaves the list before it is freed.
+            unsafe { thread.as_ref() }.map_or(0, |thread| crate::scheduler::core::switch::time_used_ns(&thread.sched_tcb))
+        };
+        self.past_ns.load(Ordering::Acquire) + threads.iter().map(time_of).sum::<u64>()
     }
 
     #[inline(always)]
@@ -294,18 +282,16 @@ impl ProcessControlBlock {
         self.thread_count.fetch_sub(1, Ordering::Relaxed) - 1
     }
 
-    #[inline(always)]
-    pub fn add_utime(&self, ns: u64) {
-        self.utime_ns.fetch_add(ns, Ordering::Relaxed);
-    }
-
-    #[inline(always)]
-    pub fn add_stime(&self, ns: u64) {
-        self.stime_ns.fetch_add(ns, Ordering::Relaxed);
-    }
-
+    /// Whether the checks let this process through: `init`, that starts the others, and nobody else. The user 0 has no right
+    /// of its own: there is no account that may do everything. But for the images that hold the tests of conformity, where
+    /// programs change users themselves.
     pub fn is_root(&self) -> bool {
-        self.creds.lock().is_root()
+        self.pid == Pid::INIT || ROOT_IS_A_USER && self.creds.lock().euid == 0
+    }
+
+    /// The soft limit that holds for this program (`RLIMIT_*` of `limits`). No such limit: none.
+    pub fn limit_of(&self, resource: u32) -> u64 {
+        self.limits.get(resource).map_or(super::limits::RLIM_INFINITY, |limit| limit.soft)
     }
 
     #[inline]
@@ -314,17 +300,19 @@ impl ProcessControlBlock {
     }
 
     #[inline]
+    pub fn set_credentials(&self, creds: Credentials) {
+        *self.creds.lock() = creds;
+        self.euid_atomic.store(creds.euid, Ordering::Release);
+    }
+
+    #[inline]
     pub fn set_uid(&self, uid: u32) {
-        let mut c = self.creds.lock();
-        c.uid = uid;
-        c.fsuid = uid;
+        self.creds.lock().uid = uid;
     }
 
     #[inline]
     pub fn set_gid(&self, gid: u32) {
-        let mut c = self.creds.lock();
-        c.gid = gid;
-        c.fsgid = gid;
+        self.creds.lock().gid = gid;
     }
 
     #[inline]
@@ -344,21 +332,10 @@ impl ProcessControlBlock {
     }
 
     #[inline]
-    pub fn set_fsuid(&self, fsuid: u32) {
-        self.creds.lock().fsuid = fsuid;
-    }
-
-    #[inline]
-    pub fn set_fsgid(&self, fsgid: u32) {
-        self.creds.lock().fsgid = fsgid;
-    }
-
-    #[inline]
     pub fn set_resuid(&self, ruid: u32, euid: u32, suid: u32) {
         let mut c = self.creds.lock();
         if ruid != u32::MAX {
             c.uid = ruid;
-            c.fsuid = ruid;
         }
         if euid != u32::MAX {
             c.euid = euid;
@@ -374,7 +351,6 @@ impl ProcessControlBlock {
         let mut c = self.creds.lock();
         if rgid != u32::MAX {
             c.gid = rgid;
-            c.fsgid = rgid;
         }
         if egid != u32::MAX {
             c.egid = egid;
@@ -390,13 +366,16 @@ impl ProcessControlBlock {
     }
 
     #[inline(always)]
-    pub fn pid(&self) -> Pid {
-        self.pid
-    }
-
-    #[inline(always)]
     pub fn ppid(&self) -> Pid {
         Pid(self.ppid.load(Ordering::Acquire))
+    }
+
+    /// The parent that programs see: as on other systems, `init` for an orphan.
+    pub fn shown_ppid(&self) -> Pid {
+        match self.ppid() {
+            Pid::NOBODY => Pid::INIT,
+            parent => parent,
+        }
     }
 
     #[inline(always)]

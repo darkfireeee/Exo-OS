@@ -41,11 +41,6 @@ pub fn hypervisor_type() -> HypervisorType {
     }
 }
 
-/// Returns `true` if running under a hypervisor
-pub fn is_virtual() -> bool {
-    hypervisor_type() != HypervisorType::None
-}
-
 /// Detects hypervisor via CPUID leaf 0x40000000
 ///
 /// Called once at boot from `boot::early_init`.
@@ -116,35 +111,4 @@ fn cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
     }
     let ebx = ebx_r as u32;
     (eax, ebx, ecx, edx)
-}
-
-// ── KVM PV Features ───────────────────────────────────────────────────────────
-
-/// KVM CPUID leaf for paravirtual features: 0x40000001
-const KVM_CPUID_FEATURES: u32 = 0x4000_0001;
-
-// KVM feature bits
-#[allow(dead_code)]
-const KVM_FEATURE_CLOCKSOURCE2: u32 = 1 << 3;
-const KVM_FEATURE_STEAL_TIME: u32 = 1 << 5;
-const KVM_FEATURE_PV_EOI: u32 = 1 << 6;
-const KVM_FEATURE_PV_TLB_FLUSH: u32 = 1 << 9;
-
-/// Returns available KVM features (leaf 0x40000001 EAX)
-pub fn kvm_features() -> u32 {
-    if hypervisor_type() != HypervisorType::Kvm {
-        return 0;
-    }
-    let (eax, _, _, _) = cpuid(KVM_CPUID_FEATURES, 0);
-    eax
-}
-
-pub fn kvm_has_steal_time() -> bool {
-    kvm_features() & KVM_FEATURE_STEAL_TIME != 0
-}
-pub fn kvm_has_pv_eoi() -> bool {
-    kvm_features() & KVM_FEATURE_PV_EOI != 0
-}
-pub fn kvm_has_pv_tlb_flush() -> bool {
-    kvm_features() & KVM_FEATURE_PV_TLB_FLUSH != 0
 }

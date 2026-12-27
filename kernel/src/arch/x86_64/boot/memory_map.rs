@@ -9,12 +9,12 @@
 //
 // ## Initialization Sequence (Rule MEM-02, DOC2)
 //
-//   1. EmergencyPool::init()           — FIRST, before any allocator
+//   1. The bitmap of free pages, before any allocator
 //   2. init_memory_subsystem_multiboot2() or init_memory_subsystem_uefi()
 //      a. init_phase1_bitmap(total_phys_start, total_phys_end)
 //      b. For each `Usable` region in E820:
 //         init_phase2_free_region(start, end)
-//   3. init_phase3_slab_slub()         — after physmap
+//   3. init_phase3_slub()              — after physmap
 //   4. init_phase4_numa(nodes_mask)    — after ACPI topology
 //   5. KernelAddressSpace::init()      — kernel PML4
 //   6. memory_iface::init_memory_integration() — IPI TLB sender
@@ -24,8 +24,8 @@ use crate::exophoenix::ssr;
 use crate::memory::core::AllocError;
 use crate::memory::core::{AllocFlags, Frame, PageFlags, PhysAddr, ZoneType, HUGE_PAGE_SIZE, PAGE_SIZE, ZONE_DMA32_END};
 use crate::memory::physical::allocator::{
-    alloc_page, free_page, init_phase1_bitmap, init_phase2_free_region, init_phase2b_buddy_free_region,
-    init_phase3_slab_slub, init_phase4_numa, register_slab_page_provider, SlabPageProvider, BOOTSTRAP_BITMAP, BUDDY,
+    init_phase1_bitmap, init_phase2_free_region, init_phase2b_buddy_free_region,
+    init_phase3_slub, BOOTSTRAP_BITMAP, BUDDY,
 };
 use crate::memory::physical::frame::descriptor::{FrameDescriptorTable, FRAME_DESCRIPTORS};
 use crate::memory::virt::page_table::{
@@ -38,60 +38,22 @@ const _: () = assert!(
     "physmap must cover at least CORR-76 initial memory"
 );
 
-// ─────────────────────────────────────────────────────────────────────────────
-// PHYSICAL PAGE PROVIDER FOR SLAB (bootstrap)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Implementation of SlabPageProvider using buddy as soon as ready,
-/// with bootstrap bitmap fallback only if buddy is not yet initialized.
-///
-/// This prevents SLUB and vmalloc from allocating in parallel across two
-/// independent physical pools once boot advances.
-struct KernelSlabProvider;
-
-// SAFETY: KernelSlabProvider is a ZST; the invoked physical backends are
-// each thread-safe according to their internal invariants.
-unsafe impl Sync for KernelSlabProvider {}
-
-impl SlabPageProvider for KernelSlabProvider {
-    fn get_page(&self) -> Result<PhysAddr, AllocError> {
-        match alloc_page(crate::memory::core::AllocFlags::NONE) {
-            Ok(frame) => Ok(frame.start_address()),
-            Err(AllocError::NotInitialized) => {
-                let frame = BOOTSTRAP_BITMAP.alloc_frame(crate::memory::core::AllocFlags::NONE)?;
-                Ok(frame.start_address())
-            }
-            Err(e) => Err(e),
-        }
-    }
-
-    fn put_page(&self, phys: PhysAddr) {
-        let frame = Frame::containing(phys);
-        if matches!(free_page(frame), Err(AllocError::NotInitialized)) {
-            BOOTSTRAP_BITMAP.free_frame(frame);
-        }
-    }
-}
-
-/// Static provider instance ('static lifetime required by slab).
-static KERNEL_SLAB_PROVIDER: KernelSlabProvider = KernelSlabProvider;
-
 struct BootPageTableAllocator;
 
 impl FrameAllocatorForWalk for BootPageTableAllocator {
     fn alloc_frame(&self, flags: AllocFlags) -> Result<Frame, AllocError> {
         BOOTSTRAP_BITMAP.alloc_frame(flags)
     }
-
-    fn free_frame(&self, frame: Frame) {
-        BOOTSTRAP_BITMAP.free_frame(frame);
-    }
 }
 
 fn install_extended_physmap(phys_end: PhysAddr) {
     let pt_alloc = BootPageTableAllocator;
     let active = read_cr3();
-    let result = unsafe { install_fresh_high_physmap(active, phys_end.as_u64(), &pt_alloc) };
+    #[cfg(target_os = "none")]
+    let is_constant = super::high_half::constants();
+    #[cfg(not(target_os = "none"))]
+    let is_constant = |_| false;
+    let result = unsafe { install_fresh_high_physmap(active, phys_end.as_u64(), &pt_alloc, is_constant) };
     if result.is_err() {
         crate::arch::x86_64::halt_cpu();
     }
@@ -102,10 +64,13 @@ fn install_extended_physmap(phys_end: PhysAddr) {
     crate::memory::core::layout::set_physmap_limit(phys_end.as_u64());
 }
 
+/// `is_constant`: this page of the kernel cannot be written here either. Otherwise the map of the memory would be a second
+/// address, writable, for its code.
 unsafe fn install_fresh_high_physmap<A: FrameAllocatorForWalk>(
     active_pml4: PhysAddr,
     phys_size: u64,
     alloc: &A,
+    is_constant: impl Fn(u64) -> bool,
 ) -> Result<(), AllocError> {
     let pml4 = phys_to_table_mut(active_pml4);
     let mut offset = 0u64;
@@ -145,6 +110,7 @@ unsafe fn install_fresh_high_physmap<A: FrameAllocatorForWalk>(
                 if remaining >= HUGE_PAGE_SIZE as u64
                     && (virt & (HUGE_PAGE_SIZE as u64 - 1)) == 0
                     && phys.is_aligned(HUGE_PAGE_SIZE as u64)
+                    && !(offset..offset + HUGE_PAGE_SIZE as u64).step_by(PAGE_SIZE).any(&is_constant)
                 {
                     pd[vaddr.p2_index()] = PageTableEntry::from_page_flags(
                         Frame::containing(phys),
@@ -166,10 +132,9 @@ unsafe fn install_fresh_high_physmap<A: FrameAllocatorForWalk>(
                             break;
                         }
                         let tail_phys = PhysAddr::new(offset);
-                        pt[tail_vaddr.p1_index()] = PageTableEntry::from_page_flags(
-                            Frame::containing(tail_phys),
-                            PageFlags::KERNEL_DATA,
-                        );
+                        let rights = if is_constant(offset) { PageFlags::KERNEL_CONSTANTS } else { PageFlags::KERNEL_DATA };
+                        pt[tail_vaddr.p1_index()] =
+                            PageTableEntry::from_page_flags(Frame::containing(tail_phys), rights);
                         offset = offset.saturating_add(PAGE_SIZE as u64);
                     }
                 }
@@ -294,7 +259,7 @@ pub static mut MEMORY_REGION_COUNT: usize = 0;
 /// # Safety
 /// - Must be called EXACTLY ONCE from BSP, before SMP.
 /// - `info.mmap_ptr` must point to a valid array of `info.mmap_count` MmapEntry.
-/// - EmergencyPool must have been initialized before this call (RULE MEM-02).
+/// - Called once, before any allocation.
 pub unsafe fn init_memory_subsystem_multiboot2(info: &Multiboot2Info) {
     debug_assert!(info.mmap_count > 0, "Multiboot2 : mmap vide");
     debug_assert!(info.mmap_ptr != 0, "Multiboot2 : mmap_ptr nul");
@@ -391,11 +356,7 @@ unsafe fn init_from_regions(regions: impl Iterator<Item = (u64, u64, MemoryRegio
     each_free(ram_end, Some(place), &mut |start, end| unsafe { init_phase2b_buddy_free_region(PhysAddr::new(start), PhysAddr::new(end)) });
     assert!(BUDDY.total_free_frames() > 0, "no free memory");
 
-    // It uses the zones, and only falls back to the bitmap of the boot before they are ready.
-    register_slab_page_provider(&KERNEL_SLAB_PROVIDER as *const dyn SlabPageProvider);
-    init_phase3_slab_slub();
-    const FIRST_NODE: u8 = 1;
-    init_phase4_numa(FIRST_NODE);
+    init_phase3_slub();
 }
 
 /// Calls `f` with each part of `start..end` that no range of `taken` touches, in whole pages.
@@ -506,6 +467,8 @@ struct ExoBootInfo {
     ahci_controller_phys: u64, // offset 6416
     system_key: [u8; 32],      // offset 6424
     security_version: u64,     // offset 6456
+    has_disk_key: u64,         // offset 6464
+    disk_key: [u8; 32],        // offset 6472
 }
 
 /// The random numbers that exo-boot has collected, for the place of the kernel.
@@ -516,6 +479,32 @@ pub unsafe fn exoboot_random(boot_info_phys: u64) -> u64 {
     // SAFETY: caller's contract.
     let boot_info = unsafe { &*(boot_info_phys as *const ExoBootInfo) };
     boot_info.entropy.as_chunks().0.iter().fold(0, |all, part| all ^ u64::from_le_bytes(*part))
+}
+
+/// Gives them to the random generator, then erases them: they also tell where the kernel is.
+///
+/// # Safety
+/// As for [`exoboot_random`], and nobody else uses the structure.
+pub unsafe fn take_exoboot_random(boot_info_phys: u64) {
+    // SAFETY: caller's contract.
+    let entropy = unsafe { &mut (*(boot_info_phys as *mut ExoBootInfo)).entropy };
+    crate::security::crypto::rng_mix(entropy);
+    // SAFETY: a valid reference.
+    unsafe { core::ptr::write_volatile(entropy, [0; 64]) };
+}
+
+/// Takes the key of an encrypted root disk, and leaves nothing of it there.
+///
+/// # Safety
+/// As for [`take_exoboot_random`].
+pub unsafe fn take_exoboot_disk_key(boot_info_phys: u64) {
+    // SAFETY: caller's contract.
+    let boot_info = unsafe { &mut *(boot_info_phys as *mut ExoBootInfo) };
+    if boot_info.has_disk_key == 1 {
+        crate::fs::exofs_hal::encrypted_disk::keep_key(boot_info.disk_key);
+    }
+    boot_info.has_disk_key = 0;
+    exo_fscrypt::wipe(&mut boot_info.disk_key);
 }
 
 /// Key and security version for the programs of the system (`security::integrity_check::system_files`).
@@ -566,7 +555,7 @@ fn exo_kind_to_region_type(kind: u32) -> MemoryRegionType {
 ///
 /// # Safety
 /// - `boot_info_phys` must point to a valid, 4096-aligned exo-boot BootInfo.
-/// - EmergencyPool must have been initialized beforehand (RULE MEM-02).
+/// - Called once, before any allocation.
 /// - Unique call from BSP, before SMP.
 pub unsafe fn init_memory_subsystem_exoboot(boot_info_phys: u64) {
     debug_assert!(boot_info_phys != 0, "exo-boot: adresse BootInfo nulle");

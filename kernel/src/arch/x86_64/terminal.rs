@@ -40,7 +40,3 @@ pub fn debug_write_private(bytes: &[u8]) {
 pub fn handoff_keyboard_to_ring1() {
     RING1_KEYBOARD_ACTIVE.store(true, Ordering::Release);
 }
-
-pub fn ring1_keyboard_active() -> bool {
-    RING1_KEYBOARD_ACTIVE.load(Ordering::Acquire)
-}

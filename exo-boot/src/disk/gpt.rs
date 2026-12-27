@@ -20,6 +20,7 @@
 //! driver). Any error (no Block I/O, invalid CRC, no ExoFS) is non-fatal and
 //! treated as "unrecognized disk".
 
+use alloc::vec::Vec;
 use uefi::prelude::*;
 use uefi::proto::device_path::{DevicePath, DeviceSubType, DeviceType};
 use uefi::proto::loaded_image::LoadedImage;
@@ -183,6 +184,27 @@ pub fn load_root(
             .map_err(|_| "erreur de lecture de la cle")?;
     }
     Ok((phys, size as u64))
+}
+
+/// The blocks of the root partition that may hold its superblock: the first one, and the copy at 12 KiB. Those that cannot be
+/// read are left out.
+pub fn read_first_blocks(bt: &BootServices, image_handle: Handle, layout: &DiscoveredLayout) -> Vec<Vec<u8>> {
+    const COPY_AT: usize = 12 * 1024;
+    let disk = layout.disk.and_then(|disk| open::<BlockIO>(bt, image_handle, disk));
+    let (Some(disk), Some(root)) = (disk, layout.root_lba) else { return Vec::new() };
+    let mut reader = BlockIoReader::new(&disk);
+    let size = reader.block_size();
+    if size < 512 {
+        return Vec::new();
+    }
+    [0, COPY_AT / size]
+        .into_iter()
+        .filter_map(|block| {
+            let mut content = alloc::vec![0u8; size];
+            let lba = root.checked_add(block as u64)?;
+            reader.read_lba(lba, &mut content).ok().map(|()| content)
+        })
+        .collect()
 }
 
 /// Scans physical disks (non-partition Block I/O) and returns the ExoOS layout of the disk that

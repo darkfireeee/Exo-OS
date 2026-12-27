@@ -16,7 +16,7 @@
 // ═══════════════════════════════════════════════════════════════════════════════
 
 use super::super::crypto::blake3::blake3_hash;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Linker script symbols (kernel/linker.ld)
@@ -43,8 +43,6 @@ pub enum IntegrityError {
     TextSectionCorrupted,
     /// .rodata section altered.
     RodataSectionCorrupted,
-    /// Stack guard section altered.
-    StackGuardCorrupted,
     /// Not initialized.
     NotInitialized,
 }
@@ -81,8 +79,6 @@ impl RuntimeIntegrityState {
 static INTEGRITY_STATE: spin::Mutex<RuntimeIntegrityState> =
     spin::Mutex::new(RuntimeIntegrityState::new());
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
-static CHECKS_PERFORMED: AtomicU64 = AtomicU64::new(0);
-static VIOLATIONS_DETECTED: AtomicU64 = AtomicU64::new(0);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Utility functions for kernel sections
@@ -188,14 +184,10 @@ pub fn check_kernel_integrity() -> Result<(), IntegrityError> {
         rodata_diff |= current_rodata[i] ^ expected_rodata[i];
     }
 
-    CHECKS_PERFORMED.fetch_add(1, Ordering::Relaxed);
-
     if text_diff != 0 {
-        VIOLATIONS_DETECTED.fetch_add(1, Ordering::Relaxed);
         return Err(IntegrityError::TextSectionCorrupted);
     }
     if rodata_diff != 0 {
-        VIOLATIONS_DETECTED.fetch_add(1, Ordering::Relaxed);
         return Err(IntegrityError::RodataSectionCorrupted);
     }
 
@@ -204,14 +196,6 @@ pub fn check_kernel_integrity() -> Result<(), IntegrityError> {
     state.checks_ok += 1;
     state.last_ok_tsc = read_tsc();
     Ok(())
-}
-
-/// Verifies integrity and panics if compromised.
-pub fn assert_kernel_integrity() {
-    if let Err(e) = check_kernel_integrity() {
-        // In no_std kernel: panic with error message
-        panic!("KERNEL INTEGRITY VIOLATION: {:?}", e);
-    }
 }
 
 /// Active remediation policy: when `true`, a detected `.text`/`.rodata` corruption
@@ -229,6 +213,7 @@ pub fn reference_hashes() -> Option<([u8; 32], [u8; 32])> {
 }
 
 /// Enables or disables automatic ExoPhoenix handoff escalation on runtime integrity failure.
+#[cfg(test)]
 pub fn set_enforce_handoff_on_violation(enabled: bool) {
     ENFORCE_HANDOFF_ON_VIOLATION.store(enabled, Ordering::Release);
 }
@@ -240,7 +225,6 @@ pub fn handle_integrity_violation(e: IntegrityError) -> bool {
     let code = match e {
         IntegrityError::TextSectionCorrupted => 1,
         IntegrityError::RodataSectionCorrupted => 2,
-        IntegrityError::StackGuardCorrupted => 3,
         IntegrityError::NotInitialized => 0,
     };
     if code == 0 {
@@ -276,27 +260,6 @@ pub fn security_periodic_check_observe() {
     }
     if let Err(e) = check_kernel_integrity() {
         let _ = handle_integrity_violation(e);
-    }
-}
-
-/// Returns true if the integrity system is initialized.
-pub fn is_initialized() -> bool {
-    INITIALIZED.load(Ordering::Acquire)
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct IntegrityStats {
-    pub checks_performed: u64,
-    pub violations_detected: u64,
-    pub last_ok_tsc: u64,
-}
-
-pub fn integrity_stats() -> IntegrityStats {
-    let state = INTEGRITY_STATE.lock();
-    IntegrityStats {
-        checks_performed: CHECKS_PERFORMED.load(Ordering::Relaxed),
-        violations_detected: VIOLATIONS_DETECTED.load(Ordering::Relaxed),
-        last_ok_tsc: state.last_ok_tsc,
     }
 }
 

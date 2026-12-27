@@ -1,7 +1,6 @@
 #![allow(unused_imports, dead_code)]
-use super::*;
 use core::sync::atomic::{AtomicU64, Ordering};
-use crate::arch::x86_64::{apic, halt_cpu, idt, memory_iface, paging, read_cr2, read_cr3, smp};
+use crate::arch::x86_64::read_cr2;
 
 // ── C ABI Bridges to Scheduler (RULE FPU-02 + RULE IPI-01 DOC3) ─────────
 //
@@ -72,7 +71,6 @@ impl ExceptionFrame {
     }
 }
 
-
 // ── Exception Rust Handlers ────────────────────────────────────────────────
 
 #[inline(always)]
@@ -104,6 +102,10 @@ pub fn exception_return_to_user_inner(frame: &mut ExceptionFrame, allow_resched:
             tcb_ptr as *mut u8,
             frame as *mut ExceptionFrame as *mut u8,
         );
+    }
+    // The last look before `iretq`, that would fault in the kernel with the registers of the program.
+    if frame.from_userspace() && !crate::arch::x86_64::syscall::is_user_return_addr(frame.rip) {
+        frame.rip = 0;
     }
 
     if allow_resched {
@@ -137,8 +139,9 @@ pub fn exception_return_to_user_after_recovered_fault(frame: &mut ExceptionFrame
     exception_return_to_user_inner(frame, false);
 }
 
+/// `address`: what the instruction wanted, or where it is.
 #[inline]
-pub fn queue_signal_for_current(sig: crate::process::signal::Signal) {
+pub fn queue_signal_for_current(sig: crate::process::signal::Signal, address: u64) {
     let tcb_raw = current_tcb_raw_checked();
     // DIAG-V14-SIGTRACE (bisect #GP1 livelock, run 13/14): bit-for-bit identical #GP1
     // from one run to another, without ever a single <SG pid=... k=...>
@@ -150,7 +153,7 @@ pub fn queue_signal_for_current(sig: crate::process::signal::Signal) {
     // by scheduler for this CPU, alive during handler.
     let tcb = unsafe { &*(tcb_raw as *const crate::scheduler::core::task::ThreadControlBlock) };
     let pid = crate::process::core::pid::Pid(tcb.pid.0);
-    crate::process::signal::delivery::force_signal(pid, tcb.tid, sig);
+    crate::process::signal::delivery::force_signal(pid, tcb.tid, sig, address);
 }
 
 /// Reports the fault of a program: who, where, the 8 bytes there, the registers and the top of the stack.
@@ -316,7 +319,6 @@ pub fn debug_read_cr3() -> u64 {
     cr3 & !0xFFFu64
 }
 
-
 // ── Kernel Panic ──────────────────────────────────────────────────────────────
 
 /// Ring 0 fault that a task can cause on its own (bad instruction, bad access).
@@ -377,40 +379,3 @@ pub fn kernel_panic_exception(msg: &str, frame: &mut ExceptionFrame) {
 
 // ── Instrumentation ──────────────────────────────────────────────────────────
 
-/// Per-vector counters (vectors 0–31 only here)
-pub static EXC_COUNTERS: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
-
-pub static NMI_COUNT: AtomicU64 = AtomicU64::new(0);
-pub static MC_COUNT: AtomicU64 = AtomicU64::new(0);
-pub static GP_FAULT_COUNT: AtomicU64 = AtomicU64::new(0);
-pub static TIMER_IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
-pub static SPURIOUS_IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
-pub static FPU_DEVICE_NOT_AVAIL_COUNT: AtomicU64 = AtomicU64::new(0);
-
-pub fn exc_count(vector: u8) -> u64 {
-    if (vector as usize) < 32 {
-        EXC_COUNTERS[vector as usize].load(Ordering::Relaxed)
-    } else {
-        0
-    }
-}
-pub fn nmi_count() -> u64 {
-    NMI_COUNT.load(Ordering::Relaxed)
-}
-pub fn machine_check_count() -> u64 {
-    MC_COUNT.load(Ordering::Relaxed)
-}
-pub fn gp_fault_count() -> u64 {
-    GP_FAULT_COUNT.load(Ordering::Relaxed)
-}
-pub fn timer_irq_count() -> u64 {
-    TIMER_IRQ_COUNT.load(Ordering::Relaxed)
-}
-pub fn spurious_irq_count() -> u64 {
-    SPURIOUS_IRQ_COUNT.load(Ordering::Relaxed)
-}
-pub fn fpu_device_not_avail_count() -> u64 {
-    FPU_DEVICE_NOT_AVAIL_COUNT.load(Ordering::Relaxed)
-}
-
-pub static USER_PF_DEBUG_COUNT: AtomicU64 = AtomicU64::new(0);

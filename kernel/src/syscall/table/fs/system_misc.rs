@@ -2,7 +2,7 @@
 
 use crate::syscall::numbers::*;
 use crate::syscall::table::common::*;
-use crate::syscall::validation::{copy_from_user, copy_to_user, UserBuf};
+use crate::syscall::validation::{copy_from_user, copy_to_user, check_user_buffer};
 
 /// `getrlimit(resource, rlim)`.
 pub fn sys_getrlimit(resource: u64, rlim_ptr: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
@@ -97,7 +97,7 @@ pub fn sys_reboot(magic1: u64, magic2: u64, cmd: u64, arg: u64, _a5: u64, _a6: u
         let is_root = caller <= 1
             || crate::process::core::registry::PROCESS_REGISTRY
                 .find_by_pid(crate::process::core::pid::Pid(caller))
-                .map(|pcb| pcb.creds.lock().euid == 0)
+                .map(|pcb| pcb.is_root())
                 .unwrap_or(false);
         if !is_root {
             crate::security::shield_feed::push_event(
@@ -247,6 +247,11 @@ pub fn sys_mremap(
         Err(e) => return e.to_kernel_errno() as i64,
     }
 
+    // All that is copied gets pages, here and there: one call does not take those of the kernel.
+    if !crate::process::oom::has_room_for(old_len.min(new_len).div_ceil(PAGE as usize) as u64) {
+        return ENOMEM;
+    }
+
     let (hint, mmap_flags) = if flags & MREMAP_FIXED != 0 {
         (new_addr, MAP_PRIVATE_ANON | MAP_FIXED)
     } else {
@@ -289,8 +294,8 @@ fn copy_user_range_streamed(src: u64, dst: u64, len: usize) -> Result<(), i64> {
         let n = core::cmp::min(MREMAP_COPY_CHUNK, len - copied);
         let src_addr = src.checked_add(copied as u64).ok_or(EFAULT)?;
         let dst_addr = dst.checked_add(copied as u64).ok_or(EFAULT)?;
-        UserBuf::validate(src_addr, n, MREMAP_COPY_CHUNK).map_err(|e| e.to_errno())?;
-        UserBuf::validate(dst_addr, n, MREMAP_COPY_CHUNK).map_err(|e| e.to_errno())?;
+        check_user_buffer(src_addr, n, MREMAP_COPY_CHUNK).map_err(|e| e.to_errno())?;
+        check_user_buffer(dst_addr, n, MREMAP_COPY_CHUNK).map_err(|e| e.to_errno())?;
         copy_from_user(buf.as_mut_ptr(), src_addr as *const u8, n).map_err(|e| e.to_errno())?;
         copy_to_user(dst_addr as *mut u8, buf.as_ptr(), n).map_err(|e| e.to_errno())?;
         copied += n;

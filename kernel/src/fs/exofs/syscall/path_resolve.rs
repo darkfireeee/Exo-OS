@@ -1,74 +1,11 @@
-//! path_resolve.rs — SYS_EXOFS_PATH_RESOLVE (500) — ExoFS path resolution.
-//!
-//! Converts a userspace UTF-8 path into a BlobId (32 bytes) and ObjectId (32
-//! bytes) by traversing the ExoFS name tree.
-//!
-//! RULE 9  : copy_from_user() for every userspace pointer.
-//! RULE 10 : path buffer on the heap.
-//! RECUR-01: iterative path resolution (while), no recursion.
-//! ARITH-02: saturating_*/wrapping_* for all index calculations.
+//! The identifier that a path has when there is no tree of names: the key of a program before the file system is ready.
 
-use super::named_path;
-use super::validation::{
-    exofs_err_to_errno, read_user_path_heap, write_user_struct, EFAULT, ERANGE, EXOFS_NAME_MAX,
-    EXOFS_PATH_MAX,
-};
-use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
-use crate::fs::exofs::core::types::{object_id_from_blob_id, BlobId};
+use crate::fs::exofs::core::types::BlobId;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
-use crate::fs::exofs::path::path_index::PATH_INDEX_MAGIC;
 use alloc::vec::Vec;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Result struct returned to userspace
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Resolution result returned to userspace via `out_ptr`.
-///
-/// `#[repr(C)]` guarantees a stable binary layout.
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct PathResolveResult {
-    /// BlobId (32 bytes) of the primary data blob.
-    pub blob_id: [u8; 32],
-    /// ObjectId (32 bytes) of the logical object.
-    pub object_id: [u8; 32],
-    /// Object type: 0=file, 1=directory, 2=link, 3=snapshot.
-    pub object_kind: u8,
-    /// Padding for 8-byte alignment.
-    pub _pad: [u8; 7],
-    /// Content size in bytes (0 for directories).
-    pub size_bytes: u64,
-    /// Last modification epoch.
-    pub epoch_id: u64,
-    /// Hard link count.
-    pub link_count: u32,
-    /// Object flags.
-    pub flags: u32,
-    /// Reserved for future ABI extensions.
-    pub _reserved: [u8; 8],
-}
-
-const _: () = assert!(
-    core::mem::size_of::<PathResolveResult>() == 104,
-    "PathResolveResult ABI size changed — verifier syscall path_resolve"
-);
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Path resolution (internal logic)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Resolution flags.
-pub mod resolve_flags {
-    /// Follow symbolic links (default).
-    pub const FOLLOW_SYMLINKS: u32 = 0x0001;
-    /// Do not cross mount points.
-    pub const NO_XDEV: u32 = 0x0002;
-    /// Create the path if it does not exist.
-    pub const CREATE_IF_ABSENT: u32 = 0x0004;
-    /// Read-only resolution — do not update atime or mtime.
-    pub const READ_ONLY: u32 = 0x0008;
-}
+const EXOFS_PATH_MAX: usize = 4_096;
+const EXOFS_NAME_MAX: usize = 255;
 
 /// Components of a parsed path.
 struct PathComponents<'a> {
@@ -182,373 +119,39 @@ pub(crate) fn blob_from_path_alone(path_bytes: &[u8]) -> ExofsResult<BlobId> {
     canonical_path(path_bytes).map(|path| BlobId::from_bytes_blake3(&path))
 }
 
-/// Finds the blob a path leads to. An unknown path gives the identifier that a file
-/// created there would have, with `link_count == 0`.
-pub(crate) fn resolve_path_to_blob(
-    path_bytes: &[u8],
-    _flags: u32,
-) -> ExofsResult<PathResolveResult> {
-    let canonical = canonical_path(path_bytes)?;
-    let named = if named_path::tree_available() {
-        named_path::find(&canonical)?
-    } else {
-        None
-    };
-    let blob_id = match named {
-        Some(blob_id) => blob_id,
-        None if named_path::tree_available() => named_path::fresh_blob(&canonical)?,
-        None => BlobId::from_bytes_blake3(&canonical),
-    };
-    let object_id = object_id_from_blob_id(&blob_id);
-    let bid_bytes = blob_id.as_bytes();
-    let cached_len = BLOB_CACHE.len(&blob_id).map(|len| len as u64);
-    let persisted_len = super::object_store::persisted_size(&blob_id)?;
-    let entry = super::object_fd::OBJECT_TABLE.entry_for_blob(&blob_id);
-    let exists = cached_len.is_some() || persisted_len.is_some() || entry.is_some();
-    let size_bytes = cached_len
-        .or(persisted_len)
-        .or_else(|| entry.map(|e| e.size))
-        .unwrap_or(0);
-    let epoch_id = entry.map(|e| e.epoch_id).unwrap_or(0);
-    let access_flags = entry.map(|e| e.flags).unwrap_or(0);
-    let object_kind = if let Some(data) = BLOB_CACHE.get(&blob_id) {
-        if data.len() >= 4 {
-            let magic = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-            if magic == PATH_INDEX_MAGIC {
-                1
-            } else {
-                0
-            }
-        } else {
-            0
-        }
-    } else {
-        0
-    };
-
-    Ok(PathResolveResult {
-        blob_id: *bid_bytes,
-        object_id: object_id.0,
-        object_kind,
-        _pad: [0u8; 7],
-        size_bytes,
-        epoch_id,
-        link_count: if exists { 1 } else { 0 },
-        flags: access_flags,
-        _reserved: [0u8; 8],
-    })
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Handler syscall SYS_EXOFS_PATH_RESOLVE (500)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// `exofs_path_resolve(path_ptr, path_len, flags, out_ptr, _, _) -> 0 or errno`
-///
-/// - `path_ptr` : userspace pointer to the path string (UTF-8, NUL-terminated).
-/// - `path_len` : maximum length to read (hint, bounded by PATH_MAX).
-/// - `flags`    : resolution flags (`resolve_flags::*`).
-/// - `out_ptr`  : userspace pointer to `PathResolveResult` (104 bytes).
-pub fn sys_exofs_path_resolve(
-    path_ptr: u64,
-    path_len: u64,
-    flags: u64,
-    out_ptr: u64,
-    _a5: u64,
-    cap_rights: u64,
-) -> i64 {
-    // 1. Validate arguments.
-    if path_ptr == 0 {
-        return EFAULT;
-    }
-    if out_ptr == 0 {
-        return EFAULT;
-    }
-    if path_len > EXOFS_PATH_MAX as u64 {
-        return ERANGE;
-    }
-
-    // 2. Read the path from userspace (heap, RULE 10).
-    let mut path_buf: Vec<u8> = Vec::new();
-    let path_len_actual = match read_user_path_heap(path_ptr, &mut path_buf) {
-        Ok(l) => l,
-        Err(e) => return e,
-    };
-
-    // FIX-SEC-T0.4: fake verify_cap removed; path resolution, gated in TIER 1.
-    let _ = cap_rights;
-
-    // 3. Resolve the path.
-    let result = match resolve_path_to_blob(&path_buf[..path_len_actual], flags as u32) {
-        Ok(r) => r,
-        Err(e) => return exofs_err_to_errno(e),
-    };
-
-    // 4. Write the result to userspace.
-    match write_user_struct(out_ptr, &result) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
-
-#[cfg(test)]
-use crate::fs::exofs::test_support::TestUnwrapExt;
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_parse_absolute_path() {
-        let path = b"/foo/bar/baz";
-        let c = PathComponents::parse(path).test_unwrap();
-        assert!(c.absolute);
-        assert_eq!(c.count, 3);
-        assert_eq!(c.parts[0], b"foo");
-        assert_eq!(c.parts[1], b"bar");
-        assert_eq!(c.parts[2], b"baz");
-    }
-
-    #[test]
-    fn test_parse_relative_path() {
-        let path = b"hello/world";
-        let c = PathComponents::parse(path).test_unwrap();
-        assert!(!c.absolute);
-        assert_eq!(c.count, 2);
-    }
-
-    #[test]
-    fn test_parse_double_slash_skipped() {
-        let path = b"//foo//bar";
-        let c = PathComponents::parse(path).test_unwrap();
-        assert_eq!(c.count, 2);
-    }
-
-    #[test]
-    fn test_parse_dot_skipped() {
-        let path = b"/foo/./bar";
-        let c = PathComponents::parse(path).test_unwrap();
-        assert_eq!(c.count, 2);
-    }
-
-    #[test]
-    fn test_dotdot_rejected() {
-        let path = b"/foo/../bar";
-        assert!(resolve_path_to_blob(path, 0).is_err());
-    }
-
-    #[test]
-    fn test_empty_path_rejected() {
+    fn a_path_is_split_into_names() {
+        for (path, is_absolute, names) in [
+            (&b"/foo/bar/baz"[..], true, &[&b"foo"[..], b"bar", b"baz"][..]),
+            (b"hello/world", false, &[b"hello", b"world"]),
+            (b"//foo//bar", true, &[b"foo", b"bar"]),
+            (b"/foo/./bar", true, &[b"foo", b"bar"]),
+        ] {
+            let found = PathComponents::parse(path).unwrap();
+            assert_eq!((found.absolute, &found.parts[..found.count]), (is_absolute, names));
+        }
         assert!(PathComponents::parse(b"").is_err());
     }
 
+    /// One path, one key, however it is written.
     #[test]
-    fn test_resolve_simple_path() {
-        let r = resolve_path_to_blob(b"/data/myfile", 0).test_unwrap();
-        // Non-null BlobId.
-        let all_zero = r.blob_id.iter().all(|&b| b == 0);
-        assert!(!all_zero);
-    }
-
-    #[test]
-    fn test_resolve_two_paths_different_blobs() {
-        let r1 = resolve_path_to_blob(b"/a/b", 0).test_unwrap();
-        let r2 = resolve_path_to_blob(b"/a/c", 0).test_unwrap();
-        assert_ne!(r1.blob_id, r2.blob_id);
+    fn a_path_alone_gives_one_key() {
+        let key = |path: &[u8]| blob_from_path_alone(path).unwrap();
+        assert_eq!(key(b"/data/file"), key(b"//data/./file"));
+        assert_ne!(key(b"/data/file"), key(b"/data/other"));
+        assert_ne!(key(b"/data/file"), key(b"data/file"));
+        assert_ne!(key(b"/data/file"), BlobId([0; 32]));
     }
 
     #[test]
-    fn test_resolve_same_path_same_blob() {
-        let r1 = resolve_path_to_blob(b"/stable/path", 0).test_unwrap();
-        let r2 = resolve_path_to_blob(b"/stable/path", 0).test_unwrap();
-        assert_eq!(r1.blob_id, r2.blob_id);
-    }
-
-    #[test]
-    fn test_object_id_differs_from_blob_id() {
-        let r = resolve_path_to_blob(b"/test/obj", 0).test_unwrap();
-        assert_ne!(r.blob_id, r.object_id);
-    }
-
-    #[test]
-    fn test_result_layout_size() {
-        assert_eq!(core::mem::size_of::<PathResolveResult>(), 104);
-    }
-
-    #[test]
-    fn test_sys_path_resolve_null_path() {
-        assert_eq!(sys_exofs_path_resolve(0, 0, 0, 0x1000, 0, 0), EFAULT);
-    }
-
-    #[test]
-    fn test_sys_path_resolve_null_out() {
-        let fake_path = b"/x\0";
-        assert_eq!(
-            sys_exofs_path_resolve(
-                fake_path.as_ptr() as u64,
-                fake_path.len() as u64,
-                0,
-                0,
-                0,
-                0
-            ),
-            EFAULT
-        );
-    }
-
-    #[test]
-    fn test_name_too_long_rejected() {
-        // 256-byte component -> PathTooLong.
-        let long_component = [b'a'; 256];
-        let mut path: Vec<u8> = Vec::new();
-        path.try_reserve(260).test_unwrap();
-        path.push(b'/');
-        path.extend_from_slice(&long_component[..]);
-        path.push(0u8); // NUL
-        let r = resolve_path_to_blob(&path[..path.len() - 1], 0);
-        assert!(r.is_err());
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Additional helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Checks that a path component uses only valid characters.
-/// Rejected: control characters (< 0x20), `\0`, `\\`.
-/// RECUR-01: while.
-pub fn validate_path_component(comp: &[u8]) -> bool {
-    if comp.is_empty() || comp.len() > EXOFS_NAME_MAX {
-        return false;
-    }
-    let mut i = 0usize;
-    while i < comp.len() {
-        let c = comp[i];
-        if c < 0x20 || c == 0x00 || c == b'\\' {
-            return false;
-        }
-        i = i.wrapping_add(1);
-    }
-    true
-}
-
-/// Returns the length without the trailing NUL of a byte slice.
-/// RECUR-01: while.
-pub fn cstrlen(bytes: &[u8]) -> usize {
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == 0 {
-            break;
-        }
-        i = i.wrapping_add(1);
-    }
-    i
-}
-
-/// Compares two paths byte-by-byte — timing-attack resistance
-/// unnecessary here, kept for consistency with the rest of the code.
-pub fn paths_equal(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut acc: u8 = 0;
-    let mut i = 0usize;
-    while i < a.len() {
-        acc |= a[i] ^ b[i];
-        i = i.wrapping_add(1);
-    }
-    acc == 0
-}
-
-/// Extracts the filename (last component) from a path.
-/// Returns an empty slice if the path ends with `/`.
-pub fn path_basename(path: &[u8]) -> &[u8] {
-    let len = path.len();
-    if len == 0 {
-        return b"";
-    }
-    // Find the last `/`.
-    let mut i = len.wrapping_sub(1);
-    loop {
-        if path[i] == b'/' {
-            let start = i.wrapping_add(1);
-            return &path[start..len];
-        }
-        if i == 0 {
-            break;
-        }
-        i = i.wrapping_sub(1);
-    }
-    path
-}
-
-/// Extracts the parent directory (everything except the last component).
-pub fn path_dirname(path: &[u8]) -> &[u8] {
-    let len = path.len();
-    if len == 0 {
-        return b".";
-    }
-    let mut i = len.wrapping_sub(1);
-    while i > 0 && path[i] == b'/' {
-        i = i.wrapping_sub(1);
-    }
-    while i > 0 {
-        if path[i] == b'/' {
-            return &path[..i];
-        }
-        i = i.wrapping_sub(1);
-    }
-    if path[0] == b'/' {
-        b"/"
-    } else {
-        b"."
-    }
-}
-
-#[cfg(test)]
-mod tests_helpers {
-    use super::*;
-
-    #[test]
-    fn test_validate_component_ok() {
-        assert!(validate_path_component(b"hello"));
-        assert!(validate_path_component(b"file.txt"));
-        assert!(validate_path_component(b"_under_score_"));
-    }
-
-    #[test]
-    fn test_validate_component_control_rejected() {
-        assert!(!validate_path_component(b"hel\x01lo"));
-        assert!(!validate_path_component(b"null\x00byte"));
-        assert!(!validate_path_component(b"back\\slash"));
-    }
-
-    #[test]
-    fn test_cstrlen() {
-        let s = b"hello\0world";
-        assert_eq!(cstrlen(s), 5);
-        let s2 = b"noterm";
-        assert_eq!(cstrlen(s2), 6);
-    }
-
-    #[test]
-    fn test_paths_equal() {
-        assert!(paths_equal(b"/a/b", b"/a/b"));
-        assert!(!paths_equal(b"/a/b", b"/a/c"));
-    }
-
-    #[test]
-    fn test_basename() {
-        assert_eq!(path_basename(b"/foo/bar/baz"), b"baz");
-        assert_eq!(path_basename(b"/root"), b"root");
-    }
-
-    #[test]
-    fn test_dirname() {
-        let d = path_dirname(b"/foo/bar/baz");
-        assert_eq!(d, b"/foo/bar");
+    fn no_way_up_and_no_endless_name() {
+        assert!(blob_from_path_alone(b"/foo/../bar").is_err());
+        assert!(blob_from_path_alone(&[b"/", &[b'a'; EXOFS_NAME_MAX][..]].concat()).is_ok());
+        assert!(blob_from_path_alone(&[b"/", &[b'a'; EXOFS_NAME_MAX + 1][..]].concat()).is_err());
+        assert!(blob_from_path_alone(&b"/a".repeat(65)).is_err());
     }
 }

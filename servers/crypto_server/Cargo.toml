@@ -22,5 +22,3 @@ exo-syscall-abi = { path = "../syscall_abi" }
 blake3.workspace           = true   # BLAKE3 hash (keyed + derive_key mode)
 chacha20poly1305.workspace = true   # XChaCha20-Poly1305 AEAD (Ring 1 userspace only)
 ed25519-dalek.workspace    = true   # Ed25519 signatures
-x25519-dalek.workspace     = true   # X25519 ECDH
-hkdf.workspace             = true   # HKDF (Key derivation)

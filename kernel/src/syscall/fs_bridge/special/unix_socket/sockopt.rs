@@ -2,7 +2,6 @@
 
 use core::mem::size_of;
 
-use crate::fs::exofs::core::BlobId;
 use crate::fs::exofs::syscall::object_fd::OBJECT_TABLE;
 use crate::syscall::fs_bridge::*;
 use crate::syscall::validation::{read_user_typed, write_user_typed};
@@ -33,36 +32,56 @@ pub fn fs_unix_setsockopt(
     const SO_REUSEADDR: i32 = 2;
     const SO_SNDBUF: i32 = 7;
     const SO_RCVBUF: i32 = 8;
-    const SO_PASSCRED: i32 = 16;
     const SO_RCVTIMEO: i32 = 20;
     const SO_SNDTIMEO: i32 = 21;
     if level != SOL_SOCKET {
         return Err(FsBridgeError::NoProtoOpt);
     }
     let mut meta = UNIX_SOCKET_META.lock();
-    let Some(m) = meta.iter_mut().find(|m| m.blob_id == entry.blob_id) else {
+    let Some(m) = meta.get_mut(&entry.blob_id) else {
         return Err(FsBridgeError::BadFd);
     };
     match optname {
-        SO_REUSEADDR | SO_PASSCRED | SO_SNDBUF | SO_RCVBUF => {
+        // As on Linux, a local socket has nothing to do with the first one, that is only read back.
+        SO_REUSEADDR | SO_SNDBUF | SO_RCVBUF => {
             if optlen < 4 {
                 return Err(FsBridgeError::Invalid);
             }
             let val = read_user_typed::<i32>(optval).map_err(|_| FsBridgeError::Fault)?;
-            match optname {
-                SO_REUSEADDR => m.reuseaddr = val != 0,
-                SO_PASSCRED => m.passcred = val != 0,
-                SO_SNDBUF => m.sndbuf = (val.max(4096) as u32).min(SOCKET_MAX_CAPACITY as u32),
-                SO_RCVBUF => m.rcvbuf = (val.max(4096) as u32).min(SOCKET_MAX_CAPACITY as u32),
-                _ => {}
+            if optname == SO_REUSEADDR {
+                m.reuseaddr = val != 0;
+                return Ok(0);
             }
+            // A box of letters is counted in letters, not in bytes.
+            if m.sock_type == 2 {
+                return Err(FsBridgeError::NoProtoOpt);
+            }
+            let size = (val.max(4096) as u32).min(SOCKET_MAX_CAPACITY as u32);
+            let queue = if optname == SO_SNDBUF {
+                m.sndbuf = size;
+                // What is sent waits at the other end; `connect` does this if there is none yet.
+                byte_queue::peer(&entry.blob_id)?
+            } else {
+                m.rcvbuf = size;
+                entry.blob_id
+            };
+            byte_queue::set_room(&queue, size as usize);
             Ok(0)
         }
         SO_RCVTIMEO | SO_SNDTIMEO => {
             if optlen < 16 {
                 return Err(FsBridgeError::Invalid);
             }
-            let _ts = read_user_typed::<LinuxTimeval>(optval).map_err(|_| FsBridgeError::Fault)?;
+            let time = read_user_typed::<LinuxTimeval>(optval).map_err(|_| FsBridgeError::Fault)?;
+            if time.tv_sec < 0 || !(0..1_000_000).contains(&time.tv_usec) {
+                return Err(FsBridgeError::Invalid);
+            }
+            let ns = (time.tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(time.tv_usec as u64 * 1_000);
+            if optname == SO_RCVTIMEO {
+                m.rcv_timeout_ns = ns;
+            } else {
+                m.snd_timeout_ns = ns;
+            }
             Ok(0)
         }
         _ => Err(FsBridgeError::NoProtoOpt),
@@ -99,6 +118,8 @@ pub fn fs_unix_getsockopt(
     const SO_RCVBUF: i32 = 8;
     const SO_PASSCRED: i32 = 16;
     const SO_PEERCRED: i32 = 17;
+    const SO_RCVTIMEO: i32 = 20;
+    const SO_SNDTIMEO: i32 = 21;
     if level != SOL_SOCKET {
         return Err(FsBridgeError::NoProtoOpt);
     }
@@ -115,53 +136,41 @@ pub fn fs_unix_getsockopt(
             if user_len < size_of::<LinuxUcred>() {
                 return Err(FsBridgeError::Invalid);
             }
-            let peer = socket_peer_blob(entry.blob_id)?;
-            let cred = {
-                let meta = UNIX_SOCKET_META.lock();
-                if peer != BlobId([0u8; 32]) {
-                    meta.iter()
-                        .find(|m| m.blob_id == peer)
-                        .map(|m| LinuxUcred {
-                            pid: m.cred_pid as i32,
-                            uid: m.cred_uid,
-                            gid: m.cred_gid,
-                        })
-                        .unwrap_or(LinuxUcred {
-                            pid: pid as i32,
-                            uid: 0,
-                            gid: 0,
-                        })
-                } else {
-                    LinuxUcred {
-                        pid: 0,
-                        uid: u32::MAX,
-                        gid: u32::MAX,
-                    }
-                }
-            };
+            // Those of the moment when they met, even if it has gone since.
+            let known = UNIX_SOCKET_META.lock().get(&entry.blob_id).and_then(|meta| meta.peer);
+            let (peer, uid, gid) = known.unwrap_or((0, u32::MAX, u32::MAX));
+            let cred = LinuxUcred { pid: peer as i32, uid, gid };
             write_user_typed(optval, cred).map_err(|_| FsBridgeError::Fault)?;
             write_user_typed::<u32>(optlen_ptr, size_of::<LinuxUcred>() as u32)
                 .map_err(|_| FsBridgeError::Fault)?;
             Ok(0)
         }
+        SO_RCVTIMEO | SO_SNDTIMEO => {
+            if user_len < size_of::<LinuxTimeval>() {
+                return Err(FsBridgeError::Invalid);
+            }
+            let found = UNIX_SOCKET_META.lock().get(&entry.blob_id).map(|m| {
+                if optname == SO_RCVTIMEO { m.rcv_timeout_ns } else { m.snd_timeout_ns }
+            });
+            let ns = found.ok_or(FsBridgeError::BadFd)?;
+            let time = LinuxTimeval { tv_sec: (ns / 1_000_000_000) as i64, tv_usec: (ns % 1_000_000_000 / 1_000) as i64 };
+            write_user_typed(optval, time).map_err(|_| FsBridgeError::Fault)?;
+            write_user_typed::<u32>(optlen_ptr, size_of::<LinuxTimeval>() as u32).map_err(|_| FsBridgeError::Fault)?;
+            Ok(0)
+        }
+        // Nothing is learnt after the fact on a local socket, and the credentials never travel with the bytes.
         SO_TYPE | SO_ERROR | SO_REUSEADDR | SO_PASSCRED | SO_SNDBUF | SO_RCVBUF => {
             if user_len < 4 {
                 return Err(FsBridgeError::Invalid);
             }
             let val: i32 = {
                 let mut meta = UNIX_SOCKET_META.lock();
-                let Some(m) = meta.iter_mut().find(|m| m.blob_id == entry.blob_id) else {
+                let Some(m) = meta.get_mut(&entry.blob_id) else {
                     return Err(FsBridgeError::BadFd);
                 };
                 match optname {
                     SO_TYPE => m.sock_type,
-                    SO_ERROR => {
-                        let err = m.last_error;
-                        m.last_error = 0;
-                        err
-                    }
                     SO_REUSEADDR => i32::from(m.reuseaddr),
-                    SO_PASSCRED => i32::from(m.passcred),
                     SO_SNDBUF => m.sndbuf as i32,
                     SO_RCVBUF => m.rcvbuf as i32,
                     _ => 0,

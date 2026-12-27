@@ -8,6 +8,7 @@ use crate::fs::exofs::cache::BLOB_CACHE;
 use crate::fs::exofs::core::{BlobId, ExofsError};
 use crate::fs::exofs::syscall::blob_names;
 use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
+use crate::security::capability::files;
 use crate::syscall::validation::write_user_typed;
 
 /// FIX-10: Returns `true` for kernel/system-owned directory hierarchies that
@@ -33,8 +34,7 @@ pub fn is_protected_system_path(path: &[u8]) -> bool {
         || path.starts_with(b"/proc/")
 }
 
-/// FIX-10: Checks whether `pid` holds root effective credentials (`euid == 0`).
-/// Kernel context (`pid == 0`) or PID 1 (`init_server`) are root.
+/// Whether the checks let `pid` through: the kernel (`pid == 0`) and `init`, see `ProcessControlBlock::is_root`.
 /// In host unit tests without a registered PCB for a synthetic PID, defaults to root
 /// so standalone `fs_bridge` tests remain unaffected, while any registered non-root PCB
 /// (`euid != 0`) is strictly enforced.
@@ -46,7 +46,7 @@ pub fn caller_has_root_creds(pid: u32) -> bool {
     match crate::process::core::registry::PROCESS_REGISTRY
         .find_by_pid(crate::process::core::pid::Pid(pid))
     {
-        Some(pcb) => pcb.get_creds().euid == 0,
+        Some(pcb) => pcb.is_root(),
         None => cfg!(test),
     }
 }
@@ -67,9 +67,11 @@ fn check_fs_mutation_access_with_root(
             return Err(FsBridgeError::PermDenied);
         }
     }
-    if !is_root && is_protected_system_path(normalized_path) {
+    if !is_root && is_protected_system_path(normalized_path) && !crate::security::capability::places::may_change(pid, normalized_path) {
         use crate::security::shield_feed::{file_refusal, file_refused, severity};
-        file_refused(pid, file_refusal::SYSTEM, severity::HIGH);
+        // Anybody can be wrong about their rights. Not a program that has given some up.
+        let is_confined = crate::security::zero_trust::process_restrictions(pid) != 0;
+        file_refused(pid, file_refusal::SYSTEM, if is_confined { severity::HIGH } else { severity::MEDIUM });
         return Err(FsBridgeError::PermDenied);
     }
     Ok(())
@@ -82,6 +84,12 @@ pub(crate) fn check_fs_mutation_access(normalized_path: &[u8], pid: u32) -> Resu
 /// `open(path, flags, mode)` → fd.
 #[inline]
 pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBridgeError> {
+    // `O_CREAT | O_EXCL`: a new file, or none. Whatever has the name, a link included, has it.
+    let only_new = flags & (open_flags::O_CREAT | open_flags::O_EXCL) == open_flags::O_CREAT | open_flags::O_EXCL;
+    let follow = !only_new && flags & open_flags::O_NOFOLLOW == 0;
+    if only_new && (is_tty_path(path) || stat_device(path).is_some()) {
+        return Err(FsBridgeError::Exists);
+    }
     if is_tty_path(path) {
         let fd_flags = fd_table_flags(flags, open_flags::O_RDWR);
         if let Some(logical_fd) = install_process_fd(pid, TTY_PTS0_HANDLE as u64, fd_flags) {
@@ -95,7 +103,7 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
     if !is_fs_ready() {
         return Err(FsBridgeError::NotReady);
     }
-    if let Some(place) = removable::find(path, flags & open_flags::O_NOFOLLOW == 0) {
+    if let Some(place) = removable::find(path, follow) {
         return removable::open(place, flags, pid);
     }
     let fd_flags = flags & !O_CLOEXEC;
@@ -109,9 +117,12 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
     let names = blob_names::lock_names();
     // FIX-10: Honor POSIX O_NOFOLLOW — do not dereference terminal symlink, return -ELOOP.
     let nofollow = (fd_flags & open_flags::O_NOFOLLOW) != 0;
-    let normalized_path =
-        resolve_path_with_symlinks(path, !nofollow, fd_flags & open_flags::O_CREAT != 0)?;
+    let normalized_path = resolve_path_with_symlinks(path, follow, fd_flags & open_flags::O_CREAT != 0)?;
     let existing_entry = path_entry(&normalized_path).ok();
+    // Said under the lock of the names: two programs that ask at once do not both get it.
+    if only_new && existing_entry.is_some() {
+        return Err(FsBridgeError::Exists);
+    }
     if nofollow
         && existing_entry
             .map(|(_, kind)| kind == PATH_INDEX_KIND_SYMLINK)
@@ -132,7 +143,7 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
     if (flags & O_DIRECTORY != 0) && exists && !is_dir {
         return Err(FsBridgeError::NotDir);
     }
-    if is_dir && open_flags::can_write(fd_flags) {
+    if is_dir && (open_flags::can_write(fd_flags) || fd_flags & open_flags::O_TRUNC != 0) {
         return Err(FsBridgeError::IsDir);
     }
 
@@ -143,25 +154,45 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
     }
     let will_write = open_flags::can_write(fd_flags) || (fd_flags & open_flags::O_TRUNC) != 0;
     if exists {
-        check_open(&blob_id, open_flags::can_read(fd_flags), will_write, pid)?;
+        // A token for this place is enough to write there, or to read the log.
+        use crate::security::capability::places::{may_change, may_read};
+        let reads_by_right = open_flags::can_read(fd_flags) && !may_read(pid, &normalized_path);
+        let writes_by_right = will_write && !may_change(pid, &normalized_path);
+        check_open(&blob_id, reads_by_right, writes_by_right, pid)?;
+        let is_socket = stored_mode(&blob_id).is_some_and(|mode| mode & S_IFMT == S_IFSOCK);
+        let wanted = files::wanted(open_flags::can_read(fd_flags), will_write);
+        if !is_socket && !wanted.is_empty() {
+            files::check(pid, &normalized_path, Some(&blob_id), wanted)?;
+        }
+        if stored_mode(&blob_id).is_some_and(|mode| mode & S_IFMT == S_IFSOCK) {
+            const ENXIO: i16 = -6;
+            return Err(FsBridgeError::Errno(ENXIO));
+        }
     }
 
-    if !exists && fd_flags & open_flags::O_CREAT == 0 {
-        return Err(FsBridgeError::NotFound);
-    }
-    if exists && (fd_flags & open_flags::O_CREAT != 0) && (fd_flags & open_flags::O_EXCL != 0) {
-        return Err(FsBridgeError::Exists);
-    }
     if !exists {
+        if fd_flags & open_flags::O_CREAT == 0 {
+            return Err(FsBridgeError::NotFound);
+        }
         check_name_change(&normalized_path, None, pid)?;
+    }
+    let was = if is_dir {
+        None
+    } else {
+        let file = exists.then_some(&blob_id);
+        crate::security::activity::opening(&normalized_path, file, open_flags::can_read(fd_flags), will_write, pid)
+    };
+    if !exists {
         let effective_mode = S_IFREG | apply_umask(mode, 0o666, pid);
         let (parent_path, leaf) = split_parent_and_leaf(&normalized_path)?;
         ensure_directory_exists(&parent_path)?;
         BLOB_CACHE
             .insert_dirty(blob_id, Vec::new())
             .map_err(exofs_to_bridge_error)?;
-        set_up_new_file(blob_id, effective_mode, pid);
+        set_up_new_file(blob_id, effective_mode, pid, &normalized_path);
         name_new_blob(&parent_path, &leaf, blob_id, PATH_INDEX_KIND_FILE)?;
+        files::made(pid, &blob_id);
+        crate::security::activity::made(&normalized_path, &blob_id, pid);
     }
     let truncate = fd_flags & open_flags::O_TRUNC != 0;
     if exists && !is_dir && open_flags::can_write(fd_flags) {
@@ -212,6 +243,12 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
     let fd = OBJECT_TABLE
         .open(blob_id, fd_flags, size, 0, pid as u64)
         .map_err(exofs_to_bridge_error)?;
+    if is_dir {
+        OBJECT_TABLE.set_folder(fd).map_err(exofs_to_bridge_error)?;
+    }
+    if let Some(was) = was {
+        OBJECT_TABLE.set_was(fd, was.as_number()).map_err(exofs_to_bridge_error)?;
+    }
     // The content may take long to read: the other programs do not wait for it.
     drop(names);
     let reads_a_file = exists && !is_dir && open_flags::can_read(fd_flags);
@@ -238,96 +275,78 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
     }
 }
 
-/// `stat(path, stat_ptr)`.
-#[inline]
-pub fn fs_stat(path: &[u8], stat_ptr: u64, _pid: u32) -> Result<i64, FsBridgeError> {
+/// What `stat` says of a path, and the content that it leads to (nothing for a device or a volume). `follow`: whether
+/// a last link is followed.
+pub(crate) fn stat_of_path(path: &[u8], follow: bool) -> Result<(LinuxStat, BlobId), FsBridgeError> {
     if !is_fs_ready() {
         return Err(FsBridgeError::NotReady);
     }
+    if let Some(stat) = stat_device(path) {
+        return Ok((stat, BlobId([0; 32])));
+    }
+    if let Some(place) = removable::find(path, follow) {
+        return Ok((removable::stat(&place)?, BlobId([0; 32])));
+    }
+    let normalized_path = resolve_path_with_symlinks(path, follow, false)?;
+    let (blob_id, kind) = path_entry(&normalized_path)?;
+    let size = blob_len(&blob_id).map_err(exofs_to_bridge_error)? as u64;
+    Ok((linux_stat_for_blob_meta(blob_id, size, kind, kind == PATH_INDEX_KIND_DIR), blob_id))
+}
+
+/// Same for what a program has open.
+pub(crate) fn stat_of_fd(fd: u32, pid: u32) -> Result<(LinuxStat, BlobId), FsBridgeError> {
+    if !is_fs_ready() {
+        return Err(FsBridgeError::NotReady);
+    }
+    let obj_fd = resolve_fd(pid, fd)?.handle;
+    let entry = OBJECT_TABLE.get(obj_fd).map_err(exofs_to_bridge_error)?;
+    if let Some(stat) = device_stat(entry.blob_id).or_else(|| stream_stat(entry.blob_id)) {
+        return Ok((stat, entry.blob_id));
+    }
+    if let Some(stat) = removable::stat_opened(&entry.blob_id) {
+        return Ok((stat?, entry.blob_id));
+    }
+    let kind = if entry.is_folder { PATH_INDEX_KIND_DIR } else { PATH_INDEX_KIND_FILE };
+    let size = blob_len(&entry.blob_id).map_err(exofs_to_bridge_error)? as u64;
+    Ok((linux_stat_for_blob_meta(entry.blob_id, size, kind, entry.is_folder), entry.blob_id))
+}
+
+fn give_stat_of(found: (LinuxStat, BlobId), stat_ptr: u64) -> Result<i64, FsBridgeError> {
+    write_user_typed(stat_ptr, found.0).map_err(|_| FsBridgeError::Fault)?;
+    Ok(0)
+}
+
+/// `stat(path, stat_ptr)`.
+#[inline]
+pub fn fs_stat(path: &[u8], stat_ptr: u64, _pid: u32) -> Result<i64, FsBridgeError> {
     if stat_ptr == 0 {
         return Err(FsBridgeError::Fault);
     }
-    if let Some(stat) = stat_device(path) {
-        write_user_typed(stat_ptr, stat).map_err(|_| FsBridgeError::Fault)?;
-        return Ok(0);
-    }
-    if let Some(place) = removable::find(path, true) {
-        return removable::give_stat(stat_ptr, removable::stat(&place)?);
-    }
-    let normalized_path = resolve_path_with_symlinks(path, true, false)?;
-    let (blob_id, kind) = path_entry(&normalized_path)?;
-    let size = blob_len(&blob_id).map_err(exofs_to_bridge_error)? as u64;
-    let is_dir = kind == PATH_INDEX_KIND_DIR;
-    let stat = linux_stat_for_blob_meta(blob_id, size, kind, is_dir);
-    write_user_typed(stat_ptr, stat).map_err(|_| FsBridgeError::Fault)?;
-    Ok(0)
+    give_stat_of(stat_of_path(path, true)?, stat_ptr)
 }
 
 /// `lstat(path, stat_ptr)` — does not follow the terminal symlink.
 #[inline]
 pub fn fs_lstat(path: &[u8], stat_ptr: u64, _pid: u32) -> Result<i64, FsBridgeError> {
-    if !is_fs_ready() {
-        return Err(FsBridgeError::NotReady);
-    }
     if stat_ptr == 0 {
         return Err(FsBridgeError::Fault);
     }
-    if let Some(stat) = stat_device(path) {
-        write_user_typed(stat_ptr, stat).map_err(|_| FsBridgeError::Fault)?;
-        return Ok(0);
-    }
-    if let Some(place) = removable::find(path, false) {
-        return removable::give_stat(stat_ptr, removable::stat(&place)?);
-    }
-    let normalized_path = resolve_path_with_symlinks(path, false, false)?;
-    let (blob_id, kind) = path_entry(&normalized_path)?;
-    let stat = linux_stat_for_blob_meta(
-        blob_id,
-        blob_len(&blob_id).map_err(exofs_to_bridge_error)? as u64,
-        kind,
-        kind == PATH_INDEX_KIND_DIR,
-    );
-    write_user_typed(stat_ptr, stat).map_err(|_| FsBridgeError::Fault)?;
-    Ok(0)
+    give_stat_of(stat_of_path(path, false)?, stat_ptr)
 }
 
 /// `fstat(fd, stat_ptr)`.
 #[inline]
 pub fn fs_fstat(fd: u32, stat_ptr: u64, pid: u32) -> Result<i64, FsBridgeError> {
-    if !is_fs_ready() {
-        return Err(FsBridgeError::NotReady);
-    }
     if stat_ptr == 0 {
         return Err(FsBridgeError::Fault);
     }
-    let obj_fd = resolve_fd(pid, fd)?.handle;
-    let entry = OBJECT_TABLE.get(obj_fd).map_err(exofs_to_bridge_error)?;
-    if let Some(stat) = device_stat(entry.blob_id).or_else(|| stream_stat(entry.blob_id)) {
-        write_user_typed(stat_ptr, stat).map_err(|_| FsBridgeError::Fault)?;
-        return Ok(0);
-    }
-    if let Some(stat) = removable::stat_opened(&entry.blob_id) {
-        return removable::give_stat(stat_ptr, stat?);
-    }
-    let is_dir = blob_is_directory_by_id(&entry.blob_id);
-    let kind = if is_dir {
-        PATH_INDEX_KIND_DIR
-    } else {
-        PATH_INDEX_KIND_FILE
-    };
-    let stat = linux_stat_for_blob_meta(
-        entry.blob_id,
-        blob_len(&entry.blob_id).map_err(exofs_to_bridge_error)? as u64,
-        kind,
-        is_dir,
-    );
-    write_user_typed(stat_ptr, stat).map_err(|_| FsBridgeError::Fault)?;
-    Ok(0)
+    give_stat_of(stat_of_fd(fd, pid)?, stat_ptr)
 }
 
-/// The name is there: without its content, this is a damaged disk and not an empty file.
+/// The name is there: without its content, this is a damaged disk and not an empty file. The others go on meanwhile.
 fn content_is_there(blob_id: &BlobId) -> Result<(), FsBridgeError> {
-    match crate::fs::exofs::syscall::blob_load::load_into_cache(blob_id) {
+    use crate::scheduler::core::switch::make_room;
+    match crate::fs::exofs::syscall::blob_load::load_with_pauses(blob_id, &|| make_room(0)) {
         Ok(true) => Ok(()),
         Ok(false) => Err(exofs_to_bridge_error(ExofsError::IoError)),
         Err(error) => Err(exofs_to_bridge_error(error)),
@@ -336,7 +355,7 @@ fn content_is_there(blob_id: &BlobId) -> Result<(), FsBridgeError> {
 
 /// With a signed system, the settings that say what programs may do are only read if they are the
 /// signed ones: at the path that is asked for, and at the one that the links lead to.
-fn check_setting(asked: &[u8], found: &[u8], blob_id: &BlobId) -> Result<(), FsBridgeError> {
+pub(crate) fn check_setting(asked: &[u8], found: &[u8], blob_id: &BlobId) -> Result<(), FsBridgeError> {
     // The program that asks is not guilty: the disk was changed while the machine was off.
     use crate::arch::x86_64::terminal::debug_write;
     use crate::security::integrity_check::system_files::may_read;
@@ -392,8 +411,9 @@ pub fn fs_mkdir(path: &[u8], mode: u32, pid: u32) -> Result<i64, FsBridgeError> 
     let blob_id = allocate_fresh_file_blob(&normalized_path)?;
     let effective_mode = S_IFDIR | apply_umask(mode, 0o777, pid);
     insert_empty_directory(blob_id, &parent_path)?;
-    set_up_new_file(blob_id, effective_mode, pid);
+    set_up_new_file(blob_id, effective_mode, pid, &normalized_path);
     name_new_blob(&parent_path, &leaf, blob_id, PATH_INDEX_KIND_DIR)?;
+    files::made(pid, &blob_id);
     crate::syscall::fs_bridge::cwd::register_dir_path(blob_id, &normalized_path);
     Ok(0)
 }
@@ -417,7 +437,7 @@ pub fn fs_rmdir(path: &[u8], pid: u32) -> Result<i64, FsBridgeError> {
     let (blob_id, kind) = path_entry(&normalized_path)?;
     check_name_change(&normalized_path, Some(&blob_id), pid)?;
     // Not loaded to find out: a file may be larger than one allocation.
-    if kind != PATH_INDEX_KIND_DIR && !blob_is_directory_by_id(&blob_id) {
+    if kind != PATH_INDEX_KIND_DIR {
         return Err(FsBridgeError::NotDir);
     }
     let data = snapshot_blob(&blob_id)?;
@@ -426,7 +446,7 @@ pub fn fs_rmdir(path: &[u8], pid: u32) -> Result<i64, FsBridgeError> {
         return Err(FsBridgeError::NotEmpty);
     }
     remove_parent_entry(&parent_path, &leaf)?;
-    name_removed(blob_id, PATH_INDEX_KIND_DIR, pid)?;
+    name_removed(blob_id, pid)?;
     Ok(0)
 }
 
@@ -449,11 +469,12 @@ pub fn fs_unlink(path: &[u8], pid: u32) -> Result<i64, FsBridgeError> {
     let (blob_id, kind) = path_entry(&normalized_path)?;
     check_name_change(&normalized_path, Some(&blob_id), pid)?;
     // The content is not needed: a file whose data is missing can still be removed.
-    if kind == PATH_INDEX_KIND_DIR || blob_is_directory_by_id(&blob_id) {
+    if kind == PATH_INDEX_KIND_DIR {
         return Err(FsBridgeError::IsDir);
     }
+    crate::security::activity::removing(&normalized_path, &blob_id, pid);
     remove_parent_entry(&parent_path, &leaf)?;
-    name_removed(blob_id, kind, pid)?;
+    name_removed(blob_id, pid)?;
     Ok(0)
 }
 
@@ -483,7 +504,7 @@ pub fn fs_rename(old_path: &[u8], new_path: &[u8], pid: u32) -> Result<i64, FsBr
     let (src_blob_id, src_kind) = path_entry(&old_normalized)?;
     check_name_change(&old_normalized, Some(&src_blob_id), pid)?;
     check_name_change(&new_normalized, path_entry(&new_normalized).ok().map(|(blob, _)| blob).as_ref(), pid)?;
-    let src_is_dir = src_kind == PATH_INDEX_KIND_DIR || blob_is_directory_by_id(&src_blob_id);
+    let src_is_dir = src_kind == PATH_INDEX_KIND_DIR;
     if src_is_dir
         && new_normalized.len() > old_normalized.len()
         && new_normalized.starts_with(&old_normalized)
@@ -496,8 +517,7 @@ pub fn fs_rename(old_path: &[u8], new_path: &[u8], pid: u32) -> Result<i64, FsBr
         // Two names of the same file: POSIX leaves both in place.
         Ok((dst_blob_id, _)) if dst_blob_id == src_blob_id => return Ok(0),
         Ok((dst_blob_id, dst_kind)) => {
-            let dst_is_dir =
-                dst_kind == PATH_INDEX_KIND_DIR || blob_is_directory_by_id(&dst_blob_id);
+            let dst_is_dir = dst_kind == PATH_INDEX_KIND_DIR;
             if src_is_dir != dst_is_dir {
                 return if src_is_dir {
                     Err(FsBridgeError::NotDir)
@@ -508,12 +528,15 @@ pub fn fs_rename(old_path: &[u8], new_path: &[u8], pid: u32) -> Result<i64, FsBr
             if dst_is_dir && !load_path_index(&new_normalized)?.is_empty() {
                 return Err(FsBridgeError::NotEmpty);
             }
-            Some((dst_blob_id, dst_kind))
+            Some(dst_blob_id)
         }
         Err(FsBridgeError::NotFound) => None,
         Err(err) => return Err(err),
     };
 
+    if !src_is_dir {
+        crate::security::activity::renaming(&old_normalized, &new_normalized, &src_blob_id, replaced.as_ref(), pid);
+    }
     // Whatever the instant at which a save freezes the directories, the file has a name,
     // and a replaced target is either still there or already the new file.
     if old_parent == new_parent {
@@ -528,8 +551,8 @@ pub fn fs_rename(old_path: &[u8], new_path: &[u8], pid: u32) -> Result<i64, FsBr
     if src_is_dir {
         crate::syscall::fs_bridge::cwd::directory_renamed(&old_normalized, &new_normalized);
     }
-    if let Some((dst_blob_id, dst_kind)) = replaced {
-        name_removed(dst_blob_id, dst_kind, pid)?;
+    if let Some(dst_blob_id) = replaced {
+        name_removed(dst_blob_id, pid)?;
     }
     Ok(0)
 }

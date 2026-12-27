@@ -114,13 +114,6 @@ pub struct SecurityLabel {
 }
 
 impl SecurityLabel {
-    /// Kernel label: TopSecret + Critical integrity.
-    pub const fn kernel() -> Self {
-        Self {
-            confidentiality: ConfidentialityLevel::TopSecret,
-            integrity: IntegrityLevel::Critical,
-        }
-    }
 
     /// Default user label: Internal + Medium.
     pub const fn user_default() -> Self {
@@ -130,63 +123,11 @@ impl SecurityLabel {
         }
     }
 
-    /// Public label: Public + Low integrity.
-    pub const fn public() -> Self {
-        Self {
-            confidentiality: ConfidentialityLevel::Public,
-            integrity: IntegrityLevel::Low,
-        }
-    }
-
-    /// Label for a system driver: Confidential + High.
-    pub const fn driver() -> Self {
-        Self {
-            confidentiality: ConfidentialityLevel::Confidential,
-            integrity: IntegrityLevel::High,
-        }
-    }
-
     /// Creates a label with specified levels.
     pub const fn new(c: ConfidentialityLevel, i: IntegrityLevel) -> Self {
         Self {
             confidentiality: c,
             integrity: i,
-        }
-    }
-
-    /// Checks if this subject (self) can READ an object with label `object`.
-    /// Combines Bell-LaPadula + Biba.
-    #[inline(always)]
-    pub fn can_read(self, object: SecurityLabel) -> bool {
-        ConfidentialityLevel::can_read(self.confidentiality, object.confidentiality)
-            && IntegrityLevel::can_read(self.integrity, object.integrity)
-    }
-
-    /// Checks if this subject can WRITE to an object with label `object`.
-    #[inline(always)]
-    pub fn can_write(self, object: SecurityLabel) -> bool {
-        ConfidentialityLevel::can_write(self.confidentiality, object.confidentiality)
-            && IntegrityLevel::can_write(self.integrity, object.integrity)
-    }
-
-    /// Domination: self dominates object (≥ on both axes).
-    #[inline(always)]
-    pub fn dominates(self, other: SecurityLabel) -> bool {
-        self.confidentiality >= other.confidentiality && self.integrity >= other.integrity
-    }
-
-    /// Inherited label for a child — conservative (takes the minimum).
-    pub fn inherit(self) -> Self {
-        // Child takes the minimum on both axes (principle of least privilege)
-        Self {
-            confidentiality: match self.confidentiality {
-                ConfidentialityLevel::TopSecret => ConfidentialityLevel::Secret,
-                other => other,
-            },
-            integrity: match self.integrity {
-                IntegrityLevel::Critical => IntegrityLevel::High,
-                other => other,
-            },
         }
     }
 

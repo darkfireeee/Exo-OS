@@ -31,17 +31,6 @@ pub struct KernelAddressSpace {
 struct KernelAsInner {
     /// Bump pointer for vmalloc allocations.
     vmalloc_ptr: VirtAddr,
-    /// Statistics.
-    stats: KernelAsStats,
-}
-
-#[allow(dead_code)]
-#[derive(Default)]
-struct KernelAsStats {
-    vmalloc_allocs: u64,
-    vmalloc_frees: u64,
-    map_calls: u64,
-    unmap_calls: u64,
 }
 
 // SAFETY: KernelAddressSpace is thread-safe via its internal Mutex and
@@ -60,12 +49,6 @@ impl KernelAddressSpace {
         KernelAddressSpace {
             inner: Mutex::new(KernelAsInner {
                 vmalloc_ptr: VMALLOC_BASE,
-                stats: KernelAsStats {
-                    vmalloc_allocs: 0,
-                    vmalloc_frees: 0,
-                    map_calls: 0,
-                    unmap_calls: 0,
-                },
             }),
             initialized: AtomicBool::new(false),
             pml4_phys: PhysAddr::NULL,
@@ -105,7 +88,6 @@ impl KernelAddressSpace {
         walker.map(virt, frame, flags, alloc)?;
         self.sync_active_kernel_half();
         flush_single(virt);
-        self.inner.lock().stats.map_calls += 1;
         Ok(())
     }
 
@@ -119,45 +101,8 @@ impl KernelAddressSpace {
         let result = walker.unmap(virt);
         if result.is_some() {
             flush_single(virt);
-            self.inner.lock().stats.unmap_calls += 1;
         }
         result
-    }
-
-    /// Allocates a vmalloc range and maps `n_pages` provided frames into it.
-    ///
-    /// Returns the starting virtual address.
-    ///
-    /// # Safety
-    /// Frames must be valid and uncorrupted.
-    pub unsafe fn vmalloc<A: FrameAllocatorForWalk>(
-        &self,
-        frames: &[Frame],
-        flags: PageFlags,
-        alloc: &A,
-    ) -> Result<VirtAddr, AllocError> {
-        let mut inner = self.inner.lock();
-        let start = inner.vmalloc_ptr;
-        let end = VirtAddr::new(start.as_u64() + (frames.len() * PAGE_SIZE) as u64);
-        // Verify that the range is within vmalloc space
-        if end.as_u64() > crate::memory::core::layout::MODULES_BASE.as_u64() {
-            return Err(AllocError::OutOfMemory);
-        }
-        inner.vmalloc_ptr = end;
-        inner.stats.vmalloc_allocs += 1;
-        drop(inner);
-
-        let mut walker = PageTableWalker::new(self.pml4_phys);
-        for (i, &frame) in frames.iter().enumerate() {
-            let v = VirtAddr::new(start.as_u64() + (i * PAGE_SIZE) as u64);
-            walker.map(v, frame, flags, alloc)?;
-        }
-        self.sync_active_kernel_half();
-        for i in 0..frames.len() {
-            let v = VirtAddr::new(start.as_u64() + (i * PAGE_SIZE) as u64);
-            flush_single(v);
-        }
-        Ok(start)
     }
 
     /// Reserves a vmalloc range without mapping it.
@@ -180,7 +125,6 @@ impl KernelAddressSpace {
         }
 
         inner.vmalloc_ptr = end;
-        inner.stats.vmalloc_allocs += 1;
         Ok(start)
     }
 

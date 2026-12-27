@@ -68,4 +68,3 @@ pub fn sys_sigaltstack(
     stat_inc(SYS_SIGALTSTACK);
     crate::syscall::handlers::signal::sys_sigaltstack(ss_ptr, old_ss_ptr, 0, 0, 0, 0)
 }
-

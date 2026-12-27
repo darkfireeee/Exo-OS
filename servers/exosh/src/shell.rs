@@ -7,11 +7,11 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use exo_shell::{expand, parse, Command, Error, Link, Node, Redirection, Step, Target};
+use exo_shell::{expand, parse, Command, Error, Link, Node, Piece, Redirection, Step, Target};
 use exo_syscall_abi as syscall;
 
 use crate::exec::{external_command_path, run_builtin};
-use crate::terminal::{check_ctrl_c_poll, restore_signals, set_tty_foreground};
+use crate::terminal::{check_ctrl_c_poll, restore_signals, set_tty_foreground, take_back_terminal};
 use crate::types::*;
 use crate::util::*;
 
@@ -39,6 +39,8 @@ struct Job {
     number: usize,
     pid: i64,
     text: String,
+    /// Somebody has stopped it: it does not end by itself.
+    is_stopped: bool,
 }
 
 #[derive(Default)]
@@ -50,7 +52,7 @@ pub struct ScriptState {
     jobs: Vec<Job>,
     leave: Option<Leave>,
     /// True in a process made for one part of a pipeline.
-    is_child: bool,
+    pub is_child: bool,
     /// This process was made for one command only, and becomes it.
     has_one_command: bool,
     /// Commands come from the keyboard.
@@ -141,7 +143,12 @@ pub fn run_arguments(state: &mut ShellState) -> Option<i32> {
     let (text, arguments) = match arguments.get(1)?.as_str() {
         "-c" => (arguments.get(2).cloned().unwrap_or_default(), arguments.get(3..).unwrap_or_default().to_vec()),
         file => match std::fs::read_to_string(file) {
-            Ok(text) => (text, arguments[1..].to_vec()),
+            Ok(text) => {
+                let given: Vec<&[u8]> = arguments[2..].iter().map(|argument| argument.as_bytes()).collect();
+                let here = std::env::current_dir().unwrap_or_default();
+                crate::rights::become_script(file.as_bytes(), &text, &given, here.as_os_str().as_bytes());
+                (text, arguments[1..].to_vec())
+            }
             Err(error) => {
                 complain(&format!("{file}: {error}"));
                 return Some(127);
@@ -271,11 +278,27 @@ fn move_to(descriptor: i64, wanted: u64) {
     }
 }
 
+/// Puts `child` (0: this process) in a group (0: a new one, with its number): the keyboard and Ctrl-C are for a whole
+/// group. Done on both sides of the `fork`, since nobody knows which one runs first.
+pub fn join_group(child: i64, group: i64) {
+    // SAFETY: only numbers.
+    unsafe { syscall::syscall2(syscall::SYS_SETPGID, child as u64, group as u64) };
+}
+
 /// Starts a copy of the shell that runs `work`, then ends. Returns its number.
 fn spawn(state: &mut ShellState, work: impl FnOnce(&mut ShellState)) -> Option<i64> {
+    spawn_in(state, 0, work)
+}
+
+/// `group`: that of the first command of the same line. Those of a script stay in the one of the script.
+fn spawn_in(state: &mut ShellState, group: i64, work: impl FnOnce(&mut ShellState)) -> Option<i64> {
     exo_libc::fflush_all();
+    let has_group = !state.script.is_child;
     match std::os::exo::fork() {
         Ok(0) => {
+            if has_group {
+                join_group(0, group);
+            }
             restore_signals();
             state.script.is_child = true;
             state.script.has_one_command = true;
@@ -284,13 +307,41 @@ fn spawn(state: &mut ShellState, work: impl FnOnce(&mut ShellState)) -> Option<i
             work(state);
             std::process::exit(state.last_status);
         }
-        Ok(pid) => Some(pid as i64),
+        Ok(pid) => {
+            if has_group {
+                join_group(pid as i64, group);
+            }
+            Some(pid as i64)
+        }
         Err(error) => {
             print_errno(b"fork", -(error as i64));
             state.last_status = 126;
             None
         }
     }
+}
+
+/// What a process says when somebody has stopped it: it waits, and is one of the jobs.
+pub const STOPPED: i32 = 0x7F;
+/// `wait4` also tells about those.
+pub const UNTRACED: u64 = 2;
+
+/// A program was stopped in front of the terminal: whoever is there goes on without it.
+pub fn note_stopped(pid: i64, text: String, state: &mut ShellState) {
+    let number = state.script.jobs.iter().map(|job| job.number).max().unwrap_or(0) + 1;
+    write_all(format!("\n[{number}] {pid} is stopped: {text}\n").as_bytes());
+    state.script.jobs.push(Job { number, pid, text, is_stopped: true });
+    state.last_status = 128 + 19;
+}
+
+/// What has become of a process that was stopped, since the last time. `None`: nothing.
+fn news_of_stopped(pid: i64) -> Option<i32> {
+    const NOHANG: u64 = 1;
+    const CONTINUED: u64 = 8;
+    let mut status = 0i32;
+    // SAFETY: the kernel writes the status.
+    let who = unsafe { syscall::syscall4(syscall::SYS_WAIT4, pid as u64, &mut status as *mut i32 as u64, NOHANG | CONTINUED, 0) };
+    (who != 0).then_some(status)
 }
 
 /// Waits for a process, and returns its status. `block`: false to only look.
@@ -313,19 +364,49 @@ fn wait_for(pid: i64, block: bool) -> Option<i32> {
     }
 }
 
-fn wait_in_front(pid: i64, state: &mut ShellState) {
-    if !state.script.is_child {
-        set_tty_foreground(pid as u32);
+fn wait_in_front(pid: i64, group: i64, text: impl FnOnce() -> String, state: &mut ShellState) {
+    if state.script.is_child {
+        state.last_status = wait_for(pid, true).unwrap_or(0);
+        return;
     }
-    state.last_status = wait_for(pid, true).unwrap_or(0);
-    if !state.script.is_child {
-        set_tty_foreground(0);
+    let mut status = 0i32;
+    loop {
+        set_tty_foreground(group as u32);
+        // Any of the commands of this line may have a question, and the last one tells the status.
+        // SAFETY: the kernel writes the status.
+        let who = unsafe { syscall::syscall4(syscall::SYS_WAIT4, -group as u64, &mut status as *mut i32 as u64, UNTRACED, 0) };
+        take_back_terminal();
+        match who {
+            syscall::EINTR => {}
+            who if who > 0 && status & 0xFF == STOPPED => {
+                if !crate::rights::goes_on_after_a_question(who, status) {
+                    break;
+                }
+            }
+            who if who > 0 && who != pid => {}
+            _ => break,
+        }
     }
+    match status & 0xFF {
+        STOPPED => note_stopped(pid, text(), state),
+        signal if signal & 0x7F != 0 => state.last_status = 128 + (signal & 0x7F),
+        _ => state.last_status = status >> 8 & 0xFF,
+    }
+}
+
+/// `ps` or `top`, that run in the shell itself.
+fn lists_processes(node: &Node) -> bool {
+    let Node::Command(command) = node else { return false };
+    matches!(command.words.first().map(Vec::as_slice), Some([Piece::Text { text, .. }]) if text == "ps" || text == "top")
 }
 
 fn run_pipeline(nodes: &[Node], state: &mut ShellState) {
     if let [node] = nodes {
         return run_node(node, state);
+    }
+    let shows_list = nodes.iter().any(lists_processes);
+    if shows_list {
+        crate::builtins::proc::list_for_children();
     }
     let mut children = Vec::new();
     let mut input: Option<i64> = None;
@@ -342,7 +423,8 @@ fn run_pipeline(nodes: &[Node], state: &mut ShellState) {
         }
         let [read, write] = ends.map(i64::from);
         let before = input.take();
-        let child = spawn(state, |state| {
+        let group = children.first().copied().unwrap_or(0);
+        let child = spawn_in(state, group, |state| {
             if let Some(input) = before {
                 move_to(input, STDIN);
             }
@@ -367,9 +449,13 @@ fn run_pipeline(nodes: &[Node], state: &mut ShellState) {
     if let Some(input) = input {
         close(input);
     }
+    if shows_list {
+        crate::builtins::proc::forget_list();
+    }
     // The last one tells the status. Those before it end by themselves: nobody reads them any more.
     if let Some(last) = children.pop() {
-        wait_in_front(last, state);
+        // Those of them that have ended before are waited for at the same time.
+        wait_in_front(last, children.first().copied().unwrap_or(last), || nodes.iter().map(describe).collect::<Vec<_>>().join(" | "), state);
         let status = state.last_status;
         if status == INTERRUPTED {
             for &pid in &children {
@@ -401,7 +487,7 @@ fn start_job(step: &Step, state: &mut ShellState) {
     let number = state.script.jobs.iter().map(|job| job.number).max().unwrap_or(0) + 1;
     write_all(format!("[{number}] {pid}\n").as_bytes());
     let text = step.pipeline.iter().map(describe).collect::<Vec<_>>().join(" | ");
-    state.script.jobs.push(Job { number, pid, text });
+    state.script.jobs.push(Job { number, pid, text, is_stopped: false });
     state.last_status = 0;
 }
 
@@ -422,6 +508,9 @@ fn describe(node: &Node) -> String {
 }
 
 fn report_ended_jobs(state: &mut ShellState) {
+    if !state.script.jobs.is_empty() {
+        crate::rights::answer_questions(None);
+    }
     state.script.jobs.retain(|job| match wait_for(job.pid, false) {
         None => true,
         Some(status) => {
@@ -507,7 +596,7 @@ fn run_command(command: &Command, state: &mut ShellState) {
     }
     let child = spawn(state, |state| start_program(&words, &assignments, command, state));
     if let Some(pid) = child {
-        wait_in_front(pid, state);
+        wait_in_front(pid, pid, || words.join(" "), state);
     }
 }
 
@@ -580,6 +669,8 @@ fn start_program(words: &[String], assignments: &[(String, String)], command: &C
     let Some(length) = external_command_path(&raw, state, &mut path, &mut fallback) else {
         return complain(&format!("{}: command not found", words[0]));
     };
+    let given: Vec<&[u8]> = words.iter().map(|word| word.as_bytes()).collect();
+    crate::rights::give_to_command(&path[..length], &given, state.cwd());
     let execute = |path: &[u8; PATH_MAX]| {
         // SAFETY: strings with their ends, in lists that end with 0.
         unsafe { syscall::syscall3(syscall::SYS_EXECVE, path.as_ptr() as u64, argv.as_ptr() as u64, envp.as_ptr() as u64) }
@@ -592,8 +683,12 @@ fn start_program(words: &[String], assignments: &[(String, String)], command: &C
     if rc == ENOENT {
         return complain(&format!("{}: command not found", words[0]));
     }
-    // Not a program: perhaps a script, which is only read.
-    if let Some(text) = script_at(Path::new(std::ffi::OsStr::from_bytes(&path[..length]))) {
+    // Not a program: perhaps a script. The kernel has checked that this file may be started, and that this directory may hold
+    // programs: a script does as much as one.
+    const ENOEXEC: i64 = -8;
+    let script = if rc == ENOEXEC { script_at(Path::new(std::ffi::OsStr::from_bytes(&path[..length]))) } else { None };
+    if let Some(text) = script {
+        crate::rights::become_script(&path[..length], &text, &given[1..], state.cwd());
         state.script.arguments = words.to_vec();
         run_text(&text, state);
         return;
@@ -689,7 +784,17 @@ fn run_shell_command(words: &[String], state: &mut ShellState) -> bool {
         }
         "wait" => {
             for job in std::mem::take(&mut state.script.jobs) {
-                wait_in_front(job.pid, state);
+                const GOES_ON: i32 = 0xFFFF;
+                match if job.is_stopped { news_of_stopped(job.pid) } else { Some(GOES_ON) } {
+                    Some(GOES_ON) => {}
+                    Some(_) => continue,
+                    None => {
+                        write_all(format!("[{}] {} is stopped: {}\n", job.number, job.pid, job.text).as_bytes());
+                        state.script.jobs.push(job);
+                        continue;
+                    }
+                }
+                wait_in_front(job.pid, job.pid, || job.text, state);
             }
         }
         "read" => {

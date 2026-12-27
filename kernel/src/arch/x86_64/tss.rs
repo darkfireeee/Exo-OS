@@ -29,12 +29,6 @@ pub const IST_STACK_SIZE: usize = 16 * 1024;
 /// Size of an IST guard page (4 KiB = 1 page)
 const IST_GUARD_SIZE: usize = 4096;
 
-/// Size of the RSP0 kernel stack (16 KiB)
-pub const KERNEL_STACK_SIZE: usize = 16384;
-
-/// Number of IST stacks in the TSS
-pub const IST_COUNT: usize = 7;
-
 /// IST index for critical ExoPhoenix IPIs (0xF0/0xF1/0xF2)
 pub const IST_EXOPHOENIX_IPI: usize = 0; // IST1
 
@@ -225,15 +219,6 @@ pub unsafe fn tss_ptr(cpu_id: usize) -> *const TaskStateSegment {
     unsafe { core::ptr::addr_of!(CPU_TSS[cpu_id]) }
 }
 
-/// Returns a mutable pointer to the TSS of CPU `cpu_id`
-///
-/// # SAFETY
-/// Same as `tss_ptr`. Furthermore, caller guarantees absence of data races.
-pub unsafe fn tss_ptr_mut(cpu_id: usize) -> *mut TaskStateSegment {
-    // SAFETY: delegated to caller
-    unsafe { core::ptr::addr_of_mut!(CPU_TSS[cpu_id]) }
-}
-
 /// Updates RSP0 in current TSS (after context switch)
 ///
 /// Must be called on each entry into kernel from a new thread.
@@ -289,39 +274,4 @@ pub unsafe fn load_tss(tss_selector: u16) {
             options(nostack, nomem)
         );
     }
-}
-
-/// Returns `true` if TSS has been initialized (at least for cpu_id 0)
-#[inline(always)]
-pub fn tss_ready() -> bool {
-    TSS_INITIALIZED.load(Ordering::Relaxed)
-}
-
-// ── IST validation ────────────────────────────────────────────────────────────
-
-/// Verifies that all IST stacks are properly aligned
-///
-/// Returns `Err(&str)` if a stack is misaligned.
-pub fn validate_ist_alignment(cpu_id: usize) -> Result<(), &'static str> {
-    if cpu_id >= MAX_CPUS {
-        return Err("cpu_id hors bornes");
-    }
-    // SAFETY: cpu_id < MAX_CPUS verified above; CPU_TSS is a static array
-    // whose cpu_id index is read-only here — no data race possible.
-    // SAFETY: Non-concurrent read of a TSS initialized by this CPU.
-    // Uses read_unaligned because TaskStateSegment is repr(packed).
-    let tss_ptr = unsafe { core::ptr::addr_of!(CPU_TSS[cpu_id]) };
-    let ist_copy: [u64; 7] =
-        unsafe { core::ptr::read_unaligned(core::ptr::addr_of!((*tss_ptr).ist)) };
-
-    for (i, &ist_addr) in ist_copy.iter().enumerate() {
-        if ist_addr == 0 {
-            continue;
-        }
-        if ist_addr % 16 != 0 {
-            return Err("IST stack non aligné sur 16 bytes");
-        }
-        let _ = i;
-    }
-    Ok(())
 }

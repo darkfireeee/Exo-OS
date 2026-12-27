@@ -76,10 +76,7 @@ pub fn dispatch_request_with<O: MemoryOps>(
         MEMORY_MSG_QUOTA_QUERY => service.handle_quota_query(sender_pid, payload),
         MEMORY_MSG_CLEANUP_PID => {
             if let Ok(target_pid) = ipc_bridge::payload_u32(payload, 0) {
-                if (self_pid != 0 && target_pid == self_pid)
-                    || (target_pid > 2
-                        && syscall::peer_service_class(target_pid) == syscall::SVC_IPC_BROKER)
-                {
+                if self_pid != 0 && target_pid == self_pid {
                     return MemoryReply::error(syscall::EINVAL);
                 }
             }

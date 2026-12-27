@@ -2,7 +2,7 @@
 //!
 //! Provides a typed `KernelFdKind` classifier separating genuine ExoFS storage
 //! objects from kernel-managed POSIX IPC/pseudo descriptors (pipes, eventfds,
-//! `AF_UNIX`/`AF_INET` sockets, epoll, memfd, inotify) without breaking handle
+//! `AF_UNIX`/`AF_INET` sockets, epoll, memfd) without breaking handle
 //! numbers across `dup`/`SCM_RIGHTS`/`fork`/`poll`.
 
 use core::sync::atomic::Ordering;
@@ -11,9 +11,9 @@ use crate::fs::exofs::cache::BLOB_CACHE;
 use crate::fs::exofs::core::BlobId;
 use crate::fs::exofs::syscall::object_fd::OBJECT_TABLE;
 use crate::syscall::fs_bridge::{
-    on_socket_blob_closed, remove_blob_edge, remove_epoll_watches_for_blob, remove_memfd_seals,
+    on_socket_blob_closed, remove_epoll_watches_for_blob, remove_memfd_seals,
     removed_blob_closed, take_deferred_unlink, NEXT_PSEUDO_ID,
-    PSEUDO_EPOLL_TAG, PSEUDO_EVENTFD_TAG, PSEUDO_INOTIFY_TAG, PSEUDO_MEMFD_TAG,
+    PSEUDO_EPOLL_TAG, PSEUDO_EVENTFD_TAG, PSEUDO_MEMFD_TAG,
     PSEUDO_DEVICE_TAG, PSEUDO_PIDFD_TAG, PSEUDO_SIGNALFD_TAG, PSEUDO_TIMERFD_TAG,
     PSEUDO_NET_SOCKET_TAG, PSEUDO_PIPE_TAG, PSEUDO_REMOVABLE_TAG, PSEUDO_SOCKET_TAG,
 };
@@ -36,8 +36,6 @@ pub enum KernelFdKind {
     Epoll(u64),
     /// Anonymous memory file descriptor (`memfd_create`).
     MemFd(u64),
-    /// `inotify` watcher instance.
-    Inotify(u64),
     /// `timerfd`, `signalfd` or `pidfd`.
     Event(u64),
     /// `/dev/null` and the like: the number tells which one.
@@ -62,7 +60,6 @@ impl KernelFdKind {
                 PSEUDO_NET_SOCKET_TAG => return Self::NetSocket(seq),
                 PSEUDO_EPOLL_TAG => return Self::Epoll(seq),
                 PSEUDO_MEMFD_TAG => return Self::MemFd(seq),
-                PSEUDO_INOTIFY_TAG => return Self::Inotify(seq),
                 PSEUDO_DEVICE_TAG => return Self::Device(seq),
                 PSEUDO_REMOVABLE_TAG => return Self::Removable(seq),
                 PSEUDO_TIMERFD_TAG | PSEUDO_SIGNALFD_TAG | PSEUDO_PIDFD_TAG => return Self::Event(seq),
@@ -113,7 +110,6 @@ pub fn cleanup_closed_blob(blob_id: BlobId) {
     if OBJECT_TABLE.open_count_for(&blob_id) != 0 {
         return;
     }
-    remove_blob_edge(&blob_id);
     match KernelFdKind::classify(blob_id) {
         KernelFdKind::UnixSocket(_) => on_socket_blob_closed(blob_id),
         KernelFdKind::NetSocket(_) => {
@@ -131,12 +127,12 @@ pub fn cleanup_closed_blob(blob_id: BlobId) {
             BLOB_CACHE.invalidate(&blob_id);
         }
         KernelFdKind::Pipe(_) => super::byte_queue::remove(&blob_id),
-        KernelFdKind::EventFd(_) | KernelFdKind::Inotify(_) | KernelFdKind::Event(_) => {
+        KernelFdKind::EventFd(_) | KernelFdKind::Event(_) => {
             BLOB_CACHE.invalidate(&blob_id);
         }
         KernelFdKind::ExoFsObject(_) => {
-            if let Some(is_symlink) = take_deferred_unlink(&blob_id) {
-                removed_blob_closed(blob_id, is_symlink);
+            if take_deferred_unlink(&blob_id) {
+                removed_blob_closed(blob_id);
             }
         }
     }

@@ -3,14 +3,13 @@
 use super::common::*;
 use crate::syscall::fast_path::Timespec;
 use crate::syscall::numbers::*;
-use crate::syscall::validation::{copy_to_user, read_user_typed, UserBuf};
+use crate::syscall::validation::{copy_to_user, read_user_typed, check_user_buffer};
 
 /// `gettimeofday(tv, tz)` slow-path wrapper.
 pub fn sys_gettimeofday(tv_ptr: u64, tz_ptr: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     stat_inc(SYS_GETTIMEOFDAY);
     crate::syscall::fast_path::sys_gettimeofday(tv_ptr, tz_ptr)
 }
-
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Scheduler handlers (delay, nanosleep, futex)
@@ -34,7 +33,7 @@ pub fn sys_nanosleep(req_ptr: u64, rem_ptr: u64, _a3: u64, _a4: u64, _a5: u64, _
         .saturating_mul(1_000_000_000)
         .saturating_add(ts.tv_nsec as u64);
     let deadline_ns = crate::scheduler::timer::monotonic_ns().saturating_add(ns);
-    if !crate::scheduler::timer::sleep_until_ns(deadline_ns) {
+    if !crate::scheduler::timer::sleep::sleep_until_ns_or_signal(deadline_ns) {
         if rem_ptr != 0 {
             let now = crate::scheduler::timer::monotonic_ns();
             let rem_ns = deadline_ns.saturating_sub(now);
@@ -99,7 +98,7 @@ pub fn sys_clock_nanosleep(
     } else {
         target_ns
     };
-    if !crate::scheduler::timer::sleep_until_ns(mono_target_ns) {
+    if !crate::scheduler::timer::sleep::sleep_until_ns_or_signal(mono_target_ns) {
         return EINTR;
     }
     let _ = rem_ptr;
@@ -225,7 +224,7 @@ pub fn sys_getrandom(buf_ptr: u64, len: u64, flags: u64, _a4: u64, _a5: u64, _a6
     }
 
     let len = len as usize;
-    let _validated = match UserBuf::validate(buf_ptr, len, GETRANDOM_MAX) {
+    let _validated = match check_user_buffer(buf_ptr, len, GETRANDOM_MAX) {
         Ok(buf) => buf,
         Err(e) => return e.to_errno(),
     };
@@ -233,9 +232,6 @@ pub fn sys_getrandom(buf_ptr: u64, len: u64, flags: u64, _a4: u64, _a5: u64, _a6
         return 0;
     }
 
-    if !crate::security::crypto::rng_is_ready() {
-        crate::security::crypto::rng_init();
-    }
     if let Err(e) = getrandom_flags_check(flags, crate::security::crypto::rng_hw_seeded()) {
         return e;
     }
@@ -244,9 +240,7 @@ pub fn sys_getrandom(buf_ptr: u64, len: u64, flags: u64, _a4: u64, _a5: u64, _a6
     while written < len {
         let mut chunk = [0u8; 64];
         let n = core::cmp::min(chunk.len(), len.saturating_sub(written));
-        if crate::security::crypto::rng_fill(&mut chunk[..n]).is_err() {
-            return EAGAIN;
-        }
+        crate::security::crypto::rng_fill(&mut chunk[..n]);
         let dst = match buf_ptr.checked_add(written as u64) {
             Some(addr) => addr,
             None => return EFAULT,

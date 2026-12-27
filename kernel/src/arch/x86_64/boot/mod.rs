@@ -23,18 +23,6 @@ pub mod multiboot2;
 #[cfg(all(target_os = "none", not(test)))]
 pub mod multiboot2_trampoline;
 pub mod trampoline_asm;
-pub mod uefi;
 
-pub use early_init::arch_boot_init;
-pub use memory_map::{
-    init_memory_subsystem_exoboot, MemoryRegion, MemoryRegionType,
-    EXOBOOT_BOOT_INFO_MAGIC, EXOBOOT_MAGIC_U32, MEMORY_MAP, MEMORY_REGION_COUNT,
-    PHYS_MEMORY_START,
-};
 // PATCH-P2-BOOT: exports multiboot2 gates.
 // DEPRECATED - active by default (default feature). Disable: --no-default-features
-#[cfg(feature = "multiboot2_compat")]
-pub use memory_map::init_memory_subsystem_multiboot2;
-#[cfg(feature = "multiboot2_compat")]
-pub use multiboot2::{parse_multiboot2, Multiboot2Info};
-pub use uefi::{parse_uefi_memmap, UefiMemoryMap};

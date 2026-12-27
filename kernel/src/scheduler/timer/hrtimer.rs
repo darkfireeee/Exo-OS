@@ -13,7 +13,7 @@ use crate::scheduler::smp::topology::MAX_CPUS;
 use crate::scheduler::timer::clock::monotonic_ns;
 use alloc::vec::Vec;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::Ordering;
 use spin::Mutex;
 
 #[derive(Clone, Copy)]
@@ -86,8 +86,6 @@ impl Heap {
 
 static HEAPS: [Mutex<Heap>; MAX_CPUS] = [const { Mutex::new(Heap { timers: Vec::new() }) }; MAX_CPUS];
 
-pub static HRTIMER_FIRED: AtomicU64 = AtomicU64::new(0);
-pub static HRTIMER_CANCELLED: AtomicU64 = AtomicU64::new(0);
 
 /// Gives their room to the heaps of `nr_cpus` CPUs. Called at boot.
 pub fn init(nr_cpus: usize) {
@@ -120,7 +118,6 @@ pub fn cancel(thread: &ThreadControlBlock) {
         let now = thread.sleep_timer().load(Ordering::Acquire);
         if now >> 32 == seen >> 32 {
             heap.remove(cpu, now as u32 as usize);
-            HRTIMER_CANCELLED.fetch_add(1, Ordering::Relaxed);
             return;
         }
     }
@@ -138,7 +135,6 @@ pub fn fire_expired(cpu: usize) -> usize {
         unsafe { super::sleep::wake_thread(timer.thread) };
         fired += 1;
     }
-    HRTIMER_FIRED.fetch_add(fired as u64, Ordering::Relaxed);
     fired
 }
 

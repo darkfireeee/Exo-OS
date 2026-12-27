@@ -2,6 +2,7 @@
 //!
 //! RULE SYS-03: THIN WRAPPERS ONLY.
 
+use crate::scheduler::core::task::ThreadControlBlock;
 use crate::scheduler::smp::CpuSet;
 use crate::syscall::errno::{EFAULT, EINVAL, EPERM, ESRCH};
 use crate::syscall::validation::USER_ADDR_MAX;
@@ -21,7 +22,7 @@ struct SchedTimespec {
     tv_nsec: i64,
 }
 
-fn current_tcb_mut() -> Option<&'static mut crate::scheduler::core::task::ThreadControlBlock> {
+fn current_tcb_mut() -> Option<&'static mut ThreadControlBlock> {
     let ptr = crate::scheduler::core::switch::current_thread_raw();
     if ptr.is_null() {
         None
@@ -35,19 +36,17 @@ fn caller_credentials() -> (u32, u32, bool) {
         return (0, u32::MAX, false);
     };
     let pid = cur.pid.0;
-    let euid = crate::process::core::registry::PROCESS_REGISTRY
-        .find_by_pid(crate::process::core::pid::Pid(pid))
-        .map(|pcb| pcb.euid_fast())
-        .unwrap_or(u32::MAX);
-    // Root (euid == 0) or core Ring-1 system services (PID 1..=10).
-    (pid, euid, euid == 0 || (1..=10).contains(&pid))
+    let caller = crate::process::core::registry::PROCESS_REGISTRY.find_by_pid(crate::process::core::pid::Pid(pid));
+    let (euid, is_root) = caller.map_or((u32::MAX, false), |pcb| (pcb.euid_fast(), pcb.is_root()));
+    let class = crate::security::service_class_of(crate::process::core::pid::Pid(pid));
+    (pid, euid, is_root || class == crate::security::ServiceClass::SchedulerServer)
 }
 
 fn with_target_tcb<R>(
     raw_id: u64,
     f: impl FnOnce(
         &crate::process::core::pcb::ProcessControlBlock,
-        &mut crate::scheduler::core::task::ThreadControlBlock,
+        &mut ThreadControlBlock,
     ) -> Result<R, i64>,
 ) -> Result<R, i64> {
     if raw_id > u32::MAX as u64 {
@@ -65,52 +64,59 @@ fn with_target_tcb<R>(
         return f(pcb, tcb);
     }
 
-    let mut f_opt = Some(f);
+    // Processes and threads have numbers of their own, that can be the same: a thread of the caller comes first, and a
+    // thread of another process is never taken for one.
+    let own_tid = crate::process::core::pid::Tid(target);
+    let own = current_tcb_mut()
+        .and_then(|tcb| crate::process::core::registry::PROCESS_REGISTRY.find_by_pid(crate::process::core::pid::Pid(tcb.pid.0)))
+        .map(|pcb| (pcb, pcb.find_thread_by_tid(own_tid)))
+        .filter(|(_, thread)| !thread.is_null());
+    if let Some((pcb, thread)) = own {
+        // SAFETY: a thread of the process that calls, whose slot is alive.
+        return f(pcb, unsafe { &mut *(*thread).tcb_ptr() });
+    }
+
     if let Some(pcb) = crate::process::core::registry::PROCESS_REGISTRY
         .find_by_pid(crate::process::core::pid::Pid(target))
     {
-        let mut tptr = pcb.find_thread_by_tid(crate::process::core::pid::Tid(target));
-        if tptr.is_null() {
-            tptr = pcb.find_alive_thread();
-        }
+        let tptr = pcb.find_alive_thread();
         if !tptr.is_null() {
-            if let Some(cb) = f_opt.take() {
-                // SAFETY: thread slot belongs to live PCB in registry.
-                let tcb = unsafe { &mut *(*tptr).tcb_ptr() };
-                return cb(pcb, tcb);
-            }
+            // SAFETY: thread slot belongs to live PCB in registry.
+            return f(pcb, unsafe { &mut *(*tptr).tcb_ptr() });
         }
     }
-
-    let target_tid = crate::process::core::pid::Tid(target);
-    let mut out: Option<Result<R, i64>> = None;
-    crate::process::core::registry::PROCESS_REGISTRY.for_each(|pcb| {
-        if out.is_some() {
-            return;
-        }
-        let tptr = pcb.find_thread_by_tid(target_tid);
-        if !tptr.is_null() {
-            if let Some(cb) = f_opt.take() {
-                // SAFETY: thread slot belongs to live PCB in registry.
-                let tcb = unsafe { &mut *(*tptr).tcb_ptr() };
-                out = Some(cb(pcb, tcb));
-            }
-        }
-    });
-    out.unwrap_or(Err(ESRCH))
+    Err(ESRCH)
 }
 
+/// To slow somebody down, or to keep them on one processor, is to act on them: the rule is that of `kill`.
 fn check_modify_permission(
     caller_pid: u32,
     caller_euid: u32,
     caller_priv: bool,
     target_pcb: &crate::process::core::pcb::ProcessControlBlock,
 ) -> Result<(), i64> {
-    if caller_priv || target_pcb.pid.0 == caller_pid || target_pcb.euid_fast() == caller_euid {
-        Ok(())
-    } else {
-        Err(EPERM)
+    let is_itself = target_pcb.pid.0 == caller_pid;
+    let is_allowed = is_itself || super::signal::may_act_on(caller_pid, target_pcb.pid.0) && (caller_priv || target_pcb.euid_fast() == caller_euid);
+    if is_allowed { Ok(()) } else { Err(EPERM) }
+}
+
+/// Changes what the queue of a thread is made of: one that waits leaves it first, and comes back where it now belongs. Its
+/// processor then looks again at who should have it.
+fn change(tcb: &mut ThreadControlBlock, change: impl FnOnce(&mut ThreadControlBlock)) {
+    let cpu = tcb.current_cpu();
+    let thread = core::ptr::NonNull::from(&mut *tcb);
+    {
+        // SAFETY: the processor of a thread of the registry, whose queue nobody here has locked.
+        let mut queue = unsafe { crate::scheduler::core::runqueue::run_queue(cpu) };
+        let was_waiting = queue.remove(thread);
+        change(tcb);
+        if was_waiting {
+            queue.enqueue(thread);
+        }
     }
+    tcb.request_preemption();
+    // SAFETY: scheduler per-CPU state is initialized before user syscalls run.
+    unsafe { crate::scheduler::core::switch::notify_cpu_reschedule(cpu.0 as usize) };
 }
 
 fn posix_rt_prio_from_internal(prio: crate::scheduler::core::task::Priority) -> i32 {
@@ -150,9 +156,9 @@ pub fn sys_setpriority(which: u64, who: u64, prio_val: u64, _a4: u64, _a5: u64, 
         }
         if !matches!(
             tcb.policy,
-            SchedPolicy::Fifo | SchedPolicy::RoundRobin | SchedPolicy::Deadline
+            SchedPolicy::Fifo | SchedPolicy::RoundRobin
         ) {
-            tcb.priority = new_prio;
+            change(tcb, |tcb| tcb.priority = new_prio);
         }
         Ok(0)
     }) {
@@ -183,22 +189,13 @@ pub fn sys_sched_setparam(pid: u64, param_ptr: u64, _a3: u64, _a4: u64, _a5: u64
                 if !caller_priv {
                     return Err(EPERM);
                 }
-                tcb.priority = internal_rt_prio_from_posix(param.sched_priority);
+                change(tcb, |tcb| tcb.priority = internal_rt_prio_from_posix(param.sched_priority));
             }
-            SchedPolicy::Normal
-            | SchedPolicy::Batch
-            | SchedPolicy::Idle
-            | SchedPolicy::Deadline => {
+            SchedPolicy::Normal | SchedPolicy::Batch | SchedPolicy::Idle => {
                 if param.sched_priority != 0 {
                     return Err(EINVAL);
                 }
             }
-        }
-        let target_cpu = tcb.current_cpu();
-        tcb.request_preemption();
-        // SAFETY: scheduler per-CPU state is initialized before user syscalls run.
-        unsafe {
-            crate::scheduler::core::switch::notify_cpu_reschedule(target_cpu.0 as usize);
         }
         Ok(0)
     }) {
@@ -262,38 +259,22 @@ pub fn sys_sched_setscheduler(
         return EINVAL;
     }
 
-    let requires_priv = matches!(
-        new_policy,
-        SchedPolicy::Fifo | SchedPolicy::RoundRobin | SchedPolicy::Deadline
-    );
     let (caller_pid, caller_euid, caller_priv) = caller_credentials();
-    if requires_priv && !caller_priv {
+    if is_rt_param && !caller_priv {
         return EPERM;
     }
 
     match with_target_tcb(pid, |pcb, tcb| {
         check_modify_permission(caller_pid, caller_euid, caller_priv, pcb)?;
-        tcb.policy = new_policy;
-        tcb.priority = match new_policy {
-            SchedPolicy::Fifo | SchedPolicy::RoundRobin => {
-                internal_rt_prio_from_posix(param.sched_priority)
+        change(tcb, |tcb| {
+            tcb.policy = new_policy;
+            // The others keep their `nice`: they would win one by going through `SCHED_IDLE`.
+            if is_rt_param {
+                tcb.priority = internal_rt_prio_from_posix(param.sched_priority);
+            } else if !(Priority::NORMAL_MAX.0..=Priority::NORMAL_MIN.0).contains(&tcb.priority.0) {
+                tcb.priority = Priority::NORMAL_DEFAULT;
             }
-            SchedPolicy::Idle => Priority::IDLE,
-            SchedPolicy::Deadline => Priority::RT_MAX,
-            SchedPolicy::Normal | SchedPolicy::Batch => {
-                if (Priority::NORMAL_MAX.0..=Priority::NORMAL_MIN.0).contains(&tcb.priority.0) {
-                    tcb.priority
-                } else {
-                    Priority::NORMAL_DEFAULT
-                }
-            }
-        };
-        let target_cpu = tcb.current_cpu();
-        tcb.request_preemption();
-        // SAFETY: scheduler per-CPU state is initialized before user syscalls run.
-        unsafe {
-            crate::scheduler::core::switch::notify_cpu_reschedule(target_cpu.0 as usize);
-        }
+        });
         Ok(0)
     }) {
         Ok(v) => v,
@@ -321,9 +302,7 @@ pub fn sys_sched_get_priority_max(
     use crate::scheduler::core::task::SchedPolicy;
     match SchedPolicy::from_posix(policy_u64 as u32) {
         Some(SchedPolicy::Fifo | SchedPolicy::RoundRobin) => 99,
-        Some(
-            SchedPolicy::Normal | SchedPolicy::Batch | SchedPolicy::Idle | SchedPolicy::Deadline,
-        ) => 0,
+        Some(SchedPolicy::Normal | SchedPolicy::Batch | SchedPolicy::Idle) => 0,
         None => EINVAL,
     }
 }
@@ -340,9 +319,7 @@ pub fn sys_sched_get_priority_min(
     use crate::scheduler::core::task::SchedPolicy;
     match SchedPolicy::from_posix(policy_u64 as u32) {
         Some(SchedPolicy::Fifo | SchedPolicy::RoundRobin) => 1,
-        Some(
-            SchedPolicy::Normal | SchedPolicy::Batch | SchedPolicy::Idle | SchedPolicy::Deadline,
-        ) => 0,
+        Some(SchedPolicy::Normal | SchedPolicy::Batch | SchedPolicy::Idle) => 0,
         None => EINVAL,
     }
 }
@@ -368,8 +345,10 @@ pub fn sys_sched_rr_get_interval(
     let ts = SchedTimespec {
         tv_sec: 0,
         tv_nsec: match policy {
-            SchedPolicy::RoundRobin => 100_000_000,
-            _ => 0,
+            SchedPolicy::RoundRobin => crate::scheduler::policies::realtime::RR_TIMESLICE_NS as i64,
+            // It keeps the processor.
+            SchedPolicy::Fifo => 0,
+            SchedPolicy::Normal | SchedPolicy::Batch | SchedPolicy::Idle => crate::scheduler::policies::cfs::CFS_TARGET_PERIOD_NS as i64,
         },
     };
     if crate::syscall::validation::write_user_typed::<SchedTimespec>(tp_ptr, ts).is_err() {
@@ -442,7 +421,7 @@ pub fn sys_sched_yield(_a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u6
         if !tcb_ptr.is_null() {
             let tcb = &mut *tcb_ptr;
             let cpu_id = tcb.current_cpu();
-            crate::scheduler::core::switch::schedule_yield(cpu_id, tcb);
+            crate::scheduler::core::switch::schedule_yield(cpu_id, tcb, true);
         }
     }
     0

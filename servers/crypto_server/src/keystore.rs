@@ -34,32 +34,17 @@ const HANDLE_GEN_MASK: u32 = 0x00FF_FFFF;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum KeyType {
-    /// Key derived via keyed BLAKE3 KDF (generic).
-    Derived = 0,
-    /// XChaCha20-Poly1305 encryption key.
+    /// Seed of an Ed25519 key, that signs.
+    Signing = 0,
+    /// XChaCha20-Poly1305, that encrypts and decrypts.
     Encryption = 1,
-    /// BLAKE3 MAC key.
-    Mac = 2,
-    /// IPC channel key.
-    IpcChannel = 3,
-    /// KEK (Key Encryption Key).
-    Kek = 4,
-    /// ExoFS volume key.
-    Volume = 5,
-    /// Master key (never exported).
-    Master = 6,
 }
 
 impl KeyType {
     pub fn from_u8(v: u8) -> Option<Self> {
         match v {
-            0 => Some(Self::Derived),
+            0 => Some(Self::Signing),
             1 => Some(Self::Encryption),
-            2 => Some(Self::Mac),
-            3 => Some(Self::IpcChannel),
-            4 => Some(Self::Kek),
-            5 => Some(Self::Volume),
-            6 => Some(Self::Master),
             _ => None,
         }
     }
@@ -347,7 +332,7 @@ pub fn get_key(handle: u32, caller_principal: u64) -> Option<([u8; KEY_SIZE], Ke
 
     entry.usage_count.fetch_add(1, Ordering::Relaxed);
     let key_copy = entry.key;
-    let kt = KeyType::from_u8(entry.key_type).unwrap_or(KeyType::Derived);
+    let kt = KeyType::from_u8(entry.key_type)?;
     Some((key_copy, kt))
 }
 

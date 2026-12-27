@@ -109,6 +109,11 @@ impl Rights {
     /// Network administration / observation (Lens / Console).
     pub const NET_OBSERVE: Self = Self(1 << 19);
 
+    // ── Files of people ──────────────────────────────────────────────────────
+
+    /// To make a file that is not there, and nothing more: see `files.rs`.
+    pub const FILE_MAKE: Self = Self(1 << 20);
+
     // ── Useful composite fields ──────────────────────────────────────────────
 
     /// Full read/write rights without delegation.
@@ -133,8 +138,7 @@ impl Rights {
     /// Creates from raw bits — returns None if unrecognized bits present.
     #[inline(always)]
     pub const fn from_bits(bits: u32) -> Option<Self> {
-        // Accept bits 0..19 (including NET_ISSUE..NET_OBSERVE in bits 16..19)
-        if bits & !0x_000F_FFFF == 0 {
+        if bits & !0x_001F_FFFF == 0 {
             Some(Self(bits))
         } else {
             None
@@ -164,7 +168,7 @@ impl Rights {
     }
 
     /// Checks that `self` is a strict or equal subset of `parent`.
-    /// Used to validate delegation — Coq PROVED PROPERTY.
+    /// Used to validate delegation.
     #[inline(always)]
     pub const fn is_subset_of(self, parent: Rights) -> bool {
         (self.0 & !parent.0) == 0

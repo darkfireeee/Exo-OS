@@ -83,17 +83,33 @@ pub unsafe fn cleanup() {}
 
 #[cfg(all(not(test), target_arch = "x86_64"))]
 core::arch::global_asm!(
-    ".section .ltext._start,\"ax\",@progbits",
+    ".section .text._start,\"ax\",@progbits",
     ".global _start",
     ".type _start, @function",
     "_start:",
     "xor rbp, rbp",
     "mov rdi, rsp",
     "and rsp, -16",
+    // The value that the kernel has drawn for this program: no function has run with another one.
+    "mov rax, fs:[0x28]",
+    "mov [rip + {guard}], rax",
     "call {crt_start}",
     "ud2",
+    guard = sym __stack_chk_guard,
     crt_start = sym __exo_crt_start,
 );
+
+/// Between the arrays of a function and its return address (`-Z stack-protector=strong`).
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+pub static __stack_chk_guard: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// A function has written past an array of its stack: nothing of this program can be trusted, not even to say it.
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+pub extern "C" fn __stack_chk_fail() -> ! {
+    core::intrinsics::abort()
+}
 
 #[cfg(not(test))]
 unsafe extern "C" fn __exo_crt_start(initial_sp: *const usize) -> ! {
@@ -102,7 +118,7 @@ unsafe extern "C" fn __exo_crt_start(initial_sp: *const usize) -> ! {
     }
 
     unsafe {
-        runtime::self_relocate_static_pie(initial_sp);
+        runtime::settle(initial_sp);
     }
     let (argc, argv, envp) = unsafe { runtime::exo_rt_init_from_stack(initial_sp) };
     unsafe {

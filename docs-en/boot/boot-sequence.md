@@ -85,16 +85,14 @@ Implemented in `kernel/src/arch/x86_64/boot/early_init.rs` (called from `kernel/
 
 | Phase | Subsystems Initialized | Key Invariants / Notes |
 |-------|------------------------|------------------------|
-| **2a** | `memory::physical::frame::emergency_pool::init()` | **Must run first** (RULE `EMERGENCY-01`) |
 | **2b** | `memory::heap::allocator::hybrid::init()`, `init_lapic_fixmap_post_memory()` | Prints `MEMORY` OK |
 | **2c** | `arch::x86_64::time::time_init()` | HPET + TSC calibration + ktime seqlock; prints `TIME` OK |
 | **2d** | `drivers::init()` | IOMMU queues + kernel notifications; prints `DRIVERS` OK |
 | **2e** | `security::exoseal::exoseal_boot_phase0()` | Pre-scheduler ExoSeal/ExoCage (`CORR-82` / `S-03`); prints `EXOSEAL0` OK |
-| **2f** | `process::resource::cgroup::init()` | Root cgroup **before** scheduler runqueues (`CORR-77`) |
 | **3 / 3b / 3c** | `scheduler::init()`, `init_percpu()`, `publish_current_boot_idle()`, `bind_boot_idle_threads()`, `register_addr_space_cloner(&KERNEL_AS_CLONER)` | BSP + AP idle threads bound; prints `SCHEDULER` OK |
 | **4** | `process::init()` | Runs with IRQs saved/restored; prints `PROCESS` OK |
 | **5 / 5b** | `security::security_init()`, `init_futex_seed()`, `start_integrity_monitor()`, `exophoenix::stage0::stage0_init_all_steps(true)` | Security initialized **before** IPC; Stage 0 IOMMU blocking domain; prints `SECURITY` and `STAGE0` OK |
-| **6** | `ipc::ring::spsc::init_spsc_rings()`, allocate 1 MiB SHM pool (`order = 8`), `ipc::ipc_init()`, install scheduler & VMM SHM hooks | Prints `IPC` OK |
+| **6** | `ipc::ipc_init()`: the registry of endpoint names | Prints `IPC` OK |
 | **7** | `fs::exofs::exofs_init()`, `exophoenix::forge::seed_kernel_a_image_blob()`, register `EXO_ELF_LOADER` & `FileFaultProvider`, `fs_bridge_init()`, `net_bridge_preinit()` | Prints `FS` OK |
 | **8** | `exophoenix::golden_mirror::init_golden_mirror()` | Seals the ExoPhoenix reference copy **before** any user process; prints `PHOENIX MIRROR` OK only if complete |
 
@@ -107,7 +105,7 @@ Implemented in `kernel/src/arch/x86_64/boot/early_init.rs` (called from `kernel/
 After `kernel_init()` completes, `kernel_main()` calls `kernel::userspace_boot::boot_userspace()`:
 
 - Loads `/sbin/exo-init-server` from the root ExoFS disk.
-- `/lib/ld-exo.so` (`loader/src/`: `entry.rs`, `elf/`, `dynamic_linker/`, `security/`, `alloc_mmap.rs`, `syscall.rs`) handles dynamic linking, relocation application, TLS setup, and security/capability checks before transferring control to PID 1.
+- `/lib/ld-exo.so` (`loader/src/`: `entry.rs`, `elf/`, `dynamic_linker/`, `security/`, `syscall.rs`) handles dynamic linking, relocation application, TLS setup, and security/capability checks before transferring control to PID 1.
 - On the BSP, `kernel_main()` finishes by entering `kernel::arch::x86_64::run_scheduler_idle()` (or triggering the self-destruct test when compiled with `--cfg exophoenix_resurrection_test`).
 
 ---
@@ -120,34 +118,33 @@ After `kernel_init()` completes, `kernel_main()` calls `kernel::userspace_boot::
 - A service is marked ready when `kill(pid, 0) == 0` **and** its IPC endpoint is registered (`SYS_IPC_LOOKUP > 0`).
 - Wave polling runs every `5 ms`, with per-service readiness timeouts and a `5_000 ms` late-ready grace period before `SIGKILL` + `wait4`. Global graph stall timeout is `300_000 ms`.
 - If a non-critical service exits/dies, it satisfies downstream waiters that depend on it.
-- `PHX-03` (`verify_binary_integrity`) validates the ELF64 header and computes/seals a BLAKE3 digest on first observation for Stratum 1 binaries (`ipc_router`, `memory_server`, `vfs_server`, `crypto_server`, `device_server`, `fb_server`, `init_server`, `exo_shield`).
+- `PHX-03` (`verify_binary_integrity`) validates the ELF64 header and computes/seals a BLAKE3 digest on first observation for Stratum 1 binaries (`memory_server`, `vfs_server`, `crypto_server`, `device_server`, `fb_server`, `init_server`, `exo_shield`).
 
 ### Effective Dependency Waves (from `service_table.rs`)
 
-> **Doc vs. Code Note**: `BOOT_SEQUENCE_STRATA.md` listed 18 services with older names (`ipc_broker`, `ahci_server`, `nvme_server`, `fat_server`). The actual `CANONICAL_SERVICES` table contains **20** services (`SERVICE_COUNT = 20`) and includes `fb_server`, `ps2_driver`, `e1000_driver`, `virtio_net_driver`, `loopback_driver`, and `exo_compositor`. Note also that `STRATA-SEC-01` is enforced: `exosh` explicitly depends on `exo_shield`.
+> **Doc vs. Code Note**: `BOOT_SEQUENCE_STRATA.md` listed 18 services with older names. The actual `CANONICAL_SERVICES` table contains **20** services (`SERVICE_COUNT = 20`) and includes `fb_server`, `ps2_driver`, `e1000_driver`, `virtio_net_driver`, `loopback_driver`, and `exo_compositor`. Note also that `STRATA-SEC-01` is enforced: `exosh` explicitly depends on `exo_shield`.
 
 | Wave | Service | Binary | Critical | Timeout | Required Dependencies | Optional Dependencies |
 |------|---------|--------|----------|---------|-----------------------|-----------------------|
-| **0** | `ipc_router` | `/sbin/exo-ipc-router` | Yes | 15 s | *(none)* | — |
-| **1** | `memory_server` | `/sbin/exo-memory-server` | Yes | 15 s | `ipc_router` | — |
-| **1** | `loopback_driver` | `/sbin/exo-loopback-driver` | No | 15 s | `ipc_router` | — |
-| **2** | `vfs_server` | `/sbin/exo-vfs-server` | Yes | 30 s | `ipc_router`, `memory_server` | — |
-| **2** | `device_server` | `/sbin/exo-device-server` | Yes | 20 s | `ipc_router`, `memory_server` | — |
-| **2** | `scheduler_server` | `/sbin/exo-scheduler-server` | No | 20 s | `ipc_router`, `memory_server` | — |
-| **3** | `crypto_server` | `/sbin/exo-crypto-server` | Yes | 90 s | `ipc_router`, `vfs_server` | — |
-| **3** | `input_server` | `/sbin/exo-input-server` | Yes | 20 s | `ipc_router`, `device_server` | — |
-| **3** | `fb_server` | `/sbin/exo-fb-server` | Yes | 20 s | `ipc_router`, `device_server` | — |
-| **3** | `virtio_drivers` | `/sbin/exo-virtio-drivers` | No | 20 s | `ipc_router`, `device_server` | — |
-| **3** | `e1000_driver` | `/sbin/exo-e1000-driver` | No | 20 s | `ipc_router`, `device_server` | — |
-| **3** | `virtio_net_driver` | `/sbin/exo-virtio-net-driver` | No | 20 s | `ipc_router`, `device_server` | — |
-| **3** | `audio_server` | `/sbin/exo-audio-server` | No | 20 s | `ipc_router`, `device_server` | — |
-| **3** | `usb_server` | `/sbin/exo-usb-server` | No | 20 s | `ipc_router`, `device_server` | — |
-| **3** | `network_server` | `/sbin/exo-network-server` | No | 60 s | `ipc_router`, `vfs_server`, `device_server` | `e1000_driver`, `virtio_net_driver`, `loopback_driver` |
-| **4** | `tty_server` | `/sbin/exo-tty-server` | Yes | 30 s | `ipc_router`, `input_server`, `fb_server`, `vfs_server` | — |
-| **4** | `exo_compositor` | `/sbin/exo-compositor` | No | 30 s | `ipc_router`, `fb_server`, `vfs_server` | — |
-| **4b** | `ps2_driver` | `/sbin/exo-ps2-input` | Yes | 20 s | `ipc_router`, `device_server`, `input_server`, `tty_server` | — |
-| **5** | `exo_shield` | `/sbin/exo-shield` | Yes | 90 s | `ipc_router`, `memory_server`, `vfs_server`, `crypto_server`, `device_server`, `input_server`, `fb_server`, `tty_server`, `ps2_driver` | `virtio_drivers`, `network_server`, `scheduler_server` |
-| **6** | `exosh` | `/bin/exosh` | No | 30 s | `ipc_router`, `tty_server`, `ps2_driver`, `vfs_server`, `exo_shield` | — |
+| **1** | `memory_server` | `/sbin/exo-memory-server` | Yes | 15 s | *(none)* | — |
+| **1** | `loopback_driver` | `/sbin/exo-loopback-driver` | No | 15 s | *(none)* | — |
+| **2** | `vfs_server` | `/sbin/exo-vfs-server` | Yes | 30 s | `memory_server` | — |
+| **2** | `device_server` | `/sbin/exo-device-server` | Yes | 20 s | `memory_server` | — |
+| **2** | `scheduler_server` | `/sbin/exo-scheduler-server` | No | 20 s | `memory_server` | — |
+| **3** | `crypto_server` | `/sbin/exo-crypto-server` | Yes | 90 s | `vfs_server` | — |
+| **3** | `input_server` | `/sbin/exo-input-server` | Yes | 20 s | `device_server` | — |
+| **3** | `fb_server` | `/sbin/exo-fb-server` | Yes | 20 s | `device_server` | — |
+| **3** | `virtio_drivers` | `/sbin/exo-virtio-drivers` | No | 20 s | `device_server` | — |
+| **3** | `e1000_driver` | `/sbin/exo-e1000-driver` | No | 20 s | `device_server` | — |
+| **3** | `virtio_net_driver` | `/sbin/exo-virtio-net-driver` | No | 20 s | `device_server` | — |
+| **3** | `audio_server` | `/sbin/exo-audio-server` | No | 20 s | `device_server` | — |
+| **3** | `usb_server` | `/sbin/exo-usb-server` | No | 20 s | `device_server` | — |
+| **3** | `network_server` | `/sbin/exo-network-server` | No | 60 s | `vfs_server`, `device_server` | `e1000_driver`, `virtio_net_driver`, `loopback_driver` |
+| **4** | `tty_server` | `/sbin/exo-tty-server` | Yes | 30 s | `input_server`, `fb_server`, `vfs_server` | — |
+| **4** | `exo_compositor` | `/sbin/exo-compositor` | No | 30 s | `fb_server`, `vfs_server` | — |
+| **4b** | `ps2_driver` | `/sbin/exo-ps2-input` | Yes | 20 s | `device_server`, `input_server`, `tty_server` | — |
+| **5** | `exo_shield` | `/sbin/exo-shield` | Yes | 90 s | `memory_server`, `vfs_server`, `crypto_server`, `device_server`, `input_server`, `fb_server`, `tty_server`, `ps2_driver` | `virtio_drivers`, `network_server`, `scheduler_server` |
+| **6** | `exosh` | `/bin/exosh` | No | 30 s | `tty_server`, `ps2_driver`, `vfs_server`, `exo_shield` | — |
 
 *(Console quiet mode is enabled automatically once `tty_server` or `exosh` becomes ready so boot logs do not corrupt the interactive console.)*
 
@@ -158,7 +155,5 @@ After `kernel_init()` completes, `kernel_main()` calls `kernel::userspace_boot::
 1. **Tamper rejection before loading** (`BOOT-02`): `exo-verity` runs before ELF segment loading in both UEFI and BIOS paths; tampered images always panic.
 2. **Entropy before the kernel** (`BOOT-05` / `BOOT-07`): the kernel gets 64 bytes of entropy, and draws its virtual address with them.
 3. **No Boot Services after `ExitBootServices`** (`BOOT-06`): Page table pool is allocated before exit; tables are built after exit.
-4. **`EmergencyPool` first** (`EMERGENCY-01`): Initialized before heap/SLUB allocators.
-5. **`cgroup::init()` before runqueues** (`CORR-77`): Executed in Phase 2f before Phase 3 scheduler initialization.
-6. **Security before IPC**: Phase 5 completes before Phase 6 IPC ring/SHM setup.
-7. **`exo_shield` before `exosh`** (`STRATA-SEC-01`): `exosh` cannot start until `exo_shield` has registered its IPC endpoint (Wave 5 → Wave 6).
+4. **Security before IPC**: Phase 5 completes before Phase 6.
+5. **`exo_shield` before `exosh`** (`STRATA-SEC-01`): `exosh` cannot start until `exo_shield` has registered its IPC endpoint (Wave 5 → Wave 6).

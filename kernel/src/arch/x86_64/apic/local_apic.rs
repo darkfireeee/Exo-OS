@@ -36,18 +36,9 @@ fn lapic_uses_fixmap() -> bool {
 // ── LAPIC Register Offsets ───────────────────────────────────────────────────
 
 pub const LAPIC_ID: u32 = 0x020; // LAPIC ID
-pub const LAPIC_VER: u32 = 0x030; // Version
 pub const LAPIC_TPR: u32 = 0x080; // Task Priority Register
-pub const LAPIC_APR: u32 = 0x090; // Arbitration Priority Register
-pub const LAPIC_PPR: u32 = 0x0A0; // Processor Priority Register
 pub const LAPIC_EOI: u32 = 0x0B0; // End Of Interrupt
-pub const LAPIC_RRD: u32 = 0x0C0; // Remote Read Register
-pub const LAPIC_LDR: u32 = 0x0D0; // Logical Destination Register
-pub const LAPIC_DFR: u32 = 0x0E0; // Destination Format Register
 pub const LAPIC_SIVR: u32 = 0x0F0; // Spurious Interrupt Vector Register
-pub const LAPIC_ISR0: u32 = 0x100; // In-Service Register [0..7] x 0x10
-pub const LAPIC_TMR0: u32 = 0x180; // Trigger Mode Register
-pub const LAPIC_IRR0: u32 = 0x200; // Interrupt Request Register
 pub const LAPIC_ESR: u32 = 0x280; // Error Status Register
 pub const LAPIC_LVT_CMCI: u32 = 0x2F0; // LVT CMCI
 pub const LAPIC_ICR_LOW: u32 = 0x300; // Interrupt Command Register (low)
@@ -65,12 +56,10 @@ pub const LAPIC_TIMER_DCR: u32 = 0x3E0; // Timer Divide Configuration
 // ── SIVR Register Bits ────────────────────────────────────────────────────────
 
 pub const SIVR_APIC_ENABLE: u32 = 1 << 8;
-pub const SIVR_FOCUS_DISABLE: u32 = 1 << 9;
 
 // ── Timer modes (bits 17:18 of LVT_TIMER) ─────────────────────────────────────
 
 pub const TIMER_MODE_ONESHOT: u32 = 0b00 << 17;
-pub const TIMER_MODE_PERIODIC: u32 = 0b01 << 17;
 pub const TIMER_MODE_TSC_DEADLINE: u32 = 0b10 << 17;
 
 // ── ICR delivery modes ────────────────────────────────────────────────────────
@@ -81,7 +70,6 @@ pub const ICR_DM_INIT: u32 = 0b101 << 8;
 pub const ICR_DM_STARTUP: u32 = 0b110 << 8;
 
 pub const ICR_DEST_SELF: u32 = 0b01 << 18;
-pub const ICR_DEST_ALL: u32 = 0b10 << 18;
 pub const ICR_DEST_OTHER: u32 = 0b11 << 18;
 
 pub const ICR_LEVEL_ASSERT: u32 = 1 << 14;
@@ -150,8 +138,6 @@ pub fn lapic_write(reg: u32, val: u32) {
 // ── MSR IA32_APICBASE ─────────────────────────────────────────────────────────
 
 const MSR_IA32_APICBASE: u32 = 0x001B;
-#[allow(dead_code)]
-const APICBASE_BSP: u64 = 1 << 8;
 const APICBASE_EXTD: u64 = 1 << 10; // x2APIC
 const APICBASE_ENABLE: u64 = 1 << 11;
 const APICBASE_ADDR_MASK: u64 = 0xFFFF_FFFF_F000;
@@ -511,14 +497,3 @@ static TIMER_TICKS_PER_US: AtomicU32 = AtomicU32::new(0);
 static TIMER_TICKSPER_MS: AtomicU32 = AtomicU32::new(0);
 static TIMER_CALIBRATED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
-
-/// LAPIC timer frequency in ticks/µs (after calibration)
-pub fn lapic_timer_freq_us() -> u32 {
-    TIMER_TICKS_PER_US.load(Ordering::Relaxed)
-}
-pub fn lapic_timer_freq_ms() -> u32 {
-    TIMER_TICKSPER_MS.load(Ordering::Relaxed)
-}
-pub fn lapic_timer_calibrated() -> bool {
-    TIMER_CALIBRATED.load(Ordering::Relaxed)
-}

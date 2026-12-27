@@ -14,7 +14,7 @@ This document enforces the **Code = Only Truth** policy for **Exo-OS**. Every te
 | Minimal-TCB microkernel | **Hybrid Rust kernel** (about `174,000` non-blank, non-comment lines across `743` non-test `.rs` files in `kernel/src/`; `185,000` across `776` total `.rs` files; release binary `~31.8 MiB`). |
 | Hardware Ring 1 servers | **Logical Stratum 1** — system servers execute in hardware **DPL 3 / Ring 3** via `GDT_USER_CS64` / `GDT_USER_DS` (`kernel/src/arch/x86_64/gdt.rs:42-43`). |
 | 23–30 ms switch, `O(1)`, seamless network | Nominal switch **`~10–12 ms`** (KVM), post-fault resurrection (`COLD_RESPAWN`) **`74–169 ms`**, TCP loopback reconvergence **`~354 ms`**; BLAKE3 verification (`4.10 MiB` uncached) is **bounded**, not `O(1)`. |
-| TLS 1.3 / mTLS termination | X.509 TLS 1.3 client and server run in the application (`libs/exo-tls-client`), with a signed root store. No mTLS, and no production certificate issuance. Servers still talk to each other over the internal **`ExoIPC-KX`** protocol. |
+| TLS 1.3 / mTLS termination | X.509 TLS 1.3 client and server run in the application (`libs/exo-tls-client`), with a signed root store. No mTLS, and no production certificate issuance. Servers talk to each other through the kernel, that says who sends each message. |
 | 565 M formally verified states | **12 core TLA+ specification modules** (plus stress/composition variants); full composition simulated via **Monte Carlo (`565,076,967` states, `0` violations)** — **not** a formal proof of the Rust binary. |
 | 100% Rust | **`pure` profile** ships without `libc`/`musl` (Rust + required hardware assembly); **`compat` profile** is kept separate and confined. |
 
@@ -37,10 +37,10 @@ This document enforces the **Code = Only Truth** policy for **Exo-OS**. Every te
 | **TCP loopback reconvergence after switch** | — | ✅ `~354 ms` (client reconnect) | — | — | [`docs/EXOPHOENIX_BENCHMARK.md`](docs/EXOPHOENIX_BENCHMARK.md), `servers/network_server/` |
 | **In-SSR TCP session survival** | — | — | — | ❌ Rejected (`TcpStateStore` `386 KiB` > `64 KiB` SSR) | `servers/network_server/src/tcp_store.rs`, `transient_drain.rs` |
 | **BLAKE3 kernel integrity check (`4.10 MiB`)** | — | ✅ Bounded cost (not `O(1)`) | — | — | `kernel/src/exophoenix/golden_mirror.rs` |
-| **External wire-PCAP TCP 64 KiB + UDP + ExoPhoenix E2E (`--net-vtd-e2e`)** | — | ✅ QEMU TCG + `intel-iommu` (`virtio-net` & `e1000`, 3 phases `pre`/`post_soft`/`post_cold` `NET_PID` respawn + Bus 5: `209,088 B` TCP + `48` UDP/run, `662–670` PCAP frames, `0` VT-d faults) | — | 100-cycle TAP soak (`make demo-phoenix-net`) pending | `servers/network_server/`, `drivers/network/{virtio_net,e1000}`, `tests/exo-compliance/src/phoenix_qualification.rs` |
+| **External wire-PCAP TCP 64 KiB + UDP + ExoPhoenix E2E (`--net-vtd-e2e`)** | — | ✅ QEMU TCG + `intel-iommu` (`virtio-net` & `e1000`, 3 phases `pre`/`post_soft`/`post_cold` `NET_PID` respawn + Bus 5: `209,088 B` TCP + `48` UDP/run, `662–670` PCAP frames, `0` VT-d faults) | — | 100-cycle TAP soak (`make demo-phoenix-net`) pending | `servers/network_server/`, `drivers/network/{virtio_net,e1000}`, `tests/exo-compliance/src/phoenix_qualification/` |
 | **Hardware isolation of system servers (DPL 3)** | — | ✅ (`GDT_USER_CS64`/`DS`) | `CapTokens.tla` | — | `kernel/src/arch/x86_64/gdt.rs:42-43` |
-| **Intel VT-d DMAR trap on QEMU `edu` (`0x1234:0x11e8`)** | — | ✅ (`F7`, `hw_dmar_fault_trapped=1`) | `IommuQueue.tla` (`34,790` states) | — | `kernel/src/memory/dma/iommu/intel_vtd.rs`, `make qemu-phoenix-kvm` |
-| **Strict VT-d translated NIC domain (`NetGrant`) & ACPI `RMRR`** | — | ✅ QEMU TCG + `intel-iommu` (`F7` 5/5 vectors on 6 configs: `virtio-net` & `e1000` × 3-lvl, 4-lvl+`ECAP.SC=1`, PCI Bus 5 `sid=0x0500` — V1 Kernel A `0x06`, V2 SSR `0x06`, V3 RX-WO read `0x06`, V4 TX-RO write `0x05` + 4 KiB canary intact, V5 post-unmap IOTLB UAF `0x06`; `RMRR`/multi-DRHD/IOVA-pool host-tested) | `IommuQueue.tla` | Bare-metal `BM-02` (real ACPI `RMRR`) pending | `kernel/src/memory/dma/iommu/{intel_vtd.rs,domain.rs,page_table.rs}`, `kernel/src/memory/dma/core/mapping.rs`, `kernel/src/security/exoseal.rs`, `kernel/src/exophoenix/fault_inject.rs` |
+| **Intel VT-d DMAR trap on QEMU `edu` (`0x1234:0x11e8`)** | — | ✅ (`F7`, `hw_dmar_fault_trapped=1`) | `IommuQueue.tla` (`34,790` states) | — | `kernel/src/memory/dma/iommu/intel_vtd/`, `make qemu-phoenix-kvm` |
+| **Strict VT-d translated NIC domain (`NetGrant`) & ACPI `RMRR`** | — | ✅ QEMU TCG + `intel-iommu` (`F7` 5/5 vectors on 6 configs: `virtio-net` & `e1000` × 3-lvl, 4-lvl+`ECAP.SC=1`, PCI Bus 5 `sid=0x0500` — V1 Kernel A `0x06`, V2 SSR `0x06`, V3 RX-WO read `0x06`, V4 TX-RO write `0x05` + 4 KiB canary intact, V5 post-unmap IOTLB UAF `0x06`; `RMRR`/multi-DRHD/IOVA-pool host-tested) | `IommuQueue.tla` | Bare-metal `BM-02` (real ACPI `RMRR`) pending | `kernel/src/memory/dma/iommu/{intel_vtd/,domain.rs,page_table.rs}`, `kernel/src/memory/dma/core/mapping.rs`, `kernel/src/security/exoseal.rs`, `kernel/src/exophoenix/fault_inject/` |
 | **First bare-metal boot verification (`F10`)** | — | — | — | ❌ Pending (Phase 3) | [`docs/HARDWARE_COMPATIBILITY.md`](docs/HARDWARE_COMPATIBILITY.md) |
 | **SMP boot sequence (18 steps)** | — | ✅ QEMU/KVM | `SmpBoot.tla` (`481` states) | — | `docs/Exo-OS-TLA+/SmpBoot.tla` |
 | **IRQ routing & atomic invariants** | — | ✅ (`F8` storm soak) | `IrqRouting.tla` (`524,288` states) | — | `docs/Exo-OS-TLA+/IrqRouting.tla` |
@@ -58,7 +58,6 @@ This document enforces the **Code = Only Truth** policy for **Exo-OS**. Every te
 | **Confined network appliance (Phase 2)** | — | — | — | ❌ Deferred | Deferred until external demo & bare-metal `F10` |
 | **Signed A/B OTA updates & CVE process** | — | — | — | ❌ Not implemented | Out of scope for research platform (`SECURITY.md`) |
 | **33 `std`-powered coreutils binaries** | — | ✅ Built for `x86_64-unknown-exo` | — | — | `ls userspace/apps/coreutils/src/bin/` |
-| **122-route IPC policy mirror (`ipc_policy` ↔ `exocordon`)** | — | ✅ Host audit (`0` diffs) | — | — | `python3 tools/check_ipc_policy_mirror.py` |
 | **Static audit suite (8 Python gates + Semgrep)** | — | ✅ Host/CI (`0` errors, `0` warnings) | — | — | `.github/workflows/audit.yml` (`audit-constants`, `semgrep`) |
 | **Locked compilation across all 6 Cargo workspaces** | — | ✅ Host/CI (`31/31` locked checks) | — | — | `.github/workflows/audit.yml` (`cargo-check`) |
 | **`cargo-deny` supply-chain gate (`0.22.2`)** | — | ✅ Host/CI (`advisories/bans/licenses/sources ok`) | — | — | `cargo deny --manifest-path ./Cargo.toml --all-features check all` |
@@ -88,7 +87,6 @@ Run inside Linux / **WSL2** from the repository root:
 python3 tools/audit_constants.py --fail-on-warn
 python3 tools/check_service_order.py
 python3 tools/check_phoenix_strata.py
-python3 tools/check_ipc_policy_mirror.py
 python3 tools/check_abi_sync.py
 python3 tools/check_crate_dag.py
 python3 tools/check_arch_asm_border.py

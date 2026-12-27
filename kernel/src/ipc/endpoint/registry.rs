@@ -21,7 +21,7 @@
 use crate::ipc::core::constants::{MAX_ENDPOINTS, MAX_ENDPOINT_NAME_LEN};
 use crate::ipc::core::types::{EndpointId, IpcError};
 use crate::scheduler::sync::spinlock::SpinLock;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 64-bit FNV-1a Hash
@@ -91,18 +91,6 @@ impl RegistryEntry {
     #[inline(always)]
     fn is_empty(&self) -> bool {
         self.hash == Self::EMPTY
-    }
-
-    #[inline(always)]
-    #[allow(dead_code)]
-    fn is_tombstone(&self) -> bool {
-        self.hash == Self::TOMBSTONE
-    }
-
-    #[inline(always)]
-    #[allow(dead_code)]
-    fn is_occupied(&self) -> bool {
-        self.hash != Self::EMPTY && self.hash != Self::TOMBSTONE
     }
 }
 
@@ -261,12 +249,6 @@ impl RegistryInner {
         }
         false
     }
-
-    /// Returns number of registered endpoints.
-    #[inline(always)]
-    fn count(&self) -> usize {
-        self.count
-    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -279,18 +261,12 @@ impl RegistryInner {
 /// Lookup via FNV-1a hash on ASCII name.
 pub struct NamedEndpointRegistry {
     inner: SpinLock<RegistryInner>,
-    /// Total lookup counter (instrumentation).
-    lookup_count: AtomicU64,
-    /// Total insertion counter.
-    insert_count: AtomicU64,
 }
 
 impl NamedEndpointRegistry {
     pub const fn new() -> Self {
         Self {
             inner: SpinLock::new(RegistryInner::new()),
-            lookup_count: AtomicU64::new(0),
-            insert_count: AtomicU64::new(0),
         }
     }
 
@@ -301,9 +277,7 @@ impl NamedEndpointRegistry {
         }
         let hash = fnv1a(name);
         let mut inner = self.inner.lock();
-        inner.insert(name, hash, ep_id.get())?;
-        self.insert_count.fetch_add(1, Ordering::Relaxed);
-        Ok(())
+        inner.insert(name, hash, ep_id.get())
     }
 
     /// Looks up an endpoint by name.
@@ -311,7 +285,6 @@ impl NamedEndpointRegistry {
         if name.is_empty() || name.len() >= crate::ipc::core::MAX_ENDPOINT_NAME_LEN {
             return None;
         }
-        self.lookup_count.fetch_add(1, Ordering::Relaxed);
         let hash = fnv1a(name);
         let inner = self.inner.lock();
         inner.lookup(name, hash).and_then(EndpointId::new)
@@ -331,17 +304,6 @@ impl NamedEndpointRegistry {
     pub fn unregister_by_endpoint(&self, ep_id: EndpointId) -> bool {
         let mut inner = self.inner.lock();
         inner.remove_by_endpoint(ep_id.get())
-    }
-
-    /// Returns number of registered endpoints.
-    pub fn count(&self) -> usize {
-        let inner = self.inner.lock();
-        inner.count()
-    }
-
-    /// Lookup statistics.
-    pub fn lookup_count(&self) -> u64 {
-        self.lookup_count.load(Ordering::Relaxed)
     }
 }
 

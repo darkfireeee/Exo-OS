@@ -21,7 +21,6 @@ pub mod sync;
 // ktime_get_ns() calls `super::percpu::tsc_offset(coreid as usize)`.
 // Real storage is in ktime::TSC_OFFSETS (atomic array).
 pub use super::ktime::tsc_offset;
-pub use super::ktime::tsc_offset_valid;
 
 // Public re-exports for SMP boot usage.
-pub use sync::{ap_sync_tsc_response, init_bsp_percpu, measure_tsc_offset_for_ap, tsc_synced};
+pub use sync::init_bsp_percpu;

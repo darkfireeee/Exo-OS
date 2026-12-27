@@ -1,14 +1,11 @@
 use super::support::{
-    close_fd, install_mock_disk, open_path, open_path_atomic, open_rdwr, read_at, readdir_fd,
-    reset_state, write_at,
+    close_fd, install_mock_disk, open_path, open_path_atomic, open_rdwr, read_at, reset_state,
+    write_at,
 };
 use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
-use crate::fs::exofs::core::{BlobId, ObjectId};
-use crate::fs::exofs::path::path_component::validate_component;
-use crate::fs::exofs::path::path_index::{mount_secret_key, PathIndex};
 use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
 use crate::fs::exofs::syscall::object_store;
-use crate::fs::exofs::syscall::readdir::HEADER_SIZE;
+use crate::syscall::fs_bridge::DIRENT64_HEADER_SIZE as HEADER_SIZE;
 use std::string::String;
 use std::vec::Vec;
 
@@ -145,7 +142,7 @@ fn open_by_path_accepts_canonical_aliases_and_reloads_persisted_content() {
     let alias_path = "/tier4/open-by-path//canonical/./file";
     let payload = make_payload(0x7B, 777);
 
-    let fd = open_path_atomic(alias_path, open_flags::O_RDWR);
+    let fd = open_path_atomic(alias_path, open_flags::O_RDWR | open_flags::O_CREAT);
     assert_eq!(write_at(fd, &payload, 0), payload.len());
     close_fd(fd);
 
@@ -163,43 +160,36 @@ fn open_by_path_accepts_canonical_aliases_and_reloads_persisted_content() {
 
 #[test]
 fn readdir_reads_path_index_from_disk_after_cache_flush() {
+    use crate::syscall::fs_bridge::{fs_bridge_init, fs_close, fs_getdents64, fs_mkdir, fs_open};
+    const PID: u32 = 7;
+
     reset_state();
     let _disk = install_mock_disk(512, 8192);
+    // SAFETY: the test owns the bridge.
+    unsafe { fs_bridge_init() };
 
-    let dir_path = "/tier4/readdir/persisted";
-    let dir_blob_id = BlobId::from_bytes_blake3(dir_path.as_bytes());
-    let mut index = PathIndex::new_with_key(ObjectId([0u8; 32]), mount_secret_key());
-    if let Err(err) = index.insert(
-        &ok(validate_component(b"alpha.txt")),
-        ObjectId([0x11; 32]),
-        8,
-    ) {
-        panic!("insert alpha failed: {err:?}");
+    fs_mkdir(b"/tier4", 0o755, PID).unwrap();
+    fs_mkdir(b"/tier4/nested", 0o755, PID).unwrap();
+    let flags = open_flags::O_CREAT | open_flags::O_WRONLY;
+    let file = fs_open(b"/tier4/alpha.txt", flags, 0o644, PID).unwrap() as u32;
+    fs_close(file, PID).unwrap();
+    for blob in BLOB_CACHE.list_keys().unwrap() {
+        let data = BLOB_CACHE.get(&blob).unwrap();
+        assert!(object_store::persist_blob_data_if_disk(blob, &data, true).unwrap());
     }
-    if let Err(err) = index.insert(&ok(validate_component(b"nested")), ObjectId([0x22; 32]), 4) {
-        panic!("insert nested failed: {err:?}");
-    }
-    let serialized = ok(index.serialize());
-    let persisted = match object_store::persist_blob_data_if_disk(dir_blob_id, &serialized, true) {
-        Ok(value) => value,
-        Err(err) => panic!("persist dir blob failed: {err:?}"),
-    };
-    assert!(persisted);
 
-    let _ = BLOB_CACHE.flush_all();
+    BLOB_CACHE.flush_all_force();
     OBJECT_TABLE.reset_all();
 
-    let fd = open_path_atomic(dir_path, open_flags::O_RDONLY);
-    let dirents = readdir_fd(fd, 2048);
-    close_fd(fd);
+    let fd = fs_open(b"/tier4", open_flags::O_RDONLY, 0, PID).unwrap() as u32;
+    let mut dirents = alloc::vec![0u8; 2048];
+    let used = fs_getdents64(fd, dirents.as_mut_ptr() as u64, dirents.len(), PID).unwrap() as usize;
+    dirents.truncate(used);
+    fs_close(fd, PID).unwrap();
 
     let parsed = parse_dirent_names(&dirents);
-    assert!(parsed
-        .iter()
-        .any(|(name, kind)| name == "alpha.txt" && *kind == 8));
-    assert!(parsed
-        .iter()
-        .any(|(name, kind)| name == "nested" && *kind == 4));
+    assert!(parsed.iter().any(|(name, kind)| name == "alpha.txt" && *kind == 8));
+    assert!(parsed.iter().any(|(name, kind)| name == "nested" && *kind == 4));
 
     reset_state();
 }

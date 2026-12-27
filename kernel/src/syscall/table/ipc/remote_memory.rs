@@ -4,85 +4,62 @@ use crate::syscall::table::common::*;
 use crate::memory::core::{phys_to_virt, PhysAddr, VirtAddr};
 use crate::process::core::pid::Pid;
 use crate::process::core::registry::PROCESS_REGISTRY;
+use crate::security::ServiceClass;
+use crate::memory::virt::vma::VmaFlags;
 use crate::syscall::numbers::*;
-use crate::syscall::validation::{copy_from_user, copy_to_user};
+use crate::syscall::validation::copy_to_user;
 
-#[allow(dead_code)]
-pub(super) fn process_name_eq(name: &[u8; 16], expected: &[u8]) -> bool {
-    let mut len = 0usize;
-    while len < name.len() && name[len] != 0 {
-        len += 1;
-    }
-    if len != expected.len() {
+/// What a server does with the memory of another program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Work {
+    Read,
+    Map,
+    Unmap,
+    Protect,
+    Share,
+}
+
+/// True if a server of `caller` may do `work` on the memory of the program `pid`, of class `target`.
+///
+/// The display server grants surfaces to programs and reads them; the memory server manages the regions that they
+/// ask it for. Nobody touches `init`, nor the servers that keep the system safe.
+fn may(caller: ServiceClass, work: Work, pid: u32, target: ServiceClass) -> bool {
+    use ServiceClass::{CryptoServer, ExoShield, FbServer, InitServer, MemoryServer, NetPolicyServer};
+    if pid == 1 || matches!(target, InitServer | CryptoServer | ExoShield | NetPolicyServer) {
         return false;
     }
-    let mut i = 0usize;
-    while i < len {
-        if name[i] != expected[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
-fn caller_can_manage_target_memory(caller_pid: u32) -> bool {
-    if caller_pid == 1 {
-        return true;
-    }
-    match PROCESS_REGISTRY.find_by_pid(Pid(caller_pid)) {
-        Some(pcb) => {
-            // T9-003 FIX: Strict authentication — must be a direct child of init (PID 1),
-            // root (euid 0) AND have the reserved service class verified.
-            if pcb.ppid().0 != 1 || pcb.creds.lock().euid != 0 {
-                return false;
-            }
-            let class = crate::security::service_class_of(Pid(caller_pid));
-            class == crate::security::ServiceClass::MemoryServer
-                || class == crate::security::ServiceClass::FbServer
-        }
-        None => false,
+    match work {
+        Work::Read => caller == FbServer,
+        Work::Map | Work::Unmap => matches!(caller, MemoryServer | FbServer),
+        Work::Protect | Work::Share => caller == MemoryServer,
     }
 }
 
-fn caller_can_read_target_memory(caller_pid: u32) -> bool {
-    if caller_pid == 1 {
-        return true;
-    }
-    match PROCESS_REGISTRY.find_by_pid(Pid(caller_pid)) {
-        Some(pcb) => {
-            // T9-003 + FIX-23: Must be direct child of init (PID 1), root (euid 0),
-            // and an authorized Ring 1 service (`ExoShield` gets READ-ONLY inspection).
-            if pcb.ppid().0 != 1 || pcb.creds.lock().euid != 0 {
-                return false;
-            }
-            let class = crate::security::service_class_of(Pid(caller_pid));
-            class == crate::security::ServiceClass::MemoryServer
-                || class == crate::security::ServiceClass::VfsServer
-                || class == crate::security::ServiceClass::FbServer
-                || class == crate::security::ServiceClass::ExoShield
-        }
-        None => false,
+/// What the areas that a server makes in a program say: it only unmaps, changes and reads those.
+fn mark_of(caller: ServiceClass) -> VmaFlags {
+    match caller {
+        ServiceClass::FbServer => VmaFlags::BY_DISPLAY_SERVER,
+        _ => VmaFlags::BY_MEMORY_SERVER,
     }
 }
 
-fn caller_can_copy_target_memory(caller_pid: u32) -> bool {
-    if caller_pid == 1 {
-        return true;
+/// The memory that the caller may do `work` on, and the mark of its own areas.
+fn target(work: Work, pid: u64) -> Result<(PinnedUserAddressSpace, VmaFlags), i64> {
+    let caller = crate::security::service_class_of(Pid(current_pid_u32()));
+    let pid = checked_u32_sysarg(pid)?;
+    if !may(caller, work, pid, crate::security::service_class_of(Pid(pid))) {
+        return Err(EPERM);
     }
-    match PROCESS_REGISTRY.find_by_pid(Pid(caller_pid)) {
-        Some(pcb) => {
-            // T9-003 FIX: Write-capable remote memory copy NEVER includes ExoShield.
-            if pcb.ppid().0 != 1 || pcb.creds.lock().euid != 0 {
-                return false;
-            }
-            let class = crate::security::service_class_of(Pid(caller_pid));
-            class == crate::security::ServiceClass::MemoryServer
-                || class == crate::security::ServiceClass::VfsServer
-                || class == crate::security::ServiceClass::FbServer
-        }
-        None => false,
-    }
+    Ok((user_as_for_pid(pid)?, mark_of(caller)))
+}
+
+/// `[addr, addr + len)` as whole pages of a program.
+fn pages_of(addr: u64, len: usize) -> Result<(VirtAddr, VirtAddr), i64> {
+    const PAGE: u64 = crate::memory::core::PAGE_SIZE as u64;
+    let size = (len as u64).checked_next_multiple_of(PAGE).filter(|&size| size != 0).ok_or(EINVAL)?;
+    validate_remote_user_range(addr, len)?;
+    let end = addr.checked_add(size).filter(|_| addr.is_multiple_of(PAGE)).ok_or(EINVAL)?;
+    Ok((VirtAddr::new(addr), VirtAddr::new(end)))
 }
 
 struct PinnedUserAddressSpace {
@@ -144,7 +121,6 @@ fn validate_remote_user_range(addr: u64, len: usize) -> Result<(), i64> {
 fn remote_user_phys(
     user_as: &crate::memory::virt::UserAddressSpace,
     addr: u64,
-    write: bool,
 ) -> Result<(u64, usize), i64> {
     use crate::memory::virt::page_table::{PageTableWalker, WalkResult};
 
@@ -154,7 +130,7 @@ fn remote_user_phys(
         WalkResult::Leaf { entry, level } | WalkResult::HugePage { entry, level } => (entry, level),
         _ => return Err(EFAULT),
     };
-    if !entry.is_user() || (write && (!entry.is_writable() || entry.is_cow())) {
+    if !entry.is_user() {
         return Err(EFAULT);
     }
     let page_size = level.page_size();
@@ -182,29 +158,14 @@ pub fn sys_exo_mem_copy_from_pid(
     if flags != 0 {
         return EINVAL;
     }
-    let caller_pid = current_pid_u32();
-    if !caller_can_read_target_memory(caller_pid) {
-        return EPERM;
-    }
-    let target_pid = match checked_u32_sysarg(target_pid) {
-        Ok(v) => v,
-        Err(e) => return e,
+    let (user_as, mark) = match target(Work::Read, target_pid) {
+        Ok(found) => found,
+        Err(errno) => return errno,
     };
-    // FIX-25: Enforce `PR_SET_DUMPABLE(0)` (`NO_DUMP`) on non-privileged cross-process reads.
-    if caller_pid != 1 && caller_pid != target_pid {
-        if let Some(target_pcb) = PROCESS_REGISTRY.find_by_pid(Pid(target_pid)) {
-            if !target_pcb.is_dumpable() {
-                let caller_class = crate::security::service_class_of(Pid(caller_pid));
-                if caller_class != crate::security::ServiceClass::ExoShield {
-                    return EPERM;
-                }
-                crate::security::exoledger::exo_ledger_append(
-                    crate::security::exoledger::ActionTag::Custom {
-                        tag: 0x5343_414E, // "SCAN"
-                        data: ((caller_pid as u64) << 32) | (target_pid as u64),
-                    },
-                );
-            }
+    // `PR_SET_DUMPABLE(0)`: nobody else reads this program.
+    if let Some(target_pcb) = PROCESS_REGISTRY.find_by_pid(Pid(target_pid as u32)) {
+        if !target_pcb.is_dumpable() {
+            return EPERM;
         }
     }
     let len = match checked_usize_sysarg(len) {
@@ -217,18 +178,17 @@ pub fn sys_exo_mem_copy_from_pid(
     if let Err(e) = validate_remote_user_range(local_dst, len) {
         return e;
     }
-    let user_as = match user_as_for_pid(target_pid) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-
     let mut copied = 0usize;
     let mut scratch = [0u8; 2048];
     while copied < len {
         let src = remote_src + copied as u64;
         let n = {
             let _pt_guard = user_as.lock_pt();
-            let (phys, page_avail) = match remote_user_phys(&user_as, src, false) {
+            // Only what the caller has granted to the program.
+            if user_as.with_vma(VirtAddr::new(src), |area| area.flags.contains(mark)) != Some(true) {
+                return if copied == 0 { EPERM } else { copied as i64 };
+            }
+            let (phys, page_avail) = match remote_user_phys(&user_as, src) {
                 Ok(v) => v,
                 Err(e) => return if copied == 0 { e } else { copied as i64 },
             };
@@ -249,275 +209,128 @@ pub fn sys_exo_mem_copy_from_pid(
     copied as i64
 }
 
-/// `exo_mem_copy_to_pid(target_pid, remote_dst, local_src, len, flags)`.
-pub fn sys_exo_mem_copy_to_pid(
-    target_pid: u64,
-    remote_dst: u64,
-    local_src: u64,
-    len: u64,
-    flags: u64,
-    _a6: u64,
-) -> i64 {
-    stat_inc(SYS_EXO_MEM_COPY_TO_PID);
-    if flags != 0 {
-        return EINVAL;
-    }
-    let caller_pid = current_pid_u32();
-    // FIX-23: Write access NEVER includes ExoShield (strictly read-only inspection).
-    if !caller_can_copy_target_memory(caller_pid) {
-        return EPERM;
-    }
-    let target_pid = match checked_u32_sysarg(target_pid) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let len = match checked_usize_sysarg(len) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    if let Err(e) = validate_remote_user_range(remote_dst, len) {
-        return e;
-    }
-    if let Err(e) = validate_remote_user_range(local_src, len) {
-        return e;
-    }
-    let user_as = match user_as_for_pid(target_pid) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-
-    let mut copied = 0usize;
-    let mut scratch = [0u8; 2048];
-    while copied < len {
-        let dst = remote_dst + copied as u64;
-        let max_chunk = (len - copied).min(scratch.len()).min(
-            crate::memory::core::PAGE_SIZE
-                - ((dst as usize) & (crate::memory::core::PAGE_SIZE - 1)),
-        );
-        if copy_from_user(
-            scratch.as_mut_ptr(),
-            (local_src + copied as u64) as *const u8,
-            max_chunk,
-        )
-        .is_err()
-        {
-            return if copied == 0 { EFAULT } else { copied as i64 };
-        }
-        let n = {
-            let _pt_guard = user_as.lock_pt();
-            let (phys, page_avail) = match remote_user_phys(&user_as, dst, true) {
-                Ok(v) => v,
-                Err(e) => return if copied == 0 { e } else { copied as i64 },
-            };
-            let n = max_chunk.min(page_avail);
-            let dst_ptr = phys_to_virt(PhysAddr::new(phys)).as_u64() as *mut u8;
-            // SAFETY: `remote_user_phys(..., write=true)` under `user_as.lock_pt()`
-            // guarantees a present writable user page that cannot be unmapped/protected
-            // while copying from `scratch`.
-            unsafe {
-                core::ptr::copy_nonoverlapping(scratch.as_ptr(), dst_ptr, n);
-            }
-            n
-        };
-        copied += n;
-    }
-    copied as i64
-}
-
-/// `exo_mem_map_pid(target_pid, hint, len, prot, flags)` reserved for memory_server.
-pub fn sys_exo_mem_map_pid(
-    target_pid: u64,
-    hint: u64,
-    len: u64,
-    prot: u64,
-    flags: u64,
-    _a6: u64,
-) -> i64 {
+/// `exo_mem_map_pid(target_pid, hint, len, prot, flags)`: new pages in a program. Never over something.
+pub fn sys_exo_mem_map_pid(target_pid: u64, hint: u64, len: u64, prot: u64, flags: u64, _a6: u64) -> i64 {
+    use exo_abi::posix_consts::{MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED};
     stat_inc(SYS_EXO_MEM_MAP_PID);
-    let caller_pid = current_pid_u32();
-    if !caller_can_manage_target_memory(caller_pid) {
-        return EPERM;
-    }
-    let target_pid = match checked_u32_sysarg(target_pid) {
-        Ok(v) => v,
-        Err(e) => return e,
+    let map = || -> Result<i64, i64> {
+        let (user_as, mark) = target(Work::Map, target_pid)?;
+        let len = checked_usize_sysarg(len)?;
+        let prot = checked_u32_sysarg(prot)?;
+        let flags = checked_u32_sysarg(flags)?;
+        // `MAP_FIXED` would replace what the program has there.
+        if flags & !(MAP_SHARED | MAP_PRIVATE | MAP_ANONYMOUS) as u32 != 0 {
+            return Err(EINVAL);
+        }
+        crate::memory::virt::mmap::do_mmap_for_server(&user_as, hint, len, prot, flags, mark)
+            .map(|addr| addr as i64)
+            .map_err(|e| e.to_kernel_errno())
     };
-    let len = match checked_usize_sysarg(len) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let prot = match checked_u32_sysarg(prot) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let flags = match checked_u32_sysarg(flags) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let user_as = match user_as_for_pid(target_pid) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    match crate::memory::virt::mmap::do_mmap_in_as(&user_as, hint, len, prot, flags) {
-        Ok(addr) => addr as i64,
-        Err(e) => e.to_kernel_errno() as i64,
-    }
+    map().unwrap_or_else(|errno| errno)
 }
 
-/// `exo_mem_munmap_pid(target_pid, addr, len)` reserved for memory_server.
-pub fn sys_exo_mem_munmap_pid(
-    target_pid: u64,
-    addr: u64,
-    len: u64,
-    _a4: u64,
-    _a5: u64,
-    _a6: u64,
-) -> i64 {
+/// `exo_mem_munmap_pid(target_pid, addr, len)`: takes back what the caller has mapped there. What the program has
+/// put there itself stays.
+pub fn sys_exo_mem_munmap_pid(target_pid: u64, addr: u64, len: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     stat_inc(SYS_EXO_MEM_MUNMAP_PID);
-    let caller_pid = current_pid_u32();
-    if !caller_can_manage_target_memory(caller_pid) {
-        return EPERM;
-    }
-    let target_pid = match checked_u32_sysarg(target_pid) {
-        Ok(v) => v,
-        Err(e) => return e,
+    let unmap = || -> Result<i64, i64> {
+        let (user_as, mark) = target(Work::Unmap, target_pid)?;
+        let (start, end) = pages_of(addr, checked_usize_sysarg(len)?)?;
+        let mut cursor = start;
+        while let Some((from, to, area, _)) = user_as.next_area(cursor, end) {
+            if area.contains(mark) {
+                let size = (to.as_u64() - from.as_u64()) as usize;
+                crate::memory::virt::mmap::do_munmap_range_in_as(&user_as, from.as_u64(), size)
+                    .map_err(|e| e.to_kernel_errno())?;
+            }
+            cursor = to;
+        }
+        Ok(0)
     };
-    let len = match checked_usize_sysarg(len) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    if len == 0 {
-        return EINVAL;
-    }
-    if let Err(e) = validate_remote_user_range(addr, len) {
-        return e;
-    }
-    let user_as = match user_as_for_pid(target_pid) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    match crate::memory::virt::mmap::do_munmap_range_in_as(&user_as, addr, len) {
-        Ok(()) => 0,
-        Err(e) => e.to_kernel_errno() as i64,
-    }
+    unmap().unwrap_or_else(|errno| errno)
 }
 
-/// `exo_mem_mprotect_pid(target_pid, addr, len, prot)` reserved for memory_server.
-pub fn sys_exo_mem_mprotect_pid(
-    target_pid: u64,
-    addr: u64,
-    len: u64,
-    prot: u64,
-    _a5: u64,
-    _a6: u64,
-) -> i64 {
+/// `exo_mem_mprotect_pid(target_pid, addr, len, prot)`: on what the caller has mapped there.
+pub fn sys_exo_mem_mprotect_pid(target_pid: u64, addr: u64, len: u64, prot: u64, _a5: u64, _a6: u64) -> i64 {
     stat_inc(SYS_EXO_MEM_MPROTECT_PID);
-    let caller_pid = current_pid_u32();
-    if !caller_can_manage_target_memory(caller_pid) {
-        return EPERM;
-    }
-    let target_pid = match checked_u32_sysarg(target_pid) {
-        Ok(v) => v,
-        Err(e) => return e,
+    let protect = || -> Result<i64, i64> {
+        let (user_as, mark) = target(Work::Protect, target_pid)?;
+        let len = checked_usize_sysarg(len)?;
+        let prot = checked_u32_sysarg(prot)?;
+        let (start, end) = pages_of(addr, len)?;
+        if !user_as.every_vma_in(start, end, |area| area.flags.contains(mark)) {
+            return Err(EPERM);
+        }
+        crate::memory::virt::mmap::do_mprotect_in_as(&user_as, addr, len, prot)
+            .map(|()| 0)
+            .map_err(|e| e.to_kernel_errno())
     };
-    let len = match checked_usize_sysarg(len) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let prot = match checked_u32_sysarg(prot) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let user_as = match user_as_for_pid(target_pid) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    match crate::memory::virt::mmap::do_mprotect_in_as(&user_as, addr, len, prot) {
-        Ok(()) => 0,
-        Err(e) => e.to_kernel_errno() as i64,
-    }
+    protect().unwrap_or_else(|errno| errno)
 }
 
-/// `exo_mem_share(src_pid, src_addr, dst_pid, len, prot, dst_hint)` reserved for privileged servers.
-pub fn sys_exo_mem_share(
-    src_pid: u64,
-    src_addr: u64,
-    dst_pid: u64,
-    len: u64,
-    prot: u64,
-    dst_hint: u64,
-) -> i64 {
+/// `exo_mem_share(src_pid, src_addr, dst_pid, len, prot, dst_hint)`: a region that the caller has made in one
+/// program, shown to another.
+pub fn sys_exo_mem_share(src_pid: u64, src_addr: u64, dst_pid: u64, len: u64, prot: u64, dst_hint: u64) -> i64 {
     stat_inc(SYS_EXO_MEM_SHARE);
-    let caller_pid = current_pid_u32();
-    if !caller_can_manage_target_memory(caller_pid) {
-        return EPERM;
-    }
-    let src_pid = match checked_u32_sysarg(src_pid) {
-        Ok(v) => v,
-        Err(e) => return e,
+    let share = || -> Result<i64, i64> {
+        let (src_as, mark) = target(Work::Share, src_pid)?;
+        let (dst_as, _) = target(Work::Share, dst_pid)?;
+        let len = checked_usize_sysarg(len)?;
+        let prot = checked_u32_sysarg(prot)?;
+        let (start, end) = pages_of(src_addr, len)?;
+        if !src_as.every_vma_in(start, end, |area| area.flags.contains(mark)) {
+            return Err(EPERM);
+        }
+        crate::memory::virt::mmap::do_share_range_between_as(&src_as, src_addr, &dst_as, dst_hint, len, prot, mark)
+            .map(|addr| addr as i64)
+            .map_err(|e| e.to_kernel_errno())
     };
-    let dst_pid = match checked_u32_sysarg(dst_pid) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let len = match checked_usize_sysarg(len) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let prot = match checked_u32_sysarg(prot) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let src_as = match user_as_for_pid(src_pid) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let dst_as = match user_as_for_pid(dst_pid) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    match crate::memory::virt::mmap::do_share_range_between_as(
-        &src_as, src_addr, &dst_as, dst_hint, len, prot,
-    ) {
-        Ok(addr) => addr as i64,
-        Err(e) => e.to_kernel_errno() as i64,
-    }
+    share().unwrap_or_else(|errno| errno)
 }
 
-/// `exo_mem_revoke(target_pid, addr, len)` reserved for privileged servers.
-pub fn sys_exo_mem_revoke(
-    target_pid: u64,
-    addr: u64,
-    len: u64,
-    _a4: u64,
-    _a5: u64,
-    _a6: u64,
-) -> i64 {
-    stat_inc(SYS_EXO_MEM_REVOKE);
-    let caller_pid = current_pid_u32();
-    if !caller_can_manage_target_memory(caller_pid) {
-        return EPERM;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ServiceClass::{CryptoServer, ExoShield, FbServer, InitServer, MemoryServer, NetPolicyServer, Unknown, VfsServer};
+
+    const ALL: [Work; 5] = [Work::Read, Work::Map, Work::Unmap, Work::Protect, Work::Share];
+
+    #[test]
+    fn each_server_only_has_what_it_uses() {
+        for (caller, has) in [
+            (MemoryServer, &[Work::Map, Work::Unmap, Work::Protect, Work::Share][..]),
+            (FbServer, &[Work::Read, Work::Map, Work::Unmap][..]),
+            (ExoShield, &[][..]),
+            (VfsServer, &[][..]),
+            (Unknown, &[][..]),
+        ] {
+            for work in ALL {
+                assert_eq!(may(caller, work, 40, Unknown), has.contains(&work), "{caller:?} {work:?}");
+            }
+        }
     }
-    let target_pid = match checked_u32_sysarg(target_pid) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let len = match checked_usize_sysarg(len) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    if len == 0 {
-        return EINVAL;
+
+    /// The mark of who made an area stays with it when its rights change.
+    #[test]
+    fn an_area_keeps_the_mark_of_the_server_that_made_it() {
+        use crate::memory::virt::vma::{ProtectBy, VmaBacking, VmaDescriptor};
+        let mark = mark_of(MemoryServer);
+        assert_ne!(mark, mark_of(FbServer));
+        let area = VmaDescriptor::new(VirtAddr::new(0x1000), VirtAddr::new(0x3000), VmaFlags::READ | mark, crate::memory::PageFlags::USER_DATA, VmaBacking::Anonymous);
+        let changed = area.flags_with(VmaFlags::WRITE, ProtectBy::Process);
+        assert!(changed.contains(mark) && area.part(VirtAddr::new(0x2000), VirtAddr::new(0x3000)).flags.contains(mark));
     }
-    if let Err(e) = validate_remote_user_range(addr, len) {
-        return e;
-    }
-    let user_as = match user_as_for_pid(target_pid) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    match crate::memory::virt::mmap::do_munmap_range_in_as(&user_as, addr, len) {
-        Ok(()) => 0,
-        Err(e) => e.to_kernel_errno() as i64,
+
+    /// No server touches `init`, nor those that keep the system safe.
+    #[test]
+    fn the_memory_of_init_and_of_the_security_servers_is_closed() {
+        for caller in [MemoryServer, FbServer] {
+            for work in ALL {
+                assert!(!may(caller, work, 1, InitServer), "{caller:?} {work:?} on init");
+                for (pid, target) in [(4, CryptoServer), (10, ExoShield), (12, NetPolicyServer)] {
+                    assert!(!may(caller, work, pid, target), "{caller:?} {work:?} on {target:?}");
+                }
+            }
+        }
     }
 }

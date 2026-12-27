@@ -1,10 +1,7 @@
 #![allow(unused_imports, dead_code, clippy::missing_safety_doc)]
-use super::*;
 use super::frame::*;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::Ordering;
 use crate::arch::x86_64::smp::percpu::InterruptScope;
-use crate::arch::x86_64::{apic, halt_cpu, idt, memory_iface, paging, read_cr2, read_cr3, smp};
-
 
 /// # Safety
 /// `frame` must be a valid pointer to an ExceptionFrame allocated by the ASM stub.
@@ -13,7 +10,6 @@ pub unsafe fn do_irq_generic(frame: *mut ExceptionFrame, vector: u8) {
     // SAFETY: identical to do_divide_error — valid pointer passed by ASM stub.
     let frame = unsafe { &mut *frame };
     let scope = InterruptScope::enter();
-    crate::arch::x86_64::idt::irq_counter_inc(vector);
 
     // Routing towards GI-03 architecture
     crate::arch::x86_64::irq::routing::dispatch_irq(vector, None);
@@ -56,8 +52,6 @@ pub unsafe extern "C" fn do_irq_timer(frame: *mut ExceptionFrame) {
     // SAFETY: identical to do_divide_error — valid pointer passed by ASM stub.
     let frame = unsafe { &mut *frame };
     let scope = InterruptScope::enter();
-    crate::arch::x86_64::idt::irq_counter_inc(32);
-    TIMER_IRQ_COUNT.fetch_add(1, Ordering::Relaxed);
 
     // 1. APIC EOI — acknowledged first to minimize APIC latency.
     // SAFETY: LAPIC initialized before timer IRQs are enabled.
@@ -96,7 +90,6 @@ pub unsafe extern "C" fn do_irq_timer(frame: *mut ExceptionFrame) {
 #[no_mangle]
 pub unsafe extern "C" fn do_irq_spurious(_frame: *mut ExceptionFrame) {
     // Spurious IRQ: do NOT send EOI (it is a phantom interrupt)
-    SPURIOUS_IRQ_COUNT.fetch_add(1, Ordering::Relaxed);
 }
 
 // ── IPI Handlers ──────────────────────────────────────────────────────────────
@@ -108,7 +101,6 @@ pub unsafe extern "C" fn do_irq_spurious(_frame: *mut ExceptionFrame) {
 #[no_mangle]
 pub unsafe extern "C" fn do_ipi_wakeup(_frame: *mut ExceptionFrame) {
     let _scope = InterruptScope::enter();
-    crate::arch::x86_64::idt::irq_counter_inc(crate::arch::x86_64::idt::VEC_IPI_WAKEUP);
     // Nothing else to do: see `do_ipi_reschedule`.
     // Local APIC EOI — acknowledge IPI before interrupt return.
     // SAFETY: LAPIC initialized prior to any SMP IPI.
@@ -123,7 +115,6 @@ pub unsafe extern "C" fn do_ipi_wakeup(_frame: *mut ExceptionFrame) {
 pub unsafe extern "C" fn do_ipi_reschedule(frame: *mut ExceptionFrame) {
     let _ = frame;
     let _scope = InterruptScope::enter();
-    crate::arch::x86_64::idt::irq_counter_inc(crate::arch::x86_64::idt::VEC_IPI_RESCHEDULE);
 
     // The sender has set NEED_RESCHED on the thread that ran here: the way back to user mode, or the end of `hlt`, sees
     // it. If another thread runs since, the switch is done: to ask this one as well would take from it the processor
@@ -153,8 +144,6 @@ pub unsafe extern "C" fn do_ipi_reschedule(frame: *mut ExceptionFrame) {
 #[no_mangle]
 pub unsafe extern "C" fn do_ipi_tlb_shootdown(_frame: *mut ExceptionFrame) {
     let _scope = InterruptScope::enter();
-    crate::arch::x86_64::idt::irq_counter_inc(crate::arch::x86_64::idt::VEC_IPI_TLB_SHOOTDOWN);
-    crate::arch::x86_64::paging::inc_tlb_shootdown();
 
     // Logical identifier of current CPU (0-based).
     let cpu_id = crate::arch::x86_64::smp::percpu::current_cpu_id() as u8;
@@ -177,7 +166,6 @@ pub unsafe extern "C" fn do_ipi_tlb_shootdown(_frame: *mut ExceptionFrame) {
 #[no_mangle]
 pub unsafe extern "C" fn do_ipi_cpu_hotplug(_frame: *mut ExceptionFrame) {
     let _scope = InterruptScope::enter();
-    crate::arch::x86_64::idt::irq_counter_inc(crate::arch::x86_64::idt::VEC_IPI_CPU_HOTPLUG);
 
     // EOI before halt so BSP does not hang waiting.
     // SAFETY: LAPIC initialized before any hotplug IPI.
@@ -206,7 +194,6 @@ pub unsafe extern "C" fn do_ipi_panic(_frame: *mut ExceptionFrame) {
 #[no_mangle]
 pub unsafe extern "C" fn do_exophoenix_freeze(_frame: *mut ExceptionFrame) {
     let _scope = InterruptScope::enter();
-    crate::arch::x86_64::idt::irq_counter_inc(crate::arch::x86_64::idt::VEC_EXOPHOENIX_FREEZE);
     // SAFETY: ExoPhoenix FREEZE IPI handler in Ring 0 interrupt context.
     unsafe { crate::exophoenix::interrupts::handle_freeze_ipi() };
 }
@@ -216,7 +203,6 @@ pub unsafe extern "C" fn do_exophoenix_freeze(_frame: *mut ExceptionFrame) {
 #[no_mangle]
 pub unsafe extern "C" fn do_exophoenix_pmc(_frame: *mut ExceptionFrame) {
     let _scope = InterruptScope::enter();
-    crate::arch::x86_64::idt::irq_counter_inc(crate::arch::x86_64::idt::VEC_EXOPHOENIX_PMC);
     // SAFETY: ExoPhoenix PMC snapshot IPI handler in Ring 0 interrupt context.
     unsafe { crate::exophoenix::interrupts::handle_pmc_snapshot_ipi() };
 }
@@ -226,8 +212,6 @@ pub unsafe extern "C" fn do_exophoenix_pmc(_frame: *mut ExceptionFrame) {
 #[no_mangle]
 pub unsafe extern "C" fn do_exophoenix_tlb(_frame: *mut ExceptionFrame) {
     let _scope = InterruptScope::enter();
-    crate::arch::x86_64::idt::irq_counter_inc(crate::arch::x86_64::idt::VEC_EXOPHOENIX_TLB);
     // SAFETY: ExoPhoenix TLB flush IPI handler in Ring 0 interrupt context.
     unsafe { crate::exophoenix::interrupts::handle_tlb_flush_ipi() };
 }
-

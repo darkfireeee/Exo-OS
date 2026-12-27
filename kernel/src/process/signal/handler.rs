@@ -128,12 +128,12 @@ pub struct SigInfoC {
     pub si_errno: i32,
     pub si_code: i32,
     pub _pad1: i32,
-    pub si_pid: u32,
-    pub si_uid: u32,
-    pub si_value_int: i32,
+    /// `si_pid` and `si_uid`, or `si_addr` for an instruction.
+    pub about: [u32; 2],
+    /// `si_status` of a child.
+    pub si_status: i32,
     pub _pad2: i32,
-    pub si_value_ptr: u64,
-    pub _rest: [u8; 88],
+    pub _rest: [u8; 96],
 }
 
 impl Default for SigInfoC {
@@ -145,15 +145,8 @@ impl Default for SigInfoC {
 
 impl SigInfoC {
     pub fn from_queue(info: &SigInfo) -> Self {
-        Self {
-            si_signo: info.signo as i32,
-            si_code: info.code,
-            si_pid: info.sender_pid,
-            si_uid: info.sender_uid,
-            si_value_int: info.value_int,
-            si_value_ptr: info.value_ptr,
-            ..Default::default()
-        }
+        let about = if info.address != 0 { [info.address as u32, (info.address >> 32) as u32] } else { [info.sender_pid, info.sender_uid] };
+        Self { si_signo: info.signo as i32, si_code: info.code, about, si_status: info.status, ..Default::default() }
     }
 }
 
@@ -298,14 +291,21 @@ pub fn restore_fpu_regs_from_bytes(_src: &[u8; 512]) {}
 /// 3. Write SignalFrame (info + ucontext with current registers).
 /// 4. Modify frame->user_rip = handler, frame->user_rsp = &SignalFrame.
 /// 5. Configure RDI/RSI/RDX for SA_SIGINFO convention.
+///
+/// `false`: the program has no place for the frame, or its handler is where no program can be. Going there would
+/// fault in the kernel.
+#[must_use]
 pub fn setup_signal_frame(
     thread: &mut ProcessThread,
     frame: &mut SyscallFrame,
     sig_n: u8,
     info: &SigInfo,
     action: &SigAction,
-) {
+) -> bool {
     const USER_SPACE_TOP: u64 = 0x0000_7FFF_FFFF_F000;
+    if !(0x1000..USER_SPACE_TOP).contains(&action.handler) {
+        return false;
+    }
     let pcb_opt = crate::process::core::registry::PROCESS_REGISTRY
         .find_by_pid(crate::process::core::pid::Pid(thread.sched_tcb.pid.0));
     let is_single_threaded = pcb_opt
@@ -359,7 +359,7 @@ pub fn setup_signal_frame(
     let sig_rsp = (target_rsp.wrapping_sub(red_zone + frame_size) & !0xFu64).wrapping_sub(8);
 
     if !(0x1000..USER_SPACE_TOP).contains(&sig_rsp) {
-        return;
+        return false;
     }
 
     let current_mask = thread.sched_tcb.signal_mask.load(Ordering::Acquire);
@@ -426,7 +426,7 @@ pub fn setup_signal_frame(
     )
     .is_err()
     {
-        return;
+        return false;
     }
 
     // Update per-thread mask during handler execution (SA_NODEFER excludes sig_n).
@@ -440,7 +440,6 @@ pub fn setup_signal_frame(
         .sched_tcb
         .signal_mask
         .store(safe_new_mask, Ordering::Release);
-    thread.in_handler.store(1, Ordering::Release);
     if is_single_threaded {
         if let Some(stcb) = sig_tcb_opt {
             stcb.set_mask(safe_new_mask);
@@ -454,6 +453,7 @@ pub fn setup_signal_frame(
     frame.user_rdi = sig_n as u64;
     frame.user_rsi = sig_rsp + offset_of_info();
     frame.user_rdx = sig_rsp + offset_of_uc();
+    true
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

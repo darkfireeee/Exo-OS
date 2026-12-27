@@ -5,5 +5,3 @@
 
 pub(crate) mod page;
 pub mod vmalloc;
-
-pub use vmalloc::{kalloc, kalloc_usable_size, kfree, krealloc, VMALLOC_STATS};

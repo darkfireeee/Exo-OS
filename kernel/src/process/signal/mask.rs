@@ -10,15 +10,11 @@
 
 use super::default::Signal;
 use crate::scheduler::core::task::ThreadControlBlock;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::Ordering;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Constants
 // ─────────────────────────────────────────────────────────────────────────────
-
-pub const SIG_BLOCK: i32 = 0;
-pub const SIG_UNBLOCK: i32 = 1;
-pub const SIG_SETMASK: i32 = 2;
 
 /// Unblockable signals: SIGKILL (9) and SIGSTOP (19).
 /// Bit i corresponds to signal (i+1).
@@ -45,9 +41,11 @@ const VALID_SIGNAL_MASK: u64 = (1u64 << Signal::SIGRTMAX) - 1;
 pub struct SigMask(pub u64);
 
 impl SigMask {
+    #[cfg(test)]
     pub const EMPTY: Self = Self(0);
     pub const FULL: Self = Self(VALID_SIGNAL_MASK & !NON_BLOCKABLE);
 
+    #[cfg(test)]
     #[inline(always)]
     pub fn set(&mut self, sig: u8) {
         if sig == 0 || sig > Signal::SIGRTMAX {
@@ -57,35 +55,13 @@ impl SigMask {
         self.0 &= !NON_BLOCKABLE;
     }
 
-    #[inline(always)]
-    pub fn clear(&mut self, sig: u8) {
-        if sig == 0 || sig > Signal::SIGRTMAX {
-            return;
-        }
-        self.0 &= !(1u64 << (sig - 1));
-    }
-
+    #[cfg(test)]
     #[inline(always)]
     pub fn is_set(&self, sig: u8) -> bool {
         if sig == 0 || sig > Signal::SIGRTMAX {
             return false;
         }
         self.0 & (1u64 << (sig - 1)) != 0
-    }
-
-    #[inline(always)]
-    pub fn union(&self, other: SigMask) -> SigMask {
-        SigMask((self.0 | other.0) & !NON_BLOCKABLE)
-    }
-
-    #[inline(always)]
-    pub fn intersect(&self, other: SigMask) -> SigMask {
-        SigMask(self.0 & other.0)
-    }
-
-    #[inline(always)]
-    pub fn difference(&self, other: SigMask) -> SigMask {
-        SigMask(self.0 & !other.0)
     }
 }
 
@@ -96,99 +72,8 @@ impl From<u64> for SigMask {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// SigSet — atomic wrappers (for storage in TCB)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Atomic pending signal set (seen from scheduler TCB).
-/// Accessible from multiple CPUs simultaneously: atomic operations.
-#[repr(transparent)]
-pub struct SigSet(AtomicU64);
-
-impl SigSet {
-    pub const fn empty() -> Self {
-        Self(AtomicU64::new(0))
-    }
-
-    #[inline(always)]
-    pub fn load(&self) -> SigMask {
-        SigMask(self.0.load(Ordering::Acquire))
-    }
-
-    #[inline(always)]
-    pub fn store(&self, m: SigMask) {
-        self.0.store(SigMask::from(m.0).0, Ordering::Release);
-    }
-
-    /// Sets signal bit lock-free (atomic fetch_or).
-    #[inline(always)]
-    pub fn set_signal(&self, sig: u8) {
-        if sig == 0 || sig > Signal::SIGRTMAX {
-            return;
-        }
-        self.0.fetch_or(1u64 << (sig - 1), Ordering::AcqRel);
-    }
-
-    /// Clears signal bit lock-free.
-    #[inline(always)]
-    pub fn clear_signal(&self, sig: u8) {
-        if sig == 0 || sig > Signal::SIGRTMAX {
-            return;
-        }
-        self.0.fetch_and(!(1u64 << (sig - 1)), Ordering::AcqRel);
-    }
-
-    /// Checks if at least one unblocked signal is pending.
-    #[inline(always)]
-    pub fn has_unblocked(&self, mask: SigMask) -> bool {
-        self.0.load(Ordering::Acquire) & !mask.0 != 0
-    }
-
-    /// First unblocked pending signal (0 = none).
-    pub fn first_pending(&self, mask: SigMask) -> u8 {
-        let pending = self.0.load(Ordering::Acquire) & !mask.0;
-        if pending == 0 {
-            0
-        } else {
-            pending.trailing_zeros() as u8 + 1
-        }
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
 // sigprocmask / pthread_sigmask
 // ─────────────────────────────────────────────────────────────────────────────
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SigmaskError {
-    InvalidHow,
-    InvalidSignal,
-}
-
-/// POSIX sigprocmask(2).
-/// Operates on the mask stored in the current TCB via the
-/// `signal_mask: AtomicU64` field of `ThreadControlBlock`.
-///
-/// `how`: SIG_BLOCK (0), SIG_UNBLOCK (1), SIG_SETMASK (2).
-/// `set`: new mask (Some) or NULL (None).
-/// Returns the old mask.
-pub fn sigprocmask(
-    tcb: &ThreadControlBlock,
-    how: i32,
-    set: Option<SigMask>,
-) -> Result<SigMask, SigmaskError> {
-    let old = SigMask::from(tcb.signal_mask.load(Ordering::Acquire));
-    if let Some(new_set) = set {
-        let safe_set = SigMask(new_set.0 & !NON_BLOCKABLE);
-        let updated = match how {
-            SIG_BLOCK => SigMask((old.0 | safe_set.0) & !NON_BLOCKABLE),
-            SIG_UNBLOCK => SigMask(old.0 & !safe_set.0),
-            SIG_SETMASK => SigMask(safe_set.0 & !NON_BLOCKABLE),
-            _ => return Err(SigmaskError::InvalidHow),
-        };
-        tcb.signal_mask.store(updated.0, Ordering::Release);
-    }
-    Ok(old)
-}
 
 /// Resets POSIX handlers to SIG_DFL during execve.
 /// Called exclusively from lifecycle/exec.rs.

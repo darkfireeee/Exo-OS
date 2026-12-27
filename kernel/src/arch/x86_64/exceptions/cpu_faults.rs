@@ -1,8 +1,6 @@
 #![allow(unused_imports, dead_code, clippy::missing_safety_doc)]
-use super::*;
 use super::frame::*;
-use core::sync::atomic::{AtomicU64, Ordering};
-use crate::arch::x86_64::{apic, halt_cpu, idt, memory_iface, paging, read_cr2, read_cr3, smp};
+use core::sync::atomic::Ordering;
 
 #[no_mangle]
 pub unsafe extern "C" fn do_divide_error(frame: *mut ExceptionFrame) {
@@ -10,10 +8,9 @@ pub unsafe extern "C" fn do_divide_error(frame: *mut ExceptionFrame) {
     // unique for this exception context. Its lifetime is guaranteed by the
     // stack frame pushed by the CPU prior to calling the handler.
     let frame = unsafe { &mut *frame };
-    EXC_COUNTERS[0].fetch_add(1, Ordering::Relaxed);
 
     if frame.from_userspace() {
-        queue_signal_for_current(crate::process::signal::Signal::SIGFPE);
+        queue_signal_for_current(crate::process::signal::Signal::SIGFPE, frame.rip);
         exception_return_to_user(frame);
     } else {
         kernel_fault_exception("Division par zéro kernel", frame);
@@ -25,10 +22,10 @@ pub unsafe extern "C" fn do_divide_error(frame: *mut ExceptionFrame) {
 pub unsafe extern "C" fn do_debug(frame: *mut ExceptionFrame) {
     // SAFETY: identical to do_divide_error — valid pointer passed by ASM stub.
     let frame = unsafe { &mut *frame };
-    EXC_COUNTERS[1].fetch_add(1, Ordering::Relaxed);
 
     if frame.from_userspace() {
-        // SIGTRAP → ptrace/GDB
+        // It runs itself step by step (the flag TF), or asked for it: nobody else can.
+        queue_signal_for_current(crate::process::signal::Signal::SIGTRAP, frame.rip);
         exception_return_to_user(frame);
     } else {
         kernel_panic_exception("#DB kernel", frame);
@@ -45,8 +42,6 @@ pub unsafe extern "C" fn do_nmi(frame: *mut ExceptionFrame) {
     // to a valid ExceptionFrame constructed by CPU on entry to handler.
     let frame = unsafe { &mut *frame };
     let _scope = crate::arch::x86_64::smp::percpu::InterruptScope::enter();
-    EXC_COUNTERS[2].fetch_add(1, Ordering::Relaxed);
-    NMI_COUNT.fetch_add(1, Ordering::Relaxed);
 
     if crate::exophoenix::resurrection::handle_nmi(frame)
         || crate::exophoenix::stall_watch::handle_nmi(frame)
@@ -62,10 +57,9 @@ pub unsafe extern "C" fn do_nmi(frame: *mut ExceptionFrame) {
 pub unsafe extern "C" fn do_breakpoint(frame: *mut ExceptionFrame) {
     // SAFETY: identical to do_divide_error — valid pointer passed by ASM stub.
     let frame = unsafe { &mut *frame };
-    EXC_COUNTERS[3].fetch_add(1, Ordering::Relaxed);
 
     if frame.from_userspace() {
-        // SIGTRAP
+        queue_signal_for_current(crate::process::signal::Signal::SIGTRAP, frame.rip);
         exception_return_to_user(frame);
     }
     // Kernel: kprobe or kernel debug
@@ -76,9 +70,8 @@ pub unsafe extern "C" fn do_breakpoint(frame: *mut ExceptionFrame) {
 pub unsafe extern "C" fn do_overflow(frame: *mut ExceptionFrame) {
     // SAFETY: identical to do_divide_error — valid pointer passed by ASM stub.
     let frame = unsafe { &mut *frame };
-    EXC_COUNTERS[4].fetch_add(1, Ordering::Relaxed);
     if frame.from_userspace() {
-        queue_signal_for_current(crate::process::signal::Signal::SIGFPE);
+        queue_signal_for_current(crate::process::signal::Signal::SIGFPE, frame.rip);
         exception_return_to_user(frame);
     } else {
         kernel_fault_exception("Overflow kernel", frame);
@@ -90,9 +83,8 @@ pub unsafe extern "C" fn do_overflow(frame: *mut ExceptionFrame) {
 pub unsafe extern "C" fn do_bound_range(frame: *mut ExceptionFrame) {
     // SAFETY: identical to do_divide_error — valid pointer passed by ASM stub.
     let frame = unsafe { &mut *frame };
-    EXC_COUNTERS[5].fetch_add(1, Ordering::Relaxed);
     if frame.from_userspace() {
-        queue_signal_for_current(crate::process::signal::Signal::SIGSEGV);
+        queue_signal_for_current(crate::process::signal::Signal::SIGSEGV, frame.rip);
         exception_return_to_user(frame);
     } else {
         kernel_fault_exception("Bound Range kernel", frame);
@@ -104,7 +96,6 @@ pub unsafe extern "C" fn do_bound_range(frame: *mut ExceptionFrame) {
 pub unsafe extern "C" fn do_invalid_opcode(frame: *mut ExceptionFrame) {
     // SAFETY: identical to do_divide_error — valid pointer passed by ASM stub.
     let frame = unsafe { &mut *frame };
-    EXC_COUNTERS[6].fetch_add(1, Ordering::Relaxed);
 
     if frame.from_userspace() {
         // DIAG-UD1 (bisect init termination): complete dump BEFORE delivering SIGILL —
@@ -117,7 +108,7 @@ pub unsafe extern "C" fn do_invalid_opcode(frame: *mut ExceptionFrame) {
         // (do_invalid_opcode loop → iretq → same opcode) freezing the entire system.
         // Like #PF/#GP, we queue SIGILL then return to Ring 3: the
         // signal is delivered (handler or termination) instead of looping.
-        queue_signal_for_current(crate::process::signal::Signal::SIGILL);
+        queue_signal_for_current(crate::process::signal::Signal::SIGILL, frame.rip);
         exception_return_to_user(frame);
     } else {
         kernel_fault_exception("Invalid Opcode kernel", frame);
@@ -131,8 +122,6 @@ pub unsafe extern "C" fn do_invalid_opcode(frame: *mut ExceptionFrame) {
 #[no_mangle]
 pub unsafe extern "C" fn do_device_not_avail(frame: *mut ExceptionFrame) {
     let _ = frame;
-    EXC_COUNTERS[7].fetch_add(1, Ordering::Relaxed);
-    FPU_DEVICE_NOT_AVAIL_COUNT.fetch_add(1, Ordering::Relaxed);
 
     let tcb_ptr = current_tcb_raw_checked();
 
@@ -158,7 +147,6 @@ pub unsafe extern "C" fn do_double_fault(frame: *mut ExceptionFrame) {
     // DIAG: unconditional raw marker on entry (#DF on IST1).
     // SAFETY: port E9, no memory side effects.
     unsafe { core::arch::asm!("out 0xE9, al", in("al") b'D', options(nomem, nostack)) };
-    EXC_COUNTERS[8].fetch_add(1, Ordering::Relaxed);
     df_debug_write(b"\n[#DF] double fault");
     if !frame.is_null() {
         // SAFETY: frame non-null (verified); ExceptionFrame constructed by CPU
@@ -211,7 +199,6 @@ pub fn df_debug_field(label: &[u8], value: u64) {
 pub unsafe extern "C" fn do_invalid_tss(frame: *mut ExceptionFrame) {
     // SAFETY: identical to do_divide_error — valid pointer passed by ASM stub.
     let frame = unsafe { &mut *frame };
-    EXC_COUNTERS[10].fetch_add(1, Ordering::Relaxed);
     kernel_panic_exception("Invalid TSS", frame);
 }
 
@@ -220,9 +207,8 @@ pub unsafe extern "C" fn do_invalid_tss(frame: *mut ExceptionFrame) {
 pub unsafe extern "C" fn do_segment_not_present(frame: *mut ExceptionFrame) {
     // SAFETY: identical to do_divide_error — valid pointer passed by ASM stub.
     let frame = unsafe { &mut *frame };
-    EXC_COUNTERS[11].fetch_add(1, Ordering::Relaxed);
     if frame.from_userspace() {
-        queue_signal_for_current(crate::process::signal::Signal::SIGBUS);
+        queue_signal_for_current(crate::process::signal::Signal::SIGBUS, frame.rip);
         exception_return_to_user(frame);
     } else {
         kernel_fault_exception("Segment Not Present kernel", frame);
@@ -234,9 +220,8 @@ pub unsafe extern "C" fn do_segment_not_present(frame: *mut ExceptionFrame) {
 pub unsafe extern "C" fn do_stack_fault(frame: *mut ExceptionFrame) {
     // SAFETY: identical to do_divide_error — valid pointer passed by ASM stub.
     let frame = unsafe { &mut *frame };
-    EXC_COUNTERS[12].fetch_add(1, Ordering::Relaxed);
     if frame.from_userspace() {
-        queue_signal_for_current(crate::process::signal::Signal::SIGSEGV);
+        queue_signal_for_current(crate::process::signal::Signal::SIGSEGV, frame.rip);
         exception_return_to_user(frame);
     } else {
         kernel_fault_exception("Stack Fault kernel", frame);
@@ -248,8 +233,6 @@ pub unsafe extern "C" fn do_stack_fault(frame: *mut ExceptionFrame) {
 pub unsafe extern "C" fn do_general_protection(frame: *mut ExceptionFrame) {
     // SAFETY: identical to do_divide_error — valid pointer passed by ASM stub.
     let frame = unsafe { &mut *frame };
-    EXC_COUNTERS[13].fetch_add(1, Ordering::Relaxed);
-    GP_FAULT_COUNT.fetch_add(1, Ordering::Relaxed);
 
     if frame.from_userspace() {
         // DIAG-GP1 (bisect init termination): complete dump of userspace #GP.
@@ -257,21 +240,19 @@ pub unsafe extern "C" fn do_general_protection(frame: *mut ExceptionFrame) {
         // FIX-GP-SIGSEGV: Ring 3 #GP must deliver SIGSEGV. The old code set
         // NO signal and returned to same instruction → #GP in a
         // loop (silent livelock). Same handling as #PF/#UD.
-        queue_signal_for_current(crate::process::signal::Signal::SIGSEGV);
+        queue_signal_for_current(crate::process::signal::Signal::SIGSEGV, frame.rip);
         exception_return_to_user(frame);
     } else {
         kernel_fault_exception("#GP kernel", frame);
     }
 }
 
-
 #[no_mangle]
 pub unsafe extern "C" fn do_x87_fp(frame: *mut ExceptionFrame) {
     // SAFETY: identical to do_divide_error — valid pointer passed by ASM stub.
     let frame = unsafe { &mut *frame };
-    EXC_COUNTERS[16].fetch_add(1, Ordering::Relaxed);
     if frame.from_userspace() {
-        queue_signal_for_current(crate::process::signal::Signal::SIGFPE);
+        queue_signal_for_current(crate::process::signal::Signal::SIGFPE, frame.rip);
         exception_return_to_user(frame);
     } else {
         kernel_fault_exception("#MF x87 kernel", frame);
@@ -283,9 +264,8 @@ pub unsafe extern "C" fn do_x87_fp(frame: *mut ExceptionFrame) {
 pub unsafe extern "C" fn do_alignment_check(frame: *mut ExceptionFrame) {
     // SAFETY: identical to do_divide_error — valid pointer passed by ASM stub.
     let frame = unsafe { &mut *frame };
-    EXC_COUNTERS[17].fetch_add(1, Ordering::Relaxed);
     if frame.from_userspace() {
-        queue_signal_for_current(crate::process::signal::Signal::SIGBUS);
+        queue_signal_for_current(crate::process::signal::Signal::SIGBUS, frame.rip);
         exception_return_to_user(frame);
     } else {
         kernel_fault_exception("#AC kernel", frame);
@@ -298,8 +278,6 @@ pub unsafe extern "C" fn do_alignment_check(frame: *mut ExceptionFrame) {
 /// Cannot be recovered. Immediate halt.
 #[no_mangle]
 pub unsafe extern "C" fn do_machine_check(_frame: *mut ExceptionFrame) {
-    EXC_COUNTERS[18].fetch_add(1, Ordering::Relaxed);
-    MC_COUNT.fetch_add(1, Ordering::Relaxed);
     // SAFETY: machine check = unrecoverable hardware failure
     crate::arch::x86_64::halt_cpu();
 }
@@ -309,9 +287,8 @@ pub unsafe extern "C" fn do_machine_check(_frame: *mut ExceptionFrame) {
 pub unsafe extern "C" fn do_simd_fp(frame: *mut ExceptionFrame) {
     // SAFETY: identical to do_divide_error — valid pointer passed by ASM stub.
     let frame = unsafe { &mut *frame };
-    EXC_COUNTERS[19].fetch_add(1, Ordering::Relaxed);
     if frame.from_userspace() {
-        queue_signal_for_current(crate::process::signal::Signal::SIGFPE);
+        queue_signal_for_current(crate::process::signal::Signal::SIGFPE, frame.rip);
         exception_return_to_user(frame);
     } else {
         kernel_fault_exception("#XM SIMD FP kernel", frame);
@@ -323,9 +300,8 @@ pub unsafe extern "C" fn do_simd_fp(frame: *mut ExceptionFrame) {
 pub unsafe extern "C" fn do_virtualization(frame: *mut ExceptionFrame) {
     // SAFETY: identical to do_divide_error — valid pointer passed by ASM stub.
     let frame = unsafe { &mut *frame };
-    EXC_COUNTERS[20].fetch_add(1, Ordering::Relaxed);
     if frame.from_userspace() {
-        queue_signal_for_current(crate::process::signal::Signal::SIGSEGV);
+        queue_signal_for_current(crate::process::signal::Signal::SIGSEGV, frame.rip);
         exception_return_to_user(frame);
     } else {
         kernel_panic_exception("#VE virtualization kernel", frame);
@@ -337,7 +313,6 @@ pub unsafe extern "C" fn do_virtualization(frame: *mut ExceptionFrame) {
 pub unsafe extern "C" fn do_ctrl_protection(frame: *mut ExceptionFrame) {
     // SAFETY: identical to do_divide_error — valid pointer passed by ASM stub.
     let frame = unsafe { &mut *frame };
-    EXC_COUNTERS[21].fetch_add(1, Ordering::Relaxed);
     crate::security::exocage::cp_handler(frame as *mut ExceptionFrame as usize, frame.error_code);
 
     if frame.from_userspace() {
@@ -346,4 +321,3 @@ pub unsafe extern "C" fn do_ctrl_protection(frame: *mut ExceptionFrame) {
         kernel_panic_exception("#CP Control Protection kernel (post ExoCage)", frame);
     }
 }
-

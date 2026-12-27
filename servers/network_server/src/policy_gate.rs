@@ -10,7 +10,7 @@
 
 use exo_netpolicy::admissions::{Admission, AdmissionTable, InsertError};
 use exo_syscall_abi::{
-    AdmitEntry, Ip, PolicyAck, PolicyCtrlHeader, ADMIT_PROTO_ICMP, ADMIT_PROTO_TCP, ADMIT_PROTO_UDP,
+    AdmitEntry, Ip, PolicyAck, PolicyCtrlHeader, ADMIT_KIND_CONNECT, ADMIT_KIND_LISTEN, ADMIT_PROTO_ICMP, ADMIT_PROTO_TCP, ADMIT_PROTO_UDP,
     POLICY_CTRL_MAX_ENTRIES, POLICY_MODE_ENFORCE, POLICY_MODE_FROZEN, POLICY_MODE_OBSERVE,
     POLICY_OP_ADMIT, POLICY_OP_RESET, POLICY_OP_REVOKE_PACTS, POLICY_OP_SET_MODE,
 };
@@ -84,6 +84,13 @@ impl PolicyGate {
         } else {
             Verdict::Deny
         }
+    }
+
+    /// Whether a program may hear a datagram, that anybody can send to its port: it comes from somebody that the program
+    /// may write to, or the program has the right to listen there.
+    pub fn may_hear(&self, subjects: &[u64], local_port: u16, from: Ip, from_port: u16, now_ms: u64) -> bool {
+        let may = |ip, port, kind| self.decide(subjects, ip, port, ADMIT_PROTO_UDP, kind, now_ms) != Verdict::Deny;
+        from.is_loopback() || may(from, from_port, ADMIT_KIND_CONNECT) || may(Ip::ANY, local_port, ADMIT_KIND_LISTEN)
     }
 
     /// Apply one control envelope from the Arbiter.
@@ -243,6 +250,25 @@ mod tests {
             2
         );
         assert_eq!(g.live_admissions(2_000), 0);
+    }
+
+    /// Anybody on the network may write to any port: a program hears those that it may write to, and only where it may
+    /// listen does it hear the others.
+    #[test]
+    fn a_program_does_not_hear_strangers() {
+        let (mut gate, program) = (PolicyGate::new(), subject_from_class(14));
+        let udp = |ip, port, kind| AdmitEntry { proto: ADMIT_PROTO_UDP, ..entry(program, ip, port, kind, 300) };
+        assert!(gate.may_hear(&[program], 5000, Ip::LOOPBACK_V4, 9, 0) && !gate.may_hear(&[program], 5000, Ip::v4(10), 53, 0));
+        gate.apply(&hdr(POLICY_OP_SET_MODE, 0, POLICY_MODE_ENFORCE), &[], 0);
+        gate.apply(&hdr(POLICY_OP_ADMIT, 1, 0), &[udp(10, 53, ADMIT_KIND_CONNECT)], 0);
+        let hears = |gate: &PolicyGate, own, ip, port| gate.may_hear(&[0, program], own, Ip::v4(ip), port, 1_000);
+        assert!(hears(&gate, 5000, 10, 53));
+        assert!(!hears(&gate, 5000, 10, 54) && !hears(&gate, 5000, 11, 53));
+        assert!(!gate.may_hear(&[program + 1], 5000, Ip::v4(10), 53, 1_000));
+        gate.apply(&hdr(POLICY_OP_ADMIT, 1, 0), &[udp(0, 5000, ADMIT_KIND_LISTEN)], 0);
+        assert!(hears(&gate, 5000, 11, 53) && !hears(&gate, 5001, 11, 53));
+        gate.apply(&hdr(POLICY_OP_SET_MODE, 0, POLICY_MODE_OBSERVE), &[], 0);
+        assert!(hears(&gate, 5001, 11, 53));
     }
 
     #[test]

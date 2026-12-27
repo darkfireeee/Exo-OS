@@ -1,13 +1,13 @@
 # `init_server` — PID 1 Stratum 1 Service Supervisor (Endpoint `1`)
 
-> **Source of truth:** `servers/init_server/src/{lib,main,boot_info,boot_sequence,dependency,isolation,log,phx03,protocol,service,service_manager,service_table,sigchld_handler,supervisor,watchdog}.rs`, `kernel/src/exophoenix/handoff.rs`, `tools/check_service_order.py`, and `tools/check_phoenix_strata.py`.
+> **Source of truth:** `servers/init_server/src/{lib,main,boot_info,boot_sequence,dependency,isolation,log,phx03,protocol,service,service_manager,service_table,sigchld_handler,supervisor,watchdog}.rs`, `kernel/src/exophoenix/handoff`, `tools/check_service_order.py`, and `tools/check_phoenix_strata.py`.
 
 `init_server` (`exo-init-server`, `#![no_std]`, zero heap allocation) is the root userspace process (PID 1) executing in hardware Ring 3 (DPL 3, logical Stratum 1) on canonical endpoint `1`. It owns:
 
 1. **Boot validation & signal setup** (`boot_info.rs`, `sigchld_handler.rs`): validates kernel-provided `BootInfo` (magic, version, zero padding/reserved fields, CPU count, heap bounds, IPC broker `CapToken`), registers endpoint `1`, and installs `SIGCHLD`, `SIGTERM` (stop the machine) and `SIGINT` (restart it) handlers with `SA_RESTORER` and `sigsetsize = 8`.
-2. **PHX-03 boot-time BLAKE3 binary sealing** (`phx03.rs`, `boot_sequence.rs`): reads each tracked Stratum 1 ELF64-LE binary from ExoFS **before first launch at boot**, verifies its ELF64 header (`\x7fELF`, class 64, little-endian, `>= 64` bytes), seals its 32-byte BLAKE3 digest in `Phx03Manifest` (8 slots: `ipc_router`, `memory_server`, `vfs_server`, `crypto_server`, `device_server`, `fb_server`, `init_server`, `exo_shield`), and enforces an exact match on every subsequent respawn (`start_service()` and `execute_cold_respawn_phoenix()`).
+2. **PHX-03 boot-time BLAKE3 binary sealing** (`phx03.rs`, `boot_sequence.rs`): reads each tracked Stratum 1 ELF64-LE binary from ExoFS **before first launch at boot**, verifies its ELF64 header (`\x7fELF`, class 64, little-endian, `>= 64` bytes), seals its 32-byte BLAKE3 digest in `Phx03Manifest` (8 slots: `memory_server`, `vfs_server`, `crypto_server`, `device_server`, `fb_server`, `init_server`, `exo_shield`), and enforces an exact match on every subsequent respawn (`start_service()` and `execute_cold_respawn_phoenix()`).
 3. **Parallel wave boot & dependency DAG** (`service_table.rs`, `dependency.rs`, `boot_sequence.rs`): boots the 20 canonical services in dependency waves (with `exo_shield` strictly preceding `exosh`, CI-checked by `tools/check_service_order.py`).
-4. **Supervision, exponential backoff & dead-PID cleanup** (`service.rs`, `supervisor.rs`, `watchdog.rs`, `main.rs`): unconditionally reaps zombies via `wait4(-1, WNOHANG)` each loop iteration, runs a 3-strike liveness watchdog (`InitWatchdog`), escalates rapid-crash restart backoff across `2 -> 4 -> 8 -> 16 -> 32` ticks (resetting to `1` after `SERVICE_STABLE_MS = 5_000` ms), performs graceful `SIGTERM` -> `SIGKILL` shutdown in `stop_service()` before re-spawning in `restart_service()`, and emits non-blocking zero-reply `IPC_MSG_UNREGISTER(dead_pid)` notifications to `ipc_router` (endpoint `2`).
+4. **Supervision, exponential backoff & dead-PID cleanup** (`service.rs`, `supervisor.rs`, `watchdog.rs`, `main.rs`): unconditionally reaps zombies via `wait4(-1, WNOHANG)` each loop iteration, runs a 3-strike liveness watchdog (`InitWatchdog`), escalates rapid-crash restart backoff across `2 -> 4 -> 8 -> 16 -> 32` ticks (resetting to `1` after `SERVICE_STABLE_MS = 5_000` ms), performs graceful `SIGTERM` -> `SIGKILL` shutdown in `stop_service()` before re-spawning in `restart_service()`.
 5. **Authenticated control plane & ExoPhoenix recovery** (`protocol.rs`, `isolation.rs`, `main.rs`): enforces Zero-Trust confinement and per-opcode caller authorization, computes a real BLAKE3 isolation checkpoint tag (`INIT_MSG_PREPARE_ISOLATION`), executes destructive cold respawn (`INIT_MSG_COLD_RESPAWN_PHOENIX`), and sends all replies with bounded bit-1-safe timeouts (`ipc_send_timeout_flags(12)`).
 
 ---
@@ -39,13 +39,13 @@ Requests arrive in a 200-byte `InitRequest` (`[sender_pid: u32 LE, msg_type: u32
 | :---: | :--- | :--- | :--- | :--- |
 | `0` | `INIT_MSG_HEARTBEAT` | Empty | Non-`SANDBOX_FULL` callers | `data[0..4]` PID, `data[4..8]` running count, `data[8..16]` running bitmask |
 | `1` | `INIT_MSG_START` | `[0]` len, `[1..1+len]` service name | Kernel (`0`), PID `1`, `ExoShield` | `data[0..4]` spawned PID, `data[8..16]` running bitmask (`EACCES` on PHX-03 tamper) |
-| `2` | `INIT_MSG_STOP` | `[0]` len, `[1..1+len]` service name | Kernel (`0`), PID `1`, `ExoShield` | Graceful `SIGTERM` (500 ms) -> `SIGKILL`, unregisters PID in `ipc_router`, replies running bitmask |
+| `2` | `INIT_MSG_STOP` | `[0]` len, `[1..1+len]` service name | Kernel (`0`), PID `1`, `ExoShield` | Graceful `SIGTERM` (500 ms) -> `SIGKILL`, unregisters PID in replies running bitmask |
 | `3` | `INIT_MSG_STATUS` | `[0]` len, `[1..1+len]` service name | Non-confined callers (`!SANDBOX_FULL && !NO_RING1_CRITICAL_IPC`) | `data[0..4]` index, `[4..8]` PID, `[8..12]` delay ticks, `[12]` running, `[13]` critical |
 | `4` | `INIT_MSG_RESTART` | `[0]` len, `[1..1+len]` service name | Kernel (`0`), PID `1`, `ExoShield` | Waits for clean stop + cleanup before starting; replies new PID & bitmask |
-| `5` | `INIT_MSG_CHILD_DIED` | `[0..4]` `pid: u32`, optional `[4..8]` status | Kernel (`0`), PID `1` | Marks service dead, notifies `ipc_router` unregister, replies PID & bitmask |
+| `5` | `INIT_MSG_CHILD_DIED` | `[0..4]` `pid: u32`, optional `[4..8]` status | Kernel (`0`), PID `1` | Marks service dead, replies PID & bitmask |
 | `6` | `INIT_MSG_PREPARE_ISOLATION` | Empty | Kernel (`0`), PID `1`, `ExoShield` | `data[0..32]` BLAKE3 checkpoint tag, `[32..36]` count, `[36..44]` bitmask, `[44..48]` `ACK (7)` |
 | `8` | `INIT_MSG_RELAUNCH_STRATE2` | Empty | Kernel (`0`), PID `1`, `ExoShield` | Clears backoff on enabled Stratum 2 services; replies scheduled count & bitmask |
-| `9` | `INIT_MSG_COLD_RESPAWN_PHOENIX` | `[0..8]` `reply_ep: u64` (when `sender_pid == 0`) | Kernel (`0`), PID `1` | Kills Stratum 1/2 targets, parallel Waves R0/R1 + Wave R2 PHX-03 (`init_server`, `ipc_router`, `fb_server`), replies `[0..4]` respawned count, `[4..20]` PIDs, `[20..24]` `phx03_ok`; relaunches Stratum 2 after reply |
+| `9` | `INIT_MSG_COLD_RESPAWN_PHOENIX` | `[0..8]` `reply_ep: u64` (when `sender_pid == 0`) | Kernel (`0`), PID `1` | Kills Stratum 1/2 targets, parallel Waves R0/R1 + Wave R2 PHX-03 (`init_server`, `fb_server`), replies `[0..4]` respawned count, `[4..20]` PIDs, `[20..24]` `phx03_ok`; relaunches Stratum 2 after reply |
 | `10` | `INIT_MSG_POWER_ACTION` | `[0]` action (`1` = Reboot, `2` = PowerOff) | Kernel (`0`), PID `1`, `ExoCompositor`, `Exosh` (non-confined) | Ends the servers, then invokes `SYS_REBOOT`; same path as `SIGTERM` and `SIGINT` |
 
 ---
@@ -55,7 +55,7 @@ Requests arrive in a 200-byte `InitRequest` (`[sender_pid: u32 LE, msg_type: u32
 1. **Zero-Trust Confinement**: For `sender_pid > 1`, `protocol::authorize_request()` rejects `EXO_RESTRICT_SANDBOX_FULL` on all opcodes and `EXO_RESTRICT_NO_RING1_CRITICAL_IPC` on all non-heartbeat opcodes with `EPERM`, overriding service class grants.
 2. **True Boot-Time PHX-03 Sealing**: Stratum 1 binaries (including `/sbin/exo-init-server`) are hashed and sealed **before first spawn at boot**, so any later respawn or ExoPhoenix cold recovery catches on-disk tampering instead of sealing a post-crash binary.
 3. **Genuine Exponential Backoff**: `Service` keeps `restart_delay_ticks` (ceiling `2 -> 4 -> 8 -> 16 -> 32`) separate from `restart_countdown`, so ticking down in the supervision loop never erases the backoff ceiling before the next rapid crash.
-4. **Non-Deadlocking Replies & Zero-Reply Cleanup**: Control-plane replies use `ipc_send_timeout_flags(12)`. Dead-PID cleanup sent from PID 1 to `ipc_router` (`IPC_MSG_UNREGISTER`) uses a 4-byte payload (`nowait`) so `ipc_router` never posts a reply back into PID 1's endpoint `1`.
+4. **Non-Deadlocking Replies & Zero-Reply Cleanup**: Control-plane replies use `ipc_send_timeout_flags(12)`.
 5. **Zombie-Free Reaping**: The main loop clears `SIGCHLD` and drains `wait4(-1, WNOHANG)` unconditionally each iteration; `wait_for_ipc_ready()` exits immediately on child death instead of waiting out the full readiness timeout.
 
 ---
@@ -82,4 +82,4 @@ python3 tools/scan_unsafe_contracts.py --dir servers --list | grep -i init_serve
 semgrep --config tools/semgrep-rules/exoos.yaml --error --no-git-ignore servers/init_server
 ```
 
-Live QEMU compliance test `VAR-16` in `tests/exo-compliance/src/security_and_phoenix.rs` probes unauthorized `INIT_MSG_STOP (2)` and `INIT_MSG_POWER_ACTION (10)` against `init_server` (corrected from the stale unknown opcode `12`).
+Live QEMU compliance test `VAR-16` in `tests/exo-compliance/src/security_and_phoenix/` probes unauthorized `INIT_MSG_STOP (2)` and `INIT_MSG_POWER_ACTION (10)` against `init_server` (corrected from the stale unknown opcode `12`).

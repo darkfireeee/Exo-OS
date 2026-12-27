@@ -11,9 +11,8 @@ pub mod kpti;
 pub mod retpoline;
 pub mod ssbd;
 
-pub use ibrs::{apply_ibrs, apply_stibp, flush_ibpb, ibrs_enabled, stibp_enabled};
+pub use ibrs::apply_ibrs;
 pub use kpti::kpti_enabled;
-pub use ssbd::{apply_ssbd_for_thread, ssbd_enabled};
 
 use super::cpu::features;
 

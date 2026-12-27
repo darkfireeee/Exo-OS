@@ -57,7 +57,7 @@ All gates run in WSL with a native build cache at `~/.cache/exo-agents/{task_id}
 | Gate | Command | Blocking | Notes |
 | :--- | :--- | :---: | :--- |
 | `invariants` | `python3 tools/audit_constants.py --fail-on-warn && python3 tools/check_service_order.py && python3 tools/check_phoenix_strata.py` | Yes | 10 min timeout |
-| `structure` | `python3 tools/check_crate_dag.py && python3 tools/check_ipc_policy_mirror.py && python3 tools/check_abi_sync.py && python3 tools/check_module_hygiene.py && python3 tools/check_arch_asm_border.py` | Yes | 10 min timeout |
+| `structure` | `python3 tools/check_crate_dag.py && python3 tools/check_abi_sync.py && python3 tools/check_module_hygiene.py && python3 tools/check_arch_asm_border.py` | Yes | 10 min timeout |
 | `workspace-check` | `cargo check --workspace --keep-going --quiet` | Yes | `--keep-going` keeps error counts order-independent vs baseline (40 min timeout) |
 | `kernel-tests` | `make test` | Yes | 60 min timeout |
 | `unsafe-contracts` | `python3 tools/scan_unsafe_contracts.py --dir all` | Yes | `compare = "exit_code_le"` (exit code = count of undocumented `unsafe` blocks) |

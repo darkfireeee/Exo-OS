@@ -63,11 +63,6 @@ impl BootFeatures {
     pub fn pmc_available(&self) -> bool {
         self.pmc_available.load(Ordering::Acquire)
     }
-
-    #[inline(always)]
-    pub fn pmc_version(&self) -> u32 {
-        self.pmc_version.load(Ordering::Acquire)
-    }
 }
 
 pub static B_FEATURES: BootFeatures = BootFeatures::new();
