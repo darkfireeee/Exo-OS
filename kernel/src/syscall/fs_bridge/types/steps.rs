@@ -12,7 +12,7 @@ use crate::fs::exofs::syscall::object_fd::OBJECT_TABLE;
 use crate::ipc::core::types::IpcError;
 use crate::syscall::validation::{copy_from_user, read_user_typed};
 use super::super::{
-    TtyInputBuffer, blob_is_directory_by_id, check_name_change, check_open, close_handle_of,
+    TtyInputBuffer, check_name_change, check_open, close_handle_of,
     close_object_handle_with_cleanup, ensure_directory_exists, is_fs_ready, is_tty_handle_u64,
     may_change_rights, note_hard_link, path_entry, removable, resolve_path_with_symlinks,
     split_parent_and_leaf, upsert_parent_entry,
@@ -117,7 +117,7 @@ pub fn fs_link_with_follow(
     }
 
     let (src_blob_id, src_kind) = path_entry(&old_normalized)?;
-    if src_kind == PATH_INDEX_KIND_DIR || blob_is_directory_by_id(&src_blob_id) {
+    if src_kind == PATH_INDEX_KIND_DIR {
         return Err(FsBridgeError::PermDenied);
     }
 

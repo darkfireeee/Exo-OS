@@ -128,6 +128,7 @@ impl ObjectFdTableInner {
             epoch_id,
             owner_uid,
             was: None,
+            is_folder: false,
         };
         self.fill(idx, entry);
         self.open_count = self.open_count.saturating_add(1);
@@ -220,6 +221,12 @@ impl ObjectFdTableInner {
     pub fn set_was(&mut self, fd: u32, was: u16) -> ExofsResult<()> {
         let idx = self.canonical_slot_of_fd(fd)?;
         self.slots[idx].was = Some(was);
+        Ok(())
+    }
+
+    pub fn set_folder(&mut self, fd: u32) -> ExofsResult<()> {
+        let idx = self.canonical_slot_of_fd(fd)?;
+        self.slots[idx].is_folder = true;
         Ok(())
     }
 

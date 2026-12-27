@@ -237,6 +237,9 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
     let fd = OBJECT_TABLE
         .open(blob_id, fd_flags, size, 0, pid as u64)
         .map_err(exofs_to_bridge_error)?;
+    if is_dir {
+        OBJECT_TABLE.set_folder(fd).map_err(exofs_to_bridge_error)?;
+    }
     if let Some(was) = was {
         OBJECT_TABLE.set_was(fd, was.as_number()).map_err(exofs_to_bridge_error)?;
     }
@@ -337,7 +340,7 @@ pub fn fs_fstat(fd: u32, stat_ptr: u64, pid: u32) -> Result<i64, FsBridgeError> 
     if let Some(stat) = removable::stat_opened(&entry.blob_id) {
         return removable::give_stat(stat_ptr, stat?);
     }
-    let is_dir = blob_is_directory_by_id(&entry.blob_id);
+    let is_dir = entry.is_folder;
     let kind = if is_dir {
         PATH_INDEX_KIND_DIR
     } else {
@@ -446,7 +449,7 @@ pub fn fs_rmdir(path: &[u8], pid: u32) -> Result<i64, FsBridgeError> {
     let (blob_id, kind) = path_entry(&normalized_path)?;
     check_name_change(&normalized_path, Some(&blob_id), pid)?;
     // Not loaded to find out: a file may be larger than one allocation.
-    if kind != PATH_INDEX_KIND_DIR && !blob_is_directory_by_id(&blob_id) {
+    if kind != PATH_INDEX_KIND_DIR {
         return Err(FsBridgeError::NotDir);
     }
     let data = snapshot_blob(&blob_id)?;
@@ -478,7 +481,7 @@ pub fn fs_unlink(path: &[u8], pid: u32) -> Result<i64, FsBridgeError> {
     let (blob_id, kind) = path_entry(&normalized_path)?;
     check_name_change(&normalized_path, Some(&blob_id), pid)?;
     // The content is not needed: a file whose data is missing can still be removed.
-    if kind == PATH_INDEX_KIND_DIR || blob_is_directory_by_id(&blob_id) {
+    if kind == PATH_INDEX_KIND_DIR {
         return Err(FsBridgeError::IsDir);
     }
     crate::security::activity::removing(&normalized_path, &blob_id, pid);
@@ -513,7 +516,7 @@ pub fn fs_rename(old_path: &[u8], new_path: &[u8], pid: u32) -> Result<i64, FsBr
     let (src_blob_id, src_kind) = path_entry(&old_normalized)?;
     check_name_change(&old_normalized, Some(&src_blob_id), pid)?;
     check_name_change(&new_normalized, path_entry(&new_normalized).ok().map(|(blob, _)| blob).as_ref(), pid)?;
-    let src_is_dir = src_kind == PATH_INDEX_KIND_DIR || blob_is_directory_by_id(&src_blob_id);
+    let src_is_dir = src_kind == PATH_INDEX_KIND_DIR;
     if src_is_dir
         && new_normalized.len() > old_normalized.len()
         && new_normalized.starts_with(&old_normalized)
@@ -526,8 +529,7 @@ pub fn fs_rename(old_path: &[u8], new_path: &[u8], pid: u32) -> Result<i64, FsBr
         // Two names of the same file: POSIX leaves both in place.
         Ok((dst_blob_id, _)) if dst_blob_id == src_blob_id => return Ok(0),
         Ok((dst_blob_id, dst_kind)) => {
-            let dst_is_dir =
-                dst_kind == PATH_INDEX_KIND_DIR || blob_is_directory_by_id(&dst_blob_id);
+            let dst_is_dir = dst_kind == PATH_INDEX_KIND_DIR;
             if src_is_dir != dst_is_dir {
                 return if src_is_dir {
                     Err(FsBridgeError::NotDir)

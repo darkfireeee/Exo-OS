@@ -12,7 +12,7 @@ use crate::fs::exofs::syscall::{blob_load, blob_names, object_store};
 use crate::syscall::validation::{copy_from_user, copy_to_user, read_user_typed, write_user_typed};
 use super::super::{
     BLOB_EXEC_TRUSTED_SYSTEM, BLOB_EXEC_WRITTEN_RUNTIME, F_SEAL_GROW, F_SEAL_SHRINK, F_SEAL_WRITE,
-    FsBridgeError, KernelFdKind, PSEUDO_MEMFD_TAG, blob_is_directory_by_id, exofs_to_bridge_error,
+    FsBridgeError, KernelFdKind, PSEUDO_MEMFD_TAG, exofs_to_bridge_error,
     get_memfd_seals, is_pseudo_blob, note_write, read_user_bytes, update_blob_exec_policy,
 };
 use super::shared::{
@@ -54,10 +54,6 @@ pub fn resize_regular_blob(blob_id: BlobId, length: u64) -> Result<(), FsBridgeE
     }
 
     ensure_blob_exists(blob_id)?;
-    if blob_is_directory_by_id(&blob_id) {
-        return Err(FsBridgeError::IsDir);
-    }
-
     // S5A: Enforce `memfd` seals (`F_SEAL_SHRINK`, `F_SEAL_GROW`, `F_SEAL_WRITE`) and
     // structurally block shrinking a `memfd` that is currently `MAP_SHARED` by another
     // process (prevents SIGBUS DoS against `fb_server` / `exo_compositor`).

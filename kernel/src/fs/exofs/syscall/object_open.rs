@@ -75,19 +75,21 @@ pub(crate) fn open_object(path_bytes: &[u8], path_len: usize, args: &OpenArgs) -
     let path = &path_bytes[..path_len];
     let blob_id;
     let mut was = None;
+    let mut is_folder = false;
     if named_path::tree_available() {
         let create = args.flags & open_flags::O_CREAT != 0;
         let found = named_path::find(path)?;
+        is_folder = found.is_some() && named_path::is_directory_followed(path);
         if let Some(found) = &found {
             let write = open_flags::can_write(args.flags) || args.flags & open_flags::O_TRUNC != 0;
             named_path::check_may_open(path, found, open_flags::can_read(args.flags), write)?;
         }
         let writes = open_flags::can_write(args.flags) || args.flags & open_flags::O_TRUNC != 0;
-        if (found.is_some() || create) && !found.as_ref().is_some_and(named_path::is_directory) {
+        if (found.is_some() || create) && !is_folder {
             was = named_path::opening(path, found.as_ref(), open_flags::can_read(args.flags), writes);
         }
         blob_id = match found {
-            Some(found) if named_path::is_directory(&found) => {
+            Some(found) if is_folder => {
                 if open_flags::can_write(args.flags) || args.flags & open_flags::O_TRUNC != 0 {
                     return Err(ExofsError::WrongObjectKind);
                 }
@@ -123,6 +125,9 @@ pub(crate) fn open_object(path_bytes: &[u8], path_len: usize, args: &OpenArgs) -
         0,
     )?;
 
+    if is_folder {
+        OBJECT_TABLE.set_folder(fd)?;
+    }
     if let Some(was) = was {
         OBJECT_TABLE.set_was(fd, was.as_number())?;
     }

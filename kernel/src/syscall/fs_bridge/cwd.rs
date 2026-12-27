@@ -164,7 +164,7 @@ pub fn fs_fchdir(fd: u32, pid: u32) -> Result<i64, FsBridgeError> {
         Some(_) => return Err(FsBridgeError::NotDir),
         None => {}
     }
-    if !blob_is_directory_by_id(&entry.blob_id) {
+    if !entry.is_folder {
         return Err(FsBridgeError::NotDir);
     }
     let path = dir_path_for_blob(&entry.blob_id).unwrap_or_else(|| alloc::vec![b'/']);

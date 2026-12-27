@@ -16,7 +16,6 @@ use super::validation::{
 use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
 use crate::fs::exofs::core::types::{object_id_from_blob_id, BlobId};
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
-use crate::fs::exofs::path::path_index::PATH_INDEX_MAGIC;
 use alloc::vec::Vec;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -199,20 +198,7 @@ pub(crate) fn resolve_path_to_blob(
         .unwrap_or(0);
     let epoch_id = entry.map(|e| e.epoch_id).unwrap_or(0);
     let access_flags = entry.map(|e| e.flags).unwrap_or(0);
-    let object_kind = if let Some(data) = BLOB_CACHE.get(&blob_id) {
-        if data.len() >= 4 {
-            let magic = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-            if magic == PATH_INDEX_MAGIC {
-                1
-            } else {
-                0
-            }
-        } else {
-            0
-        }
-    } else {
-        0
-    };
+    let object_kind = u8::from(named.is_some() && named_path::is_directory_followed(&canonical));
 
     Ok(PathResolveResult {
         blob_id: *bid_bytes,

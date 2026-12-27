@@ -157,6 +157,17 @@ pub(super) fn remove(path: &[u8], directory: bool) -> ExofsResult<()> {
 }
 
 /// True if the content of the blob is a list of names.
-pub(super) fn is_directory(blob_id: &BlobId) -> bool {
-    fs_bridge::blob_is_directory_by_id(blob_id)
+/// What the entry of the parent says of this path.
+pub(super) fn is_directory(path: &[u8]) -> bool {
+    is_folder_at(path, false)
+}
+
+pub(super) fn is_directory_followed(path: &[u8]) -> bool {
+    is_folder_at(path, true)
+}
+
+fn is_folder_at(path: &[u8], follow: bool) -> bool {
+    fs_bridge::resolve_path_with_symlinks(path, follow, false)
+        .and_then(|path| fs_bridge::path_entry(&path))
+        .is_ok_and(|(_, kind)| kind == fs_bridge::PATH_INDEX_KIND_DIR)
 }

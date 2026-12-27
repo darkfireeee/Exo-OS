@@ -81,6 +81,9 @@ fn list_dir_entries(fd: u32, max_entries: usize) -> ExofsResult<Vec<ExofsDirEntr
     if !entry.can_read() {
         return Err(ExofsError::PermissionDenied);
     }
+    if !entry.is_folder {
+        return Err(ExofsError::NotADirectory);
+    }
     let blob_id = entry.blob_id;
     let data = load_directory_blob(&blob_id)?;
     // Deserialize as PathIndex

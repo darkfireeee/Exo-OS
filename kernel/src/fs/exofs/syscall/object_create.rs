@@ -126,7 +126,8 @@ fn create_object(
     }
     if named_path::tree_available() {
         let blob_id = create_named(&path_bytes[..path_len], kind, args)?;
-        return open_created(blob_id, args);
+        let fd = open_created(blob_id, args, named_path::is_directory_followed(&path_bytes[..path_len]))?;
+        return Ok(fd);
     }
 
     // Derive the BlobId from the path.
@@ -178,7 +179,7 @@ fn create_object(
         BLOB_CACHE.mark_dirty(&blob_id).ok();
     }
 
-    open_created(blob_id, args)
+    open_created(blob_id, args, kind == ObjectKind::Directory)
 }
 
 /// Creates the object in the tree of names, or finds the existing one.
@@ -190,7 +191,7 @@ fn create_named(path: &[u8], kind: ObjectKind, args: &CreateArgs) -> ExofsResult
     if args.flags & O_EXCL != 0 {
         return Err(ExofsError::ObjectAlreadyExists);
     }
-    let directory = named_path::is_directory(&blob_id);
+    let directory = named_path::is_directory_followed(path);
     if directory != (kind == ObjectKind::Directory) {
         return Err(ExofsError::WrongObjectKind);
     }
@@ -208,13 +209,13 @@ fn create_named(path: &[u8], kind: ObjectKind, args: &CreateArgs) -> ExofsResult
     Ok(blob_id)
 }
 
-fn open_created(blob_id: BlobId, args: &CreateArgs) -> ExofsResult<CreateResult> {
+fn open_created(blob_id: BlobId, args: &CreateArgs, is_folder: bool) -> ExofsResult<CreateResult> {
     let size = match BLOB_CACHE.len(&blob_id) {
         Some(len) => len as u64,
         None => super::object_store::persisted_size(&blob_id)?.unwrap_or(0),
     };
     // Whoever writes the list of a directory gives any name to any file: only the kernel does.
-    let access = match named_path::is_directory(&blob_id) {
+    let access = match is_folder {
         true => super::object_fd::open_flags::O_RDONLY,
         false => args.flags & 0x0003,
     };
@@ -226,6 +227,9 @@ fn open_created(blob_id: BlobId, args: &CreateArgs) -> ExofsResult<CreateResult>
         // The program that asks: it does not open for somebody else.
         0,
     )?;
+    if is_folder {
+        OBJECT_TABLE.set_folder(fd)?;
+    }
 
     let object_id = object_id_from_blob_id(&blob_id);
 

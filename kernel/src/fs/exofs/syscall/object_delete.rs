@@ -145,7 +145,7 @@ fn delete_name(path: &[u8], flags: u32) -> ExofsResult<DeleteResult> {
         return Err(ExofsError::PermissionDenied);
     }
     let bytes_freed = blob_size(&blob_id)?;
-    named_path::remove(path, named_path::is_directory(&blob_id))?;
+    named_path::remove(path, named_path::is_directory(path))?;
     Ok(DeleteResult {
         blob_id: blob_id.0,
         bytes_freed,

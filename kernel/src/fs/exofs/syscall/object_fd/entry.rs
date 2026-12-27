@@ -61,6 +61,8 @@ pub struct ObjectFdEntry {
     pub owner_uid: u64,
     /// What the file looked like before it could be changed (`security/activity`). `None`: nobody asks.
     pub was: Option<u16>,
+    /// Said by the entry of the parent when the name was opened: the content is never asked.
+    pub is_folder: bool,
 }
 
 impl ObjectFdEntry {
@@ -76,6 +78,7 @@ impl ObjectFdEntry {
             epoch_id: 0,
             owner_uid: 0,
             was: None,
+            is_folder: false,
         }
     }
 

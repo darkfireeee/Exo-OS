@@ -184,6 +184,15 @@ impl ObjectFdTable {
         r
     }
 
+    /// What was opened is a folder.
+    pub fn set_folder(&self, fd: u32) -> ExofsResult<()> {
+        self.acquire();
+        // SAFETY: nothing else uses the table until `release`.
+        let r = unsafe { &mut *self.inner.get() }.set_folder(fd);
+        self.release();
+        r
+    }
+
     pub fn set_size(&self, fd: u32, size: u64) -> ExofsResult<()> {
         self.get(fd)?;
         self.acquire();

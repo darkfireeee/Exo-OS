@@ -265,7 +265,7 @@ fn wait_for_lock_event(observed_gen: u64) -> Result<(), FsBridgeError> {
 /// The file that a process has open under this number, if it may read it.
 pub fn file_of(pid: u32, fd: u32) -> Option<crate::fs::exofs::core::types::BlobId> {
     let entry = OBJECT_TABLE.get_for(resolve_fd(pid, fd).ok()?.handle, pid.into())?;
-    let is_file = !blob_is_directory_by_id(&entry.blob_id) && blob_len(&entry.blob_id).is_ok() && removable::opened(&entry.blob_id).is_none();
+    let is_file = !entry.is_folder && blob_len(&entry.blob_id).is_ok() && removable::opened(&entry.blob_id).is_none();
     (is_file && entry.can_read()).then_some(entry.blob_id)
 }
 

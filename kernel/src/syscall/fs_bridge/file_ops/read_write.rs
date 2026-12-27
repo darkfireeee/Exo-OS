@@ -13,7 +13,7 @@ use crate::syscall::validation::{copy_from_user, copy_to_user, read_user_typed, 
 use super::super::{
     FsBridgeError, KernelFdKind, O_NONBLOCK, PSEUDO_EVENTFD_TAG, PSEUDO_INOTIFY_TAG,
     PSEUDO_NET_SOCKET_TAG, PSEUDO_PIPE_TAG, PSEUDO_SOCKET_TAG, SEEK_CUR, SEEK_END, SEEK_SET,
-    blob_is_directory_by_id, errno_to_fs_error, exofs_to_bridge_error, fd, fd_can_read_flags,
+    errno_to_fs_error, exofs_to_bridge_error, fd, fd_can_read_flags,
     fd_can_write_flags, is_fs_ready, is_pseudo_blob, is_tty_handle, note_write, read_device,
     read_event_fd, read_eventfd_to_user, read_pipe_to_user, read_user_bytes, removable, resolve_fd,
     socket_read_to_user, tty_read_bytes, tty_write_from_user, vectored_io, write_device,
@@ -54,7 +54,7 @@ pub fn fs_read(fd: u32, buf_ptr: u64, count: usize, pid: u32) -> Result<i64, FsB
     if !entry.can_read() {
         return Err(FsBridgeError::PermDenied);
     }
-    if blob_is_directory_by_id(&entry.blob_id) {
+    if entry.is_folder {
         return Err(FsBridgeError::IsDir);
     }
 
@@ -147,7 +147,7 @@ pub fn fs_write(fd: u32, buf_ptr: u64, count: usize, pid: u32) -> Result<i64, Fs
     if !entry.can_write() {
         return Err(FsBridgeError::PermDenied);
     }
-    if blob_is_directory_by_id(&entry.blob_id) {
+    if entry.is_folder {
         return Err(FsBridgeError::IsDir);
     }
 
@@ -233,7 +233,7 @@ pub fn fs_pread64(
     if !entry.can_read() {
         return Err(FsBridgeError::PermDenied);
     }
-    if blob_is_directory_by_id(&entry.blob_id) {
+    if entry.is_folder {
         return Err(FsBridgeError::IsDir);
     }
     read_blob_at(entry.blob_id, offset, buf_ptr, count)
@@ -263,7 +263,7 @@ pub fn fs_pwrite64(
     if !entry.can_write() {
         return Err(FsBridgeError::PermDenied);
     }
-    if blob_is_directory_by_id(&entry.blob_id) {
+    if entry.is_folder {
         return Err(FsBridgeError::IsDir);
     }
     let written = write_blob_at(entry.blob_id, offset, buf_ptr, count)?;
