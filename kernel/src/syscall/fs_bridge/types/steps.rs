@@ -10,7 +10,7 @@ use crate::fs::exofs::cache::BLOB_CACHE;
 use crate::fs::exofs::core::{BlobId, ExofsError, ObjectId};
 use crate::fs::exofs::syscall::object_fd::OBJECT_TABLE;
 use crate::ipc::core::types::IpcError;
-use crate::syscall::validation::{copy_from_user, read_user_typed};
+use crate::syscall::validation::{IO_BUF_MAX, copy_from_user, read_user_typed};
 use super::super::{
     TtyInputBuffer, check_name_change, check_open, close_handle_of,
     close_object_handle_with_cleanup, ensure_directory_exists, is_fs_ready, is_tty_handle_u64,
@@ -55,7 +55,13 @@ where
             if iov.iov_len > isize::MAX as u64 {
                 return Err(FsBridgeError::Invalid);
             }
-            let n = op(iov.iov_base, iov.iov_len as usize)?;
+            // One call moves `IO_BUF_MAX` bytes at most, in all: the kernel may hold them at once. A shorter count
+            // than asked for is what POSIX allows.
+            let room = IO_BUF_MAX - total as usize;
+            if room == 0 {
+                break;
+            }
+            let n = op(iov.iov_base, (iov.iov_len as usize).min(room))?;
             total = total.checked_add(n).ok_or(FsBridgeError::Invalid)?;
             if n == 0 || n < iov.iov_len as i64 {
                 break;

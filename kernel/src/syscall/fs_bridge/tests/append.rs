@@ -40,3 +40,22 @@ fn what_is_added_at_the_end_by_many_stays_whole() {
     assert_eq!(got, WRITERS * LINES * LINE, "lines are missing");
     assert!(all[..got].chunks(LINE).all(|line| line.iter().all(|&byte| byte == line[0])), "lines are cut");
 }
+
+/// What a program says of its pieces does not decide how much the kernel takes: one call moves `IO_BUF_MAX` bytes
+/// at most, and says how many.
+#[test]
+fn the_pieces_of_one_call_are_bounded_in_all() {
+    use super::super::vectored_io;
+    use crate::syscall::validation::IO_BUF_MAX;
+
+    for pieces in [[1u64 << 30, 0], [200 << 20, 200 << 20], [IO_BUF_MAX as u64, 1]] {
+        let list = [[0x1000u64, pieces[0]], [0x1000, pieces[1]]];
+        let mut asked = 0;
+        let done = vectored_io(list.as_ptr() as u64, 2, |_, len| {
+            asked += len;
+            Ok(len as i64)
+        });
+        assert!(asked <= IO_BUF_MAX, "{pieces:?}: {asked} bytes are asked for");
+        assert_eq!(done, Ok(asked as i64));
+    }
+}
