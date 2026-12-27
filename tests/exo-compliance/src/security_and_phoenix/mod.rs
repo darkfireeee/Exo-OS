@@ -1,7 +1,7 @@
 //! Adversarial Security Audit Suite (`S1`–`S6`) & ExoPhoenix 3-Strata O(1) Benchmark (`Cas A` / `Cas B`).
 //!
 //! Invoked via:
-//! - `/bin/exo-compliance-runner --security-audit [--exit-qemu]`
+//! - `/bin/exo-compliance-runner --security-audit [PART/PARTS] [--exit-qemu]`
 //! - `/bin/exo-compliance-runner --phoenix-bench-a`
 //! - `/bin/exo-compliance-runner --phoenix-bench-b`
 

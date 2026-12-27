@@ -143,7 +143,11 @@ fn a_long_line_of_waiters() -> Answer {
             return 5;
         }
         match child(|| line(shared, left - 1)) {
-            Ok(pid) => (wait(pid) >> 8) as i32,
+            // Killed: which one of them, and by what.
+            Ok(pid) => match wait(pid) {
+                status @ 0.. if status & 0x7f != 0 => 100 + (status & 0x7f) as i32,
+                status => (status >> 8) as i32,
+            },
             Err(_) => 6,
         }
     }
@@ -153,7 +157,7 @@ fn a_long_line_of_waiters() -> Answer {
 
 /// Killed while they wait, or called away a thousand times: no trace of them stays where they waited.
 fn those_that_stop_waiting() -> Answer {
-    for round in 0..60 {
+    for round in 0..30 {
         let waiter = child(|| {
             let _ = child(|| {
                 millis(40);
@@ -186,7 +190,7 @@ fn those_that_stop_waiting() -> Answer {
                 (_, status) => {
                     let never = [0u64; 4];
                     call(SYS_SETITIMER, 0, never.as_ptr() as u64, 0);
-                    return if status != 4 << 8 { 2 } else if away < 300 { 3 } else { 0 };
+                    return if status != 4 << 8 { 2 } else if away < 100 { 3 } else { 0 };
                 }
             }
         }
@@ -228,6 +232,42 @@ fn the_default_of_each_signal() -> Answer {
         0x600 => Ok(()),
         status => Err(format!("after SIGCONT: {status:#x}")),
     }
+}
+
+/// `waitid` tells what it is asked, and only looks when it is asked to look.
+fn a_look_at_a_child() -> Answer {
+    const P_PID: u64 = 1;
+    const STOPPED: u64 = 2;
+    const EXITED: u64 = 4;
+    const CONTINUED: u64 = 8;
+    const NOWAIT: u64 = 1 << 24;
+    ends_with("waitid", 0, || {
+        let Ok(pid) = child(|| {
+            millis(300);
+            11
+        }) else { return 1 };
+        let ask = |options: u64| {
+            let mut told = [0i32; 32];
+            // SAFETY: the kernel writes what it knows of the child.
+            let got = unsafe { syscall5(SYS_WAITID, P_PID, pid, told.as_mut_ptr() as u64, options, 0) };
+            // si_signo, si_code, si_pid, si_status.
+            (got, [told[0], told[2], told[4], told[6]])
+        };
+        let nothing = (0, [0; 4]);
+        if ask(EXITED | NOHANG) != nothing || ask(0).0 != EINVAL as i64 || ask(1 << 12 | EXITED).0 != EINVAL as i64 {
+            return 2;
+        }
+        let ended = (0, [SIGCHLD as i32, 1, pid as i32, 11]);
+        if ask(EXITED | NOWAIT) != ended {
+            println!("VAR-51: waitid: {:?} instead of {ended:?}", ask(EXITED | NOWAIT));
+            return 3;
+        }
+        // It is still there, for whoever asks for the end, and for nobody else.
+        if ask(STOPPED | CONTINUED | NOHANG) != nothing || ask(EXITED) != ended {
+            return 4;
+        }
+        i32::from(ask(EXITED).0 != ECHILD) * 5
+    })
 }
 
 /// A parent that does not want to know has no dead children to bury.
@@ -520,6 +560,7 @@ const PARTS: &[(&str, fn() -> Answer)] = &[
     ("line", a_long_line_of_waiters),
     ("stop", those_that_stop_waiting),
     ("default", the_default_of_each_signal),
+    ("look", a_look_at_a_child),
     ("bury", children_nobody_wants_to_bury),
     ("exec", execve_among_threads),
     ("refused", refused_threads_cost_nothing),

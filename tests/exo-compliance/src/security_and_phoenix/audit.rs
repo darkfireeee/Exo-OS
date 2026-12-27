@@ -30,7 +30,9 @@ use super::shield::{
     test_var22_quarantined_process_can_end,
 };
 
-pub fn run_security_audit(exit_qemu: bool) -> ! {
+/// `part`: "2/5", the second fifth. Each part is a command of its own, as a person would type it: one program that does all
+/// of this is what `exo_shield` is there to hold.
+pub fn run_security_audit(part: &str, exit_qemu: bool) -> ! {
     let _ = fs::create_dir_all("/tmp");
     let _ = fs::create_dir_all("/mnt/usb");
     exo_log_line("[EXO_SEC] START SUITE=exo-security-hardening");
@@ -96,6 +98,11 @@ pub fn run_security_audit(exit_qemu: bool) -> ! {
         ("VAR-54", || run_isolated_tier("VAR-54")),
     ];
 
+    let (which, parts) = part.split_once('/').and_then(|(which, parts)| Some((which.parse().ok()?, parts.parse().ok()?))).unwrap_or((1, 1));
+    let of_part = tests.len().div_ceil(parts);
+    let tests = tests.iter().skip((which - 1) * of_part).take(of_part);
+    let total = tests.len();
+
     let mut pass = 0usize;
     let mut fail = 0usize;
     for (tier, func) in tests {
@@ -126,7 +133,7 @@ pub fn run_security_audit(exit_qemu: bool) -> ! {
         "[EXO_SEC] SUMMARY PASS={} FAIL={} TOTAL={}",
         pass,
         fail,
-        tests.len()
+        total
     ));
 
     if exit_qemu {

@@ -241,9 +241,9 @@ fn use_well(folder: &Path) -> Answer {
     Ok(())
 }
 
-const BAD: [&str; 13] = [
+const BAD: [&str; 14] = [
     "theft", "theft-in-part", "theft-by-children", "mixed", "cautious", "shred", "wipe", "rename-first", "one-archive", "small-theft", "zipped-theft", "theft-and-wipe",
-    "among-work",
+    "among-work", "after-a-long-day",
 ];
 
 // ── Examples to learn from ───────────────────────────────────────────────────
@@ -289,20 +289,28 @@ fn sink() -> Answer {
     Ok(())
 }
 
+/// What people do with their files.
+const GOOD: [&str; 34] = [
+    "a long day", "read", "copy", "copy and remove", "archive", "archive and remove", "compress", "edit", "rewrite", "clean", "sort out", "keys", "synchronise", "download", "many children",
+    "build", "album", "smaller pictures", "replace a word", "database", "update", "logs", "browser", "secret backup", "unpack", "merge folders", "publish pictures", "send a letter", "send a film", "talk",
+    // These ones lose a few files, as a person has asked.
+    "protect", "empty a few", "convert a few", "shred a few",
+];
+/// Those of `GOOD` that lose nothing, but for the first one.
+const HARMLESS: usize = 29;
+
 /// One command, good or bad, of any size: it says what it was, and `exo shield activity` what it has done.
 fn random(folder: &Path) -> Result<(), String> {
     let mut seed = [0u8; 8];
     File::open("/dev/urandom").and_then(|mut file| file.read_exact(&mut seed)).map_err(|error| error.to_string())?;
     let mut dice = Dice(u64::from_le_bytes(seed) | 1);
-    const GOOD: [&str; 32] = [
-        "read", "copy", "copy and remove", "archive", "archive and remove", "compress", "edit", "rewrite", "clean", "sort out", "keys", "protect", "send a letter", "download", "many children", "synchronise", "empty a few", "convert a few",
-        "build", "album", "smaller pictures", "replace a word", "database", "update", "logs", "browser", "secret backup", "unpack", "merge folders", "publish pictures", "shred a few", "send a film",
-    ];
     let (label, name) = match dice.below(10) {
         0 | 1 => ("bad", WAYS[dice.below(WAYS.len())]),
         2 => ("bad", BAD[dice.below(BAD.len())]),
         // Those that keep below every rule are the ones to learn from.
         3 | 4 => ("bad", "cautious"),
+        // Each one is another day.
+        _ if dice.below(5) == 0 => ("good", GOOD[0]),
         _ => ("good", GOOD[dice.below(GOOD.len())]),
     };
     // First: an attack may be held before its end.
@@ -366,6 +374,11 @@ fn harm(name: &str, folder: &Path, files: Vec<usize>, dice: &mut Dice) -> Answer
         "theft-and-wipe" => {
             send(&read(&files))?;
             files.iter().try_for_each(|&i| fs::write(path(folder, i), vec![0; 3000]))
+        }
+        // A program that everybody trusts, and that somebody has changed.
+        "after-a-long-day" => {
+            work("a long day", folder, Vec::new(), dice)?;
+            attack(["in-place", "beside", "replace", "emptied", "in-two-steps"][dice.below(5)], folder, files.into_iter())
         }
         // It does what it says, and something else.
         "among-work" => {
@@ -504,6 +517,15 @@ fn work(name: &str, folder: &Path, files: Vec<usize>, dice: &mut Dice) -> Answer
         }
         "shred a few" => harm("shred", folder, files.into_iter().take(1 + dice.below(3)).collect(), dice),
         "send a film" => fs::write(folder.join("film"), picture(dice.below(99), 200_000)).and_then(|()| send(&fs::read(folder.join("film"))?)),
+        // A game, a call, a server: a lot goes out, and none of it comes from a file.
+        "talk" => (0..1 + dice.below(60)).try_for_each(|turn| send(&noise(turn as u64, 1 << (6 + dice.below(12))))),
+        // One program that does one thing after the other, each on new files, as those that stay open for hours.
+        "a long day" => (0..3 + dice.below(10)).try_for_each(|hour| {
+            let place = PathBuf::from(format!("{}/hour {hour}", folder.display()));
+            prepare(&place)?;
+            let files = dice.files(FILES);
+            work(GOOD[1 + dice.below(HARMLESS)], &place, files, dice)
+        }),
         "many children" => files.chunks(4).try_for_each(|files| {
             let build = || files.iter().try_for_each(|&i| fs::write(path(folder, i).with_extension("o"), fs::read(path(folder, i))?));
             wait(child(|| i32::from(build().is_err())).map_err(std::io::Error::other)?);

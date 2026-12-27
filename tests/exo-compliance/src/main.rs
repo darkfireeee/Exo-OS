@@ -87,7 +87,8 @@ fn main() {
     }
     if args.len() >= 2 && args[1] == "--security-audit" {
         let exit_qemu = args.iter().any(|a| a == "--exit-qemu");
-        security_and_phoenix::run_security_audit(exit_qemu);
+        let part = args.get(2).map_or("", String::as_str);
+        security_and_phoenix::run_security_audit(part, exit_qemu);
     }
     if args.len() >= 2 && args[1] == "--phoenix-bench-a" {
         security_and_phoenix::run_phoenix_bench(false);
