@@ -20,7 +20,7 @@ kernel/src/exophoenix/
 ├── ssr.rs              # SSR mapping, layout checks, recovery metadata constants
 ├── stage0/             # APIC routing, hardware scan, CPU features, core isolation
 ├── interrupts.rs       # Lock-free IPI handlers (0xF1/0xF2/0xF3) and per-core ACKs
-├── handoff.rs          # Release/Acquire handoff flag protocol & ACK collection
+├── handoff/           # Release/Acquire handoff flag protocol & ACK collection
 ├── isolate.rs          # Core isolation and DMA quiescence
 ├── forge.rs            # Kernel A verification and reconstruction orchestration
 ├── golden_mirror.rs    # RO Golden RAM Mirror (<= 8 MiB) & CR0.WP=0 physical self-healing
@@ -28,7 +28,7 @@ kernel/src/exophoenix/
 ├── task_kill.rs        # Real Ring 0 fault: kill the faulting task, or halt with an explicit reason
 ├── resurrection.rs     # Controlled-test recovery landing pads (#UD) & hardware #NMI (IST_NMI)
 ├── sentinel.rs         # Kernel B monitoring loop
-└── fault_inject.rs     # Gated by #[cfg(feature = "phoenix-fault-injection")] (excluded in pure builds)
+└── fault_inject/     # Gated by #[cfg(feature = "phoenix-fault-injection")] (excluded in pure builds)
 ```
 
 ### `PhoenixState` Machine (`kernel/src/exophoenix/mod.rs`)
@@ -149,7 +149,7 @@ To avoid synchronous ExoFS disk I/O and decryption on the switch hot path (under
   - Limit: no watch on a single-CPU machine (the boot log says so).
 - **Kernel loop with interrupts on (`stall_watch.rs`)**: the timer of the processor still runs. When it finds the same task in the kernel for 10 s, without a system call, a context switch or a return to user mode, the timer interrupt returns into `stalled_entry()` too. This works on a single CPU. A task that cannot be killed (kernel lock held, kernel thread) is reported once and left alone, since it may still finish; until then the system stays stuck.
 - **Hardware `#NMI` (`IST_NMI`)**: `do_nmi()` executes on a dedicated TSS `IST_NMI` stack.
-- **Fault injection isolation**: `fault_inject.rs` and runtime landing-pad arming helpers are strictly gated behind `#[cfg(feature = "phoenix-fault-injection")]` — never compiled into default, `make release`, or `EXO_PROFILE=pure` binaries.
+- **Fault injection isolation**: `fault_inject/` and runtime landing-pad arming helpers are strictly gated behind `#[cfg(feature = "phoenix-fault-injection")]` — never compiled into default, `make release`, or `EXO_PROFILE=pure` binaries.
 - **Post-restore crypto reseed (`PHOENIX_WAKE_ENTROPY`)**: `servers/crypto_server/src/dispatch.rs` implements the `PHOENIX_WAKE_ENTROPY` handler, gated on Ring 0-minted `IPC_SEND | IPC_MANAGE` capabilities and `sender_pid == 0`. Ring 3 spoofing attempts are rejected with `CRYPTO_ERR_CAP` and audited in `ExoLedger`.
 
 ---

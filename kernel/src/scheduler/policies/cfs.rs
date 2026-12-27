@@ -12,7 +12,7 @@
 // differences (higher priority threads advance more slowly).
 //
 // This module provides CFS decision logic; the run queue (min-heap sorted
-// by vruntime) resides in core/runqueue.rs.
+// by vruntime) resides in core/runqueue.
 // ═══════════════════════════════════════════════════════════════════════════════
 
 use crate::scheduler::core::runqueue::{CFS_MIN_GRANULARITY_US, CFS_TARGET_LATENCY_MS};

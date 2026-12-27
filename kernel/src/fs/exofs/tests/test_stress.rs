@@ -15,7 +15,7 @@ use super::support::{
     reset_state, write_at,
 };
 use crate::fs::exofs::cache::blob_cache::BlobCache;
-use crate::fs::exofs::core::{BlobId, DiskOffset, EpochId, ExofsError};
+use crate::fs::exofs::core::BlobId;
 
 use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
 

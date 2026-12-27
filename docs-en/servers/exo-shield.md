@@ -17,7 +17,7 @@ Nothing is ever deleted without a person: a program is held where it is, and a f
 
 ## 1. Conduct
 
-The kernel counts what each command does, with all that it starts (`activity/stories.rs`): one command typed in the shell or started from the desktop is one *story*. Files that it reads, changes, makes, removes or renames; bytes that it sends; and files that it spoils.
+The kernel counts what each command does, with all that it starts (`activity/stories`): one command typed in the shell or started from the desktop is one *story*. Files that it reads, changes, makes, removes or renames; bytes that it sends; and files that it spoils.
 
 **Spoiled** is decided from three small pieces of a file, before and after (`activity/shape.rs`). Two of them are at places that no program can guess, so nobody knows which part of a file is safe to encrypt. A text, a known format or a table that becomes noise is spoiled. So is a file that becomes letters without a space (base64), a picture that has lost its end, and one that is emptied. A file belongs to the story that has made it: a program does what it wants with its own.
 

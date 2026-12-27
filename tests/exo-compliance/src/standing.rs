@@ -4,7 +4,6 @@
 use crate::cores::{call, child, wait, Shared, SIGKILL};
 use crate::raw::*;
 use crate::security_and_phoenix::free_memory;
-use exo_abi::cap::*;
 use exo_abi::numbers::*;
 use exo_abi::syscall_arch::exo_cap_create;
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -81,7 +81,7 @@ The logical Stratum 1 (hardware DPL 3) `exo-network-server` crate (`#![no_std]` 
 - `ndp.rs` — IPv6 addresses, routers and name servers of the link
 - `protocol.rs` — Control/data wire protocol
 - `routing.rs` — IPv4 routing table
-- `socket_table.rs` — Active socket table
+- `socket_table/` — Active socket table
 - `stats.rs` — Counters and diagnostics
 - `tcp_store.rs` — Bounded TCP state diagnostics
 - `transient_drain.rs` — Transient drain handling

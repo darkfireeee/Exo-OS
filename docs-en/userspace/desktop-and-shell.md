@@ -36,10 +36,10 @@ Verified modules in `servers/fb_server/src/`:
 - `main.rs` — Framebuffer mapping (`SYS_FRAMEBUFFER_INFO`, `SYS_MMIO_MAP`), endpoint `20` registration, IPC loop (`IPC_RECV_TIMEOUT_MS = 16`, `BATCH_DRAIN_MAX = 64`, `ring1_panic_exit_handler!`).
 - `protocol.rs` — Canonical opcodes (`FB_MSG_HEARTBEAT`, `FB_MSG_STATS`), `validate_reply_endpoint()`, stale-payload-safe receive, and bit-1-safe bounded replies (`12 ms`).
 - `framebuffer.rs` — 24/32-bit geometry validation, MMIO + shadow RAM backbuffer, bounds-checked damage flush, and VirtIO-GPU status probe.
-- `surface_table.rs` — Typed `SurfaceGrant` / `DamageRect` scanout table with paired local+remote unmapping and per-PID quotas.
+- `surface_table/` — Typed `SurfaceGrant` / `DamageRect` scanout table with paired local+remote unmapping and per-PID quotas.
 - `vt_console.rs` — ANSI VT100 emergency/boot terminal console.
 - `cursor.rs` — 12x18 shadow-composited cursor sprite and pointer interaction state.
-- `desktop.rs` — Stratum 1 fallback desktop shell and RTC/telemetry HUD.
+- `desktop/` — Stratum 1 fallback desktop shell and RTC/telemetry HUD.
 
 Full Wayland wire protocol and `/run/user/wayland-0` socket serving live exclusively in Stratum 2 (`exo_compositor`).
 

@@ -80,7 +80,7 @@ Note that `servers/exosh/Cargo.toml` depends directly on `wayland-backend`, `way
    - Spinlock-protected byte and ancillary FD queues (`UnixSocketPairState`) with reference-counted endpoint tracking (`a_refs`/`b_refs`), EOF/`EPIPE` on peer close, and cleanup on `close`, `fork`, and `exit`.
    - Ancillary message serialization/parsing for `SOL_SOCKET = 1` / `SCM_RIGHTS = 1`, transferring both ExoFS object FDs and special FDs across process boundaries.
 
-3. **Zero-Copy Shared Memory Pools (`wl_shm`)** (`kernel/src/syscall/handlers/memory.rs`, `kernel/src/syscall/fs_bridge/file_ops.rs`):
+3. **Zero-Copy Shared Memory Pools (`wl_shm`)** (`kernel/src/syscall/handlers/memory.rs`, `kernel/src/syscall/fs_bridge/file_ops/`):
    - `SYS_MEMFD_CREATE` (`319`) creates anonymous ExoFS-backed memory files under `/tmp/.memfd_*`.
    - `SYS_MMAP` (`9`) with `MAP_SHARED` maps physical frames from the shared `EXOFS_SHARED_MAPPING_TABLE` (retaining frame references across `munmap` and `fork`) for zero-copy pixel buffers between Wayland clients and the compositor.
 

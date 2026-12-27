@@ -1,7 +1,7 @@
 //! Claim authorization validator for `device_server`.
 //!
 //! Enforces the same hardware driver `ServiceClass` allowlist and Zero-Trust
-//! confinement rules enforced in Ring 0 (`kernel/src/syscall/table/drivers.rs`).
+//! confinement rules enforced in Ring 0 (`kernel/src/syscall/table/drivers`).
 
 use exo_syscall_abi as syscall;
 

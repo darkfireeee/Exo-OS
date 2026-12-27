@@ -8,7 +8,7 @@
 2. **ExoCordon policy mirror** (`exocordon.rs`): exact 101-edge directed authorization graph mirroring `kernel/src/security/ipc_policy.rs::POLICY` (CI-enforced by `tools/check_ipc_policy_mirror.py`), strictly separating sender PID classification from destination endpoint classification.
 3. **Active IPC security gate** (`security_gate.rs`): enforces inline payload size (`IPC-04`), kernel Zero-Trust confinement (`EXO_RESTRICT_SANDBOX_FULL`, `EXO_RESTRICT_NO_RING1_CRITICAL_IPC`), ExoCordon DAG + per-edge quotas, active soft quarantine (`SOFT_QUARANTINE_THRESHOLD = 10`), and non-blocking `EVENT_REPORT` forwarding to `exo_shield` (endpoint `10`).
 4. **Routing engine** (`router.rs`): 128-slot priority/metric routing table initialized with the 19 canonical Stratum 1 endpoints, anti-spoofing `sender_pid` stamping, heartbeat liveness tracking, and support for `Direct`, `Forwarded`, `Broadcast`, and `LoadBalanced` policies.
-5. **Load balancer & circuit breakers** (`load_balancer.rs`): 32 service pools (up to 16 instances per pool) with `RoundRobin`, `LeastLoaded`, `WeightedRandom`, and `PriorityBased` selection, 64 per-instance circuit breakers (`Closed` / `Open` / `HalfOpen`) with idle-slot eviction, and monotonic stale-instance sweeping.
+5. **Load balancer & circuit breakers** (`load_balancer/`): 32 service pools (up to 16 instances per pool) with `RoundRobin`, `LeastLoaded`, `WeightedRandom`, and `PriorityBased` selection, 64 per-instance circuit breakers (`Closed` / `Open` / `HalfOpen`) with idle-slot eviction, and monotonic stale-instance sweeping.
 
 ---
 
@@ -22,7 +22,7 @@
 | `servers/ipc_router/src/exocordon.rs` | `ServiceId` (`1..=19`), 101-edge `AUTHORIZED_GRAPH`, dynamic `DYNAMIC_PIDS` and `ENDPOINT_CLASSES`/`ENDPOINT_OWNERS` tables (64 slots each), monotonic 1 s quota refills, `service_id_of(pid)` vs `service_id_of_endpoint(endpoint)`. |
 | `servers/ipc_router/src/security_gate.rs` | `check_route()` / `check_message()`, per-PID saturating violation counters (`MAX_TRACKED_PIDS = 64`), active quarantine (`DenyQuarantined`), confinement checks (`DenyConfined`), `quarantine_release()`, `clear_pid_stats()`, and `audit_log_violation()`. |
 | `servers/ipc_router/src/router.rs` | 128-slot `ROUTE_TABLE`, `add_route()` (in-place reactivation of `Dead` entries), `remove_route()` (handles both `Active` and `Dead`), `resolve_route()`, `stamp_routed_payload()`, `forward_already_authorized_with()`, `record_heartbeat_at()`, `check_dead_routes_at()`, and `router_stats_summary()`. |
-| `servers/ipc_router/src/load_balancer.rs` | 32 `ServicePool`s (`MAX_INSTANCES = 16`), 64 `CircuitBreaker`s, `(pid, endpoint)` instance targets, SplitMix64 PRNG for `WeightedRandom`, `select_instance_target_at()`, `check_circuit_at()`, `record_failure_at()`, `record_success()`, `sweep_stale_instances_at()`, and `unregister_pid_from_all_pools()`. |
+| `servers/ipc_router/src/load_balancer/` | 32 `ServicePool`s (`MAX_INSTANCES = 16`), 64 `CircuitBreaker`s, `(pid, endpoint)` instance targets, SplitMix64 PRNG for `WeightedRandom`, `select_instance_target_at()`, `check_circuit_at()`, `record_failure_at()`, `record_success()`, `sweep_stale_instances_at()`, and `unregister_pid_from_all_pools()`. |
 
 ---
 
@@ -112,4 +112,4 @@ python3 tools/scan_unsafe_contracts.py --dir servers --list | grep -i ipc_router
 semgrep --config tools/semgrep-rules/exoos.yaml --error --no-git-ignore servers/ipc_router
 ```
 
-Live QEMU adversarial verification for `ipc_router` sender-spoofing defense is implemented in `tests/exo-compliance/src/security_and_phoenix.rs` (`VAR-01`: `test_var01_ipc_router_sender_spoof_denied`), sending a valid 200-byte `IPC_MSG_ROUTE = 1` envelope targeting `crypto_server` (endpoint `4`) with a forged `sender_pid = 1` and verifying rejection without accepting malformed-envelope errors (`EINVAL`/`EMSGSIZE`) as false positives.
+Live QEMU adversarial verification for `ipc_router` sender-spoofing defense is implemented in `tests/exo-compliance/src/security_and_phoenix/` (`VAR-01`: `test_var01_ipc_router_sender_spoof_denied`), sending a valid 200-byte `IPC_MSG_ROUTE = 1` envelope targeting `crypto_server` (endpoint `4`) with a forged `sender_pid = 1` and verifying rejection without accepting malformed-envelope errors (`EINVAL`/`EMSGSIZE`) as false positives.

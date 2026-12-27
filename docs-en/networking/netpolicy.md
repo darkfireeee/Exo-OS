@@ -31,7 +31,7 @@ package names are not used yet: exec does not go through exo-pkg.
 
 ## Policy file
 
-Source syntax: `Policy::from_source` in `libs/exo-netpolicy/src/pacts.rs`;
+Source syntax: `Policy::from_source` in `libs/exo-netpolicy/src/pacts`;
 default source: `config/exonet/pacts.conf` (enforce mode, Quad9 over TLS,
 exosh unrestricted).
 

@@ -60,7 +60,7 @@ Sorties brutes : [avant](avancement/phoenix_pure_injection_2026-12-22/), [après
 - [x] **PHX-02 · CRITICAL · Exécuté — Un `.text` corrompu n'était pas réparé après une faute.**
   *Corrigé :* après une faute, `.text` et `.rodata` sont comparés au miroir et réparés avant qu'une autre tâche ne tourne (`golden_mirror::repair_after_fault()`). Si la réparation est impossible, arrêt franc.
 - [x] **PHX-03 · CRITICAL · Exécuté — Une corruption antérieure à la première bascule devient la référence.**
-  Le miroir est scellé à la première bascule (`handoff.rs:922`) en copiant le `.text` vivant (`golden_mirror.rs:249`). Un code déjà corrompu est donc scellé comme sain.
+  Le miroir est scellé à la première bascule (`handoff/`) en copiant le `.text` vivant (`golden_mirror.rs:249`). Un code déjà corrompu est donc scellé comme sain.
   *Correction :* sceller au démarrage, avant le premier processus utilisateur, et ajouter `heal-cold` comme test de non-régression.
   *Corrigé :* scellement en fin de `kernel_init()`, avant le premier processus utilisateur. Le message de démarrage n'affiche `OK` que si le miroir est complet. `heal-cold` sert de test de non-régression.
 - [x] **PHX-10 · CRITICAL · Exécuté (test unitaire) — Une référence abîmée était recopiée sur du code sain.**
@@ -108,7 +108,7 @@ Sorties brutes : [avant](avancement/phoenix_pure_injection_2026-12-22/), [après
 - [x] **PHX-06 · MAJOR · Exécuté — Un `panic!` Rust arrêtait directement la machine.**
   *Corrigé :* même traitement que PHX-01. `alloc_error_handler` arrête toujours la machine.
 - [ ] **PHX-07 · MAJOR · Lu — Le test F1 ne prouve pas la survie.**
-  `#UD` : la reprise est armée juste avant la faute (`fault_inject.rs:186`) et le gestionnaire saute l'instruction (`resurrection.rs:168`). Blocage : la boucle injectée attend un drapeau que le gestionnaire NMI positionne (`fault_inject.rs:260`), et la NMI est envoyée par le test lui-même.
+  `#UD` : la reprise est armée juste avant la faute (`fault_inject/`) et le gestionnaire saute l'instruction (`resurrection.rs:168`). Blocage : la boucle injectée attend un drapeau que le gestionnaire NMI positionne (`fault_inject/`), et la NMI est envoyée par le test lui-même.
   *Correction :* remplacer F1 par les cas du nouveau banc, déjà disponibles (§1).
 - [ ] **PHX-08 · MAJOR · Lu — Le chemin « reconstruction par la forge » ne peut pas réussir.**
   `register_ring1_driver_reload_hook` (`forge.rs:45`) n'est jamais appelé et la table des pilotes ne contient que `BlobId::ZERO` (`hardware_scan.rs:194`). `reconstruct_kernel_a()` échoue donc dès qu'un périphérique PCI existe.

@@ -39,10 +39,10 @@ Everything here is reached by the running kernel: what was not has been removed.
 | `exofs_hal/` | Disks: `virtio_adapter.rs` (and the registry of the root disk), `nvme.rs`, `ahci.rs`, `ata_pio.rs`, `ramdisk.rs`, `encrypted_disk.rs`, `root_disk.rs` |
 | `exofs/lifecycle.rs` | Mount, background threads |
 | `exofs/core/` | Types, errors, flags, rights, identifiers, constants |
-| `exofs/syscall/` | Native calls, table of open objects, **disk store** (`object_store.rs`), **epoch commit** (`epoch_commit.rs`), rights and levels of files (`attributes.rs`), names (`blob_names.rs`), garbage collector (`gc_trigger.rs`) |
+| `exofs/syscall/` | Native calls, table of open objects, **disk store** (`object_store/`), **epoch commit** (`epoch_commit/`), rights and levels of files (`attributes.rs`), names (`blob_names.rs`), garbage collector (`gc_trigger.rs`) |
 | `exofs/posix_bridge/` | Locks of `fcntl` |
 | `exofs/recovery/` | Start (`boot_recovery.rs`) and check of the disk (`check.rs`) |
-| `exofs/cache/` | Contents in memory (`blob_cache.rs`) |
+| `exofs/cache/` | Contents in memory (`blob_cache/`) |
 | `exofs/path/` | Directories and links |
 | `exofs/epoch/` | Records and roots of the epochs |
 | `exofs/storage/` | Layout, superblocks, partitions |
@@ -103,7 +103,7 @@ Recovery restores a **counter**. It does not replay a journal, and it does not r
 
 LBAs are in device blocks; offsets in parentheses assume 4 KiB blocks. When the disk is too small for data to start at LBA `2048`, the store falls back to LBA `769`, then `192` (small volume). Volumes with `heap_end_lba <= 192` (below `MIN_DISK_SIZE`) have no room for Copy B and return `NoSpace` on catalog writes. `HEAP_START_OFFSET` (`1 MiB`) is the start of the heap in `layout.rs`; the disk store uses the LBAs above.
 
-### Object catalog (`syscall/object_store.rs`)
+### Object catalog (`syscall/object_store/`)
 
 The catalog maps each blob to its place on disk. It uses format **version 2** in two alternating copies (A and B) protected by a BLAKE3 checksum and a monotonic `u64` generation counter.
 
@@ -145,7 +145,7 @@ The whole file is loaded from disk into `BLOB_CACHE`, page by page (no single al
 - In every case the **entire file** is rewritten, even for a one-byte change.
 - **Nothing is rewritten in place.** Each save goes to new blocks, published only once they are written; the catalog update flushes data before writing the inactive copy, and the old blocks enter `deferred_free` and are not reused until a catalog without them is durably flushed. A rewritten file therefore needs free space for both versions during the save.
 
-### Epoch commit (`syscall/epoch_commit.rs`)
+### Epoch commit (`syscall/epoch_commit/`)
 
 1. **Freeze** every dirty blob, files and directories, at one instant. Later changes keep waiting for the next commit: a blob is marked clean only if its version did not change meanwhile.
 2. **Write** all of them to new blocks, then **publish** them, with the removals, under one lock, and write the inactive catalog copy once. After a power cut the disk holds either all of this commit or none of it.
@@ -191,7 +191,7 @@ After a power cut, the next mount finds the markers, checks all of them, and fin
 | Cut during a commit that creates, moves, or deletes files | **Safe:** new data is written and flushed before the catalog points to it, and freed blocks are held in `deferred_free` until a catalog without them is durable (verified on simulated disk under all three cut models) |
 | Disk returns wrong data | Detected for superblocks, epoch slots, and the v2 catalog (BLAKE3); **not detected** for file contents |
 
-The catalog double-copy, data-before-catalog, deferred-free, and concurrent-write properties are verified on a simulated disk in `tests/test_catalog_v2_crash.rs` across in-order, 512 B mid-block, and reordered-cache models. `tests/test_save.rs` checks whole commits through the POSIX calls, including random histories cut after every write. Silent corruption of file payloads remains a known limit.
+The catalog double-copy, data-before-catalog, deferred-free, and concurrent-write properties are verified on a simulated disk in `tests/test_catalog_v2_crash/` across in-order, 512 B mid-block, and reordered-cache models. `tests/test_save/` checks whole commits through the POSIX calls, including random histories cut after every write. Silent corruption of file payloads remains a known limit.
 
 **Exception:** on a disk with no free block at all, removed files are freed before the lists of names are saved. A cut between these two steps leaves a name whose content is gone.
 
@@ -263,6 +263,6 @@ python3 scripts/qemu/run_verified_boot.py --case encrypted --case enc-no-key --c
 - **Native and POSIX calls share one tree of names.** The native calls look paths up through `syscall/named_path.rs`; hashing a path is only valid before the POSIX layer starts.
 - **Changing names needs `blob_names::lock_names()`**, taken before `OBJECT_LIFECYCLE_LOCK` and held from the lookup to the change. Tasks waiting for it sleep, so never take it with a spinlock held. A commit does not need it.
 - **Never free the blocks of a file directly.** Call `blob_names::request_removal()`; the commit checks the names.
-- **Format changes** must be made in `syscall/object_store.rs` and `tools/exofs_mkroot/src/main.rs` together.
+- **Format changes** must be made in `syscall/object_store/` and `tools/exofs_mkroot/src/main.rs` together.
 
-Tests (WSL): `make test-exofs` runs the ExoFS suite and `make test` the kernel suite. Power-loss and mount-refusal cases live in `tests/test_catalog_safety.rs`, `tests/test_catalog_v2_crash.rs`, `test_save.rs`, `test_heap_bound.rs`, `test_epoch_restore.rs`, and `test_mount_size.rs`.
+Tests (WSL): `make test-exofs` runs the ExoFS suite and `make test` the kernel suite. Power-loss and mount-refusal cases live in `tests/test_catalog_safety/`, `tests/test_catalog_v2_crash/`, `test_save/`, `test_heap_bound/`, `test_epoch_restore.rs`, and `test_mount_size.rs`.

@@ -1,6 +1,6 @@
 # `init_server` — PID 1 Stratum 1 Service Supervisor (Endpoint `1`)
 
-> **Source of truth:** `servers/init_server/src/{lib,main,boot_info,boot_sequence,dependency,isolation,log,phx03,protocol,service,service_manager,service_table,sigchld_handler,supervisor,watchdog}.rs`, `kernel/src/exophoenix/handoff.rs`, `tools/check_service_order.py`, and `tools/check_phoenix_strata.py`.
+> **Source of truth:** `servers/init_server/src/{lib,main,boot_info,boot_sequence,dependency,isolation,log,phx03,protocol,service,service_manager,service_table,sigchld_handler,supervisor,watchdog}.rs`, `kernel/src/exophoenix/handoff`, `tools/check_service_order.py`, and `tools/check_phoenix_strata.py`.
 
 `init_server` (`exo-init-server`, `#![no_std]`, zero heap allocation) is the root userspace process (PID 1) executing in hardware Ring 3 (DPL 3, logical Stratum 1) on canonical endpoint `1`. It owns:
 
@@ -82,4 +82,4 @@ python3 tools/scan_unsafe_contracts.py --dir servers --list | grep -i init_serve
 semgrep --config tools/semgrep-rules/exoos.yaml --error --no-git-ignore servers/init_server
 ```
 
-Live QEMU compliance test `VAR-16` in `tests/exo-compliance/src/security_and_phoenix.rs` probes unauthorized `INIT_MSG_STOP (2)` and `INIT_MSG_POWER_ACTION (10)` against `init_server` (corrected from the stale unknown opcode `12`).
+Live QEMU compliance test `VAR-16` in `tests/exo-compliance/src/security_and_phoenix/` probes unauthorized `INIT_MSG_STOP (2)` and `INIT_MSG_POWER_ACTION (10)` against `init_server` (corrected from the stale unknown opcode `12`).

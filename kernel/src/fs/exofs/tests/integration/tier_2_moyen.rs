@@ -1,9 +1,7 @@
 use crate::fs::exofs::syscall::object_fd::ObjectFdTable;
-use crate::fs::exofs::core::{BlobId, DiskOffset, EpochId, ExofsError};
+use crate::fs::exofs::core::BlobId;
 
 use crate::fs::exofs::syscall::object_fd::{open_flags};
-use std::cell::RefCell;
-use std::collections::BTreeMap;
 use std::vec::Vec;
 
 fn ok<T, E: core::fmt::Debug>(res: Result<T, E>) -> T {

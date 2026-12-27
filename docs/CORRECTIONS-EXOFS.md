@@ -3,7 +3,7 @@
 - **Code de référence :** `main` à `07bce8ca` (23 décembre 2026), avant ces corrections.
 - **Usage :** cocher une ligne quand elle est corrigée, avec le commit en face. Même principe que
   [CORRECTIONS-REGISTRE.md](CORRECTIONS-REGISTRE.md).
-- **Tests :** chaque ligne cochée a au moins un test dans `kernel/src/fs/exofs/tests/test_save.rs` ou dans le fichier corrigé,
+- **Tests :** chaque ligne cochée a au moins un test dans `kernel/src/fs/exofs/tests/test_save/` ou dans le fichier corrigé,
   vu en échec avant la correction (FS-29 et FS-30 : en la retirant). Exception : FS-27 (`mmap`), corrigé après lecture, car les
   tests sur PC n'ont pas de mémoire physique.
 - **Vérifié le 23 décembre 2026 sur `979d1875` :** `make test-exofs` 1 584 tests, `make test` 1 825, plus de 80 000 coupures
