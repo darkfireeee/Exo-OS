@@ -7,7 +7,6 @@
 use super::shared::SharedPages;
 use crate::memory::core::{Frame, PageFlags, VirtAddr};
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // VMA FLAGS
@@ -172,11 +171,6 @@ pub struct VmaDescriptor {
     /// Where the pages of a `Shared` area come from. `None`: from a file, which has them all.
     pub pages: Option<Arc<SharedPages>>,
 
-    // ── Statistics ──────────────────────────────────────────────────────────
-    pub pages_resident: AtomicU32,
-    pub pages_swapped: AtomicU32,
-    pub page_faults: AtomicU64,
-    pub cow_breaks: AtomicU32,
 
     // ── AVL tree (internal links) ────────────────────────────────────────────
     /// Next node (ascending address order).
@@ -210,10 +204,6 @@ impl VmaDescriptor {
             file: None,
             file_offset: 0,
             pages: None,
-            pages_resident: AtomicU32::new(0),
-            pages_swapped: AtomicU32::new(0),
-            page_faults: AtomicU64::new(0),
-            cow_breaks: AtomicU32::new(0),
             rb_left: core::ptr::null_mut(),
             rb_right: core::ptr::null_mut(),
             rb_height: 1,
@@ -239,17 +229,7 @@ impl VmaDescriptor {
         addr.as_u64() >= self.start.as_u64() && addr.as_u64() < self.end.as_u64()
     }
 
-    /// Increments the page fault counter.
-    #[inline]
-    pub fn record_fault(&self) {
-        self.page_faults.fetch_add(1, Ordering::Relaxed);
-    }
 
-    /// Increments the CoW break counter.
-    #[inline]
-    pub fn record_cow_break(&self) {
-        self.cow_breaks.fetch_add(1, Ordering::Relaxed);
-    }
 
     /// True if a write here is seen by other address spaces. The pages of a program
     /// (`File`) are not: each process loads its own.
@@ -312,16 +292,7 @@ impl VmaDescriptor {
 
     /// Clone only the VMA metadata, resetting intrusive tree links.
     pub fn clone_metadata(&self) -> Self {
-        let cloned = self.part(self.start, self.end);
-        cloned.pages_resident.store(
-            self.pages_resident.load(Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
-        cloned.pages_swapped.store(
-            self.pages_swapped.load(Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
-        cloned
+        self.part(self.start, self.end)
     }
 }
 

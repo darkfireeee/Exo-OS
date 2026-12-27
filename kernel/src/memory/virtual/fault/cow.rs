@@ -55,7 +55,6 @@ pub fn handle_cow_fault<A: FaultAllocator>(
                 if tracked_ref_count.is_some() {
                     let _ = COW_TRACKER.dec(old_frame);
                 }
-                vma.record_cow_break();
                 // SAFETY: canonical address.
                 unsafe {
                     flush_cow_tlb(page_addr);
@@ -105,7 +104,6 @@ pub fn handle_cow_fault<A: FaultAllocator>(
             if remaining == 0 {
                 alloc.free_frame(old_frame);
             }
-            vma.record_cow_break();
             // SAFETY: canonical address.
             unsafe {
                 flush_cow_tlb(page_addr);

@@ -2,7 +2,6 @@
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
-use core::sync::atomic::Ordering;
 
 use crate::memory::core::{AllocFlags, PageFlags, VirtAddr, PAGE_SIZE};
 use crate::memory::physical::allocator::buddy;
@@ -176,8 +175,6 @@ fn do_mmap_in_as(
         .checked_add(PAGE_SIZE - 1)
         .ok_or(MmapError::InvalidLength)?
         & !(PAGE_SIZE - 1);
-
-    user_as.stats.mmap_calls.fetch_add(1, Ordering::Relaxed);
 
     let (start, end) = resolve_mmap_range(user_as, addr, len_aligned, flags)?;
 

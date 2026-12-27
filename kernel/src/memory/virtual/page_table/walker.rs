@@ -29,8 +29,6 @@ pub enum WalkResult {
         entry: PageTableEntry,
         level: PageTableLevel,
     },
-    /// Error during intermediate level allocation.
-    AllocError(AllocError),
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

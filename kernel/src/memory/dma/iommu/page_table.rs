@@ -250,8 +250,6 @@ pub enum IommuWalkResult {
     },
     /// Address not mapped (or out of AGAW bounds).
     NotMapped,
-    /// Allocation error during mapping.
-    AllocError,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

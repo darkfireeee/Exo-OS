@@ -1,7 +1,7 @@
 //! Futex waiter node, intrusive FIFO hash buckets, SipHash-1-3 keying, and global table.
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use spin::Mutex;
 
 use crate::memory::core::constants::FUTEX_HASH_BUCKETS;
@@ -258,40 +258,6 @@ impl FutexBucket {
         }
     }
 }
-
-#[repr(C)]
-pub struct FutexStats {
-    pub wait_calls: AtomicU64,
-    pub wake_calls: AtomicU64,
-    pub requeue_calls: AtomicU64,
-    pub value_mismatches: AtomicU64,
-    pub timeouts: AtomicU64,
-    pub total_woken: AtomicU64,
-    pub max_bucket_depth: AtomicU32,
-}
-
-impl Default for FutexStats {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl FutexStats {
-    const fn new() -> Self {
-        Self {
-            wait_calls: AtomicU64::new(0),
-            wake_calls: AtomicU64::new(0),
-            requeue_calls: AtomicU64::new(0),
-            value_mismatches: AtomicU64::new(0),
-            timeouts: AtomicU64::new(0),
-            total_woken: AtomicU64::new(0),
-            max_bucket_depth: AtomicU32::new(0),
-        }
-    }
-}
-
-unsafe impl Sync for FutexStats {}
-pub static FUTEX_STATS: FutexStats = FutexStats::new();
 
 /// Futex hash table — global singleton (`FUTEX_HASH_BUCKETS = 4096`).
 pub struct FutexHashTable {

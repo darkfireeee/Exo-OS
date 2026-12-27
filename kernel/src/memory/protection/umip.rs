@@ -6,28 +6,10 @@
 // protection is per-CPU and must be enabled alongside the other CR4 hardening
 // bits during BSP/AP protection init.
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 /// CR4 bit 11 - UMIP.
 pub const CR4_UMIP_BIT: u64 = 1 << 11;
-
-#[repr(C)]
-pub struct UmipStats {
-    pub enable_count: AtomicU64,
-    pub redundant_enable: AtomicU64,
-}
-
-impl UmipStats {
-    const fn new() -> Self {
-        Self {
-            enable_count: AtomicU64::new(0),
-            redundant_enable: AtomicU64::new(0),
-        }
-    }
-}
-
-unsafe impl Sync for UmipStats {}
-pub static UMIP_STATS: UmipStats = UmipStats::new();
 
 static UMIP_ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -58,13 +40,11 @@ pub unsafe fn enable_umip() {
 
     let cr4 = read_cr4();
     if cr4 & CR4_UMIP_BIT != 0 {
-        UMIP_STATS.redundant_enable.fetch_add(1, Ordering::Relaxed);
         UMIP_ACTIVE.store(true, Ordering::Release);
         return;
     }
 
     write_cr4(cr4 | CR4_UMIP_BIT);
-    UMIP_STATS.enable_count.fetch_add(1, Ordering::Relaxed);
     UMIP_ACTIVE.store(true, Ordering::Release);
 }
 

@@ -6,47 +6,13 @@
 // Layer 0 — no external dependencies except `spin`.
 
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::size_classes::HEAP_LARGE_THRESHOLD;
 use crate::memory::core::constants::PAGE_SIZE;
 use crate::memory::core::{AllocError, AllocFlags};
 use crate::memory::physical::allocator::slab::size_class_for;
 use crate::memory::physical::allocator::slub::SLUB_CACHES;
-
-// ─────────────────────────────────────────────────────────────────────────────
-// STATISTICS
-// ─────────────────────────────────────────────────────────────────────────────
-
-pub struct HybridAllocStats {
-    pub small_allocs: AtomicU64,
-    pub small_frees: AtomicU64,
-    pub large_allocs: AtomicU64,
-    pub large_frees: AtomicU64,
-    pub oom_count: AtomicU64,
-    pub current_inuse: AtomicU64,
-}
-
-impl Default for HybridAllocStats {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl HybridAllocStats {
-    pub const fn new() -> Self {
-        HybridAllocStats {
-            small_allocs: AtomicU64::new(0),
-            small_frees: AtomicU64::new(0),
-            large_allocs: AtomicU64::new(0),
-            large_frees: AtomicU64::new(0),
-            oom_count: AtomicU64::new(0),
-            current_inuse: AtomicU64::new(0),
-        }
-    }
-}
-
-pub static HEAP_STATS: HybridAllocStats = HybridAllocStats::new();
 
 // ─────────────────────────────────────────────────────────────────────────────
 // HYBRID ALLOCATOR
@@ -109,10 +75,6 @@ pub fn alloc(size: usize, align: usize, flags: AllocFlags) -> Result<NonNull<u8>
         let slab_idx = size_class_for(user_size).ok_or(AllocError::InvalidParams)?;
         match SLUB_CACHES[slab_idx].alloc(flags) {
             Ok(ptr) => {
-                HEAP_STATS.small_allocs.fetch_add(1, Ordering::Relaxed);
-                HEAP_STATS
-                    .current_inuse
-                    .fetch_add(user_size as u64, Ordering::Relaxed);
                 Ok(ptr)
             }
             Err(_e) => {
@@ -123,14 +85,9 @@ pub fn alloc(size: usize, align: usize, flags: AllocFlags) -> Result<NonNull<u8>
                     user_size, align, flags,
                 ) {
                     Ok(ptr) => {
-                        HEAP_STATS.large_allocs.fetch_add(1, Ordering::Relaxed);
-                        HEAP_STATS
-                            .current_inuse
-                            .fetch_add(user_size as u64, Ordering::Relaxed);
                         Ok(ptr)
                     }
                     Err(e2) => {
-                        HEAP_STATS.oom_count.fetch_add(1, Ordering::Relaxed);
                         Err(e2)
                     }
                 }
@@ -145,14 +102,9 @@ pub fn alloc(size: usize, align: usize, flags: AllocFlags) -> Result<NonNull<u8>
         };
         match result {
             Ok(ptr) => {
-                HEAP_STATS.large_allocs.fetch_add(1, Ordering::Relaxed);
-                HEAP_STATS
-                    .current_inuse
-                    .fetch_add(user_size as u64, Ordering::Relaxed);
                 Ok(ptr)
             }
             Err(e) => {
-                HEAP_STATS.oom_count.fetch_add(1, Ordering::Relaxed);
                 Err(e)
             }
         }
@@ -170,10 +122,6 @@ pub unsafe fn free(ptr: NonNull<u8>, size: usize, align: usize) {
     if backend_for(user_size, align) == AllocBackend::Page {
         // SAFETY: same layout as in `alloc`, which returned a page of `alloc_page`.
         unsafe { crate::memory::heap::large::page::free_page(ptr) };
-        HEAP_STATS.large_frees.fetch_add(1, Ordering::Relaxed);
-        HEAP_STATS
-            .current_inuse
-            .fetch_sub(user_size as u64, Ordering::Relaxed);
         return;
     }
 
@@ -181,10 +129,6 @@ pub unsafe fn free(ptr: NonNull<u8>, size: usize, align: usize) {
     // it must be freed via kfree regardless of requested size.
     if let Some(usable) = crate::memory::heap::large::vmalloc::kalloc_usable_size(ptr) {
         crate::memory::heap::large::vmalloc::kfree(ptr, usable);
-        HEAP_STATS.large_frees.fetch_add(1, Ordering::Relaxed);
-        HEAP_STATS
-            .current_inuse
-            .fetch_sub(usable as u64, Ordering::Relaxed);
         return;
     }
 
@@ -193,18 +137,10 @@ pub unsafe fn free(ptr: NonNull<u8>, size: usize, align: usize) {
             return;
         };
         SLUB_CACHES[slab_idx].free(ptr);
-        HEAP_STATS.small_frees.fetch_add(1, Ordering::Relaxed);
         // Decrement simply; stats may briefly underestimate under
         // contention but never cause incorrect behavior.
-        HEAP_STATS
-            .current_inuse
-            .fetch_sub(user_size as u64, Ordering::Relaxed);
     } else {
         crate::memory::heap::large::vmalloc::kfree(ptr, user_size);
-        HEAP_STATS.large_frees.fetch_add(1, Ordering::Relaxed);
-        HEAP_STATS
-            .current_inuse
-            .fetch_sub(user_size as u64, Ordering::Relaxed);
     }
 }
 

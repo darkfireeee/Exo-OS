@@ -348,7 +348,6 @@ unsafe fn page_fault_alone(frame: &mut ExceptionFrame, fault_addr_raw: u64) {
                     // PROCESS_REGISTRY during the handler.
                     let user_as = unsafe { &*(as_ptr as *const UserAddressSpace) };
                     user_as_for_fault = user_as as *const UserAddressSpace;
-                    user_as.record_fault();
                     if let Some(vma) = user_as.find_vma(fault_addr) {
                         ctx = ctx.with_vma(vma);
                         user_vma_found = true;

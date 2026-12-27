@@ -31,17 +31,6 @@ pub struct KernelAddressSpace {
 struct KernelAsInner {
     /// Bump pointer for vmalloc allocations.
     vmalloc_ptr: VirtAddr,
-    /// Statistics.
-    stats: KernelAsStats,
-}
-
-#[allow(dead_code)]
-#[derive(Default)]
-struct KernelAsStats {
-    vmalloc_allocs: u64,
-    vmalloc_frees: u64,
-    map_calls: u64,
-    unmap_calls: u64,
 }
 
 // SAFETY: KernelAddressSpace is thread-safe via its internal Mutex and
@@ -60,12 +49,6 @@ impl KernelAddressSpace {
         KernelAddressSpace {
             inner: Mutex::new(KernelAsInner {
                 vmalloc_ptr: VMALLOC_BASE,
-                stats: KernelAsStats {
-                    vmalloc_allocs: 0,
-                    vmalloc_frees: 0,
-                    map_calls: 0,
-                    unmap_calls: 0,
-                },
             }),
             initialized: AtomicBool::new(false),
             pml4_phys: PhysAddr::NULL,
@@ -105,7 +88,6 @@ impl KernelAddressSpace {
         walker.map(virt, frame, flags, alloc)?;
         self.sync_active_kernel_half();
         flush_single(virt);
-        self.inner.lock().stats.map_calls += 1;
         Ok(())
     }
 
@@ -119,7 +101,6 @@ impl KernelAddressSpace {
         let result = walker.unmap(virt);
         if result.is_some() {
             flush_single(virt);
-            self.inner.lock().stats.unmap_calls += 1;
         }
         result
     }
@@ -144,7 +125,6 @@ impl KernelAddressSpace {
         }
 
         inner.vmalloc_ptr = end;
-        inner.stats.vmalloc_allocs += 1;
         Ok(start)
     }
 

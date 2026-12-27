@@ -27,7 +27,6 @@ pub enum FutexError {
     ValueMismatch,
     Interrupted,
     Timeout,
-    NoMemory,
 }
 
 impl FutexError {
@@ -38,7 +37,6 @@ impl FutexError {
             FutexError::ValueMismatch => -11, // EAGAIN
             FutexError::Interrupted => -4,    // EINTR
             FutexError::Timeout => -110,      // ETIMEDOUT
-            FutexError::NoMemory => -12,      // ENOMEM
         }
     }
 }

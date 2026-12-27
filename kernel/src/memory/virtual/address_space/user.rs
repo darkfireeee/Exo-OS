@@ -32,33 +32,6 @@ pub fn random_slide() -> u64 {
     (crate::security::crypto::rng_u64() & 0x0FFF_FFFF) * PAGE_SIZE as u64
 }
 
-/// Statistics of user address space.
-pub struct UserAsStats {
-    pub page_faults: AtomicU64,
-    pub cow_breaks: AtomicU64,
-    pub mmap_calls: AtomicU64,
-    pub munmap_calls: AtomicU64,
-    pub vma_count: AtomicU64,
-}
-
-impl Default for UserAsStats {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl UserAsStats {
-    pub const fn new() -> Self {
-        UserAsStats {
-            page_faults: AtomicU64::new(0),
-            cow_breaks: AtomicU64::new(0),
-            mmap_calls: AtomicU64::new(0),
-            munmap_calls: AtomicU64::new(0),
-            vma_count: AtomicU64::new(0),
-        }
-    }
-}
-
 /// Address space of a user process.
 pub struct UserAddressSpace {
     inner: Mutex<UserAsInner>,
@@ -68,7 +41,6 @@ pub struct UserAddressSpace {
     remote_refs: AtomicU32,
     /// Processes that have this memory: more than one after `clone(CLONE_VM)`. The last one frees it.
     owners: AtomicU32,
-    pub stats: UserAsStats,
     /// Bytes of all the areas: what `RLIMIT_AS` bounds, without a walk.
     mapped: AtomicU64,
     pml4_phys: PhysAddr,
@@ -105,7 +77,6 @@ impl UserAddressSpace {
             pt_lock: Mutex::new(()),
             remote_refs: AtomicU32::new(0),
             owners: AtomicU32::new(1),
-            stats: UserAsStats::new(),
             mapped: AtomicU64::new(0),
             pml4_phys,
             pid,
@@ -333,13 +304,11 @@ impl UserAddressSpace {
         let Some(cloned_tree) = src.vma_tree.clone_for_fork() else {
             return false;
         };
-        let cloned_count = cloned_tree.len() as u64;
         child.mapped.store(cloned_tree.iter().map(|vma| vma.size() as u64).sum(), Ordering::Relaxed);
 
         let mut dst = child.inner.lock();
         dst.vma_tree = cloned_tree;
         dst.mmap_hint = src.mmap_hint;
-        child.stats.vma_count.store(cloned_count, Ordering::Relaxed);
         true
     }
 
@@ -355,7 +324,6 @@ impl UserAddressSpace {
         let result = inner.vma_tree.insert(vma);
         if result {
             self.mapped.fetch_add(size, Ordering::Relaxed);
-            self.stats.vma_count.fetch_add(1, Ordering::Relaxed);
         }
         result
     }
@@ -367,7 +335,6 @@ impl UserAddressSpace {
         if let Some(vma) = result {
             // SAFETY: just out of the tree, and still there.
             self.mapped.fetch_sub(unsafe { (*vma).size() } as u64, Ordering::Relaxed);
-            self.stats.vma_count.fetch_sub(1, Ordering::Relaxed);
         }
         result
     }
@@ -395,7 +362,6 @@ impl UserAddressSpace {
         match (has_left, has_right) {
             (false, false) => {
                 let ptr = inner.vma_tree.remove(v_start).ok_or(true)?;
-                self.stats.vma_count.fetch_sub(1, Ordering::Relaxed);
                 // SAFETY: `remove` transfers descriptor ownership out of the tree.
                 let _ = unsafe { Box::from_raw(ptr) };
             }
@@ -432,7 +398,6 @@ impl UserAddressSpace {
                     let _ = unsafe { Box::from_raw(right_ptr) };
                     return Err(true);
                 }
-                self.stats.vma_count.fetch_add(1, Ordering::Relaxed);
             }
         }
 
@@ -443,7 +408,6 @@ impl UserAddressSpace {
     /// Forgets every area: the process has ended. The shared pages that nobody else has go back to the machine.
     pub fn forget_areas(&self) {
         let areas = core::mem::take(&mut self.inner.lock().vma_tree);
-        self.stats.vma_count.store(0, Ordering::Relaxed);
         self.mapped.store(0, Ordering::Relaxed);
         drop(areas);
     }
@@ -583,7 +547,6 @@ impl UserAddressSpace {
         }
 
         if added > 0 {
-            self.stats.vma_count.fetch_add(added as u64, Ordering::Relaxed);
         }
 
         Ok(Some((sub_start, sub_end, effective_page_flags, is_shared)))
@@ -600,10 +563,5 @@ impl UserAddressSpace {
             USER_START,
             USER_END,
         )
-    }
-
-    /// Increments page faults counter.
-    pub fn record_fault(&self) {
-        self.stats.page_faults.fetch_add(1, Ordering::Relaxed);
     }
 }

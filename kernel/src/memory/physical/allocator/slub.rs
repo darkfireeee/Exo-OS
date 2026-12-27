@@ -7,7 +7,9 @@
 
 use core::mem;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+#[cfg(test)]
+use core::sync::atomic::AtomicU64;
+use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Mutex;
 
 use crate::memory::core::constants::{SLAB_MAX_OBJ_SIZE, SLAB_MIN_OBJ_SIZE};
@@ -117,44 +119,12 @@ impl SlubHeader {
 // SLUB CACHE
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub struct SlubCacheStats {
-    pub allocs: AtomicU64,
-    pub frees: AtomicU64,
-    pub slubs_created: AtomicU64,
-    pub slubs_reaped: AtomicU64,
-    pub current_inuse: AtomicUsize,
-    pub oom_count: AtomicU64,
-    pub invalid_frees: AtomicU64,
-    pub double_frees: AtomicU64,
-    pub use_after_free: AtomicU64,
-}
-
-impl Default for SlubCacheStats {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl SlubCacheStats {
-    pub const fn new() -> Self {
-        SlubCacheStats {
-            allocs: AtomicU64::new(0),
-            frees: AtomicU64::new(0),
-            slubs_created: AtomicU64::new(0),
-            slubs_reaped: AtomicU64::new(0),
-            current_inuse: AtomicUsize::new(0),
-            oom_count: AtomicU64::new(0),
-            invalid_frees: AtomicU64::new(0),
-            double_frees: AtomicU64::new(0),
-            use_after_free: AtomicU64::new(0),
-        }
-    }
-}
-
 pub struct SlubCache {
     info: SizeClassInfo,
     inner: Mutex<SlubCacheInner>,
-    pub stats: SlubCacheStats,
+    /// Objects given back a second time, and refused.
+    #[cfg(test)]
+    double_frees: AtomicU64,
     enabled: AtomicBool,
 }
 
@@ -185,7 +155,8 @@ impl SlubCache {
                 empty_count: 0,
                 full_count: 0,
             }),
-            stats: SlubCacheStats::new(),
+            #[cfg(test)]
+            double_frees: AtomicU64::new(0),
             enabled: AtomicBool::new(false),
         }
     }
@@ -202,23 +173,15 @@ impl SlubCache {
         let mut inner = self.inner.lock();
 
         let ptr = if let Some(ptr) = self.alloc_partial(&mut inner) {
-            self.stats.allocs.fetch_add(1, Ordering::Relaxed);
-            self.stats.current_inuse.fetch_add(1, Ordering::Relaxed);
             ptr
         } else if let Some(ptr) = self.reactivate_empty(&mut inner) {
-            self.stats.allocs.fetch_add(1, Ordering::Relaxed);
-            self.stats.current_inuse.fetch_add(1, Ordering::Relaxed);
             ptr
         } else {
             match self.create_new_slub(&mut inner) {
                 Ok(ptr) => {
-                    self.stats.slubs_created.fetch_add(1, Ordering::Relaxed);
-                    self.stats.allocs.fetch_add(1, Ordering::Relaxed);
-                    self.stats.current_inuse.fetch_add(1, Ordering::Relaxed);
                     ptr
                 }
                 Err(e) => {
-                    self.stats.oom_count.fetch_add(1, Ordering::Relaxed);
                     return Err(e);
                 }
             }
@@ -243,11 +206,8 @@ impl SlubCache {
             return;
         };
         let phys = page.as_ptr() as u64 - crate::memory::core::layout::PHYS_MAP_BASE.as_u64();
-        match free_slab_backing_page(PhysAddr::new(phys)) {
-            Ok(()) => self.stats.slubs_reaped.fetch_add(1, Ordering::Relaxed),
-            // The page is lost, but nobody uses it.
-            Err(_) => self.stats.invalid_frees.fetch_add(1, Ordering::Relaxed),
-        };
+        // If the allocator refuses it, the page is lost, but nobody uses it.
+        let _is_back = free_slab_backing_page(PhysAddr::new(phys)).is_ok();
     }
 
     /// Takes back an object. Returns its page when this cache does not need it any more.
@@ -260,12 +220,10 @@ impl SlubCache {
         let header = page_start as *mut SlubHeader;
 
         if !self.object_belongs_to_slub(header, ptr.as_ptr()) {
-            self.stats.invalid_frees.fetch_add(1, Ordering::Relaxed);
             debug_assert!(false, "SLUB free outside cache object layout: {:p}", ptr);
             return None;
         }
         if (*header).inuse == 0 || self.is_free(header, ptr.as_ptr()) {
-            self.stats.double_frees.fetch_add(1, Ordering::Relaxed);
             debug_assert!(false, "SLUB double free detected: {:p}", ptr);
             return None;
         }
@@ -306,8 +264,6 @@ impl SlubCache {
                     leaves = NonNull::new(header.cast());
                 }
             }
-            self.stats.current_inuse.fetch_sub(1, Ordering::Relaxed);
-            self.stats.frees.fetch_add(1, Ordering::Relaxed);
         } else if inuse + 1 == total {
             // Was full (unlisted), now partial
             r.full_count = r.full_count.saturating_sub(1);
@@ -315,11 +271,7 @@ impl SlubCache {
             unsafe {
                 slub_list_push_front(header, &mut r.partial, &mut r.partial_count);
             }
-            self.stats.current_inuse.fetch_sub(1, Ordering::Relaxed);
-            self.stats.frees.fetch_add(1, Ordering::Relaxed);
         } else {
-            self.stats.current_inuse.fetch_sub(1, Ordering::Relaxed);
-            self.stats.frees.fetch_add(1, Ordering::Relaxed);
         }
         leaves
     }
@@ -342,7 +294,6 @@ impl SlubCache {
 
             let obj = header.freelist;
             if unsafe { !self.object_belongs_to_slub(h as *const SlubHeader, obj) } {
-                self.stats.invalid_frees.fetch_add(1, Ordering::Relaxed);
                 debug_assert!(
                     false,
                     "SLUB freelist object escaped cache layout: {:p}",
@@ -357,7 +308,6 @@ impl SlubCache {
                 continue;
             }
             if unsafe { !self.free_poison_is_intact(obj) } {
-                self.stats.use_after_free.fetch_add(1, Ordering::Relaxed);
                 debug_assert!(false, "SLUB free object payload modified: {:p}", obj);
                 // Remove altered object from freelist and repair if its next pointer is valid,
                 // otherwise isolate the slab.
@@ -687,7 +637,7 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(cache.stats.double_frees.load(Ordering::Relaxed), 0);
+            assert_eq!(cache.double_frees.load(Ordering::Relaxed), 0);
         }
     }
 

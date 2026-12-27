@@ -12,7 +12,7 @@
 //
 // Layer 0: no scheduler/process/ipc/fs dependencies.
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // CR4 / EFLAGS.AC bits
@@ -20,42 +20,6 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// CR4 bit 21 — SMAP.
 pub const CR4_SMAP_BIT: u64 = 1 << 21;
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Statistics
-// ─────────────────────────────────────────────────────────────────────────────
-
-#[repr(C)]
-pub struct SmapStats {
-    pub enable_count: AtomicU64,
-    pub disable_count: AtomicU64,
-    pub stac_count: AtomicU64,
-    pub clac_count: AtomicU64,
-    pub violation_count: AtomicU64,
-    pub redundant_enable: AtomicU64,
-}
-
-impl Default for SmapStats {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl SmapStats {
-    const fn new() -> Self {
-        Self {
-            enable_count: AtomicU64::new(0),
-            disable_count: AtomicU64::new(0),
-            stac_count: AtomicU64::new(0),
-            clac_count: AtomicU64::new(0),
-            violation_count: AtomicU64::new(0),
-            redundant_enable: AtomicU64::new(0),
-        }
-    }
-}
-
-unsafe impl Sync for SmapStats {}
-pub static SMAP_STATS: SmapStats = SmapStats::new();
 
 static SMAP_ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -101,7 +65,6 @@ pub unsafe fn stac() {
         return;
     }
     crate::arch::x86_64::stac_raw();
-    SMAP_STATS.stac_count.fetch_add(1, Ordering::Relaxed);
 }
 
 /// `CLAC` — closes the SMAP access window (RFLAGS.AC = 0).
@@ -114,7 +77,6 @@ pub unsafe fn clac() {
         return;
     }
     crate::arch::x86_64::clac_raw();
-    SMAP_STATS.clac_count.fetch_add(1, Ordering::Relaxed);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -132,13 +94,11 @@ pub unsafe fn enable_smap() {
     let cr4 = read_cr4();
     if cr4 & CR4_SMAP_BIT != 0 {
         SMAP_ACTIVE.store(true, Ordering::Release);
-        SMAP_STATS.redundant_enable.fetch_add(1, Ordering::Relaxed);
         return;
     }
     // Ensure AC = 0 before enabling SMAP to avoid opening a window.
     crate::arch::x86_64::clac_raw();
     write_cr4(cr4 | CR4_SMAP_BIT);
-    SMAP_STATS.enable_count.fetch_add(1, Ordering::Relaxed);
     SMAP_ACTIVE.store(true, Ordering::Release);
 }
 

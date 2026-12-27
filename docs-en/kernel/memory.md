@@ -1,6 +1,6 @@
 # `memory` — Kernel Memory Subsystem
 
-`kernel/src/memory/` is **Layer 0** of the Exo-OS kernel. It owns physical frame allocation, virtual address spaces, the global kernel heap, DMA/IOMMU, swap, copy-on-write (CoW), huge pages, hardware memory protections, integrity checks, NUMA policy, and shared memory utilities (the singleton `FutexTable`, OOM killer, and shrinkers).
+`kernel/src/memory/` is **Layer 0** of the Exo-OS kernel. It owns physical frame allocation, virtual address spaces, the global kernel heap, DMA/IOMMU, copy-on-write (CoW), hardware memory protections and the futex table. There is no swap, no huge page for programs and no NUMA policy.
 
 > **Keyword note:** The `kernel/src/memory/virtual/` directory is exported publicly as `crate::memory::virt` via `#[path = "virtual/mod.rs"]` because `virtual` is a reserved Rust keyword.
 
@@ -10,7 +10,7 @@
 
 | Rule | Description |
 |---|---|
-| **Layer 0** | `memory/` never imports `scheduler/`, `process/`, `ipc/`, or `fs/`. Upward notifications use injected traits (e.g., `DmaWakeupHandler`) or function pointers (e.g., OOM candidate provider/killer). |
+| **Layer 0** | `memory/` never imports `scheduler/`, `process/`, `ipc/`, or `fs/`. Upward notifications use injected traits or function pointers. |
 | **Lock order** | **Memory (1) → Scheduler (2) → Security (3) → IPC (4) → FS (5)**. Never acquire a lower-numbered lock while holding a higher-numbered one. |
 | **EMERGENCY-01** | `EmergencyPool` (`EMERGENCY_POOL_SIZE = 256` pre-allocated frames/WaitNodes) is initialized **first**, before any allocator. |
 | **FUTEX-01** | `FUTEX_TABLE` is a single global singleton indexed by physical address (`FUTEX_HASH_BUCKETS = 4096`, SipHash-keyed per rule `MEM-FUTEX`). |
@@ -26,14 +26,13 @@
 |---|---|---|
 | `mod.rs` | `memory` | Public façade, top-level re-exports, and `unsafe fn init(phys_start, phys_end, regions)` |
 | `core/` | `core` | `address.rs`, `constants.rs`, `layout.rs`, `types.rs` (zero external dependencies) |
-| `physical/` | `physical` | Buddy allocator (`allocator/buddy/`), bitmap, SLAB and SLUB allocators, frames (`descriptor`, `emergency_pool`, `pool`, `reclaim`), `stats.rs` |
-| `virtual/` | `virt` | `address_space/` (`kernel`, `user`, `tlb`, `fork_impl`), `page_table/` (`builder`, `walker`, `x86_64`, `kpti_split`), `vma/` (`descriptor`, `tree`, `operations`, `cow`), `fault/` (`handler`, `demand_paging`, `cow`, `swap_in`), `mmap/` (`anon_shared`, `ipc_shm`, `mprotect`, `mremap_brk`, `munmap_shootdown`, `helpers`, `tests`) |
-| `heap/` | `heap` | Global allocator (`#[global_allocator]`): `allocator/` (`global`, `hybrid`, `size_classes`), `large/` (`page`, `vmalloc`), `thread_local/` (`cache`) |
-| `dma/` | `dma` | `core/` (`mapping`, `types`, `wakeup_iface`), `iommu/` (`amd_iommu`, `intel_vtd`, `domain`, `page_table`) |
-| `swap/` | `swap` | `backend.rs`: the interface of a swap device. There is none yet |
+| `physical/` | `physical` | Buddy allocator (`allocator/buddy/`), bitmap and SLUB allocators, frames (`descriptor`, `emergency_pool`, `pool`), `stats.rs` |
+| `virtual/` | `virt` | `address_space/` (`kernel`, `user`, `tlb`, `fork_impl`), `page_table/` (`builder`, `walker`, `x86_64`, `kpti_split`), `vma/` (`descriptor`, `tree`, `operations`, `cow`), `fault/` (`handler`, `demand_paging`, `cow`), `mmap/` (`anon_shared`, `forget`, `mprotect`, `mremap_brk`, `munmap_shootdown`, `helpers`, `tests`) |
+| `heap/` | `heap` | Global allocator (`#[global_allocator]`): `allocator/` (`global`, `hybrid`, `size_classes`), `large/` (`page`, `vmalloc`) |
+| `dma/` | `dma` | `core/` (`mapping`, `types`), `iommu/` (`intel_vtd/`, `domain`, `page_table`). No AMD-Vi driver |
 | `cow/` | `cow` | Lock-free CoW tracker (`tracker.rs`, `COW_TRACKER`) |
 | `protection/` | `protection` | Hardware protections & user-copy helpers: `nx.rs`, `smep.rs`, `smap.rs`, `umip.rs` (`copy_from_user`, `copy_to_user`, `zero_user`, `nx_page_flags`) |
-| `integrity/` | `integrity` | `canary.rs`, `guard_pages.rs` |
+| `integrity/` | `integrity` | `guard_pages.rs`: the entry of a closed page |
 | `utils/` | `utils` | `futex_table.rs`, `futex/` (`bucket_table`, `syscall_ops`, `wait_wake`, `tests`) |
 
 ---
@@ -118,21 +117,15 @@ pub unsafe fn init(phys_start: PhysAddr, phys_end: PhysAddr, regions: &[(u64, u6
 ```
 
 1. **Phase 1 — Physical:** done by `arch/x86_64/boot/memory_map.rs::init_from_regions`: it takes room for the table of pages (8 bytes per page) and for the bitmaps at the end of the highest free range, maps the memory, then gives the free ranges to two zones, below and above 4 GiB. Programs start with the memory above; the memory of drivers (`SYS_DMA_ALLOC`) always comes from below, because many devices cannot write above.
-2. **Phase 2 — Virtual (external):** `arch/` calls `virt::address_space::kernel::KERNEL_AS.init(pml4_phys)` after the boot PML4 is ready, then registers the swap-in provider via `virt::fault::swap_in::register_backend_swap_provider()`.
+2. **Phase 2 — Virtual (external):** `arch/` calls `virt::address_space::kernel::KERNEL_AS.init(pml4_phys)` after the boot PML4 is ready.
 3. **Phase 3 — Heap:** `#[global_allocator]` (`KernelAllocator`) is statically linked; delegates allocations up to `2 KiB` to SLUB, up to `4 KiB` to one physical page, and larger ones to `vmalloc` (at most `4096` live blocks, `16 MiB` each).
 4. **Phase 4 — DMA:** `dma::init()`.
 5. **Phase 5 — Protection:** `protection::init()` (NX / SMEP / SMAP / UMIP).
-6. **Phase 6 — Integrity:** `integrity::init()` (canary / guard pages / KASAN-lite).
-7. **Phase 7 — Utils:** `utils::init()` (futex table, shrinkers). When user memory runs out, `process/oom.rs` kills the program that holds the most; 1/64 of the memory (8 to 64 MiB) is kept for the kernel.
-8. **Phase 8 — NUMA:** `numa::init()`.
+6. **Phase 6 — Utils:** `utils::init()` (futex table, shrinkers). When user memory runs out, `process/oom.rs` kills the program that holds the most; 1/64 of the memory (8 to 64 MiB) is kept for the kernel.
 
 ---
 
 ## Key Top-Level Re-exports (`memory/mod.rs`)
 
-- **Core:** `PhysAddr`, `VirtAddr`, `Frame`, `Page`, `FrameRange`, `PageRange`, `PhysRange`, `PageFlags`, `AllocFlags`, `ZoneType`, `AllocError`, `phys_to_virt`, `virt_to_phys_physmap`
-- **Physical & Huge Pages:** `alloc_page`, `alloc_pages`, `alloc_zeroed_page`, `free_page`, `free_pages`, `alloc_huge_page`, `free_huge_page`, `split_huge_page`, `try_promote_to_huge`
-- **Heap:** `heap_alloc`, `heap_free`, `drain_on_context_switch`, `drain_on_memory_pressure`
-- **User Copy / Protection:** `copy_from_user`, `copy_to_user`, `zero_user`, `nx_page_flags`
-- **Integrity:** `cpu_canary`, `thread_canary`, `verify_thread_canary`, `kasan_on_alloc`, `kasan_on_free`, `kasan_check_access`
-- **Utilities:** `FUTEX_TABLE`, `futex_wait`, `futex_wake`, `futex_wake_n`, `futex_cancel`, `oom_kill`, `register_oom_candidate_provider`, `register_oom_kill_sender`, `register_shrinker`, `run_shrinkers`, `DmaWakeupHandler`, `COW_TRACKER`, `NUMA_NODES`, `NumaPolicy`
+`PhysAddr`, `VirtAddr`, `Frame`, `PageFlags`, `AllocFlags`, `AllocError`, `PAGE_SIZE`, `phys_to_virt`, `alloc_page`,
+`alloc_pages`, `free_page`, `free_pages`.

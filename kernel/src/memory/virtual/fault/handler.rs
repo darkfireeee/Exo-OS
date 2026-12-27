@@ -9,43 +9,6 @@ use crate::memory::core::{AllocError, PageFlags, VirtAddr};
 use crate::memory::virt::address_space::tlb::flush_single;
 use crate::memory::virt::page_table::PageTableEntry;
 use crate::memory::virt::vma::{VmaDescriptor, VmaFlags};
-use core::sync::atomic::{AtomicU64, Ordering};
-
-// ─────────────────────────────────────────────────────────────────────────────
-// PAGE FAULT STATISTICS
-// ─────────────────────────────────────────────────────────────────────────────
-
-pub struct FaultStats {
-    pub total: AtomicU64,
-    pub demand_paging: AtomicU64,
-    pub cow_breaks: AtomicU64,
-    pub not_mapped: AtomicU64,
-    pub protection: AtomicU64,
-    pub kernel_faults: AtomicU64,
-    pub oom_kills: AtomicU64,
-}
-
-impl Default for FaultStats {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl FaultStats {
-    pub const fn new() -> Self {
-        FaultStats {
-            total: AtomicU64::new(0),
-            demand_paging: AtomicU64::new(0),
-            cow_breaks: AtomicU64::new(0),
-            not_mapped: AtomicU64::new(0),
-            protection: AtomicU64::new(0),
-            kernel_faults: AtomicU64::new(0),
-            oom_kills: AtomicU64::new(0),
-        }
-    }
-}
-
-pub static FAULT_STATS: FaultStats = FaultStats::new();
 
 fn present_permission_allowed(cause: FaultCause, flags: VmaFlags) -> bool {
     match cause {
@@ -66,12 +29,10 @@ fn handle_present_permission_fault<A: FaultAllocator>(
     let pte = PageTableEntry::from_raw(pte_raw);
 
     if ctx.cause == FaultCause::Write && (vma.flags.contains(VmaFlags::COW) || pte.is_cow()) {
-        FAULT_STATS.cow_breaks.fetch_add(1, Ordering::Relaxed);
         return super::cow::handle_cow_fault(ctx, vma, alloc);
     }
 
     if !present_permission_allowed(ctx.cause, vma.flags) {
-        FAULT_STATS.protection.fetch_add(1, Ordering::Relaxed);
         return FaultResult::Segfault {
             addr: ctx.fault_addr,
         };
@@ -88,7 +49,6 @@ fn handle_present_permission_fault<A: FaultAllocator>(
     }
 
     if !pte.is_present() {
-        FAULT_STATS.protection.fetch_add(1, Ordering::Relaxed);
         return FaultResult::Segfault {
             addr: ctx.fault_addr,
         };
@@ -110,7 +70,6 @@ fn handle_present_permission_fault<A: FaultAllocator>(
             FaultResult::Handled
         }
         Err(_) => {
-            FAULT_STATS.protection.fetch_add(1, Ordering::Relaxed);
             FaultResult::Segfault {
                 addr: ctx.fault_addr,
             }
@@ -133,7 +92,6 @@ fn check_rights(ctx: &FaultContext, vma: &VmaDescriptor) -> Result<(), FaultResu
     if is_allowed {
         return Ok(());
     }
-    FAULT_STATS.protection.fetch_add(1, Ordering::Relaxed);
     Err(FaultResult::Segfault { addr: ctx.fault_addr })
 }
 
@@ -141,13 +99,11 @@ fn check_rights(ctx: &FaultContext, vma: &VmaDescriptor) -> Result<(), FaultResu
 /// that the entry of the page is 0, and that the area is `vma`.
 #[inline(always)]
 pub fn give_first_page<A: FaultAllocator>(ctx: &FaultContext, vma: &VmaDescriptor, alloc: &A) -> FaultResult {
-    FAULT_STATS.total.fetch_add(1, Ordering::Relaxed);
     if let Err(refused) = check_rights(ctx, vma) {
         return refused;
     }
     let result = super::demand_paging::handle_demand_paging(ctx, vma, alloc);
     if result.is_handled() {
-        FAULT_STATS.demand_paging.fetch_add(1, Ordering::Relaxed);
     }
     result
 }
@@ -160,9 +116,7 @@ pub fn give_first_page<A: FaultAllocator>(ctx: &FaultContext, vma: &VmaDescripto
 /// Returns `FaultResult::Handled` if the fault was resolved and execution
 /// can resume, or an error to trigger a signal/kill.
 pub fn handle_page_fault<A: FaultAllocator>(ctx: &FaultContext, alloc: &A) -> FaultResult {
-    FAULT_STATS.total.fetch_add(1, Ordering::Relaxed);
     if ctx.from_kernel {
-        FAULT_STATS.kernel_faults.fetch_add(1, Ordering::Relaxed);
         // An unresolvable kernel fault = panic.
         return FaultResult::KernelFault {
             addr: ctx.fault_addr,
@@ -173,7 +127,6 @@ pub fn handle_page_fault<A: FaultAllocator>(ctx: &FaultContext, alloc: &A) -> Fa
     let vma = match ctx.find_vma(ctx.fault_addr) {
         Some(v) => v,
         None => {
-            FAULT_STATS.not_mapped.fetch_add(1, Ordering::Relaxed);
             return FaultResult::Segfault {
                 addr: ctx.fault_addr,
             };
@@ -197,7 +150,6 @@ pub fn handle_page_fault<A: FaultAllocator>(ctx: &FaultContext, alloc: &A) -> Fa
     if crate::memory::integrity::guard_pages::is_guard_pte(raw_pte)
         || crate::memory::virt::page_table::PageTableEntry::from_raw(raw_pte).is_prot_none()
     {
-        FAULT_STATS.protection.fetch_add(1, Ordering::Relaxed);
         return FaultResult::Segfault {
             addr: ctx.fault_addr,
         };
@@ -205,7 +157,6 @@ pub fn handle_page_fault<A: FaultAllocator>(ctx: &FaultContext, alloc: &A) -> Fa
 
     let result = super::demand_paging::handle_demand_paging(ctx, vma, alloc);
     if result.is_handled() {
-        FAULT_STATS.demand_paging.fetch_add(1, Ordering::Relaxed);
     }
     result
 }
@@ -258,7 +209,7 @@ mod tests {
     use crate::memory::virt::vma::VmaBacking;
     use crate::memory::core::{Frame, PhysAddr};
     use crate::memory::integrity::guard_pages::GUARD_PTE_VALUE;
-    use core::sync::atomic::AtomicUsize;
+    use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     struct MockFaultAllocator {
         pte_raw: AtomicU64,
@@ -391,10 +342,10 @@ mod tests {
         }
         // Shared: the way that copies it, and not the one of a new page. The copy itself needs a
         // real page table: it stops here.
-        let breaks = FAULT_STATS.cow_breaks.load(Ordering::Relaxed);
         let alloc = MockFaultAllocator { out_of_memory: true, ..MockFaultAllocator::new(page(user | PageFlags::COW)) };
-        let _ = handle_page_fault(&FaultContext::new(vaddr, FaultCause::Write, false).with_vma(&vma), &alloc);
-        assert!(FAULT_STATS.cow_breaks.load(Ordering::Relaxed) > breaks);
+        let result = handle_page_fault(&FaultContext::new(vaddr, FaultCause::Write, false).with_vma(&vma), &alloc);
+        assert!(matches!(result, FaultResult::Oom { .. }), "{result:?}");
+        assert_eq!(alloc.alloc_calls.load(Ordering::Relaxed), 1);
     }
 
     /// The page of shared memory comes from who checks what is left for the kernel, like any other.

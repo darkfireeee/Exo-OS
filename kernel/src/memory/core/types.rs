@@ -488,8 +488,6 @@ pub enum ZoneType {
     Dma32 = 1,
     /// NORMAL zone — Main RAM (>= 4 GiB on 64 bits, >= 896 MiB on 32 bits).
     Normal = 2,
-    /// HIGH zone — High memory (32 bits only, >896 MiB).
-    High = 3,
     /// MOVABLE zone — Movable pages to defragment huge pages.
     Movable = 4,
 }
@@ -569,8 +567,6 @@ impl fmt::Debug for AllocFlags {
 pub enum AllocError {
     /// No free memory left in the requested zone.
     OutOfMemory,
-    /// Fragmentation: no contiguous block large enough.
-    Fragmentation,
     /// Invalid parameters (zero order, order too large, invalid align).
     InvalidParams,
     /// The allocator is not yet initialized.
@@ -579,20 +575,16 @@ pub enum AllocError {
     WouldBlock,
     /// Requested memory zone does not exist or is not initialized.
     ZoneUnavailable,
-    /// Exceeded memory limit for this process (cgroup).
-    LimitExceeded,
 }
 
 impl fmt::Display for AllocError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             AllocError::OutOfMemory => write!(f, "Out of memory"),
-            AllocError::Fragmentation => write!(f, "Memory fragmentation"),
             AllocError::InvalidParams => write!(f, "Invalid allocation parameters"),
             AllocError::NotInitialized => write!(f, "Allocator not initialized"),
             AllocError::WouldBlock => write!(f, "Allocation would block (NO_WAIT set)"),
             AllocError::ZoneUnavailable => write!(f, "Memory zone unavailable"),
-            AllocError::LimitExceeded => write!(f, "Memory limit exceeded"),
         }
     }
 }

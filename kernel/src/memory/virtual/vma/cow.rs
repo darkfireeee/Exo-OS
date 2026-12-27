@@ -4,37 +4,6 @@
 // Layer 0 — no external dependency except `spin`.
 
 use super::descriptor::{VmaDescriptor, VmaFlags};
-use core::sync::atomic::{AtomicU64, Ordering};
-
-// ─────────────────────────────────────────────────────────────────────────────
-// COW STATISTICS
-// ─────────────────────────────────────────────────────────────────────────────
-
-pub struct CowStats {
-    pub breaks: AtomicU64,
-    pub shared_pages: AtomicU64,
-    pub zero_pages: AtomicU64,
-    pub fork_copies: AtomicU64,
-}
-
-impl Default for CowStats {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl CowStats {
-    pub const fn new() -> Self {
-        CowStats {
-            breaks: AtomicU64::new(0),
-            shared_pages: AtomicU64::new(0),
-            zero_pages: AtomicU64::new(0),
-            fork_copies: AtomicU64::new(0),
-        }
-    }
-}
-
-pub static COW_STATS: CowStats = CowStats::new();
 
 // ─────────────────────────────────────────────────────────────────────────────
 // FORK: MARK A VMA AS COW
@@ -53,7 +22,4 @@ pub fn mark_vma_cow(vma: &mut VmaDescriptor) {
     if vma.flags.contains(VmaFlags::WRITE) && !vma.flags.contains(VmaFlags::SHARED) {
         vma.flags |= VmaFlags::COW;
     }
-    COW_STATS
-        .shared_pages
-        .fetch_add(vma.n_pages() as u64, Ordering::Relaxed);
 }

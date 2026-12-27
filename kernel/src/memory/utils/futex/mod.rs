@@ -1,7 +1,7 @@
 //! # memory/utils/futex — Modular Global Futex Implementation
 //!
 //! Exposed through `memory/utils/futex_table.rs` to honor `DOC3 RULE SCHED-03`.
-//! - `bucket_table` : SipHash-1-3 keyed 4096-bucket hash table, `FutexWaiter`, `FutexStats`
+//! - `bucket_table` : SipHash-1-3 keyed 4096-bucket hash table, `FutexWaiter`
 //! - `wait_wake`    : `futex_wait*`, `futex_cancel`, `futex_wake*`, `futex_requeue*`
 //! - `syscall_ops`  : `FutexError`, scheduler sleep/wake/tid hooks, `sys_futex*`
 

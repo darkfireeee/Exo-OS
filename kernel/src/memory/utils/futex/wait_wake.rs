@@ -7,7 +7,7 @@ use core::sync::atomic::Ordering;
 
 use super::bucket_table::{
     bucket_index, private_space_id, read_futex_word, BucketInner, FutexWaiter, WakeFn,
-    FUTEX_BITSET_MATCH_ANY, FUTEX_STATS, FUTEX_TABLE, SHARED_SPACE_ID};
+    FUTEX_BITSET_MATCH_ANY, FUTEX_TABLE, SHARED_SPACE_ID};
 
 use super::syscall_ops::FutexError;
 
@@ -28,14 +28,12 @@ pub(super) unsafe fn futex_wait_in_space_bitset(
     waiter: *mut FutexWaiter,
     wake_fn: WakeFn,
 ) -> Result<FutexWaitResult, FutexError> {
-    FUTEX_STATS.wait_calls.fetch_add(1, Ordering::Relaxed);
 
     let idx = bucket_index(space_id, key_addr);
     let mut bucket = FUTEX_TABLE.buckets[idx].inner.lock();
 
     let (current_val, _) = read_futex_word(value_addr, is_user)?;
     if current_val != expected {
-        FUTEX_STATS.value_mismatches.fetch_add(1, Ordering::Relaxed);
         return Ok(FutexWaitResult::ValueMismatch);
     }
 
@@ -49,12 +47,7 @@ pub(super) unsafe fn futex_wait_in_space_bitset(
 
     bucket.push(waiter);
 
-    let depth = bucket.count;
     drop(bucket);
-    let prev_max = FUTEX_STATS.max_bucket_depth.load(Ordering::Relaxed);
-    if depth > prev_max {
-        FUTEX_STATS.max_bucket_depth.store(depth, Ordering::Relaxed);
-    }
 
     Ok(FutexWaitResult::Waiting)
 }
@@ -62,11 +55,9 @@ pub(super) unsafe fn futex_wait_in_space_bitset(
 pub(super) fn check_expired_wait(value_addr: u64, is_user: bool, expected: u32) -> FutexError {
     match unsafe { read_futex_word(value_addr, is_user) } {
         Ok((cur, _)) if cur != expected => {
-            FUTEX_STATS.value_mismatches.fetch_add(1, Ordering::Relaxed);
             FutexError::ValueMismatch
         }
         Ok(_) => {
-            FUTEX_STATS.timeouts.fetch_add(1, Ordering::Relaxed);
             FutexError::Timeout
         }
         Err(e) => e,
@@ -119,7 +110,6 @@ pub unsafe fn futex_cancel(waiter: *mut FutexWaiter) {
             (*waiter).next = None;
             (*waiter).wake_code = -1;
             (*waiter).woken.store(true, Ordering::Release);
-            FUTEX_STATS.timeouts.fetch_add(1, Ordering::Relaxed);
         }
         return;
     }
@@ -133,7 +123,6 @@ pub unsafe fn futex_wake_in_space_bitset(
     max: u32,
     wake_code: i32,
 ) -> u32 {
-    FUTEX_STATS.wake_calls.fetch_add(1, Ordering::Relaxed);
     if max == 0 || bitset_mask == 0 {
         return 0;
     }
@@ -153,9 +142,6 @@ pub unsafe fn futex_wake_in_space_bitset(
     for (tid, wake_fn, code) in wake_batch {
         wake_fn(tid, code);
     }
-    FUTEX_STATS
-        .total_woken
-        .fetch_add(woken as u64, Ordering::Relaxed);
     woken
 }
 
@@ -195,7 +181,6 @@ pub(super) unsafe fn futex_requeue_in_space(
     max_requeue: u32,
     wake_code: i32,
 ) -> Result<(u32, u32), FutexError> {
-    FUTEX_STATS.requeue_calls.fetch_add(1, Ordering::Relaxed);
 
     let src_idx = bucket_index(src_space, src_key);
     let dst_idx = bucket_index(dst_space, dst_key);
@@ -274,8 +259,5 @@ pub(super) unsafe fn futex_requeue_in_space(
         wake_fn(tid, code);
     }
 
-    FUTEX_STATS
-        .total_woken
-        .fetch_add(woken as u64, Ordering::Relaxed);
     Ok((woken, requeued))
 }
