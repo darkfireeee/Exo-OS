@@ -27,23 +27,30 @@ fn halt_forever() -> ! {
 
 /// Gives back the user pages at once: a parent that never collects its dead children must not
 /// keep their memory. Unless another process has the same memory: it frees it in its turn.
+///
+/// The others go on meanwhile: for them, the process has no memory any more.
 fn release_memory(pcb: &ProcessControlBlock) {
-    let _space = pcb.as_lock.lock();
-    let space = pcb.address_space.load(Ordering::Acquire) as *const crate::memory::virt::UserAddressSpace;
-    if space.is_null() {
-        return;
-    }
-    // SAFETY: freed only when the parent collects this process, which is not a zombie yet. Its
-    // last thread is here for good, and the lock keeps new readers of its memory away.
-    unsafe {
-        if (*space).leave_to_others() {
-            pcb.address_space.store(0, Ordering::Release);
+    let space = {
+        let _space = pcb.as_lock.lock();
+        let space = pcb.address_space.swap(0, Ordering::AcqRel) as *const crate::memory::virt::UserAddressSpace;
+        // SAFETY: freed only when the parent collects this process, which is not a zombie yet, or by the others who
+        // have it once this one has left.
+        if space.is_null() || unsafe { (*space).leave_to_others() } {
             return;
         }
+        space
+    };
+    // SAFETY: as above. The last thread of the process is here for good, and nobody finds its memory any more: those who
+    // had found it are waited for.
+    unsafe {
         (*space).wait_remote_unpinned();
-        crate::memory::virt::address_space::fork_impl::release_user_pages((*space).pml4_phys());
-        (*space).forget_areas();
+        crate::process::oom::give_back(|pause| {
+            crate::memory::virt::address_space::fork_impl::release_user_pages((*space).pml4_phys(), pause);
+            (*space).forget_areas(pause);
+        });
     }
+    // For the parent, that frees the rest.
+    pcb.address_space.store(space as usize, Ordering::Release);
 }
 
 /// Nobody waits for the children of a dead process: the reaper collects those that are dead, or will be. Those that have
@@ -129,6 +136,7 @@ fn mark_exit(thread: &mut ProcessThread, pcb: &ProcessControlBlock, exit_status:
         crate::security::capability::places::forget_process(pcb.pid.0);
         let _ = crate::security::unregister_service(pcb.pid);
         crate::security::zero_trust::clear_process_restrictions(pcb.pid.0);
+        release_memory(pcb);
     }
 
     // Only now: closing a connection waits for `network_server`. A dead thread that sleeps comes back
@@ -150,7 +158,6 @@ fn mark_exit(thread: &mut ProcessThread, pcb: &ProcessControlBlock, exit_status:
                 data: (pcb.pid.0 as u64) | ((exit_status as u64) << 32),
             },
         );
-        release_memory(pcb);
         disown_children(pcb);
         let ppid = pcb.ppid();
         tell_parent_of_the_end(pcb);

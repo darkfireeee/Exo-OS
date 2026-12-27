@@ -166,8 +166,8 @@ fn align_up_page(addr: u64) -> Option<u64> {
     addr.checked_add(mask).map(|value| value & !mask)
 }
 
-/// Expands or shrinks user heap (per-process via `UserAddressSpace`).
-pub fn do_brk(addr: u64) -> Result<u64, MmapError> {
+/// Expands or shrinks user heap (per-process via `UserAddressSpace`). `pause` is called between two pieces that go.
+pub fn do_brk(addr: u64, pause: &dyn Fn()) -> Result<u64, MmapError> {
     let user_as_ptr = get_current_user_as().ok_or(MmapError::NoAddressSpace)?;
     let user_as: &UserAddressSpace = unsafe { &*user_as_ptr };
 
@@ -198,8 +198,15 @@ pub fn do_brk(addr: u64) -> Result<u64, MmapError> {
     }
 
     // What is given back goes back to the machine, and is zero when it comes again.
-    if new_brk < cur {
-        do_munmap_range_in_as(user_as, new_brk, (cur - new_brk) as usize)?;
+    // From the end, so that the heap is right between two pieces: another thread may ask for more of it meanwhile.
+    let piece = align_up_page((cur.saturating_sub(new_brk) / 1024).max(4 << 20)).ok_or(MmapError::InvalidAddress)?;
+    let mut end = cur;
+    while new_brk < end {
+        let start = end.saturating_sub(piece).max(new_brk);
+        do_munmap_range_in_as(user_as, start, (end - start) as usize)?;
+        user_as.heap_end.store(start, Ordering::Release);
+        pause();
+        end = user_as.heap_end.load(Ordering::Acquire);
     }
 
     if new_brk > cur {

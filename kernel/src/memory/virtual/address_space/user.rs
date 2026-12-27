@@ -10,7 +10,7 @@ use crate::memory::core::{
 use crate::memory::virt::address_space::tlb::flush_single;
 use crate::memory::virt::page_table::{FrameAllocatorForWalk, PageTableWalker, WalkResult};
 use crate::memory::virt::vma::{
-    find_gap, mark_vma_cow, ProtectBy, ProtectError, VmaBacking, VmaDescriptor, VmaFlags, VmaTree,
+    find_gap, mark_vma_cow, ProtectBy, ProtectError, SharedPages, VmaBacking, VmaDescriptor, VmaFlags, VmaTree,
     MAX_VMAS_PER_PROCESS,
 };
 use alloc::boxed::Box;
@@ -406,10 +406,16 @@ impl UserAddressSpace {
     }
 
     /// Forgets every area: the process has ended. The shared pages that nobody else has go back to the machine.
-    pub fn forget_areas(&self) {
-        let areas = core::mem::take(&mut self.inner.lock().vma_tree);
+    ///
+    /// The pages that only this process still shares go as well: `pause` is called between two pieces of them.
+    pub fn forget_areas(&self, pause: &dyn Fn()) {
+        let mut areas = core::mem::take(&mut self.inner.lock().vma_tree);
         self.mapped.store(0, Ordering::Relaxed);
-        drop(areas);
+        areas.for_each_mut(|area| {
+            if let Some(pages) = area.pages.take() {
+                SharedPages::leave(pages, pause);
+            }
+        });
     }
 
     /// Pages shared with others that the end of this process would help to free.

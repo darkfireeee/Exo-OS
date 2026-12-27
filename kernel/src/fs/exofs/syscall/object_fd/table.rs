@@ -139,6 +139,19 @@ impl ObjectFdTable {
         r
     }
 
+    /// Same, unless somebody has moved it meanwhile.
+    pub fn move_cursor(&self, fd: u32, from: u64, to: u64) -> ExofsResult<()> {
+        self.acquire();
+        // SAFETY: nothing else uses the table until `release`.
+        let r = unsafe { &mut *self.inner.get() }.change(fd, |entry| {
+            if entry.cursor == from {
+                entry.cursor = to;
+            }
+        });
+        self.release();
+        r
+    }
+
     /// Keeps what the file looked like, until it is closed.
     pub fn set_was(&self, fd: u32, was: u16) -> ExofsResult<()> {
         self.acquire();

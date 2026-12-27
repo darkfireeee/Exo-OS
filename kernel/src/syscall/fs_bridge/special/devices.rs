@@ -58,24 +58,35 @@ pub fn device_stat(blob: BlobId) -> Option<LinuxStat> {
     })
 }
 
+fn has_signal() -> bool {
+    // SAFETY: the current thread is alive.
+    unsafe { crate::scheduler::core::switch::current_thread_raw().as_ref() }.is_some_and(|thread| thread.has_signal_pending())
+}
+
 pub fn read_device(blob: BlobId, buffer: u64, count: usize) -> Option<Result<i64, FsBridgeError>> {
     let device = device_of(blob)?;
     if device == NULL {
         return Some(Ok(0));
     }
-    Some((|| {
-        let mut done = 0;
-        while done < count {
-            let mut chunk = [0u8; 256];
-            let size = chunk.len().min(count - done);
-            if device == RANDOM {
-                crate::security::crypto::rng_fill(&mut chunk[..size]);
-            }
-            copy_to_user((buffer + done as u64) as *mut u8, chunk.as_ptr(), size).map_err(|_| FsBridgeError::Fault)?;
-            done += size;
+    static ZEROS: [u8; 4096] = [0; 4096];
+    let mut random = [0u8; 1024];
+    let mut done = 0;
+    // A program that has a signal gets what is there: it may have asked for hours.
+    while done < count && (done == 0 || !has_signal()) {
+        let chunk = if device == RANDOM {
+            let size = random.len().min(count - done);
+            crate::security::crypto::rng_fill(&mut random[..size]);
+            &random[..size]
+        } else {
+            &ZEROS[..ZEROS.len().min(count - done)]
+        };
+        if copy_to_user((buffer + done as u64) as *mut u8, chunk.as_ptr(), chunk.len()).is_err() {
+            return Some(Err(FsBridgeError::Fault));
         }
-        Ok(done as i64)
-    })())
+        done += chunk.len();
+        crate::scheduler::core::switch::make_room(0);
+    }
+    Some(Ok(done as i64))
 }
 
 pub fn write_device(blob: BlobId, buffer: u64, count: usize) -> Option<Result<i64, FsBridgeError>> {

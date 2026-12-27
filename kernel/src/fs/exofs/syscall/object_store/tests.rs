@@ -112,7 +112,7 @@ fn a_damaged_file_is_refused_instead_of_read_wrong() {
     for at in (0..payload.len()).step_by(97).chain([0, 511, 512, payload.len() - 1]) {
         device.storage.lock()[start + at] ^= 1 << (at % 8);
         assert!(matches!(load_blob_data_if_available(&blob_id), Err(ExofsError::ChecksumMismatch)), "byte {at}");
-        assert!(matches!(load_blob_pages_if_available(&blob_id), Err(ExofsError::ChecksumMismatch)));
+        assert!(matches!(load_blob_pages_if_available(&blob_id, &|| ()), Err(ExofsError::ChecksumMismatch)));
         device.storage.lock()[start + at] ^= 1 << (at % 8);
     }
     assert_eq!(load_blob_data_if_available(&blob_id).test_unwrap().test_unwrap(), payload);

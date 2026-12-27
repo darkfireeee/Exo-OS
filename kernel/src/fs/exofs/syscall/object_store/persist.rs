@@ -102,15 +102,22 @@ pub(crate) fn transfer_progress() -> u64 {
     BLOCKS_MOVED.load(Ordering::Relaxed)
 }
 
-/// To be called between two blocks of every disk transfer: it lets other tasks run when a
-/// kernel thread does the transfer, and lets interrupts in when a system call does.
+/// To be called between two blocks of every disk transfer. A task that has a `TaskLock`, to save what has changed or to
+/// find a file, lets the others go on: this is what these locks are for, and those who want one sleep. The other
+/// transfers of a system call may be in the middle of something that nobody else should see: they only let the
+/// interrupts in.
 #[inline]
 pub(crate) fn maybe_yield_io() {
+    use crate::scheduler::core::switch;
     BLOCKS_MOVED.fetch_add(1, Ordering::Relaxed);
-    crate::scheduler::core::switch::maybe_yield_kthread();
     // No interrupt handler uses a `TaskLock`.
     let harmless = super::super::task_lock::held_by_current_task();
-    crate::scheduler::core::switch::let_interrupts_in(harmless);
+    if harmless != 0 {
+        switch::make_room(harmless);
+    } else {
+        switch::maybe_yield_kthread();
+        switch::let_interrupts_in(harmless);
+    }
 }
 
 fn write_catalog_copy(

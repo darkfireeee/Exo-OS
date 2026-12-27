@@ -137,7 +137,7 @@ fn rollback_child_allocations(cloned_as: &ClonedAddressSpace, pid_raw: u32, tid_
 
 fn rollback_child_process_resources(cloned_as: &ClonedAddressSpace, pid_raw: u32) {
     if let Some(cloner) = ADDR_SPACE_CLONER.get() {
-        cloner.leave_addr_space(cloned_as.addr_space_ptr);
+        cloner.leave_addr_space(cloned_as.addr_space_ptr, &|| ());
     }
     PID_ALLOCATOR.free(pid_raw);
 }

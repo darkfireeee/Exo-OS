@@ -63,11 +63,11 @@ fn a_large_range_is_copied_whole_or_refused() {
     let data = large_file_after_reboot("/big");
     let blob = blob_of("/big");
     let mut got = vec![0u8; LARGE];
-    let n = copy_blob_to_user(&blob, 4096, got.as_mut_ptr() as u64, LARGE).expect("copy");
+    let n = copy_blob_to_user(&blob, 4096, got.as_mut_ptr() as u64, LARGE, &|| ()).expect("copy");
     assert_eq!(n, LARGE - 4096);
     assert!(got[..n] == data[4096..], "content changed");
     let missing = BlobId([0x5A; 32]);
-    assert!(copy_blob_to_user(&missing, 0, got.as_mut_ptr() as u64, 10).is_err());
+    assert!(copy_blob_to_user(&missing, 0, got.as_mut_ptr() as u64, 10, &|| ()).is_err());
     teardown();
 }
 
@@ -81,7 +81,7 @@ fn a_large_file_can_be_changed_after_a_reboot() {
     commit();
     simulate_reboot();
     let mut got = vec![0u8; data.len()];
-    let n = copy_blob_to_user(&blob_of("/big"), 0, got.as_mut_ptr() as u64, got.len()).expect("copy");
+    let n = copy_blob_to_user(&blob_of("/big"), 0, got.as_mut_ptr() as u64, got.len(), &|| ()).expect("copy");
     assert_eq!(n, data.len());
     assert!(got == data, "content changed");
     teardown();

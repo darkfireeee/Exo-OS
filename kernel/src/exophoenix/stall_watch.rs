@@ -6,7 +6,7 @@
 //! processor has nobody to notice: the boot log says so.
 //!
 //! **Interrupts on.** Its timer still runs and sees one task stay in the kernel for
-//! `STALL_TICKS` ticks, without a system call, a context switch or a return to user mode.
+//! `STALL_TICKS` ticks, without a system call, a context switch, a piece of a long call or a return to user mode.
 //!
 //! Either way the interrupt returns into [`stalled_entry`] on the stuck task's own stack, where
 //! the usual policy applies: kill the task, or halt with a reason (see `task_kill`). With
@@ -43,6 +43,8 @@ struct Progress {
     task: u64,
     syscalls: u64,
     switches: u64,
+    /// A long system call goes on, and lets the others in.
+    rooms: u64,
 }
 
 impl Progress {
@@ -53,6 +55,7 @@ impl Progress {
             task: core::ptr::from_ref(task) as u64,
             syscalls: crate::syscall::dispatch::stats::calls_here(),
             switches: task.switch_count,
+            rooms: crate::scheduler::stats::per_cpu::rooms(percpu::current_cpu_id() as usize),
         })
     }
 }
@@ -165,7 +168,7 @@ extern "C" fn stalled_entry(rip: u64, kind: u64) -> ! {
 mod tests {
     use super::*;
 
-    const TASK: Progress = Progress { task: 0x1000, syscalls: 5, switches: 9 };
+    const TASK: Progress = Progress { task: 0x1000, syscalls: 5, switches: 9, rooms: 2 };
 
     /// Ticks spent in the kernel without progress before a report, over `n` ticks.
     fn first_report(busy: &mut KernelStay, n: u32) -> Option<u32> {
@@ -192,6 +195,7 @@ mod tests {
         for next in [
             Progress { syscalls: 6, ..TASK },
             Progress { switches: 10, ..TASK },
+            Progress { rooms: 3, ..TASK },
             Progress { task: 0x2000, ..TASK },
         ] {
             let mut busy = KernelStay::new();

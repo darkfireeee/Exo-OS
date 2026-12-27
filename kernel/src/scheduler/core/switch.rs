@@ -20,6 +20,7 @@
 
 mod choose;
 mod current;
+mod room;
 mod wait;
 
 pub use choose::{
@@ -30,6 +31,7 @@ pub use current::{
     CURRENT_THREAD_PER_CPU, ContextSwitchOutHook, account_running_vruntime, current_thread_raw,
     install_context_switch_out_hook, notify_cpu_reschedule, start_thread, time_used_ns,
 };
+pub use room::make_room;
 pub use wait::{block_current_thread, finish_preblock_wake, schedule_block};
 
 use super::preempt::MAX_CPUS;
@@ -231,7 +233,7 @@ pub unsafe fn context_switch(prev: &mut ThreadControlBlock, next: &mut ThreadCon
         let cpu_data = unsafe { percpu::per_cpu_mut(cpu_idx) };
         let last = cpu_data.last_switch_tsc;
         if last != 0 {
-            let delta_ns = tsc::tsc_cycles_to_ns(now_tsc.wrapping_sub(last));
+            let delta_ns = tsc::tsc_cycles_to_ns(now_tsc.saturating_sub(last));
             prev.run_time_acc.fetch_add(delta_ns, Ordering::Relaxed);
         }
         account_running_vruntime(cpu_idx, prev);

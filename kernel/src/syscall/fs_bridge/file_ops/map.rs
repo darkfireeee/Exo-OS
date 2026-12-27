@@ -187,8 +187,9 @@ pub fn fs_mmap_file(
     room_for(n_pages.min(file_len.saturating_sub(off).div_ceil(4096)))?;
     let temp_prot = prot | 0x2; // Ensure writable during initial file copy
     let va = do_mmap(addr, len, temp_prot & 0x3, flags | 0x20, -1, 0)?;
-    // An unreadable file must not look like a file full of zeros.
-    if let Err(err) = copy_blob_to_user(&entry.blob_id, off as usize, va as u64, len) {
+    // An unreadable file must not look like a file full of zeros. In one piece: what may be executed is what was checked,
+    // and the other threads do not get to write there before it is closed.
+    if let Err(err) = copy_blob_to_user(&entry.blob_id, off as usize, va as u64, len, &|| ()) {
         let _ = do_munmap(va as u64, len);
         return Err(match err {
             FsBridgeError::Fault => MmapError::InvalidAddress,

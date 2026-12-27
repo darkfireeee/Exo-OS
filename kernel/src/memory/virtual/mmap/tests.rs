@@ -326,7 +326,7 @@ fn the_size_of_the_memory_of_a_program_is_counted() {
         while space.unmap_vma_range_next(VirtAddr::new(start), VirtAddr::new(end)).unwrap().is_some() {}
         assert_eq!(space.mapped_bytes(), left);
     }
-    space.forget_areas();
+    space.forget_areas(&|| ());
     assert_eq!(space.mapped_bytes(), 0);
 }
 

@@ -93,7 +93,7 @@ impl NewSpace {
 
 impl Drop for NewSpace {
     fn drop(&mut self) {
-        KERNEL_AS_CLONER.leave_addr_space(self.0 as usize);
+        KERNEL_AS_CLONER.leave_addr_space(self.0 as usize, &|| ());
     }
 }
 

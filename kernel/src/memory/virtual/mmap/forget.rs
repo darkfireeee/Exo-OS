@@ -5,7 +5,7 @@ use crate::memory::core::VirtAddr;
 use crate::memory::virt::address_space::UserAddressSpace;
 use crate::memory::virt::vma::{VmaBacking, VmaDescriptor, VmaFlags};
 
-use super::munmap_shootdown::unmap_and_shootdown_range;
+use super::munmap_shootdown::{end_of_piece, unmap_and_shootdown_range};
 use super::{get_current_user_as, MmapError};
 
 /// What becomes of the pages of an area that is not needed any more.
@@ -39,8 +39,8 @@ fn current<'a>() -> Result<&'a UserAddressSpace, MmapError> {
 }
 
 /// Goes through the areas of `start..end`, two ends of pages of the current process. `forgets`: their pages go.
-/// `NotMapped`: there is a hole, and the rest is done.
-pub fn do_madvise(start: u64, end: u64, forgets: bool) -> Result<(), MmapError> {
+/// `NotMapped`: there is a hole, and the rest is done. `pause` is called between two pieces.
+pub fn do_madvise(start: u64, end: u64, forgets: bool, pause: &dyn Fn()) -> Result<(), MmapError> {
     let space = current()?;
     let last = VirtAddr::new(end);
     let (mut cursor, mut has_hole) = (start, false);
@@ -50,14 +50,19 @@ pub fn do_madvise(start: u64, end: u64, forgets: bool) -> Result<(), MmapError> 
             break;
         };
         has_hole |= from.as_u64() > cursor;
+        cursor = to.as_u64();
         if forgets {
             match fate(flags, backing) {
-                Fate::Go => unmap_and_shootdown_range(space, from, to, backing),
+                Fate::Go => {
+                    cursor = end_of_piece(space, from.as_u64(), to.as_u64());
+                    unmap_and_shootdown_range(space, from, VirtAddr::new(cursor), backing);
+                    // The areas may change meanwhile: they are looked for again.
+                    pause();
+                }
                 Fate::Stay => {}
                 Fate::Refused => return Err(MmapError::InvalidAddress),
             }
         }
-        cursor = to.as_u64();
     }
     if has_hole { Err(MmapError::NotMapped) } else { Ok(()) }
 }

@@ -80,6 +80,20 @@ fn test_advance_cursor() {
     t.close(fd);
 }
 
+/// A large read takes its place first, and corrects it at the end: not if another thread has moved it meanwhile.
+#[test]
+fn a_place_is_only_corrected_where_it_was_left() {
+    let t = fresh_table();
+    let fd = ok(t.open(make_blob(7), open_flags::O_RDWR, 4096, 1, 0));
+    ok(t.set_cursor(fd, 4096));
+    ok(t.move_cursor(fd, 4096, 100));
+    assert_eq!(ok(t.get(fd)).cursor, 100);
+    ok(t.move_cursor(fd, 4096, 0));
+    assert_eq!(ok(t.get(fd)).cursor, 100);
+    t.close(fd);
+    assert!(t.move_cursor(fd, 100, 0).is_err());
+}
+
 #[test]
 fn test_check_readable_rdonly() {
     let t = fresh_table();

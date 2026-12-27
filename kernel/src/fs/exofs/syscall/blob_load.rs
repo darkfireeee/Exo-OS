@@ -16,12 +16,17 @@ use crate::fs::exofs::storage::virtio_adapter::has_global_disk;
 
 /// Brings a blob into the cache. `false` if it exists neither there nor on the disk.
 pub(crate) fn load_into_cache(blob_id: &BlobId) -> ExofsResult<bool> {
+    load_with_pauses(blob_id, &|| ())
+}
+
+/// Same, for a caller that lets the others go on meanwhile: `pause` is called between two blocks of the disk.
+pub(crate) fn load_with_pauses(blob_id: &BlobId, pause: &dyn Fn()) -> ExofsResult<bool> {
     loop {
         if BLOB_CACHE.contains(blob_id) {
             return Ok(true);
         }
         let before = object_store::stored_state(blob_id);
-        let Some(content) = object_store::load_blob_pages_if_available(blob_id)? else {
+        let Some(content) = object_store::load_blob_pages_if_available(blob_id, pause)? else {
             return Ok(BLOB_CACHE.contains(blob_id));
         };
         // Saved again since then: what was just read is out of date.

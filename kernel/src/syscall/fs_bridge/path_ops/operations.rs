@@ -343,9 +343,10 @@ pub fn fs_fstat(fd: u32, stat_ptr: u64, pid: u32) -> Result<i64, FsBridgeError> 
     give_stat_of(stat_of_fd(fd, pid)?, stat_ptr)
 }
 
-/// The name is there: without its content, this is a damaged disk and not an empty file.
+/// The name is there: without its content, this is a damaged disk and not an empty file. The others go on meanwhile.
 fn content_is_there(blob_id: &BlobId) -> Result<(), FsBridgeError> {
-    match crate::fs::exofs::syscall::blob_load::load_into_cache(blob_id) {
+    use crate::scheduler::core::switch::make_room;
+    match crate::fs::exofs::syscall::blob_load::load_with_pauses(blob_id, &|| make_room(0)) {
         Ok(true) => Ok(()),
         Ok(false) => Err(exofs_to_bridge_error(ExofsError::IoError)),
         Err(error) => Err(exofs_to_bridge_error(error)),

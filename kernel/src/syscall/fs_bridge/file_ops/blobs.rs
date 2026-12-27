@@ -9,6 +9,7 @@ use crate::fs::exofs::cache::BLOB_CACHE;
 use crate::fs::exofs::core::{BlobId, ExofsError};
 use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
 use crate::fs::exofs::syscall::{blob_load, blob_names, object_store};
+use crate::scheduler::core::switch::make_room;
 use crate::syscall::validation::{copy_from_user, copy_to_user, read_user_typed, write_user_typed};
 use super::super::{
     BLOB_EXEC_TRUSTED_SYSTEM, BLOB_EXEC_WRITTEN_RUNTIME, F_SEAL_GROW, F_SEAL_SHRINK, F_SEAL_WRITE,
@@ -104,14 +105,17 @@ pub fn read_with_memory(blob_id: &BlobId, offset: usize, count: usize) -> Result
 
 /// Copies up to `count` bytes of a blob to a program, in steps: a large read does not need
 /// one buffer of the same size. Returns the length copied, less than `count` at the end of
-/// the blob.
+/// the blob. Calls `pause` between two steps: the file may change meanwhile.
 pub(crate) fn copy_blob_to_user(
     blob_id: &BlobId,
     offset: usize,
     dst: u64,
     count: usize,
+    pause: &dyn Fn(),
 ) -> Result<usize, FsBridgeError> {
     const STEP: usize = 1024 * 1024;
+    // `read_at` says it if there is none.
+    let _is_there = blob_load::load_with_pauses(blob_id, pause).map_err(exofs_to_bridge_error)?;
     let mut done = 0usize;
     while done < count {
         let at = offset.checked_add(done).ok_or(FsBridgeError::Invalid)?;
@@ -125,6 +129,7 @@ pub(crate) fn copy_blob_to_user(
         if data.len() < step {
             break;
         }
+        pause();
     }
     Ok(done)
 }
@@ -149,7 +154,7 @@ pub fn read_blob_at(
     }
 
     sync_shared_frames_to_blob(&blob_id)?;
-    copy_blob_to_user(&blob_id, offset as usize, buf_ptr, count).map(|n| n as i64)
+    copy_blob_to_user(&blob_id, offset as usize, buf_ptr, count, &|| make_room(0)).map(|n| n as i64)
 }
 
 #[inline]

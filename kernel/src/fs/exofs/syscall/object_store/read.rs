@@ -52,11 +52,14 @@ pub fn load_blob_data_if_available(blob_id: &BlobId) -> ExofsResult<Option<Vec<u
 }
 
 /// Same as [`load_blob_data_if_available`], in cache pages: the only way to read a file
-/// larger than the biggest allocation.
-pub(crate) fn load_blob_pages_if_available(blob_id: &BlobId) -> ExofsResult<Option<BlobPageWriter>> {
+/// larger than the biggest allocation. Calls `pause` between two blocks.
+pub(crate) fn load_blob_pages_if_available(blob_id: &BlobId, pause: &dyn Fn()) -> ExofsResult<Option<BlobPageWriter>> {
     read_stable(blob_id, |mapping| {
         let mut out = BlobPageWriter::new(mapping.size_bytes as usize)?;
-        let found = read_mapped_blob(mapping, |bytes| out.push(bytes))?;
+        let found = read_mapped_blob(mapping, |bytes| {
+            pause();
+            out.push(bytes)
+        })?;
         Ok(found.then_some(out))
     })
 }

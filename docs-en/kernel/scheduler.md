@@ -125,6 +125,14 @@ What keeps this safe:
 
 A system call takes the lock late, and gives it back early (`syscall/dispatch`). Its number and its rights are checked before: this only uses counters and locks of their own. The end of the call is noted after, unless a signal or another program waits. The calls that only look at their own program or at the clock never take it (`try_without_lock`): `getpid` and the like, `clock_gettime`, `getcpu`. They store their result at the address of the program itself (`arch/x86_64/user_store.rs`). If anything is wrong, they start again with the lock.
 
+**Long calls make room.** A system call runs with interrupts off. One that works on hundreds of megabytes stops every 2 ms, between two pieces, and lets in the interrupts, the other processors, and the thread that has had less than it (`make_room`, `scheduler/core/switch/room.rs`): reads of `/dev/zero` and `/dev/urandom`, `munmap`, `madvise` and `brk` that give memory back, the end of a program and the old memory of an `execve`, large reads, the content of a file that `open` brings from the disk, and saves. Three rules:
+
+- Only the code that asks for it is interrupted, never a function that others call for something else: what the caller has looked at may have changed. The copy of a file by `mmap` stays in one piece, since instructions must be the ones that were checked.
+- It does nothing if the thread has a lock, except those that others wait for by sleeping (`TaskLock`).
+- While a program gives its memory back, nobody is killed because memory is missing (`process/oom.rs::give_back`).
+
+**The time of a thread** is counted at each tick and at each switch, and one count costs 50 ms at most. More is a processor that was stopped from outside: a virtual machine whose host sleeps. A thread that is still the one that has had the least goes on at the end of its turn.
+
 A thread goes where it waits the least (`scheduler/smp/placement.rs`), and only changes while it does not run:
 
 - a new one goes to the least busy processor, beside others of its program or not;

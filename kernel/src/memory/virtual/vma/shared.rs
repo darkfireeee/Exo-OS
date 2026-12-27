@@ -4,6 +4,7 @@
 //! the tables that lead to them are pinned: they never free anything by themselves.
 
 use alloc::collections::btree_map::{BTreeMap, Entry};
+use alloc::sync::Arc;
 use spin::Mutex;
 
 use crate::memory::core::Frame;
@@ -26,6 +27,20 @@ impl SharedPages {
             Entry::Occupied(there) => {
                 let _is_back = buddy::free_pages(new, 0).is_ok();
                 Some(*there.get())
+            }
+        }
+    }
+
+    /// An area leaves these pages. The last one gives them back, and calls `pause` now and then.
+    pub fn leave(this: Arc<Self>, pause: &dyn Fn()) {
+        const PIECE: usize = 512;
+        let Some(last) = Arc::into_inner(this) else { return };
+        let pages = core::mem::take(&mut *last.0.lock());
+        for (i, frame) in pages.into_values().enumerate() {
+            // As in `drop`.
+            let _ = buddy::free_pages(frame, 0);
+            if i % PIECE == PIECE - 1 {
+                pause();
             }
         }
     }

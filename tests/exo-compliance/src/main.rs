@@ -24,6 +24,7 @@ mod inet6;
 mod ipc_speed;
 mod links;
 mod lives;
+mod long_calls;
 mod memory_limits;
 mod large;
 mod ngav;

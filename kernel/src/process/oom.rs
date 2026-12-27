@@ -12,12 +12,34 @@ use super::signal::delivery::send_signal_to_pid;
 use crate::memory::physical::stats;
 use crate::memory::virt::address_space::fork_impl;
 use crate::memory::virt::UserAddressSpace;
-use crate::rust_core::sync::atomic::Ordering;
+use crate::rust_core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use crate::security::ipc_policy::{service_class_of, ServiceClass};
 use spin::Mutex;
 
 /// A victim that still holds its memory after that is left aside for another one.
 const GIVE_UP_NS: u64 = 2_000_000_000;
+
+/// How many tasks give a whole memory back, piece by piece, and when the last piece came.
+static GIVING_BACK: AtomicU32 = AtomicU32::new(0);
+static LAST_PIECE_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Runs `work`, that frees the memory of a whole program. It calls what it is given between two pieces: the others go on
+/// meanwhile, and nobody is killed for the memory that is about to come. The caller has no lock.
+pub fn give_back(work: impl FnOnce(&dyn Fn())) {
+    let note = || LAST_PIECE_NS.store(crate::scheduler::timer::clock::monotonic_ns(), Ordering::Relaxed);
+    note();
+    GIVING_BACK.fetch_add(1, Ordering::AcqRel);
+    work(&|| {
+        note();
+        crate::scheduler::core::switch::make_room(0);
+    });
+    GIVING_BACK.fetch_sub(1, Ordering::AcqRel);
+}
+
+/// `now`: monotonic. One that has not given anything for long may be stuck.
+fn is_memory_coming(now: u64) -> bool {
+    GIVING_BACK.load(Ordering::Acquire) != 0 && now.saturating_sub(LAST_PIECE_NS.load(Ordering::Relaxed)) < GIVE_UP_NS
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Relief {
@@ -109,6 +131,9 @@ fn threads_of_user(uid: u32, most: u32) -> u32 {
 
 pub fn relieve(caller: Pid) -> Relief {
     let now = crate::scheduler::timer::clock::monotonic_ns();
+    if is_memory_coming(now) {
+        return Relief::Retry;
+    }
     let mut victim = VICTIM.lock();
     let mut stuck = None;
     if let Some((pid, since)) = *victim {
@@ -229,6 +254,19 @@ mod tests {
         let mut many: alloc::vec::Vec<_> = (100..2000).map(|pid| (pid, 2, false)).collect();
         many.push((2000, 3, false));
         assert_eq!(victim(&many), Some(2000));
+    }
+
+    /// While a program gives its memory back, nobody dies for it. Unless nothing has come for long.
+    #[test]
+    fn memory_that_is_coming_is_waited_for() {
+        assert!(!is_memory_coming(0));
+        give_back(|pause| {
+            pause();
+            let last = LAST_PIECE_NS.load(Ordering::Relaxed);
+            assert!(is_memory_coming(last) && is_memory_coming(last + GIVE_UP_NS - 1));
+            assert!(!is_memory_coming(last + GIVE_UP_NS));
+        });
+        assert!(!is_memory_coming(LAST_PIECE_NS.load(Ordering::Relaxed)));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! # syscall/table/memory.rs — Memory management handlers (mmap, brk, mprotect, madvise)
 
 use super::common::{checked_i32_sysarg, checked_u32_sysarg, checked_usize_sysarg, stat_inc};
+use crate::scheduler::core::switch::make_room;
 use crate::syscall::numbers::*;
 use core::sync::atomic::Ordering;
 
@@ -64,7 +65,7 @@ pub fn sys_munmap(addr: u64, len: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -
         Ok(v) => v,
         Err(e) => return e,
     };
-    match crate::memory::virt::mmap::do_munmap(addr, len) {
+    match crate::memory::virt::mmap::do_munmap_in_pieces(addr, len, &|| make_room(0)) {
         Ok(_) => {
             crate::security::activity::unmapped(crate::syscall::fast_path::syscall_current_pid());
             0
@@ -118,7 +119,7 @@ pub fn sys_madvise(addr: u64, len: u64, advice: u64, _a4: u64, _a5: u64, _a6: u6
     if end > crate::memory::core::layout::USER_END.as_u64() {
         return ENOMEM;
     }
-    match crate::memory::virt::mmap::do_madvise(addr, end, forgets) {
+    match crate::memory::virt::mmap::do_madvise(addr, end, forgets, &|| make_room(0)) {
         Ok(()) => 0,
         // As Linux says it.
         Err(crate::memory::virt::mmap::MmapError::NotMapped) => ENOMEM,
@@ -129,7 +130,7 @@ pub fn sys_madvise(addr: u64, len: u64, advice: u64, _a4: u64, _a5: u64, _a6: u6
 /// `brk(addr)` -> new boundary of data segment or errno.
 pub fn sys_brk(addr: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 {
     stat_inc(SYS_BRK);
-    match crate::memory::virt::mmap::do_brk(addr) {
+    match crate::memory::virt::mmap::do_brk(addr, &|| make_room(0)) {
         Ok(new_brk) => {
             sync_current_pcb_brk(new_brk);
             new_brk as i64

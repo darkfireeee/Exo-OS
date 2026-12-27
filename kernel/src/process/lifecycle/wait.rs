@@ -213,7 +213,7 @@ pub(super) fn collect(pid: Pid, parent: Pid) -> bool {
     }
     pcb.set_state(ProcessState::Dead);
     drop(pcb);
-    crate::memory::virt::address_space::fork_impl::KERNEL_AS_CLONER.leave_addr_space(addr_space_ptr);
+    crate::memory::virt::address_space::fork_impl::KERNEL_AS_CLONER.leave_addr_space(addr_space_ptr, &|| ());
     // The next process that has this number starts without restrictions, and without a past.
     crate::security::zero_trust::clear_process_restrictions(pid.0);
     crate::security::shield_feed::forget(pid.0);

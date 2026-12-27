@@ -356,7 +356,7 @@ pub fn do_execve(
                 .store(saved_signal_mask, Ordering::Release);
             if elf_result.addr_space_ptr != 0 && elf_result.addr_space_ptr != old_as_ptr {
                 crate::memory::virt::address_space::fork_impl::KERNEL_AS_CLONER
-                    .leave_addr_space(elf_result.addr_space_ptr);
+                    .leave_addr_space(elf_result.addr_space_ptr, &|| ());
             }
             return Err(ExecError::OutOfMemory);
         }
@@ -463,7 +463,9 @@ pub fn do_execve(
 
     // Before `EXEC_DONE`, that the parent of a `vfork` waits for.
     if old_as_ptr != elf_result.addr_space_ptr {
-        crate::memory::virt::address_space::fork_impl::KERNEL_AS_CLONER.leave_addr_space(old_as_ptr);
+        crate::process::oom::give_back(|pause| {
+            crate::memory::virt::address_space::fork_impl::KERNEL_AS_CLONER.leave_addr_space(old_as_ptr, pause);
+        });
     }
 
     pcb.flags.fetch_or(

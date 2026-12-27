@@ -68,8 +68,8 @@ pub trait AddressSpaceCloner: Send + Sync {
     /// Flushes TLB of an address space after CoW marking.
     fn flush_tlb_after_fork(&self, cr3: u64);
 
-    /// A process leaves its address space. The last one frees it.
-    fn leave_addr_space(&self, addr_space_ptr: usize);
+    /// A process leaves its address space. The last one frees it, and calls `pause` between two pieces of it.
+    fn leave_addr_space(&self, addr_space_ptr: usize, pause: &dyn Fn());
 }
 
 pub struct KernelAddressSpaceCloner;
@@ -98,7 +98,7 @@ impl AddressSpaceCloner for KernelAddressSpaceCloner {
                 dst_pml4[i] = src_pml4[i];
             }
             if clone_userspace_tables(PhysAddr::new(src_cr3), child_pml4_phys).is_err() {
-                free_userspace_tables(child_pml4_phys);
+                free_userspace_tables(child_pml4_phys, &|| ());
                 return Err(AddrSpaceCloneError::OutOfMemory);
             }
         }
@@ -133,7 +133,7 @@ impl AddressSpaceCloner for KernelAddressSpaceCloner {
             Some(addr_space) => addr_space,
             None => {
                 unsafe {
-                    free_userspace_tables(child_pml4_phys);
+                    free_userspace_tables(child_pml4_phys, &|| ());
                 }
                 return Err(AddrSpaceCloneError::OutOfMemory);
             }
@@ -141,7 +141,7 @@ impl AddressSpaceCloner for KernelAddressSpaceCloner {
         if let Some(parent_as) = parent_as {
             if !parent_as.clone_inner_for_fork(&child_as) {
                 unsafe {
-                    free_userspace_tables(child_pml4_phys);
+                    free_userspace_tables(child_pml4_phys, &|| ());
                 }
                 return Err(AddrSpaceCloneError::OutOfMemory);
             }
@@ -166,7 +166,7 @@ impl AddressSpaceCloner for KernelAddressSpaceCloner {
         unsafe { shootdown_user(PhysAddr::new(parent_cr3), TlbFlushType::All) };
     }
 
-    fn leave_addr_space(&self, addr_space_ptr: usize) {
+    fn leave_addr_space(&self, addr_space_ptr: usize, pause: &dyn Fn()) {
         if addr_space_ptr == 0 {
             return;
         }
@@ -180,8 +180,9 @@ impl AddressSpaceCloner for KernelAddressSpaceCloner {
         // Nobody can find it any more. Whoever has found it before may still copy.
         addr_space.wait_remote_unpinned();
         unsafe {
-            free_userspace_tables(addr_space.pml4_phys());
+            free_userspace_tables(addr_space.pml4_phys(), pause);
         }
+        addr_space.forget_areas(pause);
     }
 }
 
@@ -203,7 +204,7 @@ unsafe fn clone_userspace_tables(
 
         let dst_pdpt_phys = alloc_zeroed_table()?;
         if let Err(err) = clone_pdpt(src_entry.phys_addr(), dst_pdpt_phys) {
-            free_pdpt_tree(dst_pdpt_phys);
+            free_pdpt_tree(dst_pdpt_phys, &|| ());
             return Err(err);
         }
         dst_pml4[l4_idx] = repoint_table_entry(src_entry, dst_pdpt_phys);
@@ -238,7 +239,7 @@ unsafe fn clone_pdpt(
 
         let dst_pd_phys = alloc_zeroed_table()?;
         if let Err(err) = clone_pd(src_entry.phys_addr(), dst_pd_phys) {
-            free_pd_tree(dst_pd_phys);
+            free_pd_tree(dst_pd_phys, &|| ());
             return Err(err);
         }
         dst_pdpt[l3_idx] = repoint_table_entry(src_entry, dst_pd_phys);
@@ -371,18 +372,21 @@ fn repoint_table_entry(src_entry: PageTableEntry, new_phys: PhysAddr) -> PageTab
     PageTableEntry::from_raw(new_phys.as_u64() | (src_entry.raw() & ENTRY_FLAG_MASK))
 }
 
-/// Frees the user pages of a dead process at once. The top table stays: it may be the current
-/// one, and the parent frees it with the descriptor when it collects the exit status.
+/// Frees the user pages of a dead process, and calls `pause` between two pieces of them. The top table stays: it may
+/// be the current one, and the parent frees it with the descriptor when it collects the exit status.
 ///
 /// # Safety
 /// No thread of the process will run in user mode again, and nobody else reads these tables.
-pub unsafe fn release_user_pages(root_pml4_phys: PhysAddr) {
+pub unsafe fn release_user_pages(root_pml4_phys: PhysAddr, pause: &dyn Fn()) {
     let flush = || shootdown_user(root_pml4_phys, TlbFlushType::All);
     let pml4 = phys_to_table_mut(root_pml4_phys);
     // The kernel runs at the bottom of the lower half: its first entry has to stay, and only
     // the user pages next to the kernel go.
     if pml4[0].is_present() && !pml4[0].is_huge() {
-        release_user_leaves(pml4[0].phys_addr(), 3);
+        release_user_leaves(pml4[0].phys_addr(), 3, &|| {
+            flush();
+            pause();
+        });
         flush();
     }
     for l4_idx in 1..256 {
@@ -390,13 +394,13 @@ pub unsafe fn release_user_pages(root_pml4_phys: PhysAddr) {
         if entry.is_present() && !entry.is_huge() && entry.is_user() {
             pml4[l4_idx] = PageTableEntry::from_raw(0);
             flush();
-            free_pdpt_tree(entry.phys_addr());
+            free_pdpt_tree(entry.phys_addr(), pause);
         }
     }
 }
 
 /// Frees the user pages below a table, and keeps the tables.
-unsafe fn release_user_leaves(table_phys: PhysAddr, level: usize) {
+unsafe fn release_user_leaves(table_phys: PhysAddr, level: usize, pause: &dyn Fn()) {
     let table = phys_to_table_mut(table_phys);
     for idx in 0..512 {
         let entry = table[idx];
@@ -404,7 +408,10 @@ unsafe fn release_user_leaves(table_phys: PhysAddr, level: usize) {
             continue;
         }
         if level > 1 && !entry.is_huge() {
-            release_user_leaves(entry.phys_addr(), level - 1);
+            release_user_leaves(entry.phys_addr(), level - 1, pause);
+            if level == 2 {
+                pause();
+            }
         } else if entry.is_user() {
             table[idx] = PageTableEntry::from_raw(0);
             if level == 1 {
@@ -443,18 +450,18 @@ pub unsafe fn count_own_pages(root_pml4_phys: PhysAddr) -> u64 {
     (0..256).map(|i| pml4[i]).filter(|e| e.is_present() && !e.is_huge()).map(|e| count(e.phys_addr(), 3)).sum()
 }
 
-unsafe fn free_userspace_tables(root_pml4_phys: PhysAddr) {
+unsafe fn free_userspace_tables(root_pml4_phys: PhysAddr, pause: &dyn Fn()) {
     let pml4 = phys_to_table_ref(root_pml4_phys);
     for l4_idx in 0..256 {
         let entry = pml4[l4_idx];
         if entry.is_present() && !entry.is_huge() {
-            free_pdpt_tree(entry.phys_addr());
+            free_pdpt_tree(entry.phys_addr(), pause);
         }
     }
     let _ = buddy::free_pages(Frame::containing(root_pml4_phys), 0);
 }
 
-unsafe fn free_pdpt_tree(pdpt_phys: PhysAddr) {
+unsafe fn free_pdpt_tree(pdpt_phys: PhysAddr, pause: &dyn Fn()) {
     let pdpt = phys_to_table_ref(pdpt_phys);
     for l3_idx in 0..512 {
         let entry = pdpt[l3_idx];
@@ -466,13 +473,13 @@ unsafe fn free_pdpt_tree(pdpt_phys: PhysAddr) {
                 release_huge_frame(entry, 18);
             }
         } else {
-            free_pd_tree(entry.phys_addr());
+            free_pd_tree(entry.phys_addr(), pause);
         }
     }
     let _ = buddy::free_pages(Frame::containing(pdpt_phys), 0);
 }
 
-unsafe fn free_pd_tree(pd_phys: PhysAddr) {
+unsafe fn free_pd_tree(pd_phys: PhysAddr, pause: &dyn Fn()) {
     let pd = phys_to_table_ref(pd_phys);
     for l2_idx in 0..512 {
         let entry = pd[l2_idx];
@@ -485,6 +492,7 @@ unsafe fn free_pd_tree(pd_phys: PhysAddr) {
             }
         } else {
             free_pt_tree(entry.phys_addr());
+            pause();
         }
     }
     let _ = buddy::free_pages(Frame::containing(pd_phys), 0);
