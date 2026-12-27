@@ -118,3 +118,40 @@ fn canonical_path(path_bytes: &[u8]) -> ExofsResult<Vec<u8>> {
 pub(crate) fn blob_from_path_alone(path_bytes: &[u8]) -> ExofsResult<BlobId> {
     canonical_path(path_bytes).map(|path| BlobId::from_bytes_blake3(&path))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_is_split_into_names() {
+        for (path, is_absolute, names) in [
+            (&b"/foo/bar/baz"[..], true, &[&b"foo"[..], b"bar", b"baz"][..]),
+            (b"hello/world", false, &[b"hello", b"world"]),
+            (b"//foo//bar", true, &[b"foo", b"bar"]),
+            (b"/foo/./bar", true, &[b"foo", b"bar"]),
+        ] {
+            let found = PathComponents::parse(path).unwrap();
+            assert_eq!((found.absolute, &found.parts[..found.count]), (is_absolute, names));
+        }
+        assert!(PathComponents::parse(b"").is_err());
+    }
+
+    /// One path, one key, however it is written.
+    #[test]
+    fn a_path_alone_gives_one_key() {
+        let key = |path: &[u8]| blob_from_path_alone(path).unwrap();
+        assert_eq!(key(b"/data/file"), key(b"//data/./file"));
+        assert_ne!(key(b"/data/file"), key(b"/data/other"));
+        assert_ne!(key(b"/data/file"), key(b"data/file"));
+        assert_ne!(key(b"/data/file"), BlobId([0; 32]));
+    }
+
+    #[test]
+    fn no_way_up_and_no_endless_name() {
+        assert!(blob_from_path_alone(b"/foo/../bar").is_err());
+        assert!(blob_from_path_alone(&[b"/", &[b'a'; EXOFS_NAME_MAX][..]].concat()).is_ok());
+        assert!(blob_from_path_alone(&[b"/", &[b'a'; EXOFS_NAME_MAX + 1][..]].concat()).is_err());
+        assert!(blob_from_path_alone(&b"/a".repeat(65)).is_err());
+    }
+}
