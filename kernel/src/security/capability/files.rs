@@ -301,8 +301,16 @@ pub fn may_change_opened(pid: u32, file: &BlobId, can_write: bool) -> bool {
     can_write || files_of(pid).is_none_or(|files| files.has_made(file))
 }
 
+/// What is at a path, on a stick too: its number, and whether it is a folder.
+fn entry_at(path: &[u8]) -> Option<(BlobId, bool)> {
+    if let Some((_, there)) = removable::entry(path) {
+        return there;
+    }
+    fs_bridge::path_entry(path).ok().map(|(file, kind)| (file, kind == fs_bridge::PATH_INDEX_KIND_DIR))
+}
+
 fn is_a_folder_at(path: &[u8]) -> bool {
-    fs_bridge::path_entry(path).is_ok_and(|(_, kind)| kind == fs_bridge::PATH_INDEX_KIND_DIR)
+    entry_at(path).is_some_and(|(_, is_folder)| is_folder)
 }
 
 /// Where every program leaves what it only needs for a while. What others have left there is not for it.
@@ -312,7 +320,7 @@ fn is_scratch(path: &[u8]) -> bool {
 }
 
 fn is_in_own_folder(files: &Files, path: &[u8]) -> bool {
-    let parent = fs_bridge::split_parent_and_leaf(path).ok().and_then(|(parent, _)| fs_bridge::path_entry(&parent).ok());
+    let parent = fs_bridge::split_parent_and_leaf(path).ok().and_then(|(parent, _)| entry_at(&parent));
     parent.is_some_and(|(folder, _)| files.has_made(&folder))
 }
 
@@ -378,10 +386,13 @@ pub fn add(pcb: &ProcessControlBlock, path: &[u8], is_folder: bool, rights: Righ
     if files.state.lock().is_sealed {
         return false;
     }
-    let there = fs_bridge::path_entry(path).ok().map(|(file, _)| file);
-    let is_folder = is_folder && is_a_folder_at(path);
+    let there = entry_at(path);
+    let is_folder = is_folder && there.is_some_and(|(_, is_folder)| is_folder);
+    let there = there.map(|(file, _)| file);
     let may_give = files.from.as_ref().is_none_or(|from| match (&there, is_folder) {
         (Some(folder), true) => from.has_folder(path, folder, rights),
+        // A script that has made a folder makes another one in it: `mkdir` does it in its place.
+        (None, _) if rights == MAKE && (is_scratch(path) || is_in_own_folder(from, path)) => true,
         _ => from.has(path, there.as_ref(), rights),
     });
     may_give && files.give(path, is_folder, rights)
@@ -467,6 +478,9 @@ pub fn resolved(path: &[u8]) -> Option<(Vec<u8>, BlobId)> {
     if path.is_empty() {
         return None;
     }
+    if let Some((path, there)) = removable::entry(path) {
+        return there.map(|(file, _)| (path, file));
+    }
     let path = fs_bridge::resolve_path_with_symlinks(path, true, false).ok()?;
     let (file, _) = fs_bridge::path_entry(&path).ok()?;
     Some((path, file))
@@ -480,6 +494,9 @@ pub fn new_name(path: &[u8]) -> Option<Vec<u8>> {
     // `mkdir -p a/b/c`: the first one that is not there. What is in it belongs to who makes it.
     let mut given = path;
     let mut path = loop {
+        if let Some((path, _)) = removable::entry(given) {
+            break path;
+        }
         match fs_bridge::resolve_path_with_symlinks(given, true, true) {
             Ok(path) => break path,
             Err(FsBridgeError::NotFound) => given = &given[..given.iter().rposition(|&byte| byte == b'/').filter(|&at| at != 0)?],
@@ -488,7 +505,7 @@ pub fn new_name(path: &[u8]) -> Option<Vec<u8>> {
     };
     loop {
         let (parent, _) = fs_bridge::split_parent_and_leaf(&path).ok()?;
-        if fs_bridge::path_entry(&parent).is_ok() {
+        if entry_at(&parent).is_some() {
             return Some(path);
         }
         path = parent;

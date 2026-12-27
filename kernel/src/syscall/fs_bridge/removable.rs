@@ -321,7 +321,9 @@ pub(super) fn closed(blob: &BlobId) {
 pub(super) fn create_directory(place: &Place, pid: u32) -> Result<i64, FsBridgeError> {
     check_change(pid)?;
     files::check(pid, &place.full_path(), None, files::MAKE)?;
-    ask(place, FilesRequest { offset: 1, ..question(FILES_CREATE) }, b"").map(|_| 0)
+    ask(place, FilesRequest { offset: 1, ..question(FILES_CREATE) }, b"")?;
+    files::made(pid, &watch(place));
+    Ok(0)
 }
 
 pub(super) fn remove(place: &Place, is_directory: bool, pid: u32) -> Result<i64, FsBridgeError> {
@@ -437,6 +439,13 @@ fn opening(place: &Place, is_new: bool, reads: bool, writes: bool, pid: u32) -> 
         activity::made(&path, &number, pid);
     }
     was
+}
+
+/// Where a path leads, if it is on a volume, with what is there: its number, and whether it is a folder.
+pub fn entry(path: &[u8]) -> Option<(Vec<u8>, Option<(BlobId, bool)>)> {
+    let place = find(path, true)?;
+    let there = stat(&place).ok().map(|stat| (watch(&place), stat.st_mode & S_IFMT == S_IFDIR));
+    Some((place.full_path(), there))
 }
 
 /// True for a file of a stick, open or not.

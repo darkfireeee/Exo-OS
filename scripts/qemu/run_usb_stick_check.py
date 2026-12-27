@@ -138,6 +138,13 @@ class Bench:
             self.check("shown in /mnt", "usb/" in (out := vm.run("ls /mnt")), out)
             self.check("text written by Linux", "from Linux" in (out := vm.run("cat /mnt/usb/README.TXT")), out)
             self.check("without capitals", "from Linux" in (out := vm.run("cat /mnt/usb/readme.txt")), out)
+            vm.run("echo 'cat /mnt/usb/README.TXT; echo over' > /home/user/look.sh")
+            start = vm.start("exosh /home/user/look.sh")
+            asks = vm.wait(b"look.sh wants to read /mnt/usb/README.TXT", 30, start)
+            time.sleep(1.5)  # an answer that comes too early is none
+            vm.type("n")
+            ends = vm.wait(b"\nover", 30, start)
+            self.check("a script asks for what was not named", asks and ends and b"from Linux" not in vm.log()[start:], vm.log()[start:])
             begin = time.time()
             out = vm.run("cp /mnt/usb/Photos*/A*.jpg /home/user/photo", 120)
             seconds = time.time() - begin

@@ -160,15 +160,11 @@ impl Story {
         if worry >= self.ask_at.load(Ordering::Relaxed) && !self.is_allowed.load(Ordering::Relaxed) {
             self.ask_at.store(worry + PATIENCE, Ordering::Relaxed);
             self.asked.fetch_add(1, Ordering::AcqRel);
-            let current = crate::syscall::fast_path::syscall_current_pid();
-            if story_of(current).is_some_and(|its| Arc::ptr_eq(&its, self)) {
-                process_state::restrict_process(current, AWAITS_A_LOOK);
-            } else {
-                // Seen from outside: whichever of them calls next.
-                each_process_of(self.pid, |pcb| {
-                    process_state::restrict_process(pcb.pid.0, AWAITS_A_LOOK);
-                });
-            }
+            // All of them, and not only the one that has done it: `head > file` closes its file as it ends, and the script
+            // that has started it goes on with the next one.
+            each_process_of(self.pid, |pcb| {
+                process_state::restrict_process(pcb.pid.0, AWAITS_A_LOOK);
+            });
         }
     }
 
