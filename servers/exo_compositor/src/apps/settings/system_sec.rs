@@ -141,7 +141,7 @@ impl SettingsApp {
     pub(crate) fn draw_security_storage(&self, cv: &mut Canvas<'_>, c: Rect, mx: i32, my: i32, pal: &Palette, cfg: &SystemConfig, fonts: &FontSet, t: &TelemetryState) {
         let lang = cfg.lang;
         cv.draw_text(&fonts.lg_bold, c.x + 24, c.y + 18, lang.pick("Sécurité et Stockage", "Security & Storage"), pal.text_primary);
-        cv.draw_text(&fonts.sm, c.x + 24, c.y + 42, lang.pick("Ce qu'ExoShield a vu, et les instantanés d'ExoFS", "What ExoShield has seen, and the snapshots of ExoFS"), pal.text_secondary);
+        cv.draw_text(&fonts.sm, c.x + 24, c.y + 42, lang.pick("Ce qu'ExoShield a vu, et le volume ExoFS", "What ExoShield has seen, and the ExoFS volume"), pal.text_secondary);
 
         let scard = Rect::new(c.x + 24, c.y + 74, c.w - 48, 150);
         cv.fill_rounded_rect(scard, 12, pal.card_bg);
@@ -169,7 +169,7 @@ impl SettingsApp {
             pal.text_muted,
         );
 
-        let fcard = Rect::new(c.x + 24, c.y + 240, c.w - 48, 126);
+        let fcard = Rect::new(c.x + 24, c.y + 240, c.w - 48, 70);
         cv.fill_rounded_rect(fcard, 12, pal.card_bg);
         cv.stroke_rounded_rect(fcard, 12, pal.border_subtle);
         let used = t.exofs_used_kb / 1024;
@@ -185,24 +185,11 @@ impl SettingsApp {
         cv.fill_rounded_rect(bar, 5, pal.border_subtle);
         let fw = ((bar.w as u64 * used) / tot).clamp(12, bar.w as u64) as i32;
         cv.fill_rounded_rect(Rect::new(bar.x, bar.y, fw, 10), 5, pal.accent);
-        cv.draw_text(
-            &fonts.sm,
-            fcard.x + 14,
-            fcard.y + 66,
-            &format!("{} {}", t.exofs_snapshots.len(), lang.pick("instantané(s) immuable(s) disponible(s)", "immutable snapshot(s) available")),
-            pal.text_secondary,
-        );
-        let btn = Rect::new(fcard.x + 14, fcard.y + 88, 186, 28);
-        draw_button(cv, btn, lang.pick("Créer un instantané", "Create Snapshot"), true, btn.contains(mx, my), pal, &fonts.sm);
     }
 
     pub(crate) fn click_security_storage(&self, c: Rect, mx: i32, my: i32, t: &TelemetryState) -> AppAction {
         if let Some(held) = t.shield.held.first().filter(|_| Self::end_button(c).contains(mx, my)) {
             return AppAction::EndHeld(held.pid);
-        }
-        let fcard = Rect::new(c.x + 24, c.y + 240, c.w - 48, 126);
-        if Rect::new(fcard.x + 14, fcard.y + 88, 186, 28).contains(mx, my) {
-            return AppAction::CreateSnapshot(String::from("settings"));
         }
         AppAction::None
     }

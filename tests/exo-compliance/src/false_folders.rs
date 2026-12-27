@@ -46,10 +46,12 @@ fn clean() -> Answer {
 
 /// The number of a content, as the kernel makes it from the path: anybody can compute it.
 fn number_of(path: &str) -> [u8; 32] {
-    let mut out = [0u8; 32];
+    let mut answer = [0u8; 104];
     let name = CString::new(path).unwrap_or_default();
     // SAFETY: the kernel writes the number of the content.
-    unsafe { syscall6(SYS_EXOFS_PATH_RESOLVE, name.as_ptr() as u64, path.len() as u64, 0, out.as_mut_ptr() as u64, 0, 0) };
+    unsafe { syscall6(SYS_EXOFS_PATH_RESOLVE, name.as_ptr() as u64, path.len() as u64, 0, answer.as_mut_ptr() as u64, 0, 0) };
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&answer[..32]);
     out
 }
 
@@ -60,19 +62,12 @@ fn false_list(target: [u8; 32]) -> Vec<Vec<u8>> {
     let _ = fs::write(format!("{PLACE}/true/door"), b"x");
     let _ = call(SYS_SYNC, 0, 0, 0);
     let mut lists = Vec::new();
-    for read_by in 0..2 {
-        let mut content = vec![0u8; 8192];
-        let got = if read_by == 0 {
-            let folder = open(&format!("{PLACE}/true"), O_RDONLY, 0);
-            call(SYS_READ, folder as u64, content.as_mut_ptr() as u64, content.len() as u64)
-        } else {
-            let folder = call(SYS_EXOFS_OPEN_BY_PATH, path(&format!("{PLACE}/true")).as_ptr() as u64, 0, 0);
-            call(SYS_EXOFS_OBJECT_READ, folder as u64, content.as_mut_ptr() as u64, content.len() as u64)
-        };
-        if got > 0 {
-            content.truncate(got as usize);
-            lists.push(content);
-        }
+    let mut content = vec![0u8; 8192];
+    let folder = open(&format!("{PLACE}/true"), O_RDONLY, 0);
+    let got = call(SYS_READ, folder as u64, content.as_mut_ptr() as u64, content.len() as u64);
+    if got > 0 {
+        content.truncate(got as usize);
+        lists.push(content);
     }
     let real = number_of(&format!("{PLACE}/true/door"));
     for list in &mut lists {

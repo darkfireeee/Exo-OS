@@ -799,11 +799,6 @@ impl DesktopShell {
                 self.sync_visual_changes(source_win);
                 self.show_toast(msg);
             }
-            AppAction::CreateSnapshot(tag) => {
-                let snap = self.telemetry.create_exofs_snapshot(&tag);
-                self.sync_visual_changes(source_win);
-                self.show_toast(format!("Instantané créé : {}", snap));
-            }
             AppAction::RunBenchAll => {
                 self.bench.run_all(&self.fonts);
                 let mut rects = Vec::new();

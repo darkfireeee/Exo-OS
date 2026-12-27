@@ -289,13 +289,9 @@ pub fn close_object_handle_with_cleanup(obj_fd: u32) -> bool {
 }
 
 /// Closes what a process does not have in its table any more: another file takes the place, or another program.
-pub fn close_handle_of(pid: u32, handle: u64) {
+pub fn close_handle_of(_pid: u32, handle: u64) {
     let Some(handle) = u32::try_from(handle).ok().filter(|_| !is_tty_handle_u64(handle)) else { return };
-    let blob = OBJECT_TABLE.blob_id_of(handle);
     close_object_handle_with_cleanup(handle);
-    if let Ok(blob) = blob {
-        crate::fs::exofs::syscall::captable::object_closed(pid, &blob);
-    }
 }
 
 /// `close(fd)`.
@@ -321,7 +317,6 @@ pub fn fs_close(fd: u32, pid: u32) -> Result<i64, FsBridgeError> {
     }
     let closed_blob = entry.blob_id;
     if close_object_handle_with_cleanup(obj_fd) {
-        crate::fs::exofs::syscall::captable::object_closed(pid, &closed_blob);
         // POSIX: closing any fd referencing an inode releases the process's fcntl/flock locks on it.
         let object_id = inode_from_blob_id(&closed_blob);
         let _ = crate::fs::exofs::posix_bridge::fcntl_lock::FCNTL_LOCK_TABLE.release(

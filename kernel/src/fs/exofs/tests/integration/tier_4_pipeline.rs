@@ -8,7 +8,7 @@ use crate::fs::exofs::path::path_component::validate_component;
 use crate::fs::exofs::path::path_index::{mount_secret_key, PathIndex};
 use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
 use crate::fs::exofs::syscall::object_store;
-use crate::fs::exofs::syscall::readdir::HEADER_SIZE;
+use crate::syscall::fs_bridge::DIRENT64_HEADER_SIZE as HEADER_SIZE;
 use std::string::String;
 use std::vec::Vec;
 
@@ -145,7 +145,7 @@ fn open_by_path_accepts_canonical_aliases_and_reloads_persisted_content() {
     let alias_path = "/tier4/open-by-path//canonical/./file";
     let payload = make_payload(0x7B, 777);
 
-    let fd = open_path_atomic(alias_path, open_flags::O_RDWR);
+    let fd = open_path_atomic(alias_path, open_flags::O_RDWR | open_flags::O_CREAT);
     assert_eq!(write_at(fd, &payload, 0), payload.len());
     close_fd(fd);
 

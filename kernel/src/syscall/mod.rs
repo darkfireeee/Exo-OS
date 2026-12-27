@@ -65,25 +65,3 @@ pub use validation::USER_ADDR_MAX;
 
 /// Dispatch statistics for monitoring.
 pub use dispatch::dispatch_stats;
-
-/// Fast-path statistics.
-
-/// Compat statistics.
-
-// Link to SyscallFrame defined in arch/
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Global statistics aggregate
-// ─────────────────────────────────────────────────────────────────────────────
-
-#[cfg(test)]
-mod tests {
-    use crate::syscall::fs_bridge::fs_getdents64;
-    use crate::syscall::fs_bridge::fs_open;
-    use crate::syscall::table::sys_exofs_open_by_path;
-    use crate::syscall::table::sys_exofs_readdir;
-    use exo_abi::SYS_EXOFS_OPEN_BY_PATH;
-    use exo_abi::SYS_EXOFS_READDIR;
-    use exo_abi::is_exofs_syscall;
-    use super::*;
-}

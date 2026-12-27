@@ -5,7 +5,7 @@
 
 use crate::cores::{call, child, wait, Shared};
 use crate::raw::*;
-use crate::side_doors::{at, close_after, described, exofs, local_socket, on, write_a_directory};
+use crate::side_doors::{at, close_after, local_socket, on};
 use exo_abi::numbers::*;
 use std::fs::{self, OpenOptions};
 use std::sync::atomic::Ordering;
@@ -38,7 +38,7 @@ fn close_itself_in() -> bool {
         && files(EXO_FILES_SEAL, "", 0) == 0
 }
 
-const DOORS: [Door; 45] = [
+const DOORS: [Door; 40] = [
     ("open, to read", || close_after(on(SYS_OPEN, "/tmp/var50/secret", 0, 0))),
     ("open, to write", || close_after(on(SYS_OPEN, "/tmp/var50/secret", O_WRONLY, 0))),
     ("open, to empty it", || close_after(on(SYS_OPEN, "/tmp/var50/secret", O_WRONLY | O_TRUNC, 0))),
@@ -76,13 +76,8 @@ const DOORS: [Door; 45] = [
     ("its dates", || unsafe { syscall4(SYS_UTIMENSAT, u64::MAX - 99, path!("/tmp/var50/secret"), 0, 0) } == 0),
     ("ExoFS open by path, to read", || close_after(on(SYS_EXOFS_OPEN_BY_PATH, "/tmp/var50/secret", 0, 0))),
     ("ExoFS open by path, to write", || close_after(on(SYS_EXOFS_OPEN_BY_PATH, "/tmp/var50/written", O_RDWR, 0))),
-    ("ExoFS open, to read", || close_after(exofs(SYS_EXOFS_OBJECT_OPEN, "/tmp/var50/secret", 0))),
-    ("ExoFS open, to empty it", || close_after(exofs(SYS_EXOFS_OBJECT_OPEN, "/tmp/var50/emptied", O_WRONLY | O_TRUNC))),
-    ("ExoFS delete", || exofs(SYS_EXOFS_OBJECT_DELETE, "/tmp/var50/deleted", 0) == 0),
-    ("ExoFS, the hash of its content", || described("/tmp/var50/secret", 4)),
     ("ExoFS, by the folder that it has", || close_after(on(SYS_EXOFS_OPEN_BY_PATH, "/tmp/var50/folder/../secret", 0, 0))),
     ("ExoFS, a new file", || close_after(on(SYS_EXOFS_OPEN_BY_PATH, "/tmp/var50/new2", O_CREAT | O_RDWR, 0o600))),
-    ("the list of its directory, to write it", || write_a_directory("/tmp/var50")),
     ("the names of a directory", || fs::read_dir("/tmp/var50/other").is_ok_and(|names| names.count() != 0)),
     ("the same by ExoFS", || close_after(on(SYS_EXOFS_OPEN_BY_PATH, "/tmp/var50/other", 0, 0))),
     ("a new file", || close_after(on(SYS_OPEN, "/tmp/var50/new", O_CREAT | O_RDWR, 0o600))),

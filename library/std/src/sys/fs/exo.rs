@@ -7,7 +7,7 @@ use crate::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, RawFd};
 use crate::path::{Path, PathBuf};
 use crate::sys::fd::FileDesc;
 pub use crate::sys::fs::common::{Dir, copy, exists, remove_dir_all};
-use crate::sys::pal::syscall::{self, ExoDirEntry, ExoFsFileStat, RawTimespec};
+use crate::sys::pal::syscall::{self, ExoFsFileStat, RawTimespec};
 use crate::sys::pal::{cstr_bytes, map_exo_err};
 use crate::sys::time::SystemTime;
 use crate::sys::{AsInner, AsInnerMut, FromInner, IntoInner};
@@ -499,13 +499,7 @@ pub fn readdir(p: &Path) -> io::Result<ReadDir> {
     let mut buf = [0u8; 4096];
 
     loop {
-        let bytes_read = match syscall::getdents64(file.as_raw_fd(), &mut buf) {
-            Ok(n) => n,
-            Err(_) => match syscall::exofs_readdir_raw(file.as_raw_fd(), &mut buf) {
-                Ok(n) => n,
-                Err(e) => return Err(map_exo_err(e)),
-            },
-        };
+        let bytes_read = syscall::getdents64(file.as_raw_fd(), &mut buf).map_err(map_exo_err)?;
 
         if bytes_read == 0 {
             break;

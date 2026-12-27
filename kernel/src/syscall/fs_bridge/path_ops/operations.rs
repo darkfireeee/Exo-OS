@@ -269,91 +269,72 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
     }
 }
 
-/// `stat(path, stat_ptr)`.
-#[inline]
-pub fn fs_stat(path: &[u8], stat_ptr: u64, _pid: u32) -> Result<i64, FsBridgeError> {
+/// What `stat` says of a path, and the content that it leads to (nothing for a device or a volume). `follow`: whether
+/// a last link is followed.
+pub(crate) fn stat_of_path(path: &[u8], follow: bool) -> Result<(LinuxStat, BlobId), FsBridgeError> {
     if !is_fs_ready() {
         return Err(FsBridgeError::NotReady);
     }
+    if let Some(stat) = stat_device(path) {
+        return Ok((stat, BlobId([0; 32])));
+    }
+    if let Some(place) = removable::find(path, follow) {
+        return Ok((removable::stat(&place)?, BlobId([0; 32])));
+    }
+    let normalized_path = resolve_path_with_symlinks(path, follow, false)?;
+    let (blob_id, kind) = path_entry(&normalized_path)?;
+    let size = blob_len(&blob_id).map_err(exofs_to_bridge_error)? as u64;
+    Ok((linux_stat_for_blob_meta(blob_id, size, kind, kind == PATH_INDEX_KIND_DIR), blob_id))
+}
+
+/// Same for what a program has open.
+pub(crate) fn stat_of_fd(fd: u32, pid: u32) -> Result<(LinuxStat, BlobId), FsBridgeError> {
+    if !is_fs_ready() {
+        return Err(FsBridgeError::NotReady);
+    }
+    let obj_fd = resolve_fd(pid, fd)?.handle;
+    let entry = OBJECT_TABLE.get(obj_fd).map_err(exofs_to_bridge_error)?;
+    if let Some(stat) = device_stat(entry.blob_id).or_else(|| stream_stat(entry.blob_id)) {
+        return Ok((stat, entry.blob_id));
+    }
+    if let Some(stat) = removable::stat_opened(&entry.blob_id) {
+        return Ok((stat?, entry.blob_id));
+    }
+    let kind = if entry.is_folder { PATH_INDEX_KIND_DIR } else { PATH_INDEX_KIND_FILE };
+    let size = blob_len(&entry.blob_id).map_err(exofs_to_bridge_error)? as u64;
+    Ok((linux_stat_for_blob_meta(entry.blob_id, size, kind, entry.is_folder), entry.blob_id))
+}
+
+fn give_stat_of(found: (LinuxStat, BlobId), stat_ptr: u64) -> Result<i64, FsBridgeError> {
+    write_user_typed(stat_ptr, found.0).map_err(|_| FsBridgeError::Fault)?;
+    Ok(0)
+}
+
+/// `stat(path, stat_ptr)`.
+#[inline]
+pub fn fs_stat(path: &[u8], stat_ptr: u64, _pid: u32) -> Result<i64, FsBridgeError> {
     if stat_ptr == 0 {
         return Err(FsBridgeError::Fault);
     }
-    if let Some(stat) = stat_device(path) {
-        write_user_typed(stat_ptr, stat).map_err(|_| FsBridgeError::Fault)?;
-        return Ok(0);
-    }
-    if let Some(place) = removable::find(path, true) {
-        return removable::give_stat(stat_ptr, removable::stat(&place)?);
-    }
-    let normalized_path = resolve_path_with_symlinks(path, true, false)?;
-    let (blob_id, kind) = path_entry(&normalized_path)?;
-    let size = blob_len(&blob_id).map_err(exofs_to_bridge_error)? as u64;
-    let is_dir = kind == PATH_INDEX_KIND_DIR;
-    let stat = linux_stat_for_blob_meta(blob_id, size, kind, is_dir);
-    write_user_typed(stat_ptr, stat).map_err(|_| FsBridgeError::Fault)?;
-    Ok(0)
+    give_stat_of(stat_of_path(path, true)?, stat_ptr)
 }
 
 /// `lstat(path, stat_ptr)` — does not follow the terminal symlink.
 #[inline]
 pub fn fs_lstat(path: &[u8], stat_ptr: u64, _pid: u32) -> Result<i64, FsBridgeError> {
-    if !is_fs_ready() {
-        return Err(FsBridgeError::NotReady);
-    }
     if stat_ptr == 0 {
         return Err(FsBridgeError::Fault);
     }
-    if let Some(stat) = stat_device(path) {
-        write_user_typed(stat_ptr, stat).map_err(|_| FsBridgeError::Fault)?;
-        return Ok(0);
-    }
-    if let Some(place) = removable::find(path, false) {
-        return removable::give_stat(stat_ptr, removable::stat(&place)?);
-    }
-    let normalized_path = resolve_path_with_symlinks(path, false, false)?;
-    let (blob_id, kind) = path_entry(&normalized_path)?;
-    let stat = linux_stat_for_blob_meta(
-        blob_id,
-        blob_len(&blob_id).map_err(exofs_to_bridge_error)? as u64,
-        kind,
-        kind == PATH_INDEX_KIND_DIR,
-    );
-    write_user_typed(stat_ptr, stat).map_err(|_| FsBridgeError::Fault)?;
-    Ok(0)
+    give_stat_of(stat_of_path(path, false)?, stat_ptr)
 }
 
 /// `fstat(fd, stat_ptr)`.
 #[inline]
 pub fn fs_fstat(fd: u32, stat_ptr: u64, pid: u32) -> Result<i64, FsBridgeError> {
-    if !is_fs_ready() {
-        return Err(FsBridgeError::NotReady);
-    }
     if stat_ptr == 0 {
         return Err(FsBridgeError::Fault);
     }
-    let obj_fd = resolve_fd(pid, fd)?.handle;
-    let entry = OBJECT_TABLE.get(obj_fd).map_err(exofs_to_bridge_error)?;
-    if let Some(stat) = device_stat(entry.blob_id).or_else(|| stream_stat(entry.blob_id)) {
-        write_user_typed(stat_ptr, stat).map_err(|_| FsBridgeError::Fault)?;
-        return Ok(0);
-    }
-    if let Some(stat) = removable::stat_opened(&entry.blob_id) {
-        return removable::give_stat(stat_ptr, stat?);
-    }
-    let is_dir = entry.is_folder;
-    let kind = if is_dir {
-        PATH_INDEX_KIND_DIR
-    } else {
-        PATH_INDEX_KIND_FILE
-    };
-    let stat = linux_stat_for_blob_meta(
-        entry.blob_id,
-        blob_len(&entry.blob_id).map_err(exofs_to_bridge_error)? as u64,
-        kind,
-        is_dir,
-    );
-    write_user_typed(stat_ptr, stat).map_err(|_| FsBridgeError::Fault)?;
-    Ok(0)
+    give_stat_of(stat_of_fd(fd, pid)?, stat_ptr)
 }
 
 /// The name is there: without its content, this is a damaged disk and not an empty file.

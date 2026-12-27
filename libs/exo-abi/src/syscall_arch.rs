@@ -3,10 +3,10 @@
 
 use crate::cap::ExoCapTokenWire;
 use crate::numbers::{
-    SYS_EXOFS_OBJECT_OPEN, SYS_EXOFS_OPEN_BY_PATH, SYS_EXOFS_PATH_RESOLVE, SYS_EXOFS_READDIR,
+    SYS_EXOFS_PATH_RESOLVE,
     SYS_EXO_CAP_CHECK, SYS_EXO_CAP_CREATE, SYS_EXO_CAP_REVOKE,
 };
-use crate::posix_consts::{ExofsOpenArgs, ExofsPathResolveResult};
+use crate::posix_consts::ExofsPathResolveResult;
 
 /// # Safety
 /// Caller must ensure `nr` and all 6 register arguments satisfy the target syscall contract.
@@ -163,52 +163,4 @@ pub unsafe fn exofs_path_resolve_raw(
             cap_rights,
         )
     }
-}
-
-/// # Safety
-/// `path_ptr`, `out_fd`, and `args` must designate valid userspace memory.
-#[inline(always)]
-pub unsafe fn exofs_object_open_raw(
-    path_ptr: u64,
-    path_len: u64,
-    flags: u64,
-    out_fd: *mut u32,
-    args: *const ExofsOpenArgs,
-    cap_rights: u64,
-) -> i64 {
-    unsafe {
-        syscall6(
-            SYS_EXOFS_OBJECT_OPEN,
-            path_ptr,
-            path_len,
-            flags,
-            out_fd as u64,
-            args as u64,
-            cap_rights,
-        )
-    }
-}
-
-/// # Safety
-/// `path_ptr` must designate a valid NUL-terminated or bounded path in userspace memory.
-#[inline(always)]
-pub unsafe fn exofs_open_by_path_raw(path_ptr: u64, flags: u64, mode: u64, cap_rights: u64) -> i64 {
-    unsafe {
-        syscall6(
-            SYS_EXOFS_OPEN_BY_PATH,
-            path_ptr,
-            flags,
-            mode,
-            0,
-            0,
-            cap_rights,
-        )
-    }
-}
-
-/// # Safety
-/// `buf_ptr` must designate a valid writable buffer of at least `buf_len` bytes.
-#[inline(always)]
-pub unsafe fn exofs_readdir_raw(fd: u64, buf_ptr: u64, buf_len: u64, cap_rights: u64) -> i64 {
-    unsafe { syscall6(SYS_EXOFS_READDIR, fd, buf_ptr, buf_len, 0, 0, cap_rights) }
 }

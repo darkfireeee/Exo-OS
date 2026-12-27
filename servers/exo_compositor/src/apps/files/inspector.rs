@@ -3,7 +3,7 @@
 use crate::apps::files::{format_bytes, FilesApp};
 use crate::assets::FontSet;
 use crate::i18n::Lang;
-use exo_ui::widgets::{draw_badge, draw_button};
+use exo_ui::widgets::draw_badge;
 use exo_ui::{Canvas, Palette, Rect};
 
 impl FilesApp {
@@ -11,8 +11,6 @@ impl FilesApp {
         &self,
         cv: &mut Canvas<'_>,
         insp: Rect,
-        mx: i32,
-        my: i32,
         pal: &Palette,
         lang: Lang,
         fonts: &FontSet,
@@ -52,16 +50,5 @@ impl FilesApp {
                 iy += 24;
             }
         }
-
-        let snap_btn = Rect::new(insp.x + 14, insp.bottom() - 44, insp.w - 28, 30);
-        draw_button(
-            cv,
-            snap_btn,
-            lang.pick("Créer un instantané", "Create Snapshot"),
-            false,
-            snap_btn.contains(mx, my),
-            pal,
-            &fonts.sm,
-        );
     }
 }
