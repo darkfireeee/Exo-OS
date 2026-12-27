@@ -8,6 +8,7 @@ use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
 use crate::syscall::fs_bridge::*;
 use crate::syscall::validation::write_user_typed;
 
+use super::super::waiting::account_of_process;
 use super::dgram::{dgram_read_to_user, dgram_send_to_blob};
 use super::state::{
     check_and_scope_abstract_unix_addr, check_may_talk, note_peer, is_abstract_unix_addr, parse_sockaddr_un_path,
@@ -138,8 +139,9 @@ pub fn fs_socketpair(
 
     let a_blob = next_pseudo_blob(PSEUDO_SOCKET_TAG);
     let b_blob = next_pseudo_blob(PSEUDO_SOCKET_TAG);
-    byte_queue::connect(&a_blob, b_blob)?;
-    byte_queue::connect(&b_blob, a_blob).inspect_err(|_| byte_queue::remove(&a_blob))?;
+    let account = account_of_process(pid);
+    byte_queue::connect(&a_blob, b_blob, account)?;
+    byte_queue::connect(&b_blob, a_blob, account).inspect_err(|_| byte_queue::remove(&a_blob))?;
     let (uid, gid) = process_uid_gid(pid);
     for blob in [a_blob, b_blob] {
         register_unix_socket_meta(blob, clean_ty, pid);
@@ -203,7 +205,7 @@ pub fn fs_unix_socket(domain: i32, ty: i32, protocol: i32, pid: u32) -> Result<i
         return Err(FsBridgeError::Invalid);
     }
     let blob_id = next_pseudo_blob(PSEUDO_SOCKET_TAG);
-    byte_queue::connect(&blob_id, BlobId([0u8; 32]))?;
+    byte_queue::connect(&blob_id, BlobId([0u8; 32]), account_of_process(pid))?;
     register_unix_socket_meta(blob_id, clean_ty, pid);
     open_unix_socket(blob_id, ty, pid).inspect_err(|_| cleanup_closed_blob(blob_id))
 }
@@ -386,7 +388,7 @@ pub fn fs_unix_connect(
             });
         };
         let _guard = SOCKET_PAYLOAD_LOCK.lock();
-        byte_queue::connect(&entry.blob_id, target_blob)?;
+        byte_queue::connect(&entry.blob_id, target_blob, account_of_process(pid))?;
         drop(_guard);
         let mut meta = UNIX_SOCKET_META.lock();
         if let Some(m) = meta.iter_mut().find(|m| m.blob_id == entry.blob_id) {
@@ -433,8 +435,11 @@ pub fn fs_unix_connect(
         .try_reserve(1)
         .map_err(|_| FsBridgeError::NoMemory)?;
 
-    byte_queue::connect(&server_blob, entry.blob_id)?;
-    byte_queue::connect(&entry.blob_id, server_blob).inspect_err(|_| byte_queue::remove(&server_blob))?;
+    // Each queue is counted for the one that writes into it: the caller, and whoever listens.
+    let host = UNIX_SOCKET_META.lock().iter().find(|m| m.blob_id == listener.listener_blob).map(|m| m.account);
+    let caller = account_of_process(pid);
+    byte_queue::connect(&server_blob, entry.blob_id, caller)?;
+    byte_queue::connect(&entry.blob_id, server_blob, host.unwrap_or(caller)).inspect_err(|_| byte_queue::remove(&server_blob))?;
     let listener_blob = listener.listener_blob;
     listener.pending.push(server_blob);
     drop(listeners);

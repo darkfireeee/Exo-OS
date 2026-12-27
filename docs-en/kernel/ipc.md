@@ -79,6 +79,10 @@ The table has 128 mailboxes for the whole machine, and each synchronous call nee
 
 The datagrams that wait are part of their socket and go with it: writing to a socket that has closed gives `ECONNREFUSED`. `sendto`/`write`/`sendmsg` and `recvfrom`/`read`/`recvmsg` use the same letters, with `msg_name`, `MSG_TRUNC`, `MSG_CTRUNC` and descriptors; a descriptor that the reader has no room for is closed. An `accept` that fails closes the connection, so the caller sees its end.
 
+### Memory that waits
+
+Bytes of pipes, streams and datagrams that nobody has read are counted by user (`special/waiting.rs`): 64 MiB each. A server runs under a user of its own, so a program of the person cannot use up its share. Over the share, writing waits or gives `EAGAIN`; an empty channel still passes one piece of at most 4 KiB.
+
 ### IRQ Notification Helper
 
 `send_irq_notification(endpoint: &IpcEndpoint, irq: u8, wave_gen: u64) -> Result<(), IpcError>` sends a bounded, non-blocking 9-byte payload (`[irq, wave_gen_le_bytes..]`) via `channel::raw::try_send_raw_nowait`.

@@ -142,7 +142,7 @@ pub fn fs_vmsplice(
         return Err(FsBridgeError::Invalid);
     }
     vectored_io(iov_ptr, iovcnt, |base, len| {
-        let input = read_user_bytes(base, len)?;
+        let input = read_user_bytes(base, len.min(PIPE_MAX_CAPACITY))?;
         append_pipe_payload(entry.blob_id, &input)
     })
 }

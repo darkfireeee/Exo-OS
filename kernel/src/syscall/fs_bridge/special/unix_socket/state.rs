@@ -9,6 +9,7 @@ use crate::fs::exofs::syscall::object_fd::OBJECT_TABLE;
 use crate::syscall::fs_bridge::*;
 use crate::syscall::validation::{copy_from_user, copy_to_user, read_user_typed, write_user_typed};
 
+use super::super::waiting::{account_of, Account, Charge};
 use super::dgram::{close_letter, dgram_queue_len, MAX_DGRAM_QUEUE_PACKETS};
 
 pub static SOCKET_PAYLOAD_LOCK: Mutex<()> = Mutex::new(());
@@ -45,6 +46,8 @@ pub struct UnixSocketMeta {
     pub sndbuf: u32,
     /// Datagrams that wait here. They go when the socket goes.
     pub letters: VecDeque<UnixDgramPacket>,
+    /// The share of its creator, that its letters are counted in.
+    pub account: Account,
 }
 
 impl UnixSocketMeta {
@@ -68,13 +71,14 @@ impl UnixSocketMeta {
             rcvbuf: SOCKET_MAX_CAPACITY as u32,
             sndbuf: SOCKET_MAX_CAPACITY as u32,
             letters: VecDeque::new(),
+            account: account_of(uid),
         }
     }
 }
 
 pub static UNIX_SOCKET_META: Mutex<Vec<UnixSocketMeta>> = Mutex::new(Vec::new());
 
-pub(super) fn process_uid_gid(pid: u32) -> (u32, u32) {
+pub(in crate::syscall::fs_bridge) fn process_uid_gid(pid: u32) -> (u32, u32) {
     crate::process::core::registry::PROCESS_REGISTRY
         .find_by_pid(crate::process::core::pid::Pid(pid))
         .map(|pcb| {
@@ -157,6 +161,8 @@ pub struct UnixDgramPacket {
     /// Descriptors that travel with it: `(object handle, flags)`, and who sent them.
     pub fds: Vec<(u32, u32)>,
     pub sender_pid: u32,
+    /// The count of its bytes, that ends with it. A copy made to be read has none.
+    pub charge: Option<Charge>,
 }
 
 pub static UNIX_LISTENERS: Mutex<Vec<UnixListenerEntry>> = Mutex::new(Vec::new());

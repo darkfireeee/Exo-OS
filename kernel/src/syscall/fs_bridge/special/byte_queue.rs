@@ -11,6 +11,7 @@ use crate::fs::exofs::core::BlobId;
 use crate::syscall::fs_bridge::FsBridgeError;
 
 use super::pseudo_blob::KernelFdKind;
+use super::waiting::Account;
 
 /// Up to this size, a message goes whole or not at all (`PIPE_BUF`).
 pub const ATOMIC: usize = 4096;
@@ -24,6 +25,14 @@ struct Queue {
     /// The socket at the other end, zero if there is none.
     peer: BlobId,
     bytes: VecDeque<u8>,
+    /// Who the waiting bytes are counted for: the user that writes them.
+    account: Account,
+}
+
+impl Drop for Queue {
+    fn drop(&mut self) {
+        self.account.give_back(self.bytes.len());
+    }
 }
 
 /// In the order of their numbers.
@@ -49,23 +58,21 @@ impl Queues {
         Ok(&mut self.0[place])
     }
 
-    fn connect(&mut self, id: &BlobId, peer: BlobId) -> Result<(), FsBridgeError> {
+    fn connect(&mut self, id: &BlobId, peer: BlobId, account: Account) -> Result<(), FsBridgeError> {
         let number = number_of(id).ok_or(FsBridgeError::Invalid)?;
         match self.0.binary_search_by_key(&number, |queue| queue.number) {
-            Ok(place) => {
-                self.0[place].peer = peer;
-                self.0[place].bytes = VecDeque::new();
-            }
+            // What waited goes with the former queue.
+            Ok(place) => self.0[place] = Queue { number, peer, bytes: VecDeque::new(), account },
             Err(place) => {
                 self.0.try_reserve(1).map_err(|_| FsBridgeError::NoMemory)?;
-                self.0.insert(place, Queue { number, peer, bytes: VecDeque::new() });
+                self.0.insert(place, Queue { number, peer, bytes: VecDeque::new(), account });
             }
         }
         Ok(())
     }
 
     fn append(&mut self, id: &BlobId, bytes: &[u8], capacity: usize) -> Result<usize, FsBridgeError> {
-        let queue = &mut self.get(id)?.bytes;
+        let Queue { bytes: queue, account, .. } = self.get(id)?;
         if bytes.is_empty() {
             return Ok(0);
         }
@@ -73,8 +80,19 @@ impl Queues {
         if room == 0 || (bytes.len() <= ATOMIC && bytes.len() > room) {
             return Err(FsBridgeError::WouldBlock);
         }
-        let size = bytes.len().min(room);
-        queue.try_reserve(size).map_err(|_| FsBridgeError::NoMemory)?;
+        let mut size = bytes.len().min(room);
+        if !account.take(size) {
+            // The user has used up its share: an empty channel still passes one small piece.
+            if !queue.is_empty() {
+                return Err(FsBridgeError::WouldBlock);
+            }
+            size = size.min(ATOMIC);
+            account.take_anyway(size);
+        }
+        if queue.try_reserve(size).is_err() {
+            account.give_back(size);
+            return Err(FsBridgeError::NoMemory);
+        }
         queue.extend(&bytes[..size]);
         Ok(size)
     }
@@ -86,13 +104,14 @@ impl Queues {
         consume: bool,
         take: impl FnOnce(&[u8], &[u8]) -> Result<T, FsBridgeError>,
     ) -> Result<T, FsBridgeError> {
-        let queue = &mut self.get(id)?.bytes;
+        let Queue { bytes: queue, account, .. } = self.get(id)?;
         let size = most.min(queue.len());
         let (first, second) = queue.as_slices();
         let in_first = size.min(first.len());
         let taken = take(&first[..in_first], &second[..size - in_first])?;
         if consume {
             queue.drain(..size);
+            account.give_back(size);
             if queue.is_empty() && queue.capacity() > KEPT {
                 *queue = VecDeque::new();
             }
@@ -101,9 +120,9 @@ impl Queues {
     }
 }
 
-/// Gives this pipe or socket an empty queue, and `peer` as its other end.
-pub fn connect(id: &BlobId, peer: BlobId) -> Result<(), FsBridgeError> {
-    QUEUES.lock().connect(id, peer)
+/// Gives this pipe or socket an empty queue, and `peer` as its other end. `account`: who writes into it.
+pub fn connect(id: &BlobId, peer: BlobId, account: Account) -> Result<(), FsBridgeError> {
+    QUEUES.lock().connect(id, peer, account)
 }
 
 /// The other end of a socket, zero if there is none.
@@ -191,7 +210,7 @@ mod tests {
     fn bytes_come_out_as_they_went_in() {
         const CAPACITY: usize = 10_000;
         let (mut queues, id) = (Queues(Vec::new()), pseudo_blob_id(PSEUDO_PIPE_TAG, 7));
-        queues.connect(&id, NOBODY).unwrap();
+        queues.connect(&id, NOBODY, Account::default()).unwrap();
         let (mut model, mut next, mut random): (Vec<u8>, u32, u64) = (Vec::new(), 0, 0x9E37_79B9_7F4A_7C15);
         let mut refused = 0;
         for _ in 0..30_000 {
@@ -228,7 +247,7 @@ mod tests {
     #[test]
     fn bytes_stay_if_nobody_could_take_them() {
         let (mut queues, id) = (Queues(Vec::new()), pseudo_blob_id(PSEUDO_SOCKET_TAG, 8));
-        queues.connect(&id, NOBODY).unwrap();
+        queues.connect(&id, NOBODY, Account::default()).unwrap();
         queues.append(&id, b"hello", 100).unwrap();
         let failed: Result<(), _> = queues.read(&id, 5, true, |_, _| Err(FsBridgeError::Fault));
         assert!(matches!(failed, Err(FsBridgeError::Fault)));
@@ -240,7 +259,7 @@ mod tests {
         let mut queues = Queues(Vec::new());
         let ids: Vec<BlobId> = [9, 3, 200, 1, 57].map(|number| pseudo_blob_id(PSEUDO_SOCKET_TAG, number)).to_vec();
         for (i, id) in ids.iter().enumerate() {
-            queues.connect(id, ids[(i + 1) % 5]).unwrap();
+            queues.connect(id, ids[(i + 1) % 5], Account::default()).unwrap();
             queues.append(id, &[i as u8; 3], 100).unwrap();
         }
         assert!(queues.0.is_sorted_by_key(|queue| queue.number));
@@ -253,14 +272,14 @@ mod tests {
         assert!(matches!(queues.append(&ids[1], b"x", 100), Err(FsBridgeError::NotFound)));
         // Neither a file nor another kind of object has a queue.
         for other in [NOBODY, BlobId([7; 32]), pseudo_blob_id(PSEUDO_EVENTFD_TAG, 9)] {
-            assert!(queues.connect(&other, NOBODY).is_err() && queues.place(&other).is_none());
+            assert!(queues.connect(&other, NOBODY, Account::default()).is_err() && queues.place(&other).is_none());
         }
     }
 
     #[test]
     fn a_queue_gives_its_memory_back() {
         let (mut queues, id) = (Queues(Vec::new()), pseudo_blob_id(PSEUDO_PIPE_TAG, 1));
-        queues.connect(&id, NOBODY).unwrap();
+        queues.connect(&id, NOBODY, Account::default()).unwrap();
         queues.append(&id, &[1; 60_000], 65_536).unwrap();
         assert_eq!(read_all(&mut queues, &id, 59_999).len(), 59_999);
         assert!(queues.get(&id).unwrap().bytes.capacity() >= 60_000);

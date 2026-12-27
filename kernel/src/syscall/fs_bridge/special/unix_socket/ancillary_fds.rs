@@ -220,7 +220,9 @@ pub fn fs_unix_sendmsg(
             return Err(FsBridgeError::MsgSize);
         }
         if iov.iov_len != 0 {
-            let chunk = read_user_bytes(iov.iov_base, iov.iov_len as usize)?;
+            // A stream takes what it has room for: the rest is not even copied.
+            let size = if is_letter { iov.iov_len as usize } else { (SOCKET_MAX_CAPACITY - payload.len()).min(iov.iov_len as usize) };
+            let chunk = read_user_bytes(iov.iov_base, size)?;
             payload
                 .try_reserve(chunk.len())
                 .map_err(|_| FsBridgeError::NoMemory)?;

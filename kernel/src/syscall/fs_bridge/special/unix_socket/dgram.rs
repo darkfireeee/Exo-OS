@@ -7,6 +7,7 @@ use crate::fs::exofs::syscall::object_fd::OBJECT_TABLE;
 use crate::syscall::fs_bridge::*;
 use crate::syscall::validation::copy_to_user;
 
+use super::super::waiting::{Account, Charge};
 use super::state::{
     check_and_scope_abstract_unix_addr, check_may_talk, is_abstract_unix_addr, parse_sockaddr_un_path,
     write_sockaddr_un,
@@ -46,7 +47,7 @@ pub(super) fn take_letter(blob_id: BlobId, consume: bool) -> Result<Option<UnixD
         return Ok(socket.letters.pop_front());
     }
     let Some(first) = socket.letters.front() else { return Ok(None) };
-    let mut copy = UnixDgramPacket { sender_path: Vec::new(), data: Vec::new(), fds: Vec::new(), sender_pid: first.sender_pid };
+    let mut copy = UnixDgramPacket { sender_path: Vec::new(), data: Vec::new(), fds: Vec::new(), sender_pid: first.sender_pid, charge: None };
     copy.data.try_reserve_exact(first.data.len()).map_err(|_| FsBridgeError::NoMemory)?;
     copy.data.extend_from_slice(&first.data);
     copy.sender_path.try_reserve_exact(first.sender_path.len()).map_err(|_| FsBridgeError::NoMemory)?;
@@ -72,12 +73,13 @@ pub(super) fn put_letter_back(blob_id: BlobId, letter: UnixDgramPacket) {
 /// The descriptors of `fds` go with the letter, and are only taken from the caller if it goes.
 fn drop_letter(
     target: BlobId,
+    account: Account,
     sender_path: &[u8],
     data: &[u8],
     fds: &mut Vec<(u32, u32)>,
     pid: u32,
 ) -> Result<bool, FsBridgeError> {
-    let mut letter = UnixDgramPacket { sender_path: Vec::new(), data: Vec::new(), fds: Vec::new(), sender_pid: pid };
+    let mut letter = UnixDgramPacket { sender_path: Vec::new(), data: Vec::new(), fds: Vec::new(), sender_pid: pid, charge: None };
     letter.data.try_reserve_exact(data.len()).map_err(|_| FsBridgeError::NoMemory)?;
     letter.data.extend_from_slice(data);
     letter.sender_path.try_reserve_exact(sender_path.len()).map_err(|_| FsBridgeError::NoMemory)?;
@@ -90,6 +92,10 @@ fn drop_letter(
     if socket.letters.len() >= MAX_DGRAM_QUEUE_PACKETS {
         return Ok(false);
     }
+    let Some(charge) = Charge::new(account, data.len(), socket.letters.is_empty()) else {
+        return Ok(false);
+    };
+    letter.charge = Some(charge);
     socket.letters.try_reserve(1).map_err(|_| FsBridgeError::NoMemory)?;
     letter.fds = core::mem::take(fds);
     socket.letters.push_back(letter);
@@ -123,15 +129,15 @@ pub(super) fn send_letter(
     if target_blob == BlobId([0u8; 32]) {
         return Err(FsBridgeError::NotConnected);
     }
-    let sender_path = UNIX_SOCKET_META
+    let (sender_path, account) = UNIX_SOCKET_META
         .lock()
         .iter()
         .find(|m| m.blob_id == self_blob)
-        .map(|m| m.bound_path.clone())
+        .map(|m| (m.bound_path.clone(), m.account))
         .unwrap_or_default();
     loop {
         let gen = io_wait_gen();
-        match drop_letter(target_blob, &sender_path, data, fds, pid) {
+        match drop_letter(target_blob, account, &sender_path, data, fds, pid) {
             Ok(true) => {
                 notify_io_event(Some(target_blob));
                 return Ok(data.len() as i64);
@@ -242,6 +248,14 @@ pub fn fs_unix_sendto(
     }
     let nonblock = ((resolved.flags | entry.flags) & O_NONBLOCK) != 0 || (flags & 0x40) != 0;
     let nosignal = (flags & 0x4000) != 0;
+    // Nothing is kept for more than can go: a letter goes whole, a stream takes what it has room for.
+    let len = if !socket_is_dgram(entry.blob_id) {
+        len.min(SOCKET_MAX_CAPACITY)
+    } else if len > MAX_DGRAM_PACKET_SIZE {
+        return Err(FsBridgeError::MsgSize);
+    } else {
+        len
+    };
     let input = if len == 0 {
         Vec::new()
     } else {

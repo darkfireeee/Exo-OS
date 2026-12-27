@@ -177,3 +177,37 @@ fn a_letter_carries_its_name_and_its_descriptors() {
 fn write_to(socket: u32, bytes: &[u8], (address, length): &([u8; 110], u64), pid: u32) -> Result<i64, FsBridgeError> {
     fs_unix_sendto(socket, bytes.as_ptr() as u64, bytes.len(), DONTWAIT | QUIET, address.as_ptr() as u64, *length, pid)
 }
+
+#[test]
+fn one_user_does_not_fill_the_kernel_with_letters() {
+    init_bridge();
+    let letter = vec![7u8; 60_000];
+    let mut kept = 0usize;
+    for i in 0..40 {
+        let place = format!("letters-heap-{i}");
+        let to = bound(LETTERS, &place, 125);
+        let from = socket(LETTERS, 125);
+        connect(from, &place, 125);
+        while write(from, &letter, 125) == Ok(60_000) {
+            kept += 60_000;
+        }
+        let _ = to;
+    }
+    assert!(kept <= 64 << 20, "{kept} bytes wait");
+    // A small message still finds its way through an empty channel.
+    let mut ends = [0i32; 2];
+    fs_socketpair(1, STREAM, 0, ends.as_mut_ptr() as u64, 125).unwrap();
+    assert_eq!(write(ends[0] as u32, b"hello", 125), Ok(5));
+}
+
+#[test]
+fn a_letter_too_long_for_any_box_is_refused_before_it_is_copied() {
+    init_bridge();
+    let to = bound(LETTERS, "letters-long", 126);
+    let from = socket(LETTERS, 126);
+    connect(from, "letters-long", 126);
+    let byte = 0u8;
+    let got = fs_unix_sendto(from, &raw const byte as u64, 1 << 40, DONTWAIT | QUIET, 0, 0, 126);
+    assert_eq!(got, Err(FsBridgeError::MsgSize));
+    fs_close(to, 126).unwrap();
+}
