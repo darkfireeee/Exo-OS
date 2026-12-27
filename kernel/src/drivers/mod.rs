@@ -229,6 +229,19 @@ fn revoke_irq(pid: u32) {
 #[inline]
 fn revoke_claims(pid: u32) { device_claims::revoke_claims_for_pid(pid); }
 
+/// The program of `pid` is about to be replaced by another: what a device reaches of its memory is taken back
+/// first. Its claims stay, the new program may map again.
+pub fn take_back_memory(pid: u32) {
+    if !dma::holds_memory(pid) {
+        return;
+    }
+    bus_master_disable(pid);
+    quiescence(pid);
+    revoke_dma(pid);
+    revoke_alloc(pid);
+    revoke_mmio(pid);
+}
+
 pub fn driver_do_exit(pid: u32) {
     bus_master_disable(pid);
     quiescence(pid);

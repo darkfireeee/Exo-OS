@@ -48,6 +48,14 @@ A shared mapping of a file takes at once only the pages that the file holds, 409
 are touched, and a page past the end of the file is a `SIGSEGV`. A copy that is too large for what is left
 (`MAP_PRIVATE` of a file, `mremap` by copy) is refused with `ENOMEM` before anything is done.
 
+## Memory that a device reaches
+
+A frame that a driver has given to its device (`SYS_DMA_MAP`) is pinned: whoever frees it (`munmap`, `madvise`,
+`exec`, the end of the program) leaves it where it is until `SYS_DMA_UNMAP`. After a `fork` the parent keeps the frame
+and the child has a copy. The memory and the registers that the kernel maps for a driver (`SYS_DMA_ALLOC`, MMIO) are
+pinned in its tables, are not given to its children, cannot be moved by `mremap` nor shared, and are taken back when
+the driver runs another program.
+
 ## Verified 48-bit x86_64 Virtual Memory Layout (`core/layout.rs`)
 
 All boundaries are verified at compile time with `const _: () = assert!(...)`.

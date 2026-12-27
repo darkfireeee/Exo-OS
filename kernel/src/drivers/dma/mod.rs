@@ -35,3 +35,8 @@ pub fn init_boot_tsc_khz() -> u64 {
     BOOT_TSC_KHZ.store(khz, Ordering::Release);
     khz
 }
+
+/// True if a device reaches memory of `pid`, or `pid` the registers of a device.
+pub fn holds_memory(pid: u32) -> bool {
+    records::DMA_MAP_TABLE.read().iter().any(|record| record.pid == pid) || records::holds_given_memory(pid)
+}

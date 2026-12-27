@@ -9,7 +9,9 @@
 //   3. Copies userspace pages and marks them CoW
 //   4. Provides release primitives for error paths
 
-use crate::memory::core::{Frame, PhysAddr};
+use crate::memory::core::{Frame, PhysAddr, VirtAddr};
+use crate::memory::physical::frame::descriptor::{FrameFlags, FRAME_DESCRIPTORS};
+use crate::memory::virt::page_table::PageTableWalker;
 use crate::memory::cow::tracker::COW_TRACKER;
 use crate::memory::physical::allocator::buddy;
 use crate::memory::virt::address_space::tlb::{shootdown_user, TlbFlushType};
@@ -108,6 +110,8 @@ impl AddressSpaceCloner for KernelAddressSpaceCloner {
         };
         if let Some(parent_as) = parent_as {
             parent_as.mark_all_writable_vmas_cow();
+            // SAFETY: the tables of the child, that nobody runs yet.
+            unsafe { forget_uncopied(parent_as, child_pml4_phys) };
         }
 
         let inherited_heap_start = parent_as
@@ -268,14 +272,17 @@ unsafe fn clone_pd(
         }
 
         let dst_pt_phys = alloc_zeroed_table()?;
-        clone_pt(src_entry.phys_addr(), dst_pt_phys);
+        if let Err(error) = clone_pt(src_entry.phys_addr(), dst_pt_phys) {
+            free_pt_tree(dst_pt_phys);
+            return Err(error);
+        }
         dst_pd[l2_idx] = repoint_table_entry(src_entry, dst_pt_phys);
     }
 
     Ok(())
 }
 
-unsafe fn clone_pt(src_pt_phys: PhysAddr, dst_pt_phys: PhysAddr) {
+unsafe fn clone_pt(src_pt_phys: PhysAddr, dst_pt_phys: PhysAddr) -> Result<(), AddrSpaceCloneError> {
     let src_pt = phys_to_table_mut(src_pt_phys);
     let dst_pt = phys_to_table_mut(dst_pt_phys);
 
@@ -287,12 +294,44 @@ unsafe fn clone_pt(src_pt_phys: PhysAddr, dst_pt_phys: PhysAddr) {
             }
             if !src_entry.is_pinned() {
                 if let Some(frame) = src_entry.frame_or_prot_none() {
+                    // A device writes in this page: the parent keeps it, the child has a copy of it as it is now.
+                    if FRAME_DESCRIPTORS.get(frame).flags().contains(FrameFlags::PINNED) {
+                        dst_pt[l1_idx] = own_copy(src_entry, frame)?;
+                        continue;
+                    }
                     COW_TRACKER.inc(frame);
                 }
             }
             let shared = shared_leaf_entry(src_entry);
             src_pt[l1_idx] = shared;
             dst_pt[l1_idx] = shared;
+        }
+    }
+    Ok(())
+}
+
+/// An entry for a new page with the content of `frame`.
+unsafe fn own_copy(entry: PageTableEntry, frame: Frame) -> Result<PageTableEntry, AddrSpaceCloneError> {
+    let copy = buddy::alloc_pages(0, crate::memory::AllocFlags::NONE).map_err(|_| AddrSpaceCloneError::OutOfMemory)?;
+    let at = |frame: Frame| crate::memory::core::phys_to_virt(frame.start_address()).as_u64() as *mut u8;
+    // SAFETY: two different pages, both in the physmap; the new one is only known here.
+    unsafe { core::ptr::copy_nonoverlapping(at(frame), at(copy), crate::memory::core::PAGE_SIZE) };
+    let flags = entry.raw() & !(entry.phys_addr().as_u64());
+    Ok(PageTableEntry::from_raw(copy.start_address().as_u64() | flags))
+}
+
+/// Takes out of the tables of a child what its parent does not give it: the memory and registers of a device.
+///
+/// # Safety
+/// Nobody else reads the tables at `child`.
+unsafe fn forget_uncopied(parent: &UserAddressSpace, child: PhysAddr) {
+    let mut walker = PageTableWalker::new(child);
+    for (start, end) in parent.uncopied_areas() {
+        let mut cursor = start.as_u64();
+        while cursor < end.as_u64() {
+            // Pinned: nothing to free, nothing that was counted.
+            let _pinned = walker.unmap(VirtAddr::new(cursor));
+            cursor += crate::memory::core::PAGE_SIZE as u64;
         }
     }
 }

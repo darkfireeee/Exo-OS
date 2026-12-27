@@ -2,6 +2,7 @@
 
 use super::{node, BUDDY};
 use crate::memory::core::{AllocError, AllocFlags, Frame, ZoneType, PER_CPU_POOL_BATCH_ORDER};
+use crate::memory::physical::frame::descriptor::FRAME_DESCRIPTORS;
 use crate::memory::physical::frame::pool;
 
 /// Allocates `2^order` contiguous physical pages.
@@ -25,6 +26,10 @@ pub fn alloc_pages(order: usize, flags: AllocFlags) -> Result<Frame, AllocError>
 
 /// Frees a block of `2^order` pages.
 pub fn free_pages(frame: Frame, order: usize) -> Result<(), AllocError> {
+    // A device may still write there: see `drivers/dma/records.rs`.
+    if order == 0 && FRAME_DESCRIPTORS.get(frame).keep_if_pinned() {
+        return Ok(());
+    }
     if order == 0 && BUDDY.is_ordinary(frame) && pool::keep(frame, give_back) {
         return Ok(());
     }

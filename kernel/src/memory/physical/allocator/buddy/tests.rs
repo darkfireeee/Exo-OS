@@ -106,3 +106,17 @@ fn a_large_block_above_4_gib_is_aligned() {
     }
     assert_eq!(machine.total_free_frames(), machine.total_frames());
 }
+
+/// A device may still write in a page that its driver has pinned: whoever frees it, it does not go to somebody else
+/// before it is let go.
+#[test]
+fn a_pinned_page_is_not_given_back() {
+    use crate::memory::physical::frame::descriptor::{FrameFlags, FRAME_DESCRIPTORS};
+    let frame = Frame::containing(PhysAddr::new(0x1_A000_0000));
+    FRAME_DESCRIPTORS.get(frame).set_flag(FrameFlags::PINNED);
+    // There is no allocator here: what reaches it is an error.
+    assert_eq!(super::free_page(frame), Ok(()));
+    assert!(super::free_page(frame).is_ok(), "asked twice, still kept");
+    FRAME_DESCRIPTORS.get(frame).clear_flag(FrameFlags::PINNED);
+    assert!(super::free_page(frame).is_err(), "let go, it goes to the allocator");
+}

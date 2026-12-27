@@ -36,3 +36,12 @@ fn a_size_without_measure_is_refused() {
         assert_eq!(answer.map(|_| ()), Err(DmaError::InvalidParams), "alloc {size:#x}");
     }
 }
+
+/// The pages that a device reaches, and its registers, are not memory that a program owns: unmapping, `fork`, `exec`
+/// and the end of the program leave them to who has given them.
+#[test]
+fn what_a_device_reaches_is_pinned_in_the_tables() {
+    use crate::memory::{PageFlags, PhysAddr};
+    assert!(super::memory::dma_alloc_page_flags().contains(PageFlags::PINNED));
+    assert!(super::mmio::mmio_page_flags_for(PhysAddr::new(0xFE00_0000), 4096).contains(PageFlags::PINNED));
+}

@@ -290,6 +290,10 @@ pub fn do_share_range_between_as(
     if !src_as.verify_vma_range_covered(src_start, src_end) {
         return Err(MmapError::NotMapped);
     }
+    // Only shared memory: the memory of a device, pinned too, stays with its driver.
+    if !src_as.every_vma_in(src_start, src_end, |vma| vma.backing == VmaBacking::Shared) {
+        return Err(MmapError::PermissionDenied);
+    }
     // Nobody can give a right to write that the source does not have.
     let writable = prot & PROT_WRITE != 0;
     let may_write = |vma: &VmaDescriptor| vma.flags.contains(VmaFlags::MAY_WRITE);

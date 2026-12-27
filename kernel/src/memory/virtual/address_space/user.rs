@@ -15,6 +15,7 @@ use crate::memory::virt::vma::{
 };
 use alloc::boxed::Box;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use spin::Mutex;
 
@@ -310,6 +311,13 @@ impl UserAddressSpace {
     pub fn mark_all_writable_vmas_cow(&self) {
         let mut inner = self.inner.lock();
         inner.vma_tree.for_each_mut(mark_vma_cow);
+    }
+
+    /// The areas that a `fork` does not give to the child.
+    pub fn uncopied_areas(&self) -> Vec<(VirtAddr, VirtAddr)> {
+        let inner = self.inner.lock();
+        let kept = inner.vma_tree.iter().filter(|vma| vma.flags.contains(VmaFlags::DONTCOPY));
+        kept.map(|vma| (vma.start, vma.end)).collect()
     }
 
     /// Clones internal metadata from parent to fork() child.

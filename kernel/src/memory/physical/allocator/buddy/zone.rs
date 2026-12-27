@@ -298,11 +298,6 @@ impl BuddyZone {
                     }
                 }
                 let frame = Frame::containing(phys);
-                if flags.contains(AllocFlags::DMA) || flags.contains(AllocFlags::DMA32) {
-                    FRAME_DESCRIPTORS
-                        .get(frame)
-                        .set_flag(FrameFlags::DMA_PINNED);
-                }
                 Ok(frame)
             }
             Err(e) => {

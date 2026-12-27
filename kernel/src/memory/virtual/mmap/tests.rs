@@ -298,3 +298,14 @@ fn the_next_area_of_a_range() {
     assert_eq!(next(4, 9), None);
     assert_eq!(user_as.next_area(VirtAddr::new(BASE - 8 * PAGE_SIZE as u64), at(1)).map(|area| (area.0, area.1)), Some((at(0), at(1))));
 }
+
+/// A buffer of a device that moves stays mapped where the kernel does not look when it takes it back.
+#[test]
+fn the_memory_of_a_device_does_not_move() {
+    use crate::memory::virt::vma::{VmaBacking, VmaFlags};
+    let may = super::mremap_brk::may_move;
+    let rw = VmaFlags::READ | VmaFlags::WRITE;
+    assert!(!may(rw | VmaFlags::LOCKED, VmaBacking::Direct));
+    assert!(!may(rw | VmaFlags::IO, VmaBacking::Device));
+    assert!(may(rw, VmaBacking::Anonymous) && may(rw, VmaBacking::Shared) && may(rw, VmaBacking::File));
+}

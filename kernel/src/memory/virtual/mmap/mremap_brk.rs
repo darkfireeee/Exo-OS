@@ -9,6 +9,11 @@ use crate::memory::virt::vma::{VmaBacking, VmaDescriptor, VmaFlags};
 
 use super::{free_removed_vma, get_current_user_as, MmapError, MremapZeroCopy, PtAllocOnly};
 
+/// False for the memory and the registers of a device: what has given them knows where they are.
+pub(super) fn may_move(flags: VmaFlags, backing: VmaBacking) -> bool {
+    !matches!(backing, VmaBacking::Direct | VmaBacking::Device) && !flags.contains(VmaFlags::IO)
+}
+
 /// Moves a complete VMA by moving PTEs, without copying data.
 pub fn do_mremap_zero_copy(
     old_addr: u64,
@@ -57,6 +62,9 @@ pub fn do_mremap_zero_copy(
 
     let old_vma_ptr = user_as.find_vma(old_start).ok_or(MmapError::NotMapped)?;
     let old_vma = unsafe { &*old_vma_ptr };
+    if !may_move(old_vma.flags, old_vma.backing) {
+        return Err(MmapError::PermissionDenied);
+    }
     if old_vma.start.as_u64() != old_addr || old_vma.size() != old_len_aligned {
         return Ok(MremapZeroCopy::Unsupported);
     }
