@@ -23,7 +23,7 @@ It contains three top-level modules:
 | Catalog update protected against power loss | **In use** — two alternating copies (v2), BLAKE3 checksum, monotonic generation counter |
 | Checksums on file contents | **In use** — CRC32C of each file, in the catalog |
 | Encryption of the whole disk | **In use** when the disk was made with a password (`exofs-mkroot --password-file`) and starts through `exo-boot` |
-| Snapshots and object relations | **RAM only** — never written to disk |
+| Snapshots, object relations, notifications (`inotify`) | **Do not exist** |
 | Repair (`exo disk check`, `admin disk repair`) | **In use** — `recovery/check.rs`, `syscall/catalog_salvage.rs` |
 
 ---
@@ -38,8 +38,8 @@ Everything here is reached by the running kernel: what was not has been removed.
 | `elf_loader_impl/` | Programs: `parser.rs`, `loader.rs`, `image.rs`, `stack.rs`, `cache.rs`, `registry.rs` |
 | `exofs_hal/` | Disks: `virtio_adapter.rs` (and the registry of the root disk), `nvme.rs`, `ahci.rs`, `ata_pio.rs`, `ramdisk.rs`, `encrypted_disk.rs`, `root_disk.rs` |
 | `exofs/lifecycle.rs` | Mount, background threads |
-| `exofs/core/` | Types, errors, flags, rights, identifiers, constants |
-| `exofs/syscall/` | Table of open objects, **disk store** (`object_store/`), **epoch commit** (`epoch_commit/`), rights and levels of files (`attributes.rs`), names (`blob_names.rs`), garbage collector (`gc_trigger.rs`) |
+| `exofs/core/` | Types, errors, flags, identifiers, constants |
+| `exofs/syscall/` | Table of open objects, **disk store** (`object_store/`), **epoch commit** (`epoch_commit/`), rights and levels of files (`attributes.rs`), names (`blob_names.rs`). A file without a name leaves the disk with the next save |
 | `exofs/posix_bridge/` | Locks of `fcntl` |
 | `exofs/recovery/` | Start (`boot_recovery.rs`) and check of the disk (`check.rs`) |
 | `exofs/cache/` | Contents in memory (`blob_cache/`) |
@@ -65,7 +65,7 @@ Everything here is reached by the running kernel: what was not has been removed.
 | `#C` | **Mount refused**: catalog unreadable (no valid copy, read error on either copy, unknown version with `"EXOI"` magic, or entry overlapping a catalog zone), or an interrupted zero-fill could not be resumed |
 | `#3` | Boot recovery finished |
 | `#4` | POSIX bridge ready |
-| `#5`, `#6` | `exofs-gc` thread step, then `exofs-writeback` thread step |
+| `#6` | `exofs-writeback` thread step |
 
 Device rules:
 - **Raw image, MBR disk, damaged GPT, or GPT without `ExoFS ROOT`:** the volume starts at LBA 0.
@@ -124,10 +124,6 @@ An `EpochRecord` is `104` bytes and ends with a BLAKE3 checksum. It is written t
 ### Superblock (`storage/superblock.rs`)
 
 `512` bytes, ending with a BLAKE3 checksum, in three copies. `tools/exofs_mkroot` creates it. The kernel updates `epoch_current` when a valid copy exists and never creates a missing superblock. On an encrypted volume it also stores the wrapped volume key.
-
-### Constants to read with care
-
-`core/constants.rs` still declares sizes and magic numbers that no code outside that file uses, so they describe no real on-disk structure: `EPOCH_SLOT_ONDISK_SIZE` (`64`) and `SUPERBLOCK_ONDISK_SIZE` (`128`) contradict the real sizes above, and `SNAPSHOT_RECORD_MAGIC`, `RELATION_RECORD_MAGIC`, `QUOTA_BLOCK_MAGIC`, `JOURNAL_PAGE_MAGIC`, `EPOCH_COMMIT_SUMMARY_MAGIC`, `RECOVERY_SUPERBLOCK_MAGIC`, `MAX_ACTIVE_EPOCHS`, `MAX_OBJECTS_PER_VOLUME`, `PATH_CACHE_CAPACITY`, `DEDUP_CHUNK_SIZE_FIXED`, `COMPRESS_MIN_SIZE`, `GC_FREE_THRESHOLD_PCT`, and `MAX_RELATIONS_PER_OBJECT` have no user. On-disk checksums are BLAKE3, not CRC32C.
 
 ---
 
