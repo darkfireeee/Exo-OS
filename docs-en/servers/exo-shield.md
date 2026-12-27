@@ -38,7 +38,7 @@ A file that somebody has written again since is not lost either: the former one 
 
 ## 2. The Model
 
-Forty trees of three questions, whole numbers only. They were trained on commands that have really run in Exo-OS, good and bad, and not on made-up figures. Judged on commands that it had not seen, it finds 99 % of the attacks, where the rules alone found 75 %, and holds none of 4 549 honest commands. Of a kind of honest work that it has never seen, it holds 3 in 1 181; rules and model together find 76 % of a kind of attack that the model has never seen, from what had been done when it was stopped. Nobody is held for less than six files harmed or 32 KiB sent. `tools/ngav/README.md` says how to collect traces and to train again.
+Forty trees of three questions, whole numbers only. They were trained on commands that have really run in Exo-OS, good and bad, and not on made-up figures. Judged on commands that it had not seen, it finds 99 % of the attacks, where the rules alone find 61 %, and holds none of 5 370 honest commands. The rules hold 15 of them: programs that had read many files of a person and then sent as much, from elsewhere. Of a kind of honest work that it has never seen, the model holds 26 in 1 433; rules and model together find 75 % of a kind of attack that the model has never seen, from what had been done when it was stopped. Nobody is held for less than six files harmed or 32 KiB sent. `tools/ngav/README.md` says how to collect traces and to train again.
 
 ## 3. Content
 
@@ -92,6 +92,7 @@ $ exo shield end 94
 | `exo shield end NUMBER` | the same | ends what is held, and gives the files back |
 | `admin release NUMBER` | the password of the administrator | lets it go on: it is not asked about again |
 | `admin release NUMBER always` | the same | and it is never held for that reason again: this program or this script, by its hash, and no other. For another reason, it is |
+| `admin release PATH` | the same | opens a file again, that was closed for what it holds. The answer is kept for this content and no other: with one more letter, the file is closed again. Refused while a program still writes in it |
 | `exo rights`, `exo rights forget NUMBER` | anybody at the console | what programs were given for ever, and takes it back |
 
 At the desktop, a window says which program is held and why, with a button that ends it and gives the files back; the settings keep the list.

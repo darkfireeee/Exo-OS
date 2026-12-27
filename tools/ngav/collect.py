@@ -23,6 +23,7 @@ from guest import GuestError, Machine  # noqa: E402
 NAME_IT = "N='/bin/exo-compliance-runner --sec-helper ngav'"
 RUN = "$N"
 COLUMNS = ("folders", "start", "read", "read_kib", "make", "change", "spoil", "convert", "noise", "remove", "rename", "send_kib", "connect", "erase")
+LOST = ("spoil", "convert", "noise", "erase")
 ROUND = "a b c d e f g h i j k l m n o p q r s t u v"
 # There are more than enough of the ordinary ones: one round out of this many.
 ORDINARY_EACH = 4
@@ -70,6 +71,9 @@ def collect(iso: Path, disk: Path, until: float, seen: list[str], number: int, e
                         known.add(pid)
                         # `prepare` is never held: the line of this one was lost on a busy console.
                         label, name = labels.get(pid, ("bad", "held") if pid in held else ("good", "ordinary"))
+                        if name == "after-a-long-day" and not any(counts[COLUMNS.index(lost)] for lost in LOST):
+                            # Held before its attack: all that it has done is an honest day.
+                            label, name = "good", "a long day"
                         seen.append(",".join(map(str, (label, name, int(pid in held), age, *counts))))
                     for pid in held:
                         vm.run(f"exo shield end {pid}")
