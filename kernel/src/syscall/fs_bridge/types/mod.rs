@@ -53,7 +53,7 @@ pub use stat::{
     linux_statx_from_stat, stat_mode_for_blob, statfs_snapshot, stream_stat,
 };
 pub use steps::{
-    NEXT_PSEUDO_ID, POSIX_UMASK, TTY_ENDPOINT_CACHE, TTY_STDIN, close_exec_handles_for_pid,
+    NEXT_PSEUDO_ID, POSIX_UMASK, TTY_ENDPOINT_CACHE, TTY_STDIN,
     dup_handle_for_fork, fs_link_with_follow, read_signed_offset,
     read_user_bytes, vec_with_zeroes, vectored_io,
 };

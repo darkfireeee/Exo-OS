@@ -80,9 +80,6 @@ pub fn exofs_init() -> Result<(), ExofsError> {
 
     // Phase 3: process hooks
     fsdbg(b'4');
-    crate::process::lifecycle::exec::register_close_exec_handles_hook(
-        crate::syscall::fs_bridge::close_exec_handles_for_pid,
-    );
     crate::process::core::pcb::file_table::register_fork_dup_handle_hook(
         crate::syscall::fs_bridge::dup_handle_for_fork,
     );

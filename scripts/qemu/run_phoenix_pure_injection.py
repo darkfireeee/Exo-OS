@@ -642,9 +642,9 @@ def main() -> int:
     ap.add_argument("--out", type=Path, help="directory receiving report and raw 0xE9 log")
     args = ap.parse_args()
     target = args.target or {
-        "server": "syscall_rust_handler", "lock": "OpenFileTable>::close_on_exec",
-        "deadlock-lock": "OpenFileTable>::close_on_exec",
-        "loop-lock": "OpenFileTable>::close_on_exec",
+        "server": "syscall_rust_handler", "lock": "OpenFileTable>::take_one_for_exec",
+        "deadlock-lock": "OpenFileTable>::take_one_for_exec",
+        "loop-lock": "OpenFileTable>::take_one_for_exec",
         "switch-cut": "switch::give_back_the_machine",
         "switch-deaf": "exoledger::exo_ledger_append_p0", "irq": "rest_of_tick", "counters": "syscall_rust_handler", "uptr": "syscall_rust_handler",
     }.get(args.case, "sys_uname")
@@ -721,8 +721,10 @@ def main() -> int:
                 args.case, "ALIVE BUT .text LEFT CORRUPTED")
         say(f"VERDICT: {verdict}")
         rc = 0 if survived and text_clean else 1
-        if args.case == "text" and after.count("Faute Ring 0") != 1:
-            say("the repaired function has failed once more")
+        # The kernel may find the damage by itself, before anything has run it: then there is no fault at all.
+        faults, is_found = after.count("Faute Ring 0"), "réparé avant toute faute" in after
+        if args.case == "text" and faults != 1 and not (faults == 0 and is_found):
+            say(f"the damaged function has failed {faults} times")
             rc = 1
         if "tâche tuée" in after:
             say("a program was ended, that had done nothing wrong")

@@ -70,8 +70,10 @@ pub mod process_flags {
     pub const EXECING: u32 = 1 << 13;
     /// FIX-25: Irreversible PR_SET_NO_NEW_PRIVS bit (cannot be cleared once set; inherited on fork/exec).
     pub const NO_NEW_PRIVS: u32 = 1 << 14;
-    /// The former program is going away: an `execve` that has begun can only go on.
+    /// The former program is going away, and does not run any more: the `execve` that has begun succeeds, or it is the end.
     pub const REPLACED: u32 = 1 << 15;
+    /// With the one before: what the process is becomes that of the new program. This can only go on, and is never made twice.
+    pub const HALF_NEW: u32 = 1 << 16;
 }
 
 pub const PROCESS_NAME_LEN: usize = 16;

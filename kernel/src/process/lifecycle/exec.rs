@@ -130,8 +130,6 @@ pub trait ElfLoader: Send + Sync {
 // ─────────────────────────────────────────────────────────────────────────────
 
 static ELF_LOADER: Once<&'static dyn ElfLoader> = Once::new();
-pub type CloseExecHandlesHook = fn(pid: u32, handles: &[u64]);
-static CLOSE_EXEC_HANDLES_HOOK: Once<CloseExecHandlesHook> = Once::new();
 
 /// Registers ELF loader (called once from fs/ at boot).
 ///
@@ -140,17 +138,6 @@ static CLOSE_EXEC_HANDLES_HOOK: Once<CloseExecHandlesHook> = Once::new();
 /// to a statically allocated object in fs/).
 pub fn register_elf_loader(loader: &'static dyn ElfLoader) {
     ELF_LOADER.call_once(|| loader);
-}
-
-pub fn register_close_exec_handles_hook(hook: CloseExecHandlesHook) {
-    let _ = CLOSE_EXEC_HANDLES_HOOK.call_once(|| hook);
-}
-
-#[inline]
-fn close_exec_handles(pid: u32, handles: &[u64]) {
-    if let Some(hook) = CLOSE_EXEC_HANDLES_HOOK.get() {
-        hook(pid, handles);
-    }
 }
 
 /// Loads an ELF binary for userspace bootstrap, before a calling thread
@@ -193,14 +180,15 @@ impl Drop for ExecFlagGuard<'_> {
     fn drop(&mut self) {
         self.0
             .flags
-            .fetch_and(!(process_flags::EXECING | process_flags::REPLACED), Ordering::Release);
+            .fetch_and(!(process_flags::EXECING | process_flags::REPLACED | process_flags::HALF_NEW), Ordering::Release);
     }
 }
 
-/// After a fault of the kernel in the middle of an `execve`: `true` if the former program is whole, and can make it again.
-/// What was read of the new one is lost.
+/// After a fault of the kernel in the middle of an `execve`: `true` if it can be made again. What was read of the new program is
+/// lost. The former one may have no other thread any more, nor all its files: `REPLACED` stays, and it does not go on if the new
+/// one cannot start this time.
 pub fn undo(thread: &ProcessThread, pcb: &ProcessControlBlock) -> bool {
-    if pcb.flags.load(Ordering::Acquire) & process_flags::REPLACED != 0 {
+    if pcb.flags.load(Ordering::Acquire) & process_flags::HALF_NEW != 0 {
         return false;
     }
     pcb.flags.fetch_and(!process_flags::EXECING, Ordering::Release);
@@ -357,28 +345,9 @@ pub fn do_execve(
     pcb.flags.fetch_or(process_flags::REPLACED, Ordering::AcqRel);
     terminate_other_threads_for_exec(pcb, thread);
 
-    // Close O_CLOEXEC fds.
-    let closed_handles = {
-        let mut files = pcb.files.lock();
-        files.close_on_exec()
-    };
-    let closed_handles = match closed_handles {
-        Ok(handles) => handles,
-        Err(()) => {
-            thread
-                .sched_tcb
-                .signal_mask
-                .store(saved_signal_mask, Ordering::Release);
-            thread.mask_before.store(crate::process::signal::wait::NO_SAVED_MASK, Ordering::Release);
-            if elf_result.addr_space_ptr != 0 && elf_result.addr_space_ptr != old_as_ptr {
-                crate::memory::virt::address_space::fork_impl::KERNEL_AS_CLONER
-                    .leave_addr_space(elf_result.addr_space_ptr, None);
-            }
-            return Err(ExecError::OutOfMemory);
-        }
-    };
-    close_exec_handles(pcb.pid.0, &closed_handles);
+    crate::process::core::pcb::file_table::close_files_for_exec(pcb.pid.0, &pcb.files);
 
+    pcb.flags.fetch_or(process_flags::HALF_NEW, Ordering::AcqRel);
     crate::process::alarms::forget(pcb.pid.0, false);
     if crate::syscall::net_bridge::has_the_network_as_a_terminal(pcb.pid.0) {
         // Nothing of the system starts a program like that: it is the usual end of a break-in.

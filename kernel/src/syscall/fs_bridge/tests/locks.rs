@@ -3,7 +3,7 @@
 use crate::fs::exofs::syscall::object_fd::open_flags;
 
 use super::super::{
-    F_RDLCK, F_SETLK, F_UNLCK, F_WRLCK, FsBridgeError, LOCK_EX, LOCK_NB, LOCK_UN, LinuxFlock, close_exec_handles_for_pid,
+    F_RDLCK, F_SETLK, F_UNLCK, F_WRLCK, FsBridgeError, LOCK_EX, LOCK_NB, LOCK_UN, LinuxFlock, close_handle_of,
     fs_close, dup_handle_for_fork, fs_fcntl, fs_flock, fs_open,
 };
 use super::support::init_bridge;
@@ -31,13 +31,13 @@ fn a_flock_goes_with_the_last_descriptor_of_the_open_file() {
     fs_flock(file, LOCK_EX, A).unwrap();
     fs_close(file, A).unwrap();
     assert_eq!(fs_flock(theirs, TRY, B), Err(FsBridgeError::WouldBlock), "the copy still has it");
-    close_exec_handles_for_pid(A, &[u64::from(copy)]);
+    close_handle_of(A, u64::from(copy));
     assert_eq!(fs_flock(theirs, TRY, B), Ok(0), "after the last descriptor");
     fs_flock(theirs, LOCK_UN, B).unwrap();
 
     let file = open(b"/lock", A);
     fs_flock(file, LOCK_EX, A).unwrap();
-    close_exec_handles_for_pid(A, &[u64::from(file)]);
+    close_handle_of(A, u64::from(file));
     assert_eq!(fs_flock(theirs, TRY, B), Ok(0), "after exec");
 }
 
@@ -47,7 +47,7 @@ fn record_locks_go_when_a_program_starts_another() {
     let file = open(b"/lock", A);
     let theirs = open(b"/lock", B);
     ask(file, A, F_WRLCK, 0, 10).unwrap();
-    close_exec_handles_for_pid(A, &[u64::from(file)]);
+    close_handle_of(A, u64::from(file));
     assert_eq!(ask(theirs, B, F_WRLCK, 0, 10), Ok(0));
 }
 

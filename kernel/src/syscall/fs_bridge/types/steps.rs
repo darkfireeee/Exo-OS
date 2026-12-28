@@ -82,12 +82,6 @@ pub fn dup_handle_for_fork(handle: u64) -> Option<u64> {
 }
 
 /// Close the opaque handles removed from a PCB by execve(O_CLOEXEC).
-pub fn close_exec_handles_for_pid(pid: u32, handles: &[u64]) {
-    for &handle in handles {
-        close_handle_of(pid, handle);
-    }
-}
-
 #[inline]
 pub fn fs_link_with_follow(
     old_path: &[u8],
