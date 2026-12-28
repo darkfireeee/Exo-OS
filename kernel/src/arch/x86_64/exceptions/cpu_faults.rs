@@ -1,6 +1,7 @@
 #![allow(unused_imports, dead_code, clippy::missing_safety_doc)]
 use super::frame::*;
 use core::sync::atomic::Ordering;
+use crate::exophoenix::recovery::Fault;
 
 #[no_mangle]
 pub unsafe extern "C" fn do_divide_error(frame: *mut ExceptionFrame) {
@@ -166,11 +167,14 @@ pub unsafe extern "C" fn do_double_fault(frame: *mut ExceptionFrame) {
     );
     df_debug_write(b"\n");
 
-    // The stack of the thread was full, or its register had a wrong address. It is as good as new from its top.
+    // The stack of the thread was full, or its register had a wrong address. It is as good as new from its top: nothing of
+    // what the kernel had there goes on.
     // SAFETY: interrupts are off. This handler has its own stack, that nothing needs once it is left.
     let reason = unsafe {
         let landing = super::landing::Landing::current().and_then(|own| own.former());
-        crate::exophoenix::recovery::give_up("#DF kernel", if frame.is_null() { 0 } else { (*frame).rip }, landing)
+        let landing = super::landing::Landing::in_a_program(landing);
+        let fault = frame.as_ref().map_or(Fault::new("#DF kernel", 0), |frame| Fault::at("#DF kernel", frame));
+        crate::exophoenix::recovery::give_up(fault, landing)
     };
     crate::exophoenix::task_kill::report_halt("#DF kernel", 0, reason);
 

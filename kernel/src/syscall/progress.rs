@@ -11,6 +11,7 @@ use crate::arch::x86_64::syscall::SyscallFrame;
 /// The call was only looked at so far: its number, and whether it is allowed. `syscall_entry_asm` starts with it.
 const NOT_BEGUN: u64 = u64::MAX;
 const DONE: u64 = u64::MAX - 1;
+const UNSURE: u64 = u64::MAX - 2;
 /// Nobody tells how far it is.
 const UNKNOWN: u64 = 0;
 
@@ -20,6 +21,8 @@ pub enum Far {
     /// It did not tell.
     #[default]
     Unknown,
+    /// It has said that nobody could tell.
+    Unsure,
     /// It has changed nothing yet.
     Nowhere,
     /// So many bytes have changed side.
@@ -49,6 +52,22 @@ pub fn begin() {
     }
 }
 
+/// What the current call does from now on is not told.
+#[inline]
+pub fn untold() {
+    if let Some(place) = place() {
+        *place = UNKNOWN;
+    }
+}
+
+/// The current call changes several things one after the other: from now on it can neither be made again, nor be said done.
+#[inline]
+pub fn unsure() {
+    if let Some(place) = place() {
+        *place = UNSURE;
+    }
+}
+
 /// The call begins, or goes another way, that may not tell.
 #[inline]
 pub fn forget(frame: &mut SyscallFrame) {
@@ -60,7 +79,7 @@ pub fn forget(frame: &mut SyscallFrame) {
 /// `count` more bytes have changed side.
 #[inline]
 pub fn moved(count: usize) {
-    if let Some(place) = place().filter(|place| !matches!(**place, UNKNOWN | DONE | NOT_BEGUN)) {
+    if let Some(place) = place().filter(|place| !matches!(**place, UNKNOWN | UNSURE | DONE | NOT_BEGUN)) {
         *place += count as u64;
     }
 }
@@ -68,7 +87,7 @@ pub fn moved(count: usize) {
 /// What the program has asked for is done. What is left would not be missed.
 #[inline]
 pub fn done() {
-    if let Some(place) = place().filter(|place| !matches!(**place, UNKNOWN | NOT_BEGUN)) {
+    if let Some(place) = place().filter(|place| !matches!(**place, UNKNOWN | UNSURE | NOT_BEGUN)) {
         *place = DONE;
     }
 }
@@ -80,6 +99,7 @@ pub fn of(frame: &SyscallFrame) -> Far {
     }
     match frame.kept_r11 {
         UNKNOWN => Far::Unknown,
+        UNSURE => Far::Unsure,
         NOT_BEGUN | 1 => Far::Nowhere,
         DONE => Far::Done,
         moved => Far::Moved(moved - 1),

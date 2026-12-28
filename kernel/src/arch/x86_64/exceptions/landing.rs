@@ -38,6 +38,24 @@ impl Landing {
         // SAFETY: as above, for the one that was interrupted.
         unsafe { (self.former as *mut Self).as_mut() }
     }
+
+    /// The first one of those that follow each other from `landing` on that has interrupted a program. `None` if it is the
+    /// kernel all the way.
+    ///
+    /// # Safety
+    /// As for [`Self::current`].
+    pub unsafe fn in_a_program(mut landing: Option<&'static mut Self>) -> Option<&'static mut Self> {
+        // As many as a stack can hold, if one of them leads anywhere.
+        const MOST: usize = crate::process::core::tcb::KSTACK_SIZE / core::mem::size_of::<Landing>();
+        for _ in 0..=MOST {
+            match landing {
+                // SAFETY: caller's contract.
+                Some(own) if own.frame.from_kernel() => landing = unsafe { own.former() },
+                other => return other,
+            }
+        }
+        None
+    }
 }
 
 /// A program can open the memory of programs to the kernel (`AC`, by `popf`), as the kernel does for a copy. What it has

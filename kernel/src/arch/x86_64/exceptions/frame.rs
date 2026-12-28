@@ -3,6 +3,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::arch::x86_64::read_cr2;
 use crate::arch::x86_64::smp::kernel_lock::kernel_lock_enter;
 use super::landing::Landing;
+use crate::exophoenix::recovery::Fault;
 
 // ── C ABI Bridges to Scheduler (RULE FPU-02 + RULE IPI-01 DOC3) ─────────
 //
@@ -351,11 +352,11 @@ pub fn debug_read_cr3() -> u64 {
 /// longer be trusted (#CP, #TS, #DB, #VE) call `kernel_panic_exception` directly.
 #[cold]
 #[inline(never)]
-pub fn kernel_fault_exception(msg: &str, frame: &mut ExceptionFrame) {
+pub fn kernel_fault_exception(msg: &'static str, frame: &mut ExceptionFrame) {
     if !crate::exophoenix::resurrection::recovery_armed() {
         // SAFETY: interrupts are off in a handler. The one of this fault has its `Landing`, and the one before is that of the
         // work that is given up.
-        let reason = unsafe { crate::exophoenix::recovery::give_up(msg, frame.rip, Landing::current().and_then(|own| own.former())) };
+        let reason = unsafe { crate::exophoenix::recovery::give_up(Fault::at(msg, frame), Landing::current().and_then(|own| own.former())) };
         crate::exophoenix::task_kill::report_halt(msg, frame.rip, reason);
     }
     kernel_panic_exception(msg, frame);

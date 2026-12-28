@@ -74,6 +74,8 @@ fn is_plain(blob: &BlobId) -> bool {
 }
 
 pub fn read(nr: u64, [fd, buffer, count, offset, ..]: [u64; 6]) -> Option<i64> {
+    // All that is below tells what it has moved, or says that it does not.
+    progress::begin();
     let Opened { handle, entry, is_nonblocking, .. } = opened(fd)?;
     let (blob, count) = (entry.blob_id, count as usize);
     if !entry.can_read() {
@@ -85,7 +87,6 @@ pub fn read(nr: u64, [fd, buffer, count, offset, ..]: [u64; 6]) -> Option<i64> {
             let _place = lock_place(handle)?;
             // The one of the entry may be out of date.
             let start = OBJECT_TABLE.get(handle).ok()?.cursor;
-            progress::begin();
             let size = read_file(&blob, start, buffer, count)?;
             OBJECT_TABLE.advance_cursor(handle, size as u64).ok()?;
             progress::moved(size as usize);
@@ -95,9 +96,15 @@ pub fn read(nr: u64, [fd, buffer, count, offset, ..]: [u64; 6]) -> Option<i64> {
         KernelFdKind::UnixSocket(_) if nr == SYS_READ && !fs::socket_is_dgram(blob) => {
             answer(fs::socket_read_to_user(blob, buffer, count, true, is_nonblocking))
         }
-        KernelFdKind::NetSocket(_) if nr == SYS_READ => net::read(blob, buffer, count, is_nonblocking),
+        KernelFdKind::NetSocket(_) if nr == SYS_READ => {
+            progress::untold();
+            net::read(blob, buffer, count, is_nonblocking)
+        }
         // The generator of random numbers has a lock.
-        KernelFdKind::Device(_) if nr == SYS_READ && count <= DEVICE => answer(fs::read_device(blob, buffer, count)?),
+        KernelFdKind::Device(_) if nr == SYS_READ && count <= DEVICE => {
+            progress::untold();
+            answer(fs::read_device(blob, buffer, count)?)
+        }
         _ => None,
     }
 }
@@ -191,6 +198,8 @@ fn read_file(blob: &BlobId, start: u64, buffer: u64, count: usize) -> Option<i64
 }
 
 pub fn write(nr: u64, [fd, buffer, count, offset, ..]: [u64; 6]) -> Option<i64> {
+    // As in `read`.
+    progress::begin();
     let Opened { handle, entry, is_nonblocking, pid } = opened(fd)?;
     let (blob, count) = (entry.blob_id, count as usize);
     if !entry.can_write() {
@@ -211,8 +220,8 @@ pub fn write(nr: u64, [fd, buffer, count, offset, ..]: [u64; 6]) -> Option<i64> 
             let is_at_end = entry.flags & open_flags::O_APPEND != 0;
             let start = if is_at_end { BLOB_CACHE.len(&blob)? } else { OBJECT_TABLE.get(handle).ok()?.cursor as usize };
             // At the end of a file, the same bytes would be added twice.
-            if !is_at_end {
-                progress::begin();
+            if is_at_end {
+                progress::untold();
             }
             let end = write_file(blob, start, &bytes, is_at_end)? as u64;
             OBJECT_TABLE.set_cursor(handle, end).ok()?;
@@ -234,8 +243,14 @@ pub fn write(nr: u64, [fd, buffer, count, offset, ..]: [u64; 6]) -> Option<i64> 
             let bytes = fs::read_user_bytes(buffer, count).ok()?;
             answer(fs::write_unix_socket_bytes(blob, &bytes, 0, is_nonblocking, pid))
         }
-        KernelFdKind::NetSocket(_) => net::write(blob, buffer, count, is_nonblocking),
-        KernelFdKind::Device(_) => answer(fs::write_device(blob, buffer, count)?),
+        KernelFdKind::NetSocket(_) => {
+            progress::untold();
+            net::write(blob, buffer, count, is_nonblocking)
+        }
+        KernelFdKind::Device(_) => {
+            progress::untold();
+            answer(fs::write_device(blob, buffer, count)?)
+        }
         _ => None,
     }
 }

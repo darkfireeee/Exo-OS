@@ -101,8 +101,18 @@ pub fn something_has_failed() {
     }
 }
 
+/// Whether the code was damaged a short time ago: whoever was running it may be anywhere, and is not given much time.
+pub fn was_damaged_lately() -> bool {
+    const SHORT_NS: u64 = 3_000_000_000;
+    let last = LAST_NS.load(Ordering::Relaxed);
+    last != 0 && crate::scheduler::timer::monotonic_ns() < last + SHORT_NS
+}
+
+static LAST_NS: AtomicU64 = AtomicU64::new(0);
+
 fn repair_and_tell() {
     let result = repair();
+    LAST_NS.store(crate::scheduler::timer::monotonic_ns().max(1), Ordering::Relaxed);
     crate::arch::x86_64::terminal::debug_write("\n[ExoPhoenix] code noyau abîmé : ".as_bytes());
     crate::arch::x86_64::terminal::debug_write(match result {
         Some(0) => "seule une copie l'était, elle est refaite\n",

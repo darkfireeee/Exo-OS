@@ -14,7 +14,7 @@ use crate::arch::x86_64::acpi::hpet;
 use crate::arch::x86_64::apic::{io_apic, local_apic};
 use crate::arch::x86_64::exceptions::ExceptionFrame;
 use crate::arch::x86_64::smp::{kernel_lock, percpu};
-use crate::exophoenix::{ssr, stall_watch};
+use crate::exophoenix::{ssr, stall_watch, vote};
 use crate::scheduler::stats::per_cpu;
 
 /// Between two interrupts.
@@ -62,7 +62,8 @@ pub fn handle_nmi(frame: &mut ExceptionFrame) -> bool {
         return true;
     }
     // One that waits for its turn is not the one that is stuck.
-    let is_patient = kernel_lock::is_at_the_door(me) || stall_watch::is_waiting_for_a_device(me) && strikes < DEVICE_STRIKES;
+    let waits_for_a_device = stall_watch::is_waiting_for_a_device(me) && !vote::was_damaged_lately();
+    let is_patient = kernel_lock::is_at_the_door(me) || waits_for_a_device && strikes < DEVICE_STRIKES;
     if !is_patient && stall_watch::is_on() {
         SEEN[me as usize].strikes.store(0, Ordering::Relaxed);
         ssr::record_nmi_strikes(strikes);

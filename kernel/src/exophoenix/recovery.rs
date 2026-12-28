@@ -30,7 +30,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use super::{stall_watch, vote};
 use super::task_kill::{self, HaltReason};
 use crate::arch::x86_64::exceptions::cpu_faults::df_debug_field;
-use crate::arch::x86_64::exceptions::exception_return_to_user;
+use crate::arch::x86_64::exceptions::{exception_return_to_user, ExceptionFrame};
 use crate::arch::x86_64::exceptions::landing::{self, Landing};
 use crate::arch::x86_64::smp::{kernel_lock, percpu};
 use crate::arch::x86_64::syscall::SyscallFrame;
@@ -151,7 +151,7 @@ fn choose(call: Option<Call>, in_a_row: u64) -> Next {
         Some(call) if call.is_over => Next::Result,
         Some(Call { far: Far::Moved(count), .. }) => Next::Give(count),
         Some(Call { far: Far::Done, .. }) => Next::Give(0),
-        Some(call) if call.far == Far::Nowhere || can_start_again(call) => Next::Again,
+        Some(call) if call.far == Far::Nowhere || call.far == Far::Unknown && can_start_again(call) => Next::Again,
         // Nothing says what the program has: neither the former one, nor the new one.
         Some(Call { number: SYS_EXECVE, .. }) => Next::End,
         Some(_) => Next::Fail,
@@ -198,12 +198,33 @@ unsafe fn undo(frame: *mut SyscallFrame, own: &ProcessThread, pcb: &ProcessContr
     }
 }
 
-/// Gives up what this processor does, after a fault of the kernel at `rip`. `landing`: where to go back, `None` if what is
+/// What has gone wrong, and where.
+#[derive(Clone, Copy)]
+pub struct Fault {
+    pub cause: &'static str,
+    pub rip: u64,
+    /// The kernel was still on the stack of the program, or on it again: between `syscall` and the first register that it stores,
+    /// or after the last one that it has given back.
+    pub is_outside: bool,
+}
+
+impl Fault {
+    pub fn new(cause: &'static str, rip: u64) -> Self {
+        Self { cause, rip, is_outside: false }
+    }
+
+    /// That of an exception of the kernel.
+    pub fn at(cause: &'static str, frame: &ExceptionFrame) -> Self {
+        Self { cause, rip: frame.rip, is_outside: frame.from_kernel() && frame.rsp >> 63 == 0 }
+    }
+}
+
+/// Gives up what this processor does, after a fault of the kernel. `landing`: where to go back, `None` if what is
 /// given up is no interrupt nor exception. Returns only if nothing can go on, and why.
 ///
 /// # Safety
 /// Interrupts are off. Nothing that runs on the stack of the current thread since `landing` will run again.
-pub unsafe fn give_up(cause: &str, rip: u64, landing: Option<&'static mut Landing>) -> HaltReason {
+pub unsafe fn give_up(fault: Fault, landing: Option<&'static mut Landing>) -> HaltReason {
     // Before anything else, that may need it.
     let Some(repaired) = vote::repair() else { return HaltReason::CodeUnrepairable };
     if !held::tracking_enabled() {
@@ -240,13 +261,9 @@ pub unsafe fn give_up(cause: &str, rip: u64, landing: Option<&'static mut Landin
         return HaltReason::Hopeless;
     }
     // What this interrupt has interrupted in the kernel brings the fault back each time: it is given up as well.
-    const DEEPEST: usize = 8;
-    for _ in 0..DEEPEST {
-        if in_a_row < TOO_MANY - 1 || landing.as_ref().is_none_or(|landing| !landing.frame.from_kernel()) {
-            break;
-        }
+    if in_a_row >= TOO_MANY - 1 {
         // SAFETY: as above.
-        landing = landing.and_then(|landing| unsafe { landing.former() });
+        landing = unsafe { Landing::in_a_program(landing) };
     }
     let is_interrupt = percpu::irq_depth() != landing.as_ref().map_or(0, |landing| landing.irq_depth);
     // What an interrupt has interrupted in the kernel goes on with what it has.
@@ -293,7 +310,7 @@ pub unsafe fn give_up(cause: &str, rip: u64, landing: Option<&'static mut Landin
         (_, Some((_, pcb))) if failed != 0 && pcb.pid != Pid::INIT => if failed == 1 { Next::End } else { Next::Bury },
         (_, own) => {
             // SAFETY: the registers of a program that is in a system call are at the top of its stack.
-            let is_whole = landing.is_some() || unsafe { (*call).is_whole() };
+            let is_whole = landing.is_some() || !fault.is_outside && unsafe { (*call).is_whole() };
             let stopped = (landing.is_none() && is_whole).then(|| {
                 // SAFETY: as above.
                 let (number, was_over) = unsafe { ((*call).rax, (*call).is_over()) };
@@ -314,7 +331,7 @@ pub unsafe fn give_up(cause: &str, rip: u64, landing: Option<&'static mut Landin
     };
     // SAFETY: only read. A program that is not in a call has its last one there.
     let number = if is_program && landing.is_none() { Some(unsafe { (*call).rax }) } else { None };
-    report(cause, rip, thread.pid.0, Given { repaired: repaired + vote::found(), locks, number, failed }, next);
+    report(fault, thread.pid.0, Given { repaired: repaired + vote::found(), locks, number, failed }, next);
     GIVEN_UP.fetch_add(1, Ordering::Relaxed);
     if !goes_on_inside {
         crate::security::exoledger::exo_ledger_append(crate::security::exoledger::ActionTag::Custom { tag: LEDGER_TAG_GIVEN_UP, data: u64::from(thread.pid.0) });
@@ -469,7 +486,7 @@ struct Given {
     failed: u32,
 }
 
-fn report(cause: &str, rip: u64, pid: u32, given: Given, next: Next) {
+fn report(Fault { cause, rip, .. }: Fault, pid: u32, given: Given, next: Next) {
     let Given { repaired, locks, number, failed } = given;
     debug_write("\n[ExoPhoenix] Faute Ring 0 : ".as_bytes());
     debug_write(cause.as_bytes());
@@ -528,6 +545,16 @@ mod tests {
         for call in [SYS_READ, SYS_WRITE] {
             assert_eq!(choose(knows(call, Far::Nowhere), 1), Next::Again);
             assert_eq!(choose(knows(call, Far::Moved(300)), 1), Next::Give(300));
+        }
+    }
+
+    /// A read has moved its place in the file, then has waited for the disk: made again, it would skip what it has not given.
+    #[test]
+    fn a_call_that_is_half_done_fails() {
+        for number in [SYS_READ, SYS_STAT] {
+            let call = Call { number, has_waited: true, ..Call::default() };
+            assert_eq!(choose(Some(call), 1), Next::Again);
+            assert_eq!(choose(Some(Call { far: Far::Unsure, ..call }), 1), Next::Fail);
         }
     }
 
