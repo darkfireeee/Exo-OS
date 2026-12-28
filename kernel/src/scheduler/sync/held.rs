@@ -33,12 +33,7 @@ pub unsafe fn give_back_word(lock: *const (), entry: u64) -> bool {
 #[inline(always)]
 pub fn take_word(word: &AtomicU64) {
     let lock = core::ptr::from_ref(word).cast();
-    let entry = want(lock, give_back_word);
-    let mut waiting = spin::Waiting::new();
-    while word.load(Ordering::Relaxed) != 0 || word.compare_exchange_weak(0, entry, Ordering::Acquire, Ordering::Relaxed).is_err() {
-        waiting.look(lock, word);
-        core::hint::spin_loop();
-    }
+    spin::take_word(lock, word, want(lock, give_back_word), None);
 }
 
 /// Gives it back.

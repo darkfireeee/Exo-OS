@@ -29,21 +29,40 @@ extern "Rust" {
 const PATIENCE: u32 = 1 << 20;
 
 /// For one that waits for a lock.
-pub struct Waiting {
+struct Waiting {
     seen: u64,
     count: u32,
 }
 
+/// Takes a lock that is one word: 0, or the number of the one that has it.
+#[inline(always)]
+pub fn take_word(lock: *const (), holder: &AtomicU64, number: u64, was_cut: Option<&AtomicBool>) {
+    if holder.compare_exchange(0, number, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        wait_for_word(lock, holder, number, was_cut);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn wait_for_word(lock: *const (), holder: &AtomicU64, number: u64, was_cut: Option<&AtomicBool>) {
+    let mut waiting = Waiting::new();
+    while holder.load(Ordering::Relaxed) != 0 || holder.compare_exchange_weak(0, number, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        if waiting.look(lock, holder) {
+            was_cut.inspect(|was_cut| was_cut.store(true, Ordering::Relaxed));
+        }
+        core::hint::spin_loop();
+    }
+}
+
 impl Waiting {
-    #[inline(always)]
-    pub const fn new() -> Self {
+    const fn new() -> Self {
         Self { seen: 0, count: 0 }
     }
 
     /// Once more in the loop, `holder` being taken. True if this place was freed: the one whose number it has does not know this
     /// lock any more, since a fault. It would stay taken for ever.
     #[inline(always)]
-    pub fn look(&mut self, lock: *const (), holder: &AtomicU64) -> bool {
+    fn look(&mut self, lock: *const (), holder: &AtomicU64) -> bool {
         let now = holder.load(Ordering::Relaxed);
         if now != self.seen {
             *self = Self { seen: now, count: 0 };
@@ -121,14 +140,8 @@ pub const GIVE_BACKS: [GiveBack; 3] = [unlock, end_read, end_write];
 impl<T: ?Sized> Mutex<T> {
     #[inline(always)]
     pub fn lock(&self) -> MutexGuard<'_, T> {
-        let (number, holder) = (want(&self.head, unlock), &self.head.holder);
-        let mut waiting = Waiting::new();
-        while holder.load(Ordering::Relaxed) != 0 || holder.compare_exchange_weak(0, number, Ordering::Acquire, Ordering::Relaxed).is_err() {
-            if waiting.look((&raw const self.head).cast(), holder) {
-                self.head.was_cut.store(true, Ordering::Relaxed);
-            }
-            core::hint::spin_loop();
-        }
+        let number = want(&self.head, unlock);
+        take_word((&raw const self.head).cast(), &self.head.holder, number, Some(&self.head.was_cut));
         MutexGuard { lock: self, _not_send: core::marker::PhantomData }
     }
 
@@ -241,19 +254,33 @@ unsafe fn end_write(lock: *const (), number: u64) -> bool {
 }
 
 impl RwHead {
+    /// A place for this reader, if nobody writes.
+    #[inline(always)]
+    fn try_to_read(&self, number: u64) -> Option<&AtomicU64> {
+        let take = |place: &&AtomicU64| place.load(Ordering::Relaxed) == 0 && place.compare_exchange(0, number, Ordering::SeqCst, Ordering::Relaxed).is_ok();
+        let place = self.readers.iter().find(take)?;
+        // A writer looks at the places once it has written its own number: one of the two sees the other.
+        if self.writer.holder.load(Ordering::SeqCst) == 0 {
+            return Some(place);
+        }
+        place.store(0, Ordering::Release);
+        None
+    }
+
     /// The place of this reader, once nobody writes.
     #[inline(always)]
     fn enter_to_read(&self, number: u64) -> &AtomicU64 {
+        self.try_to_read(number).unwrap_or_else(|| self.wait_to_read(number))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn wait_to_read(&self, number: u64) -> &AtomicU64 {
         let mut waiting = Waiting::new();
         loop {
             if self.writer.holder.load(Ordering::Relaxed) == 0 {
-                let take = |place: &&AtomicU64| place.load(Ordering::Relaxed) == 0 && place.compare_exchange(0, number, Ordering::SeqCst, Ordering::Relaxed).is_ok();
-                if let Some(place) = self.readers.iter().find(take) {
-                    // A writer looks at the places once it has written its own number: one of the two sees the other.
-                    if self.writer.holder.load(Ordering::SeqCst) == 0 {
-                        return place;
-                    }
-                    place.store(0, Ordering::Release);
+                if let Some(place) = self.try_to_read(number) {
+                    return place;
                 }
             }
             if waiting.look(core::ptr::from_ref(self).cast(), &self.writer.holder) {
@@ -263,15 +290,33 @@ impl RwHead {
         }
     }
 
+    /// Whether this one may write now.
+    #[inline(always)]
+    fn try_to_write(&self, number: u64) -> bool {
+        if self.writer.holder.compare_exchange(0, number, Ordering::SeqCst, Ordering::Relaxed).is_err() {
+            return false;
+        }
+        let is_alone = self.readers.iter().all(|place| place.load(Ordering::SeqCst) == 0);
+        if !is_alone {
+            self.writer.holder.store(0, Ordering::Release);
+        }
+        is_alone
+    }
+
     #[inline(always)]
     fn enter_to_write(&self, number: u64) {
+        if !self.try_to_write(number) {
+            self.wait_to_write(number);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn wait_to_write(&self, number: u64) {
         let (mut waiting, mut for_reader) = (Waiting::new(), Waiting::new());
         loop {
-            if self.writer.holder.load(Ordering::Relaxed) == 0 && self.writer.holder.compare_exchange(0, number, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
-                if self.readers.iter().all(|place| place.load(Ordering::SeqCst) == 0) {
-                    return;
-                }
-                self.writer.holder.store(0, Ordering::Release);
+            if self.writer.holder.load(Ordering::Relaxed) == 0 && self.try_to_write(number) {
+                return;
             }
             if waiting.look(core::ptr::from_ref(self).cast(), &self.writer.holder) {
                 self.writer.was_cut.store(true, Ordering::Relaxed);

@@ -92,14 +92,7 @@ impl<T> SpinLock<T> {
     pub fn lock(&self) -> SpinLockGuard<'_, T> {
         let preempt = PreemptGuard::new();
         let entry = held::want(self.address(), give_back);
-        let mut waiting = spin::Waiting::new();
-        // Optimistic check (non-serializing) before LOCK CMPXCHG.
-        while self.head.holder.load(Ordering::Relaxed) != 0 || self.head.holder.compare_exchange_weak(0, entry, Ordering::Acquire, Ordering::Relaxed).is_err() {
-            if waiting.look(self.address(), &self.head.holder) {
-                self.head.was_cut.store(true, Ordering::Relaxed);
-            }
-            core::hint::spin_loop();
-        }
+        spin::take_word(self.address(), &self.head.holder, entry, Some(&self.head.was_cut));
         SpinLockGuard { lock: self, _preempt: preempt, _pd: PhantomData }
     }
 
