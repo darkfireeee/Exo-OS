@@ -11,5 +11,6 @@ crate-type = ["rlib"]
 
 [dependencies]
 virtio-drivers = { version = "0.7.2", default-features = false }
-spin = { workspace = true }
+# That of the kernel: after a fault, it has to know who holds them.
+spin = { package = "exo-spin", path = "../../../libs/exo-spin" }
 log = { workspace = true }

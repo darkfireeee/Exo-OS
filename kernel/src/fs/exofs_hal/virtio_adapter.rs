@@ -12,8 +12,6 @@ use crate::memory::core::{Frame, PageFlags, PhysAddr, VirtAddr, PAGE_SIZE};
 use crate::memory::physical::allocator::{alloc_pages, free_pages};
 use alloc::sync::Arc;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, Ordering};
-use exo_virtio_blk::hal::{install_hal_ops, ExoHalOps};
 use exo_virtio_blk::ExoVirtioBlkDevice;
 use spin::{Mutex, MutexGuard};
 
@@ -100,8 +98,6 @@ pub fn current_global_disk() -> Option<Arc<dyn BlockDevice>> {
 pub fn replace_global_disk(device: Arc<dyn BlockDevice>) {
     *GLOBAL_DISK.lock() = Some(device);
 }
-
-static VIRTIO_HAL_INSTALLED: AtomicBool = AtomicBool::new(false);
 
 fn pages_to_order(pages: usize) -> Option<usize> {
     if pages == 0 {
@@ -229,17 +225,32 @@ pub(crate) unsafe fn kernel_mmio_phys_to_virt(paddr: usize, size: usize) -> Opti
     NonNull::new(virt as *mut u8)
 }
 
-fn install_kernel_hal_once() {
-    if VIRTIO_HAL_INSTALLED
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok()
-    {
-        install_hal_ops(ExoHalOps {
-            dma_alloc: kernel_dma_alloc,
-            dma_dealloc: kernel_dma_dealloc,
-            mmio_phys_to_virt: kernel_mmio_phys_to_virt,
-        });
-    }
+/// What the driver gets from the kernel (`exo_virtio_blk::hal`).
+#[no_mangle]
+extern "Rust" fn exo_virtio_dma_alloc(pages: usize) -> Option<(usize, NonNull<u8>)> {
+    kernel_dma_alloc(pages)
+}
+
+/// # Safety
+/// What `exo_virtio_dma_alloc` has given, and that no device uses any more.
+#[no_mangle]
+unsafe extern "Rust" fn exo_virtio_dma_dealloc(paddr: usize, vaddr: NonNull<u8>, pages: usize) -> bool {
+    // SAFETY: caller's contract.
+    unsafe { kernel_dma_dealloc(paddr, vaddr, pages) }
+}
+
+/// # Safety
+/// The registers of a device that the caller owns.
+#[no_mangle]
+unsafe extern "Rust" fn exo_virtio_mmio(paddr: usize, size: usize) -> Option<NonNull<u8>> {
+    // SAFETY: caller's contract.
+    unsafe { kernel_mmio_phys_to_virt(paddr, size) }
+}
+
+#[no_mangle]
+extern "Rust" fn exo_virtio_phys_of(vaddr: usize) -> Option<usize> {
+    use crate::memory::core::layout::{PHYS_MAP_BASE, PHYS_MAP_END};
+    (PHYS_MAP_BASE.as_u64()..PHYS_MAP_END.as_u64()).contains(&(vaddr as u64)).then(|| vaddr - PHYS_MAP_BASE.as_u64() as usize)
 }
 
 #[inline(always)]
@@ -254,7 +265,6 @@ pub fn open_legacy_pci() -> Option<Arc<dyn BlockDevice>> {
         vdbg(b'X');
         return None;
     };
-    install_kernel_hal_once();
     let adapter = VirtioBlockAdapter::new_legacy_pci(io_base).ok()?;
     vdbg(b'1');
     Some(Arc::new(adapter))

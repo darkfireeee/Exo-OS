@@ -961,8 +961,8 @@ dependencies = [
 name = "exo-virtio-blk"
 version = "0.2.0"
 dependencies = [
+ "exo-spin",
  "log",
- "spin",
  "virtio-drivers",
 ]
 

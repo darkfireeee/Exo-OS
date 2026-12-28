@@ -34,6 +34,7 @@ impl From<VirtioError> for ExoVirtioBlkError {
 
 /// Pages of the largest request: 256 KiB.
 const REGION_PAGES: usize = 64;
+const REGION_BYTES: usize = REGION_PAGES * virtio_drivers::PAGE_SIZE;
 
 enum Backend {
     LegacyPci(VirtIOBlk<ExoHal, LegacyPciTransport>, Region, u16),
@@ -64,6 +65,7 @@ impl ExoVirtioBlkDevice {
                 let new = VirtIOBlk::new(LegacyPciTransport::new(*io_base))?;
                 // The former queue may be in any state, and its end would stop the device: its few pages are lost.
                 core::mem::forget(core::mem::replace(block, new));
+                hal::give_back_shared();
                 Ok(())
             }
             #[cfg(test)]
