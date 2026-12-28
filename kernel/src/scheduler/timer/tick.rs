@@ -117,6 +117,9 @@ pub unsafe fn own_tick(cpu_id: u32, current: *const ThreadControlBlock) -> Rest 
         let _ = crate::exophoenix::ssr::bump_kernel_a_heartbeat();
         crate::security::exonmi::ping();
     }
+    if cpu_id == 0 {
+        crate::exophoenix::golden_mirror::look_at_one_page();
+    }
     // Now and then, at different times: nobody is moved twice in a row.
     const BALANCE_TICKS: u64 = 64;
     let own_ticks = crate::scheduler::stats::per_cpu::ticks(cpu_id as usize);

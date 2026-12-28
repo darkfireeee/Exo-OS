@@ -67,6 +67,23 @@ pub fn halt_cpu() -> ! {
     }
 }
 
+/// What the idle loop and those before it may use of their stack.
+const IDLE_STACK: u64 = 512;
+
+/// Starts the idle loop of this processor again.
+///
+/// # Safety
+/// The idle thread is the current one, and what it did is given up.
+pub unsafe fn restart_idle() -> ! {
+    let stack = smp::percpu::per_cpu(smp::percpu::current_cpu_id() as usize).idle_rsp & !0xF;
+    // SAFETY: caller's contract: nothing below is in use. The address that `call` pushes is never used.
+    unsafe { core::arch::asm!("mov rsp, {}", "call {}", "ud2", in(reg) stack, sym run_scheduler_idle_from_asm, options(noreturn)) }
+}
+
+extern "C" fn run_scheduler_idle_from_asm() -> ! {
+    run_scheduler_idle()
+}
+
 /// End-of-boot idle loop with active scheduler and IRQs.
 ///
 /// To be used after `kernel_init()`: the boot idle TCB is published, run
@@ -74,6 +91,13 @@ pub fn halt_cpu() -> ! {
 /// the CPU. Unlike `halt_cpu()`, this loop keeps interrupts
 /// active and attempts explicit scheduling before each `hlt`.
 pub fn run_scheduler_idle() -> ! {
+    // Where it starts again, if what it does is given up after a fault.
+    // SAFETY: Ring 0, and the area of this processor is its own.
+    unsafe {
+        let here: u64;
+        core::arch::asm!("mov {}, rsp", out(reg) here, options(nomem, nostack, preserves_flags));
+        smp::percpu::per_cpu_mut(smp::percpu::current_cpu_id() as usize).idle_rsp = here - IDLE_STACK;
+    }
     loop {
         // With interrupts off, nothing can be made ready between the search and `hlt`: `sti` only
         // takes effect once `hlt` has started, so the interrupt that tells about it ends `hlt`.

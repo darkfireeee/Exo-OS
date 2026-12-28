@@ -131,6 +131,8 @@ fn handle_fork_like_with_clone(
                     return EINTR;
                 }
             }
+            // The program gets the number next: see `lifecycle::fork::undo`.
+            ctx.parent_thread.being_made.store(0, core::sync::atomic::Ordering::Release);
             result.child_pid.0 as i64
         }
         Err(e) => {

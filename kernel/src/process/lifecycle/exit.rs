@@ -136,6 +136,8 @@ fn give_everything_back(pcb: &ProcessControlBlock) {
 }
 
 fn mark_exit(thread: &mut ProcessThread, pcb: &ProcessControlBlock, exit_status: u32) {
+    // From here on, a fault of the kernel does not begin the end again: see `bury`.
+    thread.end.store(LEAVING, Ordering::Release);
     let ctid = thread.clear_child_tid.swap(0, Ordering::AcqRel);
     if ctid != 0 && ctid < crate::syscall::validation::USER_ADDR_MAX {
         let phys_ctid = crate::syscall::validation::resolve_user_read_u32_and_phys(ctid)
@@ -151,6 +153,7 @@ fn mark_exit(thread: &mut ProcessThread, pcb: &ProcessControlBlock, exit_status:
     // T6-003 FIX: Distinguish thread-exit and process-exit.
     // Only destroy global resources (files, VFS, drivers, VFORK) if this was the last thread.
     let last = pcb.dec_threads() == 0;
+    thread.end.store(if last { LAST } else { NOT_LAST }, Ordering::Release);
     if last {
         pcb.set_exiting();
         if (pcb.flags.load(Ordering::Acquire) & process_flags::GROUP_EXITING) == 0 {
@@ -166,6 +169,39 @@ fn mark_exit(thread: &mut ProcessThread, pcb: &ProcessControlBlock, exit_status:
         }
     }
 
+    say_goodbye(thread, pcb, exit_status, last);
+}
+
+/// Steps of the end of a thread (`ProcessThread::end`).
+const LEAVING: u8 = 1;
+/// The process still counts other threads, or none.
+const NOT_LAST: u8 = 2;
+const LAST: u8 = 3;
+/// Everybody knows.
+const TOLD: u8 = 4;
+
+/// The end of a thread that has met a fault of the kernel while it was ending: what it had left to give back is lost, but its
+/// parent is told.
+pub fn bury(thread: &mut ProcessThread, pcb: &ProcessControlBlock) -> ! {
+    let last = match thread.end.load(Ordering::Acquire) {
+        LEAVING => pcb.dec_threads() == 0,
+        step => step == LAST,
+    };
+    if thread.end.swap(TOLD, Ordering::AcqRel) != TOLD {
+        if last {
+            pcb.set_exiting();
+            if pcb.flags.fetch_or(process_flags::VFORK_DONE, Ordering::AcqRel) & process_flags::GROUP_EXITING == 0 {
+                pcb.exit_code.store(0x8000_0000 | u32::from(Signal::SIGKILL.number()), Ordering::Release);
+            }
+        }
+        say_goodbye(thread, pcb, pcb.exit_code.load(Ordering::Acquire), last);
+    }
+    thread.set_state(TaskState::Dead);
+    deschedule_exited_thread(thread)
+}
+
+/// The thread is dead from now on. If it was the last one, its parent is told.
+fn say_goodbye(thread: &mut ProcessThread, pcb: &ProcessControlBlock, exit_status: u32, last: bool) {
     // Only now: closing a connection waits for `network_server`. A dead thread that sleeps comes back
     // alive, and the scheduler then returned to it for ever, with interrupts off.
     crate::scheduler::timer::sleep::cancel_sleep_timer_for_tcb(&thread.sched_tcb);

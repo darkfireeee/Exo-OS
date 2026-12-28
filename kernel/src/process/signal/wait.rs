@@ -23,7 +23,9 @@ pub struct TemporaryMask<'a> {
 impl<'a> TemporaryMask<'a> {
     pub fn enter(thread: &'a ProcessThread, mask: u64) -> Self {
         let mask = mask & !NON_BLOCKABLE;
-        let before = thread.sched_tcb.signal_mask.swap(mask, Ordering::AcqRel);
+        let before = thread.sched_tcb.signal_mask.load(Ordering::Acquire);
+        thread.mask_before.store(before, Ordering::Release);
+        thread.sched_tcb.signal_mask.store(mask, Ordering::Release);
         sync_pending_after_unblock(thread, mask);
         Self { thread, before }
     }
@@ -38,6 +40,16 @@ impl Drop for TemporaryMask<'_> {
             mask.store(self.before, Ordering::Release);
             sync_pending_after_unblock(self.thread, self.before);
         }
+        self.thread.mask_before.store(NO_SAVED_MASK, Ordering::Release);
+    }
+}
+
+/// Gives back the mask of a thread, if what it did with another one was given up after a fault of the kernel.
+pub fn undo_temporary_mask(thread: &ProcessThread) {
+    let before = thread.mask_before.swap(NO_SAVED_MASK, Ordering::AcqRel);
+    if before != NO_SAVED_MASK {
+        thread.sched_tcb.signal_mask.store(before, Ordering::Release);
+        sync_pending_after_unblock(thread, before);
     }
 }
 

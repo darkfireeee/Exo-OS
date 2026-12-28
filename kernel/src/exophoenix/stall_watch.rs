@@ -9,8 +9,7 @@
 //! `STALL_TICKS` ticks, without a system call, a context switch, a piece of a long call or a return to user mode.
 //!
 //! Either way the interrupt returns into [`stalled_entry`] on the stuck task's own stack, where
-//! the usual policy applies: kill the task, or halt with a reason (see `task_kill`). With
-//! interrupts on, a task that cannot be killed is reported and left alone, as it may still finish.
+//! this work is given up as after a fault (see `recovery`).
 
 use crate::arch::x86_64::apic::{ipi, local_apic};
 use crate::arch::x86_64::cpu::tsc;
@@ -18,15 +17,21 @@ use crate::arch::x86_64::exceptions::ExceptionFrame;
 use crate::arch::x86_64::smp::{init::smp_cpu_count, kernel_lock, percpu};
 use crate::arch::x86_64::terminal::debug_write;
 use crate::arch::x86_64::halt_cpu;
-use crate::exophoenix::task_kill;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use crate::arch::x86_64::exceptions::landing::Landing;
+use crate::exophoenix::{recovery, task_kill};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use spin::Mutex;
 
-/// A whole system call runs with interrupts off, so the threshold must exceed the longest one.
-/// 10 s is also the threshold of the Linux hard lockup detector.
-const STALL_MS: u64 = 10_000;
+/// Long system calls make room every 2 ms (`scheduler/core/switch/room.rs`): a processor that gives no sign for that long is
+/// stuck, or was stopped from outside, with its virtual machine. So it is asked twice: the first NMI only shows that it
+/// runs. If it is still in the same piece of work after as long again, this work is given up.
+const STALL_MS: u64 = 500;
+/// While it waits for a disk, that may have to start.
+const DEVICE_MS: u64 = 10_000;
+/// A task with its interrupts on is only looked at by the clock of its processor.
+const LOOP_MS: u64 = 3_000;
 /// The same delay in scheduler ticks.
-const STALL_TICKS: u32 = (STALL_MS * 1_000 / local_apic::SCHEDULER_TICK_US) as u32;
+const STALL_TICKS: u32 = (LOOP_MS * 1_000 / local_apic::SCHEDULER_TICK_US) as u32;
 
 const DEADLOCK: u64 = 0;
 const KERNEL_LOOP: u64 = 1;
@@ -35,6 +40,24 @@ const NOBODY: u32 = u32::MAX;
 static ENABLED: AtomicBool = AtomicBool::new(false);
 /// The processor that the NMI on its way is for.
 static NMI_TARGET: AtomicU32 = AtomicU32::new(NOBODY);
+/// The piece of work that was asked about, plus one, and whether it was asked twice.
+static ASKED: AtomicU64 = AtomicU64::new(0);
+static IS_SECOND: AtomicBool = AtomicBool::new(false);
+static WAITS_FOR_A_DEVICE: [AtomicBool; percpu::MAX_CPUS] = [const { AtomicBool::new(false) }; percpu::MAX_CPUS];
+
+/// Runs a request to a disk: it may take longer than anything else.
+pub fn waiting_for_a_device<T>(request: impl FnOnce() -> T) -> T {
+    let here = &WAITS_FOR_A_DEVICE[percpu::current_cpu_id() as usize];
+    let former = here.swap(true, Ordering::Relaxed);
+    let result = request();
+    here.store(former, Ordering::Relaxed);
+    result
+}
+
+/// What was given up may have been waiting.
+pub fn no_longer_waiting() {
+    WAITS_FOR_A_DEVICE[percpu::current_cpu_id() as usize].store(false, Ordering::Relaxed);
+}
 static KERNEL_STAY: [Mutex<KernelStay>; percpu::MAX_CPUS] = [const { Mutex::new(KernelStay::new()) }; percpu::MAX_CPUS];
 
 /// What changes as soon as a processor does something else than one endless piece of kernel code.
@@ -104,6 +127,12 @@ pub fn check_owner(since: u64) {
         return;
     }
     if let Some(cpu) = kernel_lock::who_is_inside() {
+        let is_for_a_device = WAITS_FOR_A_DEVICE[cpu as usize].load(Ordering::Relaxed);
+        if is_for_a_device && kernel_lock::silence(since) < tsc::tsc_ms_to_cycles(DEVICE_MS) {
+            return;
+        }
+        let work = u64::from(kernel_lock::stay()) + 1;
+        IS_SECOND.store(ASKED.swap(work, Ordering::AcqRel) == work, Ordering::Release);
         // The next one, if this is not enough, in `STALL_MS`.
         kernel_lock::sign_of_life();
         NMI_TARGET.store(cpu, Ordering::Release);
@@ -117,8 +146,8 @@ pub fn handle_nmi(frame: &mut ExceptionFrame) -> bool {
     if NMI_TARGET.compare_exchange(me, NOBODY, Ordering::AcqRel, Ordering::Relaxed).is_err() {
         return false;
     }
-    // It may have left the kernel in the meantime.
-    if frame.from_kernel() && (kernel_lock::owner() == Some(me) || kernel_lock::is_sharing(me)) {
+    // It runs. It may have left the kernel in the meantime.
+    if IS_SECOND.load(Ordering::Acquire) && frame.from_kernel() && (kernel_lock::owner() == Some(me) || kernel_lock::is_sharing(me)) {
         return_into_stalled_entry(frame, DEADLOCK);
     }
     true
@@ -134,15 +163,12 @@ pub fn on_tick(cpu: u32, frame: &mut ExceptionFrame) {
     if !KERNEL_STAY[cpu as usize].lock().too_long(work) {
         return;
     }
-    match task_kill::can_kill_current() {
-        Ok(()) => return_into_stalled_entry(frame, KERNEL_LOOP),
-        Err(reason) => task_kill::report_left_alone(cause(KERNEL_LOOP), frame.rip, reason),
-    }
+    return_into_stalled_entry(frame, KERNEL_LOOP);
 }
 
 /// Makes the interrupt return into [`stalled_entry`] instead of the stuck code.
 ///
-/// Killing the task from the handler would leave NMIs blocked and the interrupt stack in use. The
+/// Giving up its work from the handler would leave NMIs blocked and the interrupt stack in use. The
 /// task's own stack is free to use: the kernel has no red zone. It is aligned as after a `call`,
 /// and interrupts stay off (only reserved bit 1 of RFLAGS is set).
 fn return_into_stalled_entry(frame: &mut ExceptionFrame, kind: u64) {
@@ -162,7 +188,9 @@ fn cause(kind: u64) -> &'static str {
 }
 
 extern "C" fn stalled_entry(rip: u64, kind: u64) -> ! {
-    task_kill::kill_faulting_task(cause(kind), rip);
+    // SAFETY: interrupts are off, and the stuck code does not come back. What it has interrupted is where it was.
+    let reason = unsafe { recovery::give_up(cause(kind), rip, Landing::current()) };
+    task_kill::report_halt(cause(kind), rip, reason);
     ipi::broadcast_ipi_panic();
     halt_cpu()
 }

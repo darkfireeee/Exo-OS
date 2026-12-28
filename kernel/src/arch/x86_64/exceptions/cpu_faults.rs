@@ -164,6 +164,14 @@ pub unsafe extern "C" fn do_double_fault(frame: *mut ExceptionFrame) {
     );
     df_debug_write(b"\n");
 
+    // The stack of the thread was full, or its register had a wrong address. It is as good as new from its top.
+    // SAFETY: interrupts are off. This handler has its own stack, that nothing needs once it is left.
+    let reason = unsafe {
+        let landing = super::landing::Landing::current().and_then(|own| own.former());
+        crate::exophoenix::recovery::give_up("#DF kernel", if frame.is_null() { 0 } else { (*frame).rip }, landing)
+    };
+    crate::exophoenix::task_kill::report_halt("#DF kernel", 0, reason);
+
     // NO-ALLOC RULE: this function cannot perform any allocation
     // It can only halt the CPU
     // SAFETY: unrecoverable situation — immediate halt

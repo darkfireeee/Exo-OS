@@ -123,6 +123,8 @@ pub fn dispatch(frame: &mut SyscallFrame) {
         finish(frame, nr);
         return;
     }
+    // What it was about to do was not done, and nobody tells how far the rest is until it says so itself.
+    crate::syscall::progress::forget(frame);
     if let Some(result) = try_fork(frame) {
         frame.rax = result as u64;
         finish_fork(frame);

@@ -49,6 +49,7 @@ pub mod fs_bridge;
 pub mod net_bridge;
 pub mod server_window;
 pub mod numbers;
+pub mod progress;
 pub mod table;
 pub mod together;
 pub mod validation;

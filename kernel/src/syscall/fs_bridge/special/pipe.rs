@@ -35,6 +35,7 @@ pub fn read_pipe_to_user(
     if count == 0 {
         return Ok(0);
     }
+    crate::syscall::progress::begin();
     loop {
         let gen = io_wait_gen();
         let size = byte_queue::read_to_user(&blob_id, buf_ptr, count, true)?;
@@ -68,6 +69,7 @@ pub fn write_pipe_bytes(
     nonblock: bool,
     pid: u32,
 ) -> Result<i64, FsBridgeError> {
+    crate::syscall::progress::begin();
     loop {
         let gen = io_wait_gen();
         if OBJECT_TABLE.readable_count_for(&blob_id) == 0 {

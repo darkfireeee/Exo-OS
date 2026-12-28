@@ -126,6 +126,14 @@ impl PerCpuRunQueue {
         true
     }
 
+    /// Forgets all those who wait, whatever state the lists are in: the caller puts them back.
+    pub(super) fn empty(&mut self) {
+        self.rt.empty();
+        self.cfs.tasks.clear();
+        self.cfs.woken = None;
+        self.nr_running.store(0, Ordering::Relaxed);
+    }
+
     /// Removes a specific thread from queue (migration, death signal).
     pub fn remove(&mut self, tcb: NonNull<ThreadControlBlock>) -> bool {
         // SAFETY: tcb is a valid NonNull, preemption disabled (invariant).

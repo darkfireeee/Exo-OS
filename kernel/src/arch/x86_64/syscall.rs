@@ -72,8 +72,8 @@ pub struct SyscallFrame {
     /// Otherwise IRETQ, and the two registers below: a signal can come anywhere in a program, whose
     /// registers must all be as before when its handler returns.
     pub keeps_all: u64,
-    pub kept_r11: u64, // offset 136 — not set if `keeps_all` is zero
-    pub kept_rcx: u64, // offset 144 — same
+    pub kept_r11: u64, // offset 136 — if `keeps_all` is zero, how far the call is (`syscall/progress.rs`)
+    pub kept_rcx: u64, // offset 144 — if `keeps_all` is zero, `WHOLE` or `OVER`
 }
 
 impl SyscallFrame {
@@ -82,10 +82,31 @@ impl SyscallFrame {
         if self.keeps_all != 0 { (self.kept_rcx, self.kept_r11) } else { (self.rcx, self.r11) }
     }
 
+    /// `rax` is the result from now on: what comes next is not the call any more.
+    #[inline(always)]
+    pub fn set_over(&mut self) {
+        if self.keeps_all == 0 {
+            self.kept_rcx = OVER;
+        }
+    }
+
+    /// All registers of the program are there. Not if a fault has come while they were stored.
+    pub fn is_whole(&self) -> bool {
+        self.keeps_all != 0 || matches!(self.kept_rcx, WHOLE | OVER)
+    }
+
+    pub fn is_over(&self) -> bool {
+        self.keeps_all != 0 || self.kept_rcx == OVER
+    }
+
     pub fn keep_rcx_r11(&mut self, rcx: u64, r11: u64) {
         (self.keeps_all, self.kept_rcx, self.kept_r11) = (1, rcx, r11);
     }
 }
+
+/// In `kept_rcx`: all registers are there, then the result as well.
+const WHOLE: u64 = 1;
+const OVER: u64 = 2;
 
 const FULL_RETURN_OFFSETS: (usize, usize, usize) = (
     core::mem::offset_of!(SyscallFrame, keeps_all),
@@ -198,7 +219,8 @@ core::arch::global_asm!(
     // ── 4. Build SyscallFrame on kernel stack ───────────────────────────────────
     // Push order: first → high address, last → low address = [rsp]
     // MUST match SyscallFrame field order exactly
-    "sub   rsp, 16",             // [rsp+136] kept_r11, kept_rcx: set with keeps_all
+    "push  0",                   // [rsp+144] kept_rcx: the frame is not whole
+    "push  0",                   // [rsp+136] kept_r11: nobody knows how far the call is
     "push  0",                   // [rsp+128] keeps_all
     "push  rcx",                 // [rsp+120] return RIP (SYSCALL saves in rcx)
     "push  r11",                 // [rsp+112] userspace RFLAGS (SYSCALL saves in r11)
@@ -216,6 +238,7 @@ core::arch::global_asm!(
     "push  r8",                  // [rsp+ 16] arg5
     "push  r9",                  // [rsp+  8] arg6
     "push  rax",                 // [rsp+  0] syscall number (frame.rax)
+    "mov   qword ptr [rsp + 144], {whole}",
     // ── 5. Save frame pointer in rbx (callee-saved) ───────────────────────────
     // rbx is callee-saved: syscall_rust_handler will preserve it.
     // Value saved on frame (frame.rbx) is already on stack at [rsp+96].
@@ -226,6 +249,8 @@ core::arch::global_asm!(
     // ── 7. Call Rust handler with SyscallFrame* as first argument ───────────────
     "mov   rdi, rbx",
     "call  syscall_rust_handler",
+    ".global syscall_exit_asm",
+    "syscall_exit_asm:",
     // ── 8. Restore rsp to frame start (undoes possible alignment) ───────────────
     // rbx is preserved by syscall_rust_handler (callee-saved ABI)
     "mov   rsp, rbx",
@@ -315,6 +340,7 @@ core::arch::global_asm!(
     "iretq",
     ".size syscall_entry_asm, . - syscall_entry_asm",
     ".section .text",
+    whole = const WHOLE,
     user_cs = const SYSRETQ_USER_CS64,
     user_ds = const SYSRETQ_USER_DS,
     safe_rsp = const SYSRETQ_SAFE_RSP,
@@ -423,6 +449,11 @@ pub unsafe extern "C" fn syscall_rust_handler(frame: *mut SyscallFrame) {
     // valid pointer from ASM. Lifetime is bounded to this stackframe.
     crate::syscall::dispatch::dispatch(frame);
 
+    prepare_return(frame);
+}
+
+/// The last look at the registers of a program before `syscall_exit_asm`. The kernel is given back.
+pub fn prepare_return(frame: &mut SyscallFrame) {
     // ── ARCH-SYSRET (V-35): return address verification ────────────────────
     // Non-canonical addresses are left to ASM, which switches to IRETQ
     // to avoid CVE-2012-0217 Ring 0 #GP. Canonical addresses outside user

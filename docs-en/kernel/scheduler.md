@@ -44,7 +44,9 @@ Defined in `kernel/src/scheduler/core/task.rs` as `#[repr(C, align(64))]`, **exa
 | `[24]` | `sched_state: AtomicU64` | ISR-safe compact bitfield (see below) |
 | `[56]` | `cr3_phys` | Hardcoded in `asm/switch_asm.s` (KPTI switch) |
 | `[92]` | `pid` | Direct `u32` process ID field |
-| `[156]` | held kernel locks (`u32`) | `sync/held.rs`; read by ExoPhoenix before killing a faulting task |
+| `[40]` | `held_end` | End of its list of locks while it does not run (`sync/held.rs`), for the recovery after a fault |
+| `[104]` | `landing` | Where to go back if its work is given up, while it does not run |
+| `[112]` | `faults` | Faults of the kernel while it worked for this thread: how many in a row, and when |
 | `[232]` | `fpu_state_ptr` | Read by ExoPhoenix |
 | `[240]` | `rq_next` | Intrusive run-queue link (under run-queue spinlock) |
 | `[248]` | `rq_prev` | Intrusive run-queue link (under run-queue spinlock) |

@@ -133,6 +133,30 @@ pub enum ForkError {
     UnsupportedFlag,
 }
 
+/// What a `fork` has left when a fault of the kernel has stopped it.
+pub enum Half {
+    /// Nobody can see anything of it: it can be made again.
+    Nothing,
+    /// The child runs already.
+    Child(Pid),
+}
+
+/// After a fault of the kernel in the middle of a `fork`. A child that has never run goes away.
+///
+/// The processor must be alone in the kernel.
+pub fn undo(parent: &ProcessThread) -> Half {
+    let child = Pid(parent.being_made.swap(0, Ordering::AcqRel));
+    let Some(pcb) = PROCESS_REGISTRY.find_by_pid(child).filter(|pcb| child.0 != 0 && pcb.ppid() == parent.pid) else { return Half::Nothing };
+    // SAFETY: a process of the registry has its first thread for as long as it is there.
+    if unsafe { pcb.main_thread_ptr().as_ref() }.is_some_and(|thread| thread.sched_tcb.is_queued() || thread.sched_tcb.switch_count != 0) {
+        return Half::Child(child);
+    }
+    pcb.ppid.store(Pid::NOBODY.0, Ordering::Release);
+    pcb.set_state(ProcessState::Zombie);
+    crate::process::lifecycle::reap::thread_has_ended(child, Tid::INVALID, false);
+    Half::Nothing
+}
+
 fn rollback_child_allocations(cloned_as: &ClonedAddressSpace, pid_raw: u32, tid_raw: u32) {
     rollback_child_process_resources(cloned_as, pid_raw);
     TID_ALLOCATOR.free(tid_raw);
@@ -657,6 +681,7 @@ pub fn do_fork(ctx: &ForkContext<'_>) -> Result<ForkResult, ForkError> {
     fork_debug_parent(b"fork_dbg: after_child_setup", parent, parent_pcb);
 
     parent_pcb.flags.fetch_or(process_flags::HAS_MADE_CHILDREN, Ordering::Release);
+    parent.being_made.store(child_pid.0, Ordering::Release);
     // 5. Insert child into registry.
     // NOTE: If insert fails, child_pcb drop calls `cleanup_all_threads()`
     // which already frees `child_thread_ptr` and `child_tid_raw`.

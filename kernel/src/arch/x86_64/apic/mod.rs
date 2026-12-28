@@ -99,6 +99,21 @@ pub fn is_x2apic() -> bool {
     apic_mode() == ApicMode::X2Apic
 }
 
+/// Acknowledges the interrupts that this processor has begun to deal with, whichever they are: the handler that had to do it
+/// was given up.
+pub fn end_all_in_service() {
+    /// Eight registers, one bit for each vector.
+    const IN_SERVICE: u32 = 0x100;
+    let is_one_there = || (0..8).any(|i| local_apic::lapic_read(IN_SERVICE + i * 0x10) != 0);
+    // Handlers run with interrupts off: there is one, or none.
+    for _ in 0..8 {
+        if !is_one_there() {
+            return;
+        }
+        eoi();
+    }
+}
+
 /// EOI with automatic xAPIC/x2APIC dispatch
 #[inline(always)]
 pub fn eoi() {

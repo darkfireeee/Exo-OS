@@ -9,6 +9,7 @@ use spin::Mutex;
 
 use crate::fs::exofs::core::BlobId;
 use crate::syscall::fs_bridge::FsBridgeError;
+use crate::syscall::progress;
 
 use super::pseudo_blob::KernelFdKind;
 use crate::security::shares::{Account, Kind};
@@ -96,6 +97,7 @@ impl Queues {
             return Err(FsBridgeError::NoMemory);
         }
         queue.extend(&bytes[..size]);
+        progress::moved(size);
         Ok(size)
     }
 
@@ -113,6 +115,7 @@ impl Queues {
         let taken = take(&first[..in_first], &second[..size - in_first])?;
         if consume {
             queue.drain(..size);
+            progress::moved(size);
             account.give_back(Kind::WaitingBytes, size);
             if queue.is_empty() && queue.capacity() > KEPT {
                 *queue = VecDeque::new();

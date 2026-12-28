@@ -2,7 +2,7 @@
 
 ExoPhoenix is how Exo-OS survives faults of its own kernel. The kernel keeps its state in a 64 KiB physical **Shared Status Region (SSR v7)**, freezes its other processors when it has to, checks its code and repairs it from an IOMMU-excluded **Golden RAM Mirror**, and restarts its servers in bounded time, in three recovery strata.
 
-> **One kernel, not two.** The design has a **Kernel A** that works and a **Kernel B** that watches it and takes over, and these names are still those of the memory map and of the states below. Kernel B does not run: the code that was meant for it was never called, and was removed. What is described here is done by the kernel that runs, for itself. When it cannot go on (a fault while a lock is held, in an interrupt, in PID 1), it stops and says why. A second kernel is the next step (`PHX-05` in [`CORRECTIONS-REGISTRE.md`](../../docs/CORRECTIONS-REGISTRE.md)).
+> **One kernel, not two.** The design has a **Kernel A** that works and a **Kernel B** that watches it and takes over, and these names are still those of the memory map and of the states below. Kernel B does not run: the code that was meant for it was never called, and was removed. What is described here is done by the kernel that runs, for itself. When it cannot go on (a second fault during a recovery, code that cannot be repaired), it stops and says why. A second kernel is the next step (`PHX-05` in [`CORRECTIONS-REGISTRE.md`](../../docs/CORRECTIONS-REGISTRE.md)).
 
 > **Clarification:** ExoPhoenix is implemented in `kernel/src/exophoenix/` and `libs/exo-phoenix-ssr/`. The logical Stratum 1 (hardware DPL 3) `servers/exo_shield/` service is a separate component (see [ExoShield](./exoshield.md)).
 >
@@ -26,8 +26,9 @@ kernel/src/exophoenix/
 ├── isolate.rs          # Core isolation and DMA quiescence
 ├── forge.rs            # Kernel A verification and reconstruction orchestration
 ├── golden_mirror.rs    # RO Golden RAM Mirror (<= 8 MiB) & CR0.WP=0 physical self-healing
-├── stall_watch.rs      # NMI to a processor stuck in the kernel for 10 s
-├── task_kill.rs        # Real Ring 0 fault: kill the faulting task, or halt with an explicit reason
+├── stall_watch.rs      # NMI to a processor that is stuck in the kernel
+├── recovery.rs         # Real Ring 0 fault: give up the work under way, and go on
+├── task_kill.rs        # The end of a program that nothing else helps, and the reason of a halt
 ├── resurrection.rs     # Controlled-test recovery landing pads (#UD) & hardware #NMI (IST_NMI)
 └── fault_inject/     # Gated by #[cfg(feature = "phoenix-fault-injection")] (excluded in pure builds)
 ```
@@ -137,17 +138,33 @@ To avoid synchronous ExoFS disk I/O and decryption on the switch hot path (under
 
 ## 5. Exception Recovery, `#NMI` & Post-Restore Reseed
 
-- **Ring 0 fault survival (`task_kill.rs`)**: on `#DE`, `#OF`, `#BR`, `#UD`, `#NP`, `#SS`, `#GP`, `#PF`, `#MF`, `#AC`, `#XM` or a Rust `panic!`, the kernel kills the current process (`SIGKILL` status) and keeps running. A killed system server is restarted by `init_server`.
-  - It halts instead, and prints why, when the fault hits an interrupt handler, a kernel thread, PID 1, a task already dying, or **a task holding a kernel lock** (nothing would ever release it).
-  - Held locks are counted per task (`scheduler/sync/held.rs`, TCB offset `156`): the kernel's `spin` dependency is `libs/exo-spin`, which reports every acquisition and release. `SpinLock` and the run queue are covered by the preemption counter.
-  - The fault may come from corrupted kernel code. Before any other task runs, `.text` and `.rodata` are compared with the golden mirror and repaired (`golden_mirror::repair_after_fault()`). If the mirror itself is damaged, the kernel halts: a damaged reference is never copied over live code.
-  - Limits: what the task owned is leaked, corruption that never faults is only found at the next switch, `SeqLock` writers and `Once` initialisers are not counted, and `#CP`, `#TS`, `#DB`, `#VE`, `#DF`, `#MC` always halt.
-  - Evidence: `scripts/qemu/run_phoenix_pure_injection.py` on the unmodified `pure` image (QEMU TCG only).
+- **Ring 0 fault survival (`recovery.rs`)**: on `#DE`, `#OF`, `#BR`, `#UD`, `#NP`, `#SS`, `#GP`, `#PF`, `#MF`, `#AC`, `#XM`, `#DF` or a Rust `panic!`, the kernel gives up the piece of work that it was doing, and everything else goes on:
+
+  | The kernel worked for | What happens |
+  |---|---|
+  | a system call that can be made twice without harm (`stat`, `fsync`, `munmap`...) or that was about to wait | the program makes it again, and never knows |
+  | any other system call | it fails with `EIO` |
+  | a system call whose result was there already | the program gets it |
+  | an interrupt, or an exception | the processor goes back to what was interrupted |
+  | a thread of the kernel, or a processor with nothing to do | it starts again from its beginning |
+  | `execve`, or a program whose registers were not all stored yet | the program is ended: nothing says how it could go on |
+  | a program that was ending | its parent is told, what it had left to give back is lost |
+
+  A program that brings the kernel to a fault four times in a row, less than a second apart, is ended. PID 1 never is.
+- **What makes this possible**
+  - *Locks* (`scheduler/sync/held.rs`). Each thread has the list of its locks in its record, out of reach of a stack that overflows. A lock is written down before it is taken, and once taken it holds the address of its entry (`libs/exo-spin`, `SpinLock`): whether a thread has it can be told between any two instructions. The places in the lines of those who wait are in the same list.
+  - *The way back* (`exceptions/landing.rs`). Each interrupt and each exception leaves a `Landing`: what the processor had when it came. The registers of a system call are always at the top of the stack, and say when they are complete.
+  - *The queues of threads* are made again from the threads themselves (`runqueue/again.rs`), and a change of thread that was under way is undone (`switch::undo_switch`).
+  - *The door of the kernel* (`kernel_lock::settle`). A processor writes down what it is about to do there, so that it can be finished for it.
+- **Damaged code** is repaired from the golden mirror before anybody runs it again. A hash for each page tells which one is right, the code or its copy; if neither is, the kernel halts. The clock of the first processor also compares one page each millisecond: damage is found within a second, even if it never brings a fault.
+- **The kernel halts**, and says why, if a second fault comes during the recovery, if a thread meets twelve of them in a row, if code cannot be repaired, and on `#CP`, `#TS`, `#DB`, `#VE` and `#MC`.
+- **Limits**: a few pages of memory may be lost each time. Data that a lock protects, other than the queues of threads, are taken as they are: a fault in the middle of a change can leave them wrong.
+- **Evidence**: `scripts/qemu/run_phoenix_pure_injection.py` (chosen faults) and `scripts/qemu/run_fault_campaign.py` (faults at random, the same on Linux), both on the image that is delivered (QEMU TCG only).
 - **Controlled resurrection test (`resurrection.rs`)**: `recover_kernel_a()` and its landing pad exist only in `EXOPHOENIX_RESCUE_TEST=1` builds. The landing pad halts the CPU: it does not restart Kernel A.
-- **Deadlock with interrupts off (`stall_watch.rs`)**: one processor at a time is alone in the kernel (`arch/x86_64/smp/kernel_lock.rs`), and the others soon wait for it. When one of them has seen no sign of life from the owner for 10 s (no entry into the kernel, no timer tick), it sends it an NMI, which `cli` does not mask. The NMI returns into `stalled_entry()` on the stuck task's own stack, and `task_kill` applies: the task is killed, or the kernel halts if it holds a lock.
-  - A whole system call runs with interrupts off, so the threshold must exceed the longest one. Longest silence measured under TCG: 63 ms during 2 MB reads and copies, 214 ms during a switch.
-  - Limit: no watch on a single-CPU machine (the boot log says so).
-- **Kernel loop with interrupts on (`stall_watch.rs`)**: the timer of the processor still runs. When it finds the same task in the kernel for 10 s, without a system call, a context switch or a return to user mode, the timer interrupt returns into `stalled_entry()` too. This works on a single CPU. A task that cannot be killed (kernel lock held, kernel thread) is reported once and left alone, since it may still finish; until then the system stays stuck.
+- **A processor that is stuck (`stall_watch.rs`)**
+  - *Interrupts off.* The others soon wait for it to leave the kernel. After 500 ms without a sign of life, the first of them sends it an NMI, which `cli` does not mask: it only shows that the processor runs, and was not stopped with its virtual machine. If it is still in the same piece of work after as long again, a second NMI returns into `stalled_entry()`, and this work is given up as above. While it waits for a disk, it has 10 s. Long system calls make room every 2 ms, so they never come close.
+  - *Interrupts on.* Its own timer sees that the same task has been in the kernel for 3 s without any progress.
+  - Limit: on a machine with a single processor, nobody notices the first case (the boot log says so).
 - **Hardware `#NMI` (`IST_NMI`)**: `do_nmi()` executes on a dedicated TSS `IST_NMI` stack.
 - **Fault injection isolation**: `fault_inject/` and runtime landing-pad arming helpers are strictly gated behind `#[cfg(feature = "phoenix-fault-injection")]` — never compiled into default, `make release`, or `EXO_PROFILE=pure` binaries.
 - **Post-restore crypto reseed (`PHOENIX_WAKE_ENTROPY`)**: `servers/crypto_server/src/dispatch.rs` implements the `PHOENIX_WAKE_ENTROPY` handler, gated on Ring 0-minted `IPC_SEND | IPC_MANAGE` capabilities and `sender_pid == 0`. Ring 3 spoofing attempts are rejected with `CRYPTO_ERR_CAP` and audited in `ExoLedger`.

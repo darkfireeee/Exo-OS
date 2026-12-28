@@ -165,12 +165,27 @@ struct Strate1MirrorEntry {
     bytes: Vec<u8>,
 }
 
+type PageHash = [u8; 32];
+const PAGE: usize = 4096;
+
+/// Empty without memory: the section then has no copy that can be trusted.
+fn hash_pages(bytes: &[u8]) -> Vec<PageHash> {
+    let mut out = Vec::new();
+    if out.try_reserve_exact(bytes.len().div_ceil(PAGE)).is_ok() {
+        out.extend(bytes.chunks(PAGE).map(blake3_hash));
+    }
+    out
+}
+
 struct GoldenMirrorState {
     initialized: bool,
     kernel_a_text_mirror: Vec<u8>,
     kernel_a_text_hash: [u8; 32],
     kernel_a_rodata_mirror: Vec<u8>,
     kernel_a_rodata_hash: [u8; 32],
+    /// The hash of each page of both.
+    text_pages: Vec<PageHash>,
+    rodata_pages: Vec<PageHash>,
     sentinel_expected_hash: [u8; 32],
     strate1_entries: Vec<Strate1MirrorEntry>,
     total_bytes: usize,
@@ -184,6 +199,8 @@ impl GoldenMirrorState {
             kernel_a_text_hash: [0u8; 32],
             kernel_a_rodata_mirror: Vec::new(),
             kernel_a_rodata_hash: [0u8; 32],
+            text_pages: Vec::new(),
+            rodata_pages: Vec::new(),
             sentinel_expected_hash: [0u8; 32],
             strate1_entries: Vec::new(),
             total_bytes: 0,
@@ -249,6 +266,7 @@ pub fn init_golden_mirror() {
                 if copy.try_reserve_exact(text_len).is_ok() {
                     copy.extend_from_slice(live_text);
                     guard.kernel_a_text_hash = blake3_hash(&copy);
+                    guard.text_pages = hash_pages(&copy);
                     total = total.saturating_add(copy.len());
                     guard.kernel_a_text_mirror = copy;
                 }
@@ -263,6 +281,7 @@ pub fn init_golden_mirror() {
                 if copy.try_reserve_exact(rodata_len).is_ok() {
                     copy.extend_from_slice(live_rodata);
                     guard.kernel_a_rodata_hash = blake3_hash(&copy);
+                    guard.rodata_pages = hash_pages(&copy);
                     total = total.saturating_add(copy.len());
                     guard.kernel_a_rodata_mirror = copy;
                 }
@@ -548,27 +567,82 @@ pub fn heal_kernel_a_from_mirror() -> Result<HealReport, &'static str> {
 /// Repairs live `.text` and `.rodata` after a Ring 0 fault. Returns the number of bytes rewritten.
 ///
 /// Most faults are plain bugs, so the live sections are first compared with the mirror, which is
-/// far cheaper than hashing. The full BLAKE3 check runs only when they differ. An error means the
-/// kernel code is damaged and cannot be repaired.
+/// far cheaper than hashing. The hash of a page only decides which one is right where they differ:
+/// the mirror may be the one that was damaged. An error means that both are.
 ///
 /// Never seals the mirror: the live sections cannot be trusted at this point.
 pub fn repair_after_fault() -> Result<usize, &'static str> {
-    {
-        // A switch running on another CPU holds this lock and repairs the sections itself.
-        let Some(guard) = GOLDEN_MIRROR.try_lock() else {
-            return Ok(0);
-        };
-        let intact = |(ptr, len): (*mut u8, usize), mirror: &[u8]| {
-            // SAFETY: linker-delimited, resident and identity-mapped kernel section.
-            mirror.is_empty() || unsafe { core::slice::from_raw_parts(ptr as *const u8, len) } == mirror
-        };
-        if intact(live_text_region(), &guard.kernel_a_text_mirror)
-            && intact(live_rodata_region(), &guard.kernel_a_rodata_mirror)
-        {
-            return Ok(0);
+    // A switch running on another CPU holds this lock and repairs the sections itself.
+    let Some(mut guard) = GOLDEN_MIRROR.try_lock() else { return Ok(0) };
+    let GoldenMirrorState { kernel_a_text_mirror, kernel_a_rodata_mirror, text_pages, rodata_pages, .. } = &mut *guard;
+    let mut repaired = 0;
+    for (live, mirror, pages) in [(live_text_region(), kernel_a_text_mirror, text_pages), (live_rodata_region(), kernel_a_rodata_mirror, rodata_pages)] {
+        // SAFETY: linker-delimited, resident and identity-mapped kernel section.
+        repaired += unsafe { agree(live, mirror, pages)? };
+    }
+    Ok(repaired)
+}
+
+/// Makes a section and its copy the same again. Returns how many bytes of the section have changed.
+///
+/// # Safety
+/// `live` is a resident section, that nobody else writes.
+unsafe fn agree(live: (*mut u8, usize), mirror: &mut [u8], hashes: &[PageHash]) -> Result<usize, &'static str> {
+    if mirror.is_empty() {
+        return Ok(0);
+    }
+    if live.1 != mirror.len() {
+        return Err("kernel_section_len_mismatch");
+    }
+    let mut repaired = 0;
+    for (i, copy) in mirror.chunks_mut(PAGE).enumerate() {
+        // SAFETY: caller's contract: inside the section. The borrow ends before the page is written.
+        let (at, page) = unsafe { (live.0.add(i * PAGE), core::slice::from_raw_parts(live.0.add(i * PAGE) as *const u8, copy.len())) };
+        if page == copy {
+            continue;
+        }
+        let expected = hashes.get(i).ok_or("golden_mirror_without_hashes")?;
+        if blake3_hash(page) == *expected {
+            copy.copy_from_slice(page);
+        } else if blake3_hash(copy) == *expected {
+            // SAFETY: caller's contract.
+            repaired += unsafe { heal_section_bytes(at, copy) }.0;
+        } else {
+            return Err("golden_mirror_section_corrupted");
         }
     }
-    heal_kernel_a_from_mirror().map(|report| report.bytes_healed)
+    Ok(repaired)
+}
+
+/// Compares a page of the code with its copy, the next one each time, and repairs what differs: code that was damaged can
+/// do harm for long before it brings a fault. For the clock of the first processor.
+pub fn look_at_one_page() {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let is_sound = {
+        let Some(guard) = GOLDEN_MIRROR.try_lock() else { return };
+        let mut at = NEXT.load(Ordering::Relaxed);
+        NEXT.store(at + 1, Ordering::Relaxed);
+        let sections = [(live_text_region(), &guard.kernel_a_text_mirror), (live_rodata_region(), &guard.kernel_a_rodata_mirror)];
+        let pages = sections.map(|(_, mirror)| mirror.len().div_ceil(PAGE));
+        if pages == [0, 0] {
+            return;
+        }
+        at %= pages[0] + pages[1];
+        let ((start, len), mirror, page) = if at < pages[0] { (sections[0].0, sections[0].1, at) } else { (sections[1].0, sections[1].1, at - pages[0]) };
+        // SAFETY: linker-delimited, resident and identity-mapped kernel section.
+        let section = unsafe { core::slice::from_raw_parts(start as *const u8, len) };
+        section.chunks(PAGE).nth(page) == mirror.chunks(PAGE).nth(page)
+    };
+    if is_sound {
+        return;
+    }
+    let result = repair_after_fault();
+    crate::arch::x86_64::terminal::debug_write("\n[ExoPhoenix] code noyau abîmé : ".as_bytes());
+    crate::arch::x86_64::terminal::debug_write(match result {
+        Ok(0) => "seule sa copie l'était, elle est refaite\n",
+        Ok(_) => "réparé avant toute faute\n",
+        Err(_) => "irréparable\n",
+    }.as_bytes());
 }
 
 /// Fault-injection helper (strictly gated by `phoenix-fault-injection` or host unit tests):
@@ -613,6 +687,35 @@ mod tests {
         init_golden_mirror();
         inject_sentinel_text_bitflip(TEXT_SENTINEL_CORRUPT_OFFSET).expect("inject bitflip");
         assert_eq!(repair_after_fault(), Ok(1));
+        assert!(sentinel_is_intact());
+    }
+
+    #[test]
+    fn the_one_that_is_right_wins() {
+        let clean = [0x5Au8; PAGE + 64];
+        let hashes = hash_pages(&clean);
+        let flipped = |at: usize| core::array::from_fn(|i| if i == at { !clean[i] } else { clean[i] });
+        // Damage in both, but not in the same page, can be repaired.
+        let cases = [
+            (clean, clean, Ok(0)), (flipped(3), clean, Ok(1)), (clean, flipped(5), Ok(0)), (flipped(3), flipped(PAGE + 5), Ok(1)), (flipped(3), flipped(5), Err(())),
+        ];
+        for (mut live, mut mirror, result) in cases {
+            // SAFETY: plain local buffers.
+            let got = unsafe { agree((live.as_mut_ptr(), live.len()), &mut mirror, &hashes) }.map_err(|_| ());
+            assert_eq!(got, result);
+            if result.is_ok() {
+                assert!(live == clean && mirror == clean);
+            }
+        }
+    }
+
+    #[test]
+    fn damaged_code_is_found_before_it_runs() {
+        let _serial = TEST_SERIAL.lock();
+        init_golden_mirror();
+        inject_sentinel_text_bitflip(TEXT_SENTINEL_CORRUPT_OFFSET).expect("inject bitflip");
+        assert!(!sentinel_is_intact());
+        (0..(HOST_TEXT_LEN + HOST_RODATA_LEN).div_ceil(4096) + 1).for_each(|_| look_at_one_page());
         assert!(sentinel_is_intact());
     }
 

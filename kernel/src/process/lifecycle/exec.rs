@@ -193,8 +193,20 @@ impl Drop for ExecFlagGuard<'_> {
     fn drop(&mut self) {
         self.0
             .flags
-            .fetch_and(!process_flags::EXECING, Ordering::Release);
+            .fetch_and(!(process_flags::EXECING | process_flags::REPLACED), Ordering::Release);
     }
+}
+
+/// After a fault of the kernel in the middle of an `execve`: `true` if the former program is whole, and can make it again.
+/// What was read of the new one is lost.
+pub fn undo(thread: &ProcessThread, pcb: &ProcessControlBlock) -> bool {
+    if pcb.flags.load(Ordering::Acquire) & process_flags::REPLACED != 0 {
+        return false;
+    }
+    pcb.flags.fetch_and(!process_flags::EXECING, Ordering::Release);
+    // Its signals were kept away meanwhile.
+    crate::process::signal::wait::undo_temporary_mask(thread);
+    true
 }
 
 /// Terminates sibling threads before replacing the process address space (POSIX execve).
@@ -305,6 +317,7 @@ pub fn do_execve(
     // BEFORE ELF loading. Prevents a signal delivered between load_elf() and
     // reset_signals_on_exec() from invoking the old handler in a
     // partially replaced address space. The calling mask comes back after that.
+    thread.mask_before.store(saved_signal_mask, Ordering::Release);
     block_all_except_kill(&thread.sched_tcb);
 
     // Load new binary into address space.
@@ -316,6 +329,7 @@ pub fn do_execve(
                 .sched_tcb
                 .signal_mask
                 .store(saved_signal_mask, Ordering::Release);
+            thread.mask_before.store(crate::process::signal::wait::NO_SAVED_MASK, Ordering::Release);
             return Err(ExecError::ElfLoadFailed(err));
         }
     };
@@ -340,6 +354,7 @@ pub fn do_execve(
     }
 
     // Terminate sibling threads before mutating shared FD/signal state (POSIX execve).
+    pcb.flags.fetch_or(process_flags::REPLACED, Ordering::AcqRel);
     terminate_other_threads_for_exec(pcb, thread);
 
     // Close O_CLOEXEC fds.
@@ -354,6 +369,7 @@ pub fn do_execve(
                 .sched_tcb
                 .signal_mask
                 .store(saved_signal_mask, Ordering::Release);
+            thread.mask_before.store(crate::process::signal::wait::NO_SAVED_MASK, Ordering::Release);
             if elf_result.addr_space_ptr != 0 && elf_result.addr_space_ptr != old_as_ptr {
                 crate::memory::virt::address_space::fork_impl::KERNEL_AS_CLONER
                     .leave_addr_space(elf_result.addr_space_ptr, None);
@@ -377,6 +393,7 @@ pub fn do_execve(
         .sched_tcb
         .signal_mask
         .store(saved_signal_mask, Ordering::Release);
+    thread.mask_before.store(crate::process::signal::wait::NO_SAVED_MASK, Ordering::Release);
 
     // Update address space in scheduler TCB.
     thread.sched_tcb.cr3_phys = elf_result.cr3;

@@ -12,6 +12,7 @@ pub mod forge;
 pub mod golden_mirror;
 pub mod handoff;
 pub mod interrupts;
+pub mod recovery;
 pub mod resurrection;
 pub mod ssr;
 pub mod stage0;

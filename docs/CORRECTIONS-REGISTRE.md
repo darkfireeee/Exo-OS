@@ -113,7 +113,13 @@ Sorties brutes : [avant](avancement/phoenix_pure_injection_2026-12-22/), [après
 - [ ] **PHX-08 · MAJOR · Lu — Le chemin « reconstruction par la forge » ne peut pas réussir.**
   `register_ring1_driver_reload_hook` (`forge.rs:45`) n'est jamais appelé et la table des pilotes ne contient que `BlobId::ZERO` (`hardware_scan.rs:194`). `reconstruct_kernel_a()` échoue donc dès qu'un périphérique PCI existe.
   *Correction :* supprimer ce code ou le terminer.
-- [ ] **PHX-09 · MINOR · Lu — Limites connues de la mise à mort.** Les ressources de la tâche tuée fuient (références, épingles d'époque ExoFS). Les écrivains `SeqLock` et les initialisations `Once` ne sont pas comptés comme verrous. Aucun plafond sur le nombre de fautes survécues, alors qu'un attaquant peut en provoquer à répétition.
+- [x] **PHX-09 · MINOR · Lu — Limites connues de la mise à mort.** Les ressources de la tâche tuée fuyaient, et rien ne limitait le nombre de fautes survécues.
+  *Corrigé le 28 décembre 2026 :* le programme n'est plus tué (`PHX-11`). Quatre fautes de suite en moins d'une seconde chacune finissent celui qui les provoque. *Reste :* quelques pages de mémoire perdues à chaque fois, et les écrivains `SeqLock` et les initialisations `Once`, que rien ne note.
+- [x] **PHX-11 · CRITICAL · Exécuté (pannes au hasard) — Une faute du noyau arrêtait la machine dès qu'un verrou était tenu**, ou qu'elle tombait dans une interruption, une tâche du noyau, un changement de tâche ou `init`. Avec des pannes au hasard, c'était le cas le plus fréquent.
+  *Corrigé :* `exophoenix/recovery.rs`. Le noyau abandonne ce qu'il faisait et tout le reste continue : le programme refait l'appel, ou reçoit une erreur (`EIO`), et une interruption revient à ce qu'elle avait interrompu. Les verrous savent à tout instant qui les a, les files de tâches sont refaites, un `fork` ou un `execve` à moitié fait est annulé, et les octets déjà passés dans un tube sont comptés.
+- [x] **PHX-12 · MAJOR · Exécuté (pannes au hasard) — Un code du noyau abîmé n'était cherché qu'après une faute.** Il pouvait donner de mauvaises réponses pendant longtemps. *Corrigé :* l'horloge compare une page du code à chaque milliseconde ; tout le noyau est vu en moins d'une seconde. L'empreinte de chaque page dit si c'est le code ou sa copie qui est abîmé.
+- [x] **PHX-13 · MAJOR · Exécuté — Un cœur bloqué arrêtait la machine pendant 10 s.** *Corrigé :* environ 1 s. Un premier signal (NMI) vérifie que le cœur tourne et n'a pas été mis en pause avec sa machine virtuelle ; le second abandonne son travail.
+- [x] **SEC-89 · MAJOR · Exécuté — Une faute à l'entrée d'un appel aurait rendu des registres incomplets au programme**, avec une adresse du noyau dedans. *Trouvé par* la campagne pendant l'écriture de `PHX-11`, jamais envoyé. *Corrigé :* les registres disent s'ils sont complets.
 
 ---
 

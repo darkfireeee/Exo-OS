@@ -207,7 +207,9 @@ fn kernel_panic(info: &core::panic::PanicInfo) -> ! {
         debug_e9_str(b"<location inconnue>");
     }
     debug_e9_byte(b'\n');
-    crate::exophoenix::task_kill::kill_faulting_task("panic Rust", rip_here);
+    // SAFETY: interrupts are off, and the code that has panicked never goes on.
+    let reason = unsafe { crate::exophoenix::recovery::give_up("panic Rust", rip_here, crate::arch::x86_64::exceptions::landing::Landing::current()) };
+    crate::exophoenix::task_kill::report_halt("panic Rust", rip_here, reason);
     crate::exophoenix::stall_watch::stop();
     if crate::exophoenix::ssr::validate_layout_v7().is_ok() {
         let cr2 = crate::arch::x86_64::read_cr2();

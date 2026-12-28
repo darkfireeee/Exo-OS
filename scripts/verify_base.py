@@ -46,8 +46,8 @@ PHOENIX = [
     ("panic", 4, 3, True), ("server", 4, 12, True), ("text", 4, 3, True), ("uptr", 4, 3, True),
     ("counters", 4, 2, True), ("heal", 4, 2, True), ("heal-cold", 4, 2, True),
     ("deadlock", 2, 16, True), ("loop", 1, 16, True),
-    ("deadlock-lock", 4, 16, False), ("loop-lock", 4, 16, False), ("lock", 4, 14, False),
-    ("irq", 4, 14, False), ("mirror", 4, 14, False),
+    ("deadlock-lock", 4, 16, True), ("loop-lock", 4, 16, True), ("lock", 4, 3, True),
+    ("irq", 4, 3, True), ("mirror", 4, 14, False),
 ]
 
 

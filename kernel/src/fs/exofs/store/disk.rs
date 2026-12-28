@@ -6,6 +6,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::format::{Bytes, BLOCK};
 use crate::arch::x86_64::smp::kernel_lock;
+use crate::exophoenix::stall_watch;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use crate::fs::exofs::recovery::boot_recovery::BlockDevice;
 use crate::fs::exofs::syscall::task_lock;
@@ -36,6 +37,7 @@ pub fn pause() {
 
 /// Runs one request. The others go on while this processor waits for the disk, where they may ([`pause`]).
 fn request<T>(run: impl FnOnce() -> T) -> T {
+    let run = || stall_watch::waiting_for_a_device(run);
     if task_lock::held_by_current_task() != 0 && task_lock::may_wait() { kernel_lock::with_others(run) } else { run() }
 }
 

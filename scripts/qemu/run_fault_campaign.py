@@ -74,11 +74,19 @@ class Gdb:
         return self._answer()
 
     def go_on(self) -> None:
-        self._send("c")
+        self._send("vCont;c")
 
     def stop(self) -> None:
         self.socket.sendall(b"\x03")
         self._answer()
+
+    def look_at(self, processor: int) -> None:
+        """The registers are those of this processor from now on, and it makes the steps."""
+        self._check(self.ask(f"Hg{processor + 1:x}"), "processor")
+        self.processor = processor
+
+    def step(self) -> None:
+        self.ask(f"vCont;s:{self.processor + 1:x}")
 
     def registers(self) -> list[int]:
         """The sixteen general ones in the order of `gdb`, then RIP, the flags and CS."""
@@ -192,17 +200,19 @@ def is_well(look: re.Match) -> bool:
     return look[2] == "1" * len(WITNESSES) and look[7] == look[8] == look[9] == "0"
 
 
-def in_the_kernel(gdb: Gdb, rng: random.Random) -> list[int]:
-    """Goes on for a random time, and until the processor runs the kernel."""
+def in_the_kernel(gdb: Gdb, rng: random.Random, processors: int) -> list[int]:
+    """Goes on for a random time, and until one of the processors, chosen at random, runs the kernel."""
+    gdb.look_at(rng.randrange(processors))
     gdb.go_on()
     time.sleep(rng.uniform(0.01, 0.25))
     gdb.stop()
     while True:
         # The machine only stops between two groups of instructions.
         for _ in range(rng.randrange(1, 12)):
-            gdb.ask("s")
+            gdb.step()
         registers = gdb.registers()
-        if registers[CS] & 3 == 0:
+        # One that has nothing to do is in the kernel as well: `hlt`, and what comes after it, are not worth a fault.
+        if registers[CS] & 3 == 0 and gdb.ask(f"m{registers[RIP] - 1:x},1") != "f4":
             return registers
         gdb.go_on()
         time.sleep(rng.uniform(0.0005, 0.004))
@@ -286,7 +296,7 @@ def campaign(args, number: int, count: int, work: Path, program: Path, disk: Pat
                 system.begin()
             kind = args.kinds[(done + number) % len(args.kinds)]
             system.again()
-            registers = in_the_kernel(system.gdb, rng)
+            registers = in_the_kernel(system.gdb, rng, args.smp)
             what = damage(system.gdb, kind, registers, rng)
             if not what:
                 continue
@@ -335,7 +345,7 @@ def main() -> int:
     ap.add_argument("--count", type=int, default=100)
     ap.add_argument("--jobs", type=int, default=2, help="machines at the same time")
     ap.add_argument("--kinds", type=lambda text: text.split(","), default=list(KINDS))
-    ap.add_argument("--smp", type=int, default=1)
+    ap.add_argument("--smp", type=int, default=2, help="processors: with a single one, nobody sees that it is stuck")
     ap.add_argument("--memory", default="1G")
     ap.add_argument("--shift", type=int, default=2, help="one instruction takes 2^shift ns")
     ap.add_argument("--wait", type=float, default=40, help="seconds of this computer before a machine is lost")

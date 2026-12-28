@@ -12,24 +12,23 @@ Cases:
   pf        one vCPU is diverted, inside a system call, to an unmapped kernel address (#PF)
   deadlock  one vCPU is parked in Ring 0 on a `jmp $` with IF=0; needs --smp 2 or more, and
             --observe longer than the 10 s detection threshold
-  deadlock-lock  same, while a kernel lock is held: the kernel must halt and say so
+  deadlock-lock  same, while a kernel lock is held: the others must get it
   loop      same as `deadlock` with interrupts on: the timer still runs, but nothing else does
-  loop-lock same, while a kernel lock is held: the kernel must say so and leave the task alone
+  loop-lock same, while a kernel lock is held
   uptr      a program asks ExoFS to write its answer into kernel memory, then into a page it can
             only read: the kernel must refuse both and leave the program alive
   text      a kernel function is overwritten, then executed twice: the first fault must repair it
   mirror    same, but the reference copy is corrupted too: the kernel must halt and say so
   panic     one vCPU is diverted, inside a system call, to an existing `Option::unwrap()` panic
-  server    `ud2` inside a system call of a system server (--server), which init must restart
-  lock      `ud2` while a kernel lock is held: the kernel must halt and say so, not claim success
-  irq       `ud2` inside the timer interrupt: same expectation as `lock`
+  server    `ud2` inside a system call of a system server (--server)
+  lock      `ud2` while a kernel lock is held: the others must get it
+  irq       `ud2` inside the timer interrupt: the clock must go on
   counters  no fault: at many system call entries, no task may still be charged with a lock
   heal      voluntary switch, then .text corruption (not executed), then a second switch
   heal-cold .text corruption (not executed) before the very first switch, then one switch
 
-Exit code: 0 when the guest behaves as expected (shell alive and .text clean; for `lock`,
-`irq`, `mirror`, `deadlock-lock` and
-`loop-lock`, an explicit reason), 1 otherwise, 2 on a harness error.
+Exit code: 0 when the guest behaves as expected (shell alive, .text clean, and no program ended; for
+`mirror`, an explicit reason), 1 otherwise, 2 on a harness error.
 
 Usage (after `make iso-release`, default profile `pure`; needs qemu-system-x86, binutils):
   python3 scripts/qemu/run_phoenix_pure_injection.py --case ud2 --out target/qemu/injection
@@ -362,12 +361,18 @@ def voluntary_switch(guest: Guest) -> None:
 
 
 def current_task(gdb: Gdb, sym: Symbols, cpu: int) -> tuple[int, int]:
-    """(pid, held kernel locks) of the task running on `cpu`: TCB offsets 92 and 156."""
-    slot = sym.find("CURRENT_THREAD_PER_CPU") + cpu * 8
-    tcb = int.from_bytes(gdb.read(slot, 8), "little")
+    """(pid, kernel locks that it has) of the task running on `cpu`."""
+    number = lambda at, size=8: int.from_bytes(gdb.read(at, size), "little")
+    tcb = number(sym.find("CURRENT_THREAD_PER_CPU") + cpu * 8)
     if not tcb:
         return 0, 0
-    return tuple(int.from_bytes(gdb.read(tcb + off, 4), "little") for off in (92, 156))
+    # Its list (`scheduler/sync/held.rs`): from `gs:[0x58]` back to the entry that has nothing to call.
+    areas = sym.find("percpu::PER_CPU_TABLE")
+    end = number(areas + cpu * next(size for at, size, _ in sym.table if at == areas and size) // 256 + 0x58)
+    held = 0
+    while end and held < 64 and number(end - 16 * (held + 1) + 8):
+        held += 1
+    return number(tcb + 92, 4), held
 
 
 def step_over(gdb: Gdb, tid: str, entry: int) -> None:
@@ -635,7 +640,7 @@ def main() -> int:
                 text_clean = inject(args.case, guest, gdb, sym, target, args.server, say)
                 if args.repeat > 1:
                     # A deadlock is only broken after 10 s, and keys typed meanwhile are lost.
-                    guest.wait_count("tâche tuée".encode(), done + 1, 20, mark)
+                    guest.wait_count("noyau maintenu".encode(), done + 1, 20, mark)
                     time.sleep(1)
             if args.repeat > 1:
                 voluntary_switch(guest)
@@ -661,12 +666,13 @@ def main() -> int:
                 args.case, "ALIVE BUT .text LEFT CORRUPTED")
         say(f"VERDICT: {verdict}")
         rc = 0 if survived and text_clean else 1
-        if args.case == "text" and after.count("tâche tuée") != 1:
-            say("the repaired function killed a second task")
+        if args.case == "text" and after.count("Faute Ring 0") != 1:
+            say("the repaired function has failed once more")
             rc = 1
-        expected_halt = {"lock": "verrou noyau tenu", "deadlock-lock": "verrou noyau tenu", "loop-lock": "verrou noyau tenu",
-                         "irq": "gestionnaire d'interruption",
-                         "mirror": "code noyau irréparable"}.get(args.case)
+        if "tâche tuée" in after:
+            say("a program was ended, that had done nothing wrong")
+            rc = 1
+        expected_halt = {"mirror": "code noyau irréparable"}.get(args.case)
         if expected_halt:
             honest = not survived and expected_halt in after and "RESURRECTION_OK" not in after
             say(f"EXPECTED HALT: {'explicit reason given' if honest else 'NOT REPORTED PROPERLY'}")

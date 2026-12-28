@@ -34,6 +34,9 @@ pub fn socket_read_to_user(
         return Err(FsBridgeError::Fault);
     }
     let mut patience = Patience::receiving(blob_id);
+    if consume {
+        crate::syscall::progress::begin();
+    }
     loop {
         let gen = io_wait_gen();
         let guard = SOCKET_PAYLOAD_LOCK.lock();
@@ -87,6 +90,7 @@ pub fn write_unix_socket_bytes(
         return append_socket_payload(peer, &[]);
     }
     let mut patience = Patience::sending(self_blob);
+    crate::syscall::progress::begin();
     loop {
         let gen = io_wait_gen();
         if socket_is_write_shutdown(self_blob) || is_socket_closed(peer) {

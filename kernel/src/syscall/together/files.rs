@@ -15,6 +15,7 @@ use crate::fs::exofs::core::BlobId;
 use crate::fs::exofs::syscall::object_fd::{open_flags, ObjectFdEntry, OBJECT_TABLE};
 use crate::fs::exofs::store;
 use crate::fs::exofs::syscall::blob_load;
+use crate::syscall::progress;
 use crate::syscall::fs_bridge as fs;
 use crate::syscall::fs_bridge::{FsBridgeError, KernelFdKind};
 use crate::syscall::net_bridge::socket_handle_from_raw;
@@ -84,8 +85,10 @@ pub fn read(nr: u64, [fd, buffer, count, offset, ..]: [u64; 6]) -> Option<i64> {
             let _place = lock_place(handle)?;
             // The one of the entry may be out of date.
             let start = OBJECT_TABLE.get(handle).ok()?.cursor;
+            progress::begin();
             let size = read_file(&blob, start, buffer, count)?;
             OBJECT_TABLE.advance_cursor(handle, size as u64).ok()?;
+            progress::moved(size as usize);
             Some(size)
         }
         KernelFdKind::Pipe(_) if nr == SYS_READ => answer(fs::read_pipe_to_user(blob, buffer, count, is_nonblocking)),
@@ -207,8 +210,13 @@ pub fn write(nr: u64, [fd, buffer, count, offset, ..]: [u64; 6]) -> Option<i64> 
             let _place = lock_place(handle)?;
             let is_at_end = entry.flags & open_flags::O_APPEND != 0;
             let start = if is_at_end { BLOB_CACHE.len(&blob)? } else { OBJECT_TABLE.get(handle).ok()?.cursor as usize };
+            // At the end of a file, the same bytes would be added twice.
+            if !is_at_end {
+                progress::begin();
+            }
             let end = write_file(blob, start, &bytes, is_at_end)? as u64;
             OBJECT_TABLE.set_cursor(handle, end).ok()?;
+            progress::moved(count);
             OBJECT_TABLE.set_size(handle, end).ok()?;
             Some(count as i64)
         }
