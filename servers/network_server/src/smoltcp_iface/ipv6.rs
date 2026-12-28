@@ -1,6 +1,6 @@
 //! The addresses and the routes of the network card, of both kinds.
 
-use super::domains::{ext_socket_set, SocketDomain};
+use super::domains::{ext_socket_set, with_room_for, SocketDomain};
 use super::storage::{ip_addr, ipv4_from_u32, make_ndp_socket, random_u64, smoltcp_now_ms};
 use super::SmoltcpIface;
 use crate::ndp::{Autoconf, Secret, MAX_PACKET};
@@ -49,7 +49,7 @@ impl SmoltcpIface {
         }
         if self.ndp_slot.is_none() {
             let Some(slot) = self.take_free_slot() else { return };
-            self.socket_handles[slot] = Some(ext_socket_set().add(make_ndp_socket()));
+            self.socket_handles[slot] = Some(with_room_for(SocketDomain::External).add(make_ndp_socket()));
             self.socket_domains[slot] = SocketDomain::External;
             self.socket_exo_handles[slot] = NDP_HANDLE;
             self.ndp_slot = Some(slot);

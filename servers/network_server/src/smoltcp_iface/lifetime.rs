@@ -1,7 +1,7 @@
 //! How long the connections live that no program holds: those that a program has closed, and those that
 //! nobody has accepted yet.
 
-use super::domains::{socket_set_for, SocketDomain};
+use super::domains::{socket_set_for, with_room_for, SocketDomain};
 use super::storage::{give_back, ip_listen_addr, make_tcp_socket, memory_of, smoltcp_now_ms};
 use super::{SmoltcpIface, LISTENER_POOL_SLOTS, SOCKET_STORAGE_LEN};
 use crate::buf_pool::NetBufPool;
@@ -185,7 +185,7 @@ impl SmoltcpIface {
                         let Some(slot) = self.take_free_slot() else {
                             continue;
                         };
-                        self.socket_handles[slot] = Some(socket_set_for(domain).add(make_tcp_socket(memory_of(self.places.of(slot)), domain)));
+                        self.socket_handles[slot] = Some(with_room_for(domain).add(make_tcp_socket(memory_of(self.places.of(slot)), domain)));
                         self.socket_domains[slot] = domain;
                         self.socket_exo_handles[slot] = listener.listener_exo_handle;
                         self.deadlines[slot] = None;
