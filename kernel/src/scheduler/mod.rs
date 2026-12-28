@@ -50,9 +50,6 @@ pub unsafe fn init(nr_cpus: usize) {
     let nr_cpus = nr_cpus.clamp(1, crate::scheduler::core::preempt::MAX_CPUS);
     // tsc_hz comes from ktime_get_ns() (time_init() called before) — RULE SCHED-INIT-01.
 
-    // Step 1 — Preemption counters.
-    self::core::preempt::init();
-
     // Step 2 — Per-CPU run queues.
     self::core::runqueue::init_percpu(nr_cpus);
 

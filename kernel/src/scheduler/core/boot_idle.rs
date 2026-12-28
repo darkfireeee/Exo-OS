@@ -63,6 +63,8 @@ pub unsafe fn ensure_boot_idle_tcb(
                 kernel_stack_top,
             );
             idle.assign_cpu(CpuId(cpu_id));
+            // SAFETY: once for this processor.
+            idle.held_end = unsafe { crate::scheduler::sync::held::idle_list(idx) };
             idle.set_cpu_affinity_single(CpuId(cpu_id));
             crate::scheduler::policies::mark_idle_thread(&mut idle);
 
@@ -93,6 +95,7 @@ pub unsafe fn publish_current_boot_idle(
         idle.as_ref().set_state(TaskState::Running);
         crate::arch::x86_64::smp::percpu::set_current_tcb(idle.as_ptr());
         crate::arch::x86_64::smp::percpu::set_kernel_rsp(kernel_stack_top);
+        crate::arch::x86_64::smp::percpu::set_held_end(idle.as_ref().held_end);
     }
     CURRENT_THREAD_PER_CPU[cpu_id as usize].store(idle.as_ptr() as usize, Ordering::Release);
     Some(idle)

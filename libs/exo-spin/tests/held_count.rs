@@ -1,21 +1,37 @@
-//! Every lock taken must be reported exactly once, and every release too.
+//! Every lock taken must be reported exactly once, and every release too. What is reported can give it back.
 
-use std::cell::Cell;
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-thread_local!(static HELD: Cell<i32> = const { Cell::new(0) });
+use exo_spin::GiveBack;
+
+thread_local!(static HELD: RefCell<Vec<(*const (), GiveBack, u64)>> = const { RefCell::new(Vec::new()) });
+static NUMBERS: AtomicU64 = AtomicU64::new(1);
 
 #[no_mangle]
-extern "Rust" fn exo_spin_lock_acquired() {
-    HELD.with(|held| held.set(held.get() + 1));
+extern "Rust" fn exo_spin_lock_wanted(lock: *const (), give_back: GiveBack) -> u64 {
+    let number = NUMBERS.fetch_add(1, Ordering::Relaxed);
+    HELD.with_borrow_mut(|held| held.push((lock, give_back, number)));
+    number
 }
 
 #[no_mangle]
-extern "Rust" fn exo_spin_lock_released() {
-    HELD.with(|held| held.set(held.get() - 1));
+extern "Rust" fn exo_spin_lock_released(lock: *const ()) {
+    HELD.with_borrow_mut(|held| {
+        let at = held.iter().rposition(|(other, ..)| *other == lock).expect("it was reported when it was taken");
+        held.remove(at);
+    });
 }
 
-fn held() -> i32 {
-    HELD.with(Cell::get)
+fn held() -> usize {
+    HELD.with_borrow(Vec::len)
+}
+
+/// What the kernel does when the work that had these locks is given up. Returns how many it really had.
+fn give_everything_back() -> usize {
+    let all = HELD.with_borrow_mut(std::mem::take);
+    // SAFETY: the guards of these locks were forgotten.
+    all.into_iter().rev().filter(|&(lock, give_back, number)| unsafe { give_back(lock, number) }).count()
 }
 
 #[test]
@@ -57,4 +73,43 @@ fn rwlock_counts_readers_and_writer() {
     }
     *lock.write() = 6;
     assert_eq!((held(), *lock.read()), (0, 6));
+}
+
+#[test]
+fn locks_whose_guards_are_gone_come_back() {
+    let (mutex, shared, changed) = (exo_spin::Mutex::new([7u8; 100]), exo_spin::RwLock::new(1u16), exo_spin::RwLock::new("x"));
+    std::mem::forget((mutex.lock(), shared.read(), shared.read(), changed.write()));
+    assert_eq!(held(), 4);
+    assert!(mutex.try_lock().is_none());
+    assert_eq!((give_everything_back(), held()), (4, 0));
+    assert_eq!(mutex.lock()[99], 7);
+    // Only a lock that nobody reads any more can be written.
+    *shared.write() += 1;
+    *changed.write() = "y";
+    assert_eq!((*shared.read(), *changed.read()), (2, "y"));
+}
+
+/// The fault comes while a thread waits for a lock that another one has: it is not given back.
+#[test]
+fn a_lock_that_is_only_wanted_stays_where_it_is() {
+    let lock = exo_spin::Mutex::new(3);
+    let guard = lock.lock();
+    let (at, give_back, number) = HELD.with_borrow(|held| held[0]);
+    // SAFETY: a lock of this test.
+    assert!(!unsafe { give_back(at, number + 1000) });
+    assert!(std::thread::scope(|scope| scope.spawn(|| lock.try_lock().is_none()).join().unwrap()));
+    // SAFETY: as above.
+    assert!(unsafe { give_back(at, number) });
+    std::mem::forget(guard);
+    assert_eq!(std::thread::scope(|scope| scope.spawn(|| *lock.lock()).join().unwrap()), 3);
+    HELD.with_borrow_mut(Vec::clear);
+}
+
+/// Several threads add to one number.
+#[test]
+fn only_one_at_a_time() {
+    let lock = exo_spin::Mutex::new(0u64);
+    std::thread::scope(|scope| (0..4).for_each(|_| { scope.spawn(|| (0..20_000).for_each(|_| *lock.lock() += 1)); }));
+    let sum = *lock.lock();
+    assert_eq!((sum, held()), (80_000, 0));
 }

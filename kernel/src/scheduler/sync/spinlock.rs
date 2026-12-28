@@ -15,16 +15,18 @@
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::scheduler::core::preempt::PreemptGuard;
+use crate::scheduler::sync::held;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // SpinLock<T> — simple spinlock
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub struct SpinLock<T> {
-    locked: AtomicBool,
+    /// 0, or the entry of the one that has it (`held.rs`).
+    holder: AtomicU64,
     data: UnsafeCell<T>,
 }
 
@@ -40,49 +42,42 @@ impl<T: Default> Default for SpinLock<T> {
 impl<T> SpinLock<T> {
     pub const fn new(value: T) -> Self {
         Self {
-            locked: AtomicBool::new(false),
+            holder: AtomicU64::new(0),
             data: UnsafeCell::new(value),
         }
+    }
+
+    #[inline(always)]
+    fn address(&self) -> *const () {
+        core::ptr::from_ref(&self.holder).cast()
     }
 
     /// Acquires lock (busy spin).
     pub fn lock(&self) -> SpinLockGuard<'_, T> {
         let preempt = PreemptGuard::new();
-        loop {
-            // Optimistic check (non-serializing) before LOCK CMPXCHG.
-            if !self.locked.load(Ordering::Relaxed)
-                && self
-                    .locked
-                    .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-                    .is_ok()
-            {
-                break;
-            }
+        let entry = held::want(self.address(), held::give_back_word);
+        // Optimistic check (non-serializing) before LOCK CMPXCHG.
+        while self.holder.load(Ordering::Relaxed) != 0 || self.holder.compare_exchange_weak(0, entry, Ordering::Acquire, Ordering::Relaxed).is_err() {
             core::hint::spin_loop();
         }
-        SpinLockGuard {
-            lock: self,
-            _preempt: preempt,
-            _pd: PhantomData,
-        }
+        SpinLockGuard { lock: self, _preempt: preempt, _pd: PhantomData }
     }
 
     /// Non-blocking attempt. Returns `None` if lock is already held.
     pub fn try_lock(&self) -> Option<SpinLockGuard<'_, T>> {
         let preempt = PreemptGuard::new();
-        self.locked
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .ok()
-            .map(|_| SpinLockGuard {
-                lock: self,
-                _preempt: preempt,
-                _pd: PhantomData,
-            })
+        let entry = held::want(self.address(), held::give_back_word);
+        if self.holder.compare_exchange(0, entry, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            held::no_longer(self.address());
+            return None;
+        }
+        Some(SpinLockGuard { lock: self, _preempt: preempt, _pd: PhantomData })
     }
 
     /// Unlocks without guard (internal).
     unsafe fn unlock(&self) {
-        self.locked.store(false, Ordering::Release);
+        self.holder.store(0, Ordering::Release);
+        held::no_longer(self.address());
     }
 }
 

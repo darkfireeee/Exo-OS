@@ -12,11 +12,13 @@
 //! gs:[0x18]  = u64 : lapic_id      — current CPU APIC ID
 //! gs:[0x20]  = u64 : current_tcb   — current thread TCB pointer
 //! gs:[0x28]  = u64 : idle_rsp      — idle stack RSP for this CPU
-//! gs:[0x30]  = u64 : preempt_shadow — shadow mirror of canonical scheduler counter
+//! gs:[0x30]  = u32 : preempt_depth — how many guards forbid to change thread (`scheduler/core/preempt.rs`)
 //! gs:[0x38]  = u64 : irq_depth     — IRQ nesting depth
 //! gs:[0x40]  = u64 : kpti_kernel_cr3 — kernel CR3 for syscall entry
 //! gs:[0x48]  = u64 : kpti_user_cr3   — user CR3 for syscall exit
 //! gs:[0x50]  = u64 : syscall_scratch — ASM scratch during CR3 switch
+//! gs:[0x58]  = u64 : held_end      — end of the list of locks of current thread (`scheduler/sync/held.rs`)
+//! gs:[0x60]  = u64 : landing       — where to go back if this work is given up (`exceptions/landing.rs`)
 //! ```
 
 use crate::arch::x86_64::cpu::msr;
@@ -49,11 +51,13 @@ pub struct PerCpuData {
     pub lapic_id: u64,        // 0x18
     pub current_tcb: u64,     // 0x20 (opaque pointer, cast to extern TCB)
     pub idle_rsp: u64,        // 0x28
-    pub preempt_shadow: u64,  // 0x30 mirror of canonical scheduler counter
+    pub preempt_depth: u64,   // 0x30
     pub irq_depth: u64,       // 0x38
     pub kpti_kernel_cr3: u64, // 0x40
     pub kpti_user_cr3: u64,   // 0x48
     pub syscall_scratch: u64, // 0x50
+    pub held_end: u64,        // 0x58
+    pub landing: u64,         // 0x60
 
     // Rust data (offsets unconstrained by ASM)
     pub online: bool,
@@ -85,8 +89,12 @@ const _: () = assert!(
     "PerCpuData.irq_depth must stay at GS:0x38"
 );
 const _: () = assert!(
-    core::mem::offset_of!(PerCpuData, preempt_shadow) == 0x30,
-    "PerCpuData.preempt_shadow must stay at GS:0x30"
+    core::mem::offset_of!(PerCpuData, preempt_depth) == 0x30,
+    "PerCpuData.preempt_depth must stay at GS:0x30"
+);
+const _: () = assert!(
+    core::mem::offset_of!(PerCpuData, held_end) == 0x58 && core::mem::offset_of!(PerCpuData, landing) == 0x60,
+    "PerCpuData.held_end and landing must stay at GS:0x58 and GS:0x60"
 );
 
 // ── Global Per-CPU Data Table ─────────────────────────────────────────────────
@@ -201,27 +209,61 @@ pub unsafe extern "C" fn arch_current_cpu() -> u32 {
     current_cpu_id()
 }
 
-/// Publishes canonical preemption counter mirror into GS:[0x30].
-///
-/// This slot exists strictly for low-level ASM code; the source of truth
-/// remains `scheduler::core::preempt::PREEMPT_COUNT`.
-#[no_mangle]
-pub extern "C" fn arch_set_preempt_count_shadow(depth: i32) {
+/// Where the list of locks of the current thread ends.
+#[inline(always)]
+pub fn held_end() -> u64 {
     #[cfg(test)]
     {
-        let _ = depth;
+        0
     }
     #[cfg(not(test))]
     {
-        let value = depth.max(0) as u64;
-        // SAFETY: GS points to current per-CPU slot; offset 0x30 = preempt_shadow.
-        unsafe {
-            core::arch::asm!(
-                "mov gs:[0x30], {}",
-                in(reg) value,
-                options(nostack, preserves_flags),
-            );
-        }
+        let end: u64;
+        // SAFETY: GS points to the area of this processor.
+        unsafe { core::arch::asm!("mov {}, gs:[0x58]", out(reg) end, options(nostack, preserves_flags, readonly)) };
+        end
+    }
+}
+
+/// # Safety
+/// `end` is that of the list of the current thread.
+#[inline(always)]
+pub unsafe fn set_held_end(end: u64) {
+    #[cfg(test)]
+    let _ = end;
+    #[cfg(not(test))]
+    // SAFETY: GS points to the area of this processor. What was written in the list stays before it.
+    unsafe {
+        core::arch::asm!("mov gs:[0x58], {}", in(reg) end, options(nostack, preserves_flags));
+    }
+}
+
+/// Where to go back if the current work is given up: a `Landing`, 0 for a system call.
+#[inline(always)]
+pub fn landing() -> u64 {
+    #[cfg(test)]
+    {
+        0
+    }
+    #[cfg(not(test))]
+    {
+        let landing: u64;
+        // SAFETY: GS points to the area of this processor.
+        unsafe { core::arch::asm!("mov {}, gs:[0x60]", out(reg) landing, options(nostack, preserves_flags, readonly)) };
+        landing
+    }
+}
+
+/// # Safety
+/// `landing` is that of the current thread, or 0.
+#[inline(always)]
+pub unsafe fn set_landing(landing: u64) {
+    #[cfg(test)]
+    let _ = landing;
+    #[cfg(not(test))]
+    // SAFETY: GS points to the area of this processor.
+    unsafe {
+        core::arch::asm!("mov gs:[0x60], {}", in(reg) landing, options(nostack, preserves_flags));
     }
 }
 
@@ -331,6 +373,20 @@ fn add_irq_depth(delta: i64) {
     }
 }
 
+/// Puts back what it was when the work that is given up began: its `InterruptScope` will never be dropped.
+///
+/// # Safety
+/// Nothing of this work will run any more.
+pub unsafe fn set_irq_depth(depth: u64) {
+    #[cfg(test)]
+    let _ = depth;
+    #[cfg(not(test))]
+    // SAFETY: GS points to the area of this processor.
+    unsafe {
+        core::arch::asm!("mov gs:[0x38], {}", in(reg) depth, options(nostack, preserves_flags));
+    }
+}
+
 /// Interrupt nesting depth of this CPU. GS must hold the kernel per-CPU area.
 #[inline(always)]
 pub fn irq_depth() -> u64 {
@@ -393,15 +449,9 @@ pub unsafe fn set_kernel_rsp(kstack_top: u64) {
     }
 }
 
-/// Reads current value of slot `gs:[0x00]`.
-///
-/// Useful for instrumentation/debug and P2-7 test preparation.
-///
-/// # Safety
-/// GS must already point to a valid per-CPU area.
-#[cfg(test)]
+/// Top of the kernel stack of the current thread.
 #[inline(always)]
-pub unsafe fn read_kernel_rsp() -> u64 {
+pub fn kernel_rsp() -> u64 {
     #[cfg(test)]
     {
         0
@@ -409,7 +459,8 @@ pub unsafe fn read_kernel_rsp() -> u64 {
     #[cfg(not(test))]
     {
         let rsp: u64;
-        core::arch::asm!("mov {}, gs:[0x00]", out(reg) rsp, options(nostack, preserves_flags));
+        // SAFETY: GS points to the area of this processor.
+        unsafe { core::arch::asm!("mov {}, gs:[0x00]", out(reg) rsp, options(nostack, preserves_flags, readonly)) };
         rsp
     }
 }
@@ -542,14 +593,14 @@ mod p2_7_gs_tests {
         unsafe {
             set_kernel_rsp(kstack_a);
             assert_eq!(
-                read_kernel_rsp(),
+                kernel_rsp(),
                 kstack_a,
                 "gs:[0x00] doit refléter kstack du thread A"
             );
 
             set_kernel_rsp(kstack_b);
             assert_eq!(
-                read_kernel_rsp(),
+                kernel_rsp(),
                 kstack_b,
                 "gs:[0x00] doit changer après switch vers thread B"
             );
@@ -557,7 +608,7 @@ mod p2_7_gs_tests {
             // Verify that both slots are independent
             set_current_tcb(fake_tcb as *mut crate::scheduler::core::task::ThreadControlBlock);
             assert_ne!(
-                read_kernel_rsp(),
+                kernel_rsp(),
                 read_current_tcb(),
                 "gs:[0x00] et gs:[0x20] sont des slots distincts"
             );

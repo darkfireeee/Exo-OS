@@ -25,8 +25,9 @@ use crate::scheduler::core::task::{
     Priority, ProcessId, SchedPolicy, TaskState, ThreadControlBlock, ThreadId,
 };
 use alloc::alloc::{alloc, dealloc, Layout};
+use crate::scheduler::sync::held;
 use alloc::boxed::Box;
-use core::sync::atomic::{AtomicBool, AtomicU64};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 fn try_box_new<T>(value: T) -> Option<Box<T>> {
     let layout = Layout::new::<T>();
@@ -69,7 +70,7 @@ fn sync_thread_kernel_half(cr3: u64) {
 }
 
 fn try_process_thread_box(
-    sched_tcb: Box<ThreadControlBlock>,
+    mut sched_tcb: Box<ThreadControlBlock>,
     kernel_stack: KernelStack,
     pid: Pid,
     tid: Tid,
@@ -81,6 +82,8 @@ fn try_process_thread_box(
     }
 
     unsafe {
+        // It stays there as long as the thread lives.
+        sched_tcb.held_end = held::new_list(core::ptr::addr_of_mut!((*raw).held));
         core::ptr::addr_of_mut!((*raw).sched_tcb).write(sched_tcb);
         core::ptr::addr_of_mut!((*raw).kernel_stack).write(kernel_stack);
         core::ptr::addr_of_mut!((*raw).pid).write(pid);
@@ -89,9 +92,12 @@ fn try_process_thread_box(
         core::ptr::addr_of_mut!((*raw).tls_gs_base).write(AtomicU64::new(0));
         core::ptr::addr_of_mut!((*raw).clear_child_tid).write(AtomicU64::new(0));
         core::ptr::addr_of_mut!((*raw).saved_mask).write(AtomicU64::new(crate::process::signal::wait::NO_SAVED_MASK));
+        core::ptr::addr_of_mut!((*raw).mask_before).write(AtomicU64::new(crate::process::signal::wait::NO_SAVED_MASK));
+        core::ptr::addr_of_mut!((*raw).being_made).write(AtomicU32::new(0));
         core::ptr::addr_of_mut!((*raw).name)
             .write(crate::scheduler::sync::spinlock::SpinLock::new([0u8; 16]));
         core::ptr::addr_of_mut!((*raw).has_to_end).write(AtomicBool::new(false));
+        core::ptr::addr_of_mut!((*raw).end).write(AtomicU8::new(0));
         core::ptr::addr_of_mut!((*raw).sig_queue).write(SigQueue::new());
         Some(Box::from_raw(raw))
     }
@@ -440,13 +446,23 @@ pub struct ProcessThread {
     /// FS base of the TLS segment. Historic name preserves existing internal ABI.
     pub tls_gs_base: AtomicU64,
 
+    // ── Its locks ──────────────────────────────────────────────────────────────
+    /// See `scheduler/sync/held.rs`. Not on its stack: one that overflows must not take it with it.
+    held: held::List,
+
     // ── Its end ────────────────────────────────────────────────────────────────
+    /// How far it is in its end, 0 before: see `lifecycle/exit.rs`.
+    pub end: AtomicU8,
     /// It ends as soon as it leaves what it does, whatever its signals are: for an `execve`, or with all the others.
     pub has_to_end: AtomicBool,
     /// Userspace address cleared and woken via futex upon thread exit (`CLONE_CHILD_CLEARTID` / `set_tid_address`).
     pub clear_child_tid: AtomicU64,
     /// Mask to give back after the next handler, see `signal::wait::TemporaryMask`.
     pub saved_mask: AtomicU64,
+    /// Its mask, while a call has another one for it.
+    pub mask_before: AtomicU64,
+    /// The process that it is making (`fork`), 0 once its program knows the number.
+    pub being_made: AtomicU32,
     /// Per-thread name (16 bytes max, set via `prctl(PR_SET_NAME)`).
     pub name: crate::scheduler::sync::spinlock::SpinLock<[u8; 16]>,
 
@@ -533,6 +549,11 @@ impl ProcessThread {
         let thread = try_process_thread_box(sched_tcb, kstack, Pid::IDLE, tid)?;
         sync_thread_kernel_half(cr3);
         Some(thread)
+    }
+
+    /// It has begun to end.
+    pub fn is_leaving(&self) -> bool {
+        self.end.load(Ordering::Acquire) != 0
     }
 
     /// Mutable reference to scheduler TCB.

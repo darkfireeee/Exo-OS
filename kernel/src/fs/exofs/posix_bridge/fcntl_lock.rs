@@ -6,6 +6,7 @@
 //!
 //! RECUR-01 / OOM-02 / ARITH-02 — ExofsError exclusively.
 
+use crate::scheduler::sync::held;
 use crate::security::shares::{Asker, Charge, Kind};
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use alloc::vec::Vec;
@@ -110,10 +111,10 @@ impl FcntlLockTable {
     }
 
     fn lock_acquire(&self) {
-        crate::scheduler::sync::held::lock_acquired();
+        let entry = held::want(core::ptr::from_ref(&self.spinlock).cast(), held::give_back_word);
         while self
             .spinlock
-            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .compare_exchange(0, entry, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
             core::hint::spin_loop();
@@ -122,7 +123,7 @@ impl FcntlLockTable {
 
     fn lock_release(&self) {
         self.spinlock.store(0, Ordering::Release);
-        crate::scheduler::sync::held::lock_released();
+        held::no_longer(core::ptr::from_ref(&self.spinlock).cast());
     }
 
     // ─── Search or create slot for an object_id ───

@@ -2,9 +2,10 @@
 
 use super::super::preempt::{IrqGuard, MAX_CPUS};
 use super::super::task::CpuId;
+use crate::scheduler::sync::held;
 use core::mem::MaybeUninit;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use super::queue::PerCpuRunQueue;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -26,13 +27,13 @@ static mut PER_CPU_RQ: [MaybeUninit<PerCpuRunQueue>; MAX_CPUS] = {
     unsafe { MaybeUninit::uninit().assume_init() }
 };
 #[repr(C, align(64))]
-pub(super) struct RqSpinLock(pub(super) AtomicBool, pub(super) [u8; 63]);
+pub(super) struct RqSpinLock(pub(super) AtomicU64);
 
 static RQ_LOCKS: [RqSpinLock; MAX_CPUS] =
-    [const { RqSpinLock(AtomicBool::new(false), [0u8; 63]) }; MAX_CPUS];
+    [const { RqSpinLock(AtomicU64::new(0)) }; MAX_CPUS];
 
 static RUNQUEUE_INITIALIZED: AtomicBool = AtomicBool::new(false);
-static RUNQUEUE_NR_CPUS: AtomicU32 = AtomicU32::new(0);
+pub(super) static RUNQUEUE_NR_CPUS: AtomicU32 = AtomicU32::new(0);
 
 #[inline(always)]
 fn validate_cpu_rq(cpu: CpuId) -> usize {
@@ -58,9 +59,10 @@ fn validate_cpu_rq(cpu: CpuId) -> usize {
 
 #[inline(always)]
 fn acquire_rq_spinlock(idx: usize) {
+    let entry = held::want(core::ptr::from_ref(&RQ_LOCKS[idx].0).cast(), held::give_back_word);
     while RQ_LOCKS[idx]
         .0
-        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .compare_exchange_weak(0, entry, Ordering::Acquire, Ordering::Relaxed)
         .is_err()
     {
         core::hint::spin_loop();
@@ -69,7 +71,8 @@ fn acquire_rq_spinlock(idx: usize) {
 
 #[inline(always)]
 fn release_rq_spinlock(idx: usize) {
-    RQ_LOCKS[idx].0.store(false, Ordering::Release);
+    RQ_LOCKS[idx].0.store(0, Ordering::Release);
+    held::no_longer(core::ptr::from_ref(&RQ_LOCKS[idx].0).cast());
 }
 
 /// RAII guard for exclusive IRQ-safe access to a CPU's `PerCpuRunQueue`.
@@ -166,7 +169,7 @@ pub fn init_percpu(nr_cpus: usize) {
     // SAFETY: init called once, prior to any user thread.
     unsafe {
         for i in 0..configured_cpus {
-            RQ_LOCKS[i].0.store(false, Ordering::Relaxed);
+            RQ_LOCKS[i].0.store(0, Ordering::Relaxed);
             PER_CPU_RQ[i].write(PerCpuRunQueue::new(CpuId(i as u32)));
         }
     }

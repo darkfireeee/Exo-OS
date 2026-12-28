@@ -3,7 +3,7 @@
 //! A task waiting for it sleeps instead of spinning: the holder may itself be waiting
 //! for the disk, and on a single processor it could otherwise never run again.
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::scheduler::sync::held::HeldLock;
 
@@ -11,8 +11,7 @@ use crate::scheduler::sync::held::HeldLock;
 const SPINS: u32 = 200;
 
 pub(crate) struct TaskLock {
-    busy: AtomicBool,
-    /// The task that has it, once it has started to use it.
+    /// The task that has it, or 0.
     owner: AtomicU64,
 }
 
@@ -32,8 +31,7 @@ pub(crate) fn held_by_current_task() -> u32 {
 /// True if the current task has nothing that others spin for: it may sleep.
 #[cfg(not(test))]
 pub(crate) fn may_wait() -> bool {
-    // SAFETY: the current thread is alive.
-    unsafe { crate::scheduler::core::switch::current_thread_raw().as_ref() }.is_some_and(|thread| thread.held_locks() == held_by_current_task())
+    !crate::scheduler::core::switch::current_thread_raw().is_null() && crate::scheduler::sync::held::count() == held_by_current_task()
 }
 
 #[cfg(test)]
@@ -66,8 +64,8 @@ fn add_holder() -> Option<&'static AtomicU64> {
 
 /// Released when dropped.
 ///
-/// Reported as a kernel lock: if the task faults while it has it, ExoPhoenix must not
-/// kill it and carry on, because nobody could ever take the lock again.
+/// In the list of locks of the task: if its work is given up after a fault, nobody else could
+/// ever give it back.
 #[must_use]
 pub(crate) struct TaskLockGuard<'a> {
     lock: &'a TaskLock,
@@ -78,23 +76,18 @@ pub(crate) struct TaskLockGuard<'a> {
 impl TaskLock {
     pub(crate) const fn new() -> Self {
         Self {
-            busy: AtomicBool::new(false),
             owner: AtomicU64::new(0),
         }
     }
 
     pub(crate) fn try_lock(&self) -> Option<TaskLockGuard<'_>> {
-        self.busy
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        // Written down first: a fault may come as soon as it is taken.
+        let held = HeldLock::new(core::ptr::from_ref(self).cast(), give_back);
+        // 1: before the first task.
+        self.owner
+            .compare_exchange(0, current_task().max(1), Ordering::Acquire, Ordering::Relaxed)
             .ok()
-            .map(|_| {
-                self.owner.store(current_task(), Ordering::Relaxed);
-                TaskLockGuard {
-                    lock: self,
-                    holder: add_holder(),
-                    _held: HeldLock::new(),
-                }
-            })
+            .map(|_| TaskLockGuard { lock: self, holder: add_holder(), _held: held })
     }
 
     /// Waits as long as needed. Not reentrant; never call it with a spinlock held.
@@ -112,12 +105,30 @@ impl TaskLock {
 
     /// True if the current task has it.
     pub(crate) fn is_mine(&self) -> bool {
-        self.is_locked() && self.owner.load(Ordering::Relaxed) == current_task()
+        self.owner.load(Ordering::Relaxed) == current_task().max(1)
     }
 
     pub(crate) fn is_locked(&self) -> bool {
-        self.busy.load(Ordering::Relaxed)
+        self.owner.load(Ordering::Relaxed) != 0
     }
+}
+
+/// Gives back a lock whose guard will never be dropped, if the current task has it.
+///
+/// # Safety
+/// `lock` is a `TaskLock`.
+unsafe fn give_back(lock: *const (), _entry: u64) -> bool {
+    let task = current_task();
+    // SAFETY: caller's contract.
+    let lock = unsafe { &*lock.cast::<TaskLock>() };
+    if !lock.is_mine() {
+        return false;
+    }
+    if let Some(holder) = HOLDERS.iter().find(|holder| holder.load(Ordering::Relaxed) == task) {
+        holder.store(0, Ordering::Relaxed);
+    }
+    lock.owner.store(0, Ordering::Release);
+    true
 }
 
 impl Drop for TaskLockGuard<'_> {
@@ -125,8 +136,7 @@ impl Drop for TaskLockGuard<'_> {
         if let Some(holder) = self.holder {
             holder.store(0, Ordering::Relaxed);
         }
-        self.lock.owner.store(0, Ordering::Relaxed);
-        self.lock.busy.store(false, Ordering::Release);
+        self.lock.owner.store(0, Ordering::Release);
     }
 }
 
@@ -149,6 +159,7 @@ pub(crate) fn wait_for_other_task() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::sync::atomic::AtomicBool;
 
     #[test]
     fn only_one_holder_at_a_time() {
@@ -161,6 +172,18 @@ mod tests {
         assert!(!lock.is_locked() && !lock.is_mine());
         drop(lock.lock());
         assert!(lock.try_lock().is_some());
+    }
+
+    #[test]
+    fn a_lock_whose_guard_is_gone_comes_back() {
+        let lock = TaskLock::new();
+        core::mem::forget(lock.lock());
+        // SAFETY: a lock of this test.
+        let give = || unsafe { give_back(core::ptr::from_ref(&lock).cast(), 0) };
+        assert!(!std::thread::scope(|scope| scope.spawn(give).join().unwrap()), "another task does not have it");
+        assert_eq!((give(), give()), (true, false));
+        assert_eq!((lock.is_locked(), held_by_current_task()), (false, 0));
+        drop(lock.try_lock().expect("it is free"));
     }
 
     #[test]

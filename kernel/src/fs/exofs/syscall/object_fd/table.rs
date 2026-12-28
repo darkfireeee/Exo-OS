@@ -2,6 +2,7 @@
 //!
 //! Extracted from `exofs/syscall/object_fd/mod.rs` so `mod.rs` remains a pure wiring facade.
 
+use crate::scheduler::sync::held;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -29,10 +30,10 @@ impl ObjectFdTable {
     }
 
     fn acquire(&self) {
-        crate::scheduler::sync::held::lock_acquired();
+        let entry = held::want(core::ptr::from_ref(&self.lock).cast(), held::give_back_word);
         while self
             .lock
-            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .compare_exchange(0, entry, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
             core::hint::spin_loop();
@@ -41,7 +42,7 @@ impl ObjectFdTable {
 
     fn release(&self) {
         self.lock.store(0, Ordering::Release);
-        crate::scheduler::sync::held::lock_released();
+        held::no_longer(core::ptr::from_ref(&self.lock).cast());
     }
 
     pub fn open(
