@@ -141,9 +141,8 @@ fn request_init_cold_respawn_phoenix() -> Result<u32, &'static str> {
                 if crate::scheduler::timer::clock::monotonic_ns() >= deadline {
                     break Err("cold_respawn_timeout");
                 }
-                unsafe {
-                    let _ = crate::scheduler::core::switch::cooperative_reschedule();
-                }
+                // SAFETY: called from a system call, without any lock.
+                unsafe { super::wait_a_moment() };
             }
             Err(_) => break Err("cold_respawn_recv_failed"),
         }
