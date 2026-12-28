@@ -76,8 +76,8 @@ unsafe fn unlock(lock: *const (), number: u64) -> bool {
     has_it
 }
 
-/// What the kernel gets with each `Mutex`.
-pub const GIVE_BACK: GiveBack = unlock;
+/// All that the kernel gets with these locks. Each one only gives back a lock that holds the number.
+pub const GIVE_BACKS: [GiveBack; 3] = [unlock, end_read, end_write];
 
 impl<T: ?Sized> Mutex<T> {
     #[inline(always)]
@@ -155,85 +155,162 @@ impl<T: ?Sized> Drop for MutexGuard<'_, T> {
 
 // ── RwLock ────────────────────────────────────────────────────────────────────
 
-/// Its readers are only counted: it is written down once it is taken, and a fault between the two would leave it taken.
-#[derive(Debug, Default)]
-pub struct RwLock<T>(raw::RwLock<T>);
+/// Readers at the same time. One more waits.
+const READERS: usize = 8;
 
-/// Strikes the lock out for as long as it lives, once the raw guard, declared before it, has released it.
-struct Held<'a, T>(&'a raw::RwLock<T>);
+/// Several may read, or one write. Each reader has a place of its own, that holds its number: a count would not tell, after a
+/// fault, whether the one that has met it was in it.
+///
+/// A writer does not keep new readers out while it waits: one that reads may read once more.
+#[derive(Default)]
+pub struct RwLock<T: ?Sized> {
+    head: RwHead,
+    data: UnsafeCell<T>,
+}
 
-impl<T> Drop for Held<'_, T> {
-    #[inline(always)]
-    fn drop(&mut self) {
-        no_longer(self.0);
-    }
+#[derive(Default)]
+#[repr(C)]
+struct RwHead {
+    /// As in a `Mutex`.
+    writer: Head,
+    readers: [AtomicU64; READERS],
+}
+
+// SAFETY: one thread that writes, or several that read.
+unsafe impl<T: ?Sized + Send> Send for RwLock<T> {}
+// SAFETY: as above.
+unsafe impl<T: ?Sized + Send + Sync> Sync for RwLock<T> {}
+
+/// # Safety
+/// `lock` is the `head` of a `RwLock`.
+unsafe fn end_read(lock: *const (), number: u64) -> bool {
+    // SAFETY: caller's contract.
+    let head = unsafe { &*lock.cast::<RwHead>() };
+    let own = head.readers.iter().find(|place| place.load(Ordering::Relaxed) == number);
+    own.map(|place| place.store(0, Ordering::Release)).is_some()
 }
 
 /// # Safety
-/// `lock` is a `raw::RwLock<T>` that the caller has, to read.
-unsafe fn end_read<T>(lock: *const (), _number: u64) -> bool {
-    // SAFETY: caller's contract.
-    unsafe { (*lock.cast::<raw::RwLock<T>>()).force_read_decrement() };
-    true
+/// `lock` is the `head` of a `RwLock`.
+unsafe fn end_write(lock: *const (), number: u64) -> bool {
+    // SAFETY: caller's contract: it starts with the `head` of a `Mutex`.
+    unsafe { unlock(lock, number) }
 }
 
-/// # Safety
-/// `lock` is a `raw::RwLock<T>` that the caller has, to write.
-unsafe fn end_write<T>(lock: *const (), _number: u64) -> bool {
-    // SAFETY: caller's contract.
-    unsafe { (*lock.cast::<raw::RwLock<T>>()).force_write_unlock() };
-    true
-}
-
-pub struct RwLockReadGuard<'a, T> {
-    raw: raw::RwLockReadGuard<'a, T>,
-    _held: Held<'a, T>,
-}
-
-pub struct RwLockWriteGuard<'a, T> {
-    raw: raw::RwLockWriteGuard<'a, T>,
-    _held: Held<'a, T>,
-}
-
-impl<T> Deref for RwLockReadGuard<'_, T> {
-    type Target = T;
+impl RwHead {
+    /// The place of this reader, once nobody writes.
     #[inline(always)]
-    fn deref(&self) -> &T {
-        &self.raw
+    fn enter_to_read(&self, number: u64) -> &AtomicU64 {
+        loop {
+            if self.writer.holder.load(Ordering::Relaxed) == 0 {
+                let take = |place: &&AtomicU64| place.load(Ordering::Relaxed) == 0 && place.compare_exchange(0, number, Ordering::SeqCst, Ordering::Relaxed).is_ok();
+                if let Some(place) = self.readers.iter().find(take) {
+                    // A writer looks at the places once it has written its own number: one of the two sees the other.
+                    if self.writer.holder.load(Ordering::SeqCst) == 0 {
+                        return place;
+                    }
+                    place.store(0, Ordering::Release);
+                }
+            }
+            core::hint::spin_loop();
+        }
     }
-}
 
-impl<T> Deref for RwLockWriteGuard<'_, T> {
-    type Target = T;
     #[inline(always)]
-    fn deref(&self) -> &T {
-        &self.raw
-    }
-}
-
-impl<T> DerefMut for RwLockWriteGuard<'_, T> {
-    #[inline(always)]
-    fn deref_mut(&mut self) -> &mut T {
-        &mut self.raw
+    fn enter_to_write(&self, number: u64) {
+        loop {
+            if self.writer.holder.load(Ordering::Relaxed) == 0 && self.writer.holder.compare_exchange(0, number, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
+                if self.readers.iter().all(|place| place.load(Ordering::SeqCst) == 0) {
+                    return;
+                }
+                self.writer.holder.store(0, Ordering::Release);
+            }
+            core::hint::spin_loop();
+        }
     }
 }
 
 impl<T> RwLock<T> {
     pub const fn new(value: T) -> Self {
-        Self(raw::RwLock::new(value))
+        let writer = Head { holder: AtomicU64::new(0), was_cut: AtomicBool::new(false) };
+        Self { head: RwHead { writer, readers: [const { AtomicU64::new(0) }; READERS] }, data: UnsafeCell::new(value) }
     }
+}
 
+impl<T: ?Sized> RwLock<T> {
     #[inline(always)]
     pub fn read(&self) -> RwLockReadGuard<'_, T> {
-        let raw = self.0.read();
-        want(&self.0, end_read::<T>);
-        RwLockReadGuard { raw, _held: Held(&self.0) }
+        let place = self.head.enter_to_read(want(&self.head, end_read));
+        RwLockReadGuard { lock: self, place, _not_send: core::marker::PhantomData }
     }
 
     #[inline(always)]
     pub fn write(&self) -> RwLockWriteGuard<'_, T> {
-        let raw = self.0.write();
-        want(&self.0, end_write::<T>);
-        RwLockWriteGuard { raw, _held: Held(&self.0) }
+        self.head.enter_to_write(want(&self.head, end_write));
+        RwLockWriteGuard { lock: self, _not_send: core::marker::PhantomData }
+    }
+}
+
+impl<T: ?Sized> core::fmt::Debug for RwLock<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("RwLock")
+    }
+}
+
+pub struct RwLockReadGuard<'a, T: ?Sized> {
+    lock: &'a RwLock<T>,
+    place: &'a AtomicU64,
+    _not_send: core::marker::PhantomData<*mut ()>,
+}
+
+pub struct RwLockWriteGuard<'a, T: ?Sized> {
+    lock: &'a RwLock<T>,
+    _not_send: core::marker::PhantomData<*mut ()>,
+}
+
+// SAFETY: a shared guard only gives shared references.
+unsafe impl<T: ?Sized + Sync> Sync for RwLockReadGuard<'_, T> {}
+// SAFETY: as above.
+unsafe impl<T: ?Sized + Sync> Sync for RwLockWriteGuard<'_, T> {}
+
+impl<T: ?Sized> Deref for RwLockReadGuard<'_, T> {
+    type Target = T;
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        // SAFETY: nobody writes as long as this guard lives.
+        unsafe { &*self.lock.data.get() }
+    }
+}
+
+impl<T: ?Sized> Deref for RwLockWriteGuard<'_, T> {
+    type Target = T;
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        // SAFETY: nobody else has the lock as long as this guard lives.
+        unsafe { &*self.lock.data.get() }
+    }
+}
+
+impl<T: ?Sized> DerefMut for RwLockWriteGuard<'_, T> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: as above, and this guard is not shared.
+        unsafe { &mut *self.lock.data.get() }
+    }
+}
+
+impl<T: ?Sized> Drop for RwLockReadGuard<'_, T> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        self.place.store(0, Ordering::Release);
+        no_longer(&self.lock.head);
+    }
+}
+
+impl<T: ?Sized> Drop for RwLockWriteGuard<'_, T> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        self.lock.head.writer.holder.store(0, Ordering::Release);
+        no_longer(&self.lock.head);
     }
 }

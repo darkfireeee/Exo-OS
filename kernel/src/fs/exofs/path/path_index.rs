@@ -17,6 +17,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use siphasher::sip::SipHasher24;
 
 use crate::fs::exofs::core::{ExofsError, ExofsResult, ObjectId};
+use crate::scheduler::sync::spinlock::SpinLock;
 
 const MAGIC: [u8; 4] = 0x5049_4458u32.to_le_bytes();
 const VERSION: [u8; 2] = 1u16.to_le_bytes();
@@ -59,10 +60,8 @@ static KEY: [AtomicU64; 2] = [AtomicU64::new(0xA5), AtomicU64::new(0xC3)];
 /// Another key at each start: nobody can choose names that all fall in the same place.
 fn key() -> [u64; 2] {
     if !KEY_IS_READY.load(Ordering::Acquire) {
-        static BUSY: AtomicBool = AtomicBool::new(false);
-        while BUSY.swap(true, Ordering::Acquire) {
-            core::hint::spin_loop();
-        }
+        static BUSY: SpinLock<()> = SpinLock::new(());
+        let _busy = BUSY.lock();
         if !KEY_IS_READY.load(Ordering::Acquire) {
             #[cfg(target_os = "none")]
             for half in &KEY {
@@ -72,7 +71,6 @@ fn key() -> [u64; 2] {
             }
             KEY_IS_READY.store(true, Ordering::Release);
         }
-        BUSY.store(false, Ordering::Release);
     }
     [KEY[0].load(Ordering::Relaxed), KEY[1].load(Ordering::Relaxed)]
 }

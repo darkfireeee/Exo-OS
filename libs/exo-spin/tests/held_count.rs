@@ -119,3 +119,44 @@ fn only_one_at_a_time() {
     let sum = *lock.lock();
     assert_eq!((sum, held()), (80_000, 0));
 }
+
+/// The fault comes while a thread waits to read or to write, or at any moment of its reading.
+#[test]
+fn a_reader_is_told_from_another_one() {
+    let lock = exo_spin::RwLock::new(1);
+    let (first, second) = (lock.read(), lock.read());
+    let [(at, end_read, one), (_, _, two)] = HELD.with_borrow(|held| [held[0], held[1]]);
+    assert_ne!(one, two);
+    // SAFETY: a lock of this test. Nobody has the third number.
+    assert_eq!([two, 99_999, two].map(|number| unsafe { end_read(at, number) }), [true, false, false]);
+    std::mem::forget(second);
+    HELD.with_borrow_mut(|held| drop(held.remove(1)));
+    drop(first);
+    *lock.write() += 1;
+    assert_eq!(held(), 0);
+    assert_eq!(*lock.read(), 2);
+}
+
+/// Two numbers that stay equal, for more readers than there are places.
+#[test]
+fn who_writes_is_alone() {
+    let lock = exo_spin::RwLock::new((0u64, 0u64));
+    std::thread::scope(|scope| {
+        for who in 0..12 {
+            let lock = &lock;
+            scope.spawn(move || for turn in 0..4000 {
+                if (turn + who) % 6 == 0 {
+                    let mut both = lock.write();
+                    both.0 += 1;
+                    std::hint::spin_loop();
+                    both.1 += 1;
+                } else {
+                    let both = lock.read();
+                    assert_eq!(both.0, both.1);
+                }
+            });
+        }
+    });
+    let both = lock.read();
+    assert_eq!((both.0, both.1), (8000, 8000));
+}

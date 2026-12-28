@@ -126,7 +126,7 @@ unsafe fn mend_list(start: u64, room: usize, end: u64) -> Option<u64> {
     if (first..=start + room as u64 * ENTRY).contains(&end) && (end - start).is_multiple_of(ENTRY) {
         return None;
     }
-    const WORDS: [GiveBack; 3] = [give_back_word, super::spinlock::give_back, spin::GIVE_BACK];
+    const WORDS: [GiveBack; 5] = [give_back_word, super::spinlock::give_back, spin::GIVE_BACKS[0], spin::GIVE_BACKS[1], spin::GIVE_BACKS[2]];
     for i in 1..room as u64 {
         // SAFETY: caller's contract: inside of the list. A lock is never given back to the memory while somebody may look at
         // it, and an entry that is no longer used gives nothing back: its lock holds something else.
@@ -250,7 +250,11 @@ pub unsafe fn give_back_since(mark: u64) -> u32 {
     let (end, mut count) = (percpu::held_end(), 0);
     // SAFETY: caller's contract.
     unsafe {
-        each_since(end, mark, |lock, give_back, entry| count += u32::from(give_back(lock, entry)));
+        each_since(end, mark, |lock, give_back, entry| {
+            // Struck out first: if this one brings a fault, the next recovery goes on with the one before it.
+            percpu::set_held_end(entry);
+            count += u32::from(give_back(lock, entry));
+        });
         percpu::set_held_end(start_of(end, mark));
     }
     count
