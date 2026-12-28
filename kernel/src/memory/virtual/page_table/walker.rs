@@ -4,7 +4,7 @@
 // Handles walking with on-demand allocation or read-only mode.
 // Layer 0 — no external dependency except `spin`.
 
-use crate::memory::core::{AllocError, AllocFlags, Frame, PageFlags, PhysAddr, VirtAddr};
+use crate::memory::core::{AllocError, AllocFlags, Frame, PageFlags, PhysAddr, VirtAddr, PAGE_SIZE};
 use crate::memory::virt::page_table::x86_64::{
     phys_to_table_mut, phys_to_table_ref, PageTable, PageTableEntry, PageTableLevel,
 };
@@ -123,6 +123,28 @@ impl PageTableWalker {
             return after(21);
         }
         virt.as_u64()
+    }
+
+    /// The same, down to the pages: the entry of the address that it gives says something, or it is the end of a table. Nothing
+    /// is there before it, neither pages nor what is noted in their place.
+    pub fn next_used(&self, virt: VirtAddr) -> u64 {
+        let next = self.next_table(virt);
+        if next != virt.as_u64() {
+            return next;
+        }
+        // SAFETY: all three are there: this is what `next_table` has just said.
+        let level = |table: PhysAddr, index: usize| unsafe { phys_to_table_ref(table) }[index];
+        let entry = level(level(self.pml4_phys, virt.p4_index()).phys_addr(), virt.p3_index());
+        if entry.is_huge() {
+            return next;
+        }
+        let entry = level(entry.phys_addr(), virt.p2_index());
+        if entry.is_huge() {
+            return next;
+        }
+        // SAFETY: a present entry, that leads to a table of pages.
+        let pages = unsafe { phys_to_table_ref(entry.phys_addr()) };
+        first_used(virt, |index| pages[index].raw() != 0)
     }
 
     /// Maps `virt` → `frame` with the given flags.
@@ -492,9 +514,26 @@ impl PageTableWalker {
     }
 }
 
+/// The first address from `virt` on whose entry in its table of pages is used, or the end of the table.
+fn first_used(virt: VirtAddr, is_used: impl Fn(usize) -> bool) -> u64 {
+    const PAGES: usize = 512;
+    let first = virt.p1_index();
+    let count = (first..PAGES).take_while(|&index| !is_used(index)).count();
+    virt.as_u64() + count as u64 * PAGE_SIZE as u64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_not_used_is_skipped_up_to_the_end_of_its_table() {
+        const TABLE: u64 = 1 << 21;
+        let at = |page: u64| VirtAddr::new(5 * TABLE + page * PAGE_SIZE as u64);
+        for (from, used, expected) in [(0, 0, 0), (0, 7, 7), (3, 7, 7), (7, 7, 7), (8, 7, 512), (0, 600, 512), (511, 600, 512), (511, 511, 511)] {
+            assert_eq!(first_used(at(from), |index| index as u64 == used), at(expected).as_u64(), "{from} {used}");
+        }
+    }
 
     /// `mremap` of closed pages left their content behind.
     #[test]

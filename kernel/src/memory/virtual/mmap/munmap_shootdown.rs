@@ -121,11 +121,12 @@ pub(super) fn unmap_and_shootdown_range(
             let walker =
                 crate::memory::virt::page_table::PageTableWalker::new(user_as.pml4_phys());
 
+            let mut is_used = false;
             while cursor < range_end.as_u64() && count < BATCH {
                 let va = VirtAddr::new(cursor);
-                if cursor == first || cursor.is_multiple_of(TABLE) {
+                if !is_used || cursor.is_multiple_of(TABLE) {
                     // A program may reserve far more than it uses, and the whole machine waits for this.
-                    let next = walker.next_table(va).min(range_end.as_u64());
+                    let next = walker.next_used(va).min(range_end.as_u64());
                     if next > cursor {
                         cursor = next;
                         continue;
@@ -135,7 +136,10 @@ pub(super) fn unmap_and_shootdown_range(
                     walker.read_pte_raw(va),
                 )
                 .is_pinned();
-                if let Some(f) = unsafe { user_as.unmap_page(va) } {
+                let frame = unsafe { user_as.unmap_page(va) };
+                // Where one is used, the next one often is.
+                is_used = frame.is_some();
+                if let Some(f) = frame {
                     frames[count] = f;
                     pinned[count] = is_pinned;
                     count += 1;
