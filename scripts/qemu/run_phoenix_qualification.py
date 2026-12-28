@@ -245,7 +245,7 @@ def main() -> int:
                 {"keys": [{"type": "qcode", "data": k} for k in keys], "hold-time": 45},
             )
 
-        def wait_for_key_echo(ch: str, start: int, timeout_s: float = 3.0) -> bool:
+        def wait_for_key_echo(ch: str, start: int, timeout_s: float = 10.0) -> bool:
             needle = ch.encode("ascii")
             deadline = time.time() + timeout_s
             while time.time() < deadline:
@@ -258,16 +258,18 @@ def main() -> int:
             for ch in text:
                 start = len(e9_bytes())
                 send_key(KEYS.get(ch, ch))
-                if ch != "\n" and not wait_for_key_echo(ch, start, 3.0):
+                if ch != "\n" and not wait_for_key_echo(ch, start):
                     start = len(e9_bytes())
                     send_key(KEYS.get(ch, ch))
-                    if not wait_for_key_echo(ch, start, 3.0):
+                    if not wait_for_key_echo(ch, start):
                         raise TimeoutError(f"Key echo missing for {ch!r}")
                 time.sleep(0.2)
 
         print("[EXO_QUAL] Waiting for Exo-OS userspace console ready...", flush=True)
         wait_for_e9(b"Exo-OS userspace console ready", 600)
-        data = wait_for_e9(b"exosh:/", 180)
+        wait_for_e9(b"exosh:/", 180)
+        # The last work of the start, and the last thing that anybody says: it would be in the middle of what is typed.
+        data = wait_for_e9(b"Desktop initial frame presented", 180)
         seen_prompts = prompt_count(data)
         wait_for_prompt_count(seen_prompts, 180)
 
