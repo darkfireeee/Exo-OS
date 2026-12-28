@@ -242,6 +242,11 @@ pub fn take_back_memory(pid: u32) {
     revoke_mmio(pid);
 }
 
+/// Whether a device works for this process, or reaches some of its memory.
+pub fn has_a_device(pid: u32) -> bool {
+    device_claims::is_owner(pid) || dma::holds_memory(pid)
+}
+
 pub fn driver_do_exit(pid: u32) {
     bus_master_disable(pid);
     quiescence(pid);

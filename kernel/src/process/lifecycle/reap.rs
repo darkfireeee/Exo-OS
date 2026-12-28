@@ -19,7 +19,7 @@ use crate::process::core::pid::{Pid, Tid};
 use crate::process::core::registry::PROCESS_REGISTRY;
 use crate::process::lifecycle::create::{create_kthread, KthreadParams};
 use crate::scheduler::core::switch::{cooperative_reschedule, current_thread_raw};
-use crate::scheduler::core::task::Priority;
+use crate::scheduler::core::task::{Priority, TaskState};
 use crate::scheduler::sync::wait_queue::WaitQueue;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -157,10 +157,14 @@ impl ReaperQueue {
 
         if enqueued {
             self.total_enqueued.fetch_add(1, Ordering::Relaxed);
-            REAPER_WAIT_QUEUE.notify_all();
         } else {
             self.lost.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// How many wait to be reaped.
+    fn waiting(&self) -> usize {
+        (self.head.load(Ordering::Acquire) + REAPER_RING_SIZE - self.tail.load(Ordering::Acquire)) % REAPER_RING_SIZE
     }
 
     /// Dequeues an entry. Returns None if the queue is empty.
@@ -210,6 +214,16 @@ fn sleep_until_work() {
     unsafe { REAPER_WAIT_QUEUE.wait(thread, || REAPER_QUEUE.has_pending()) };
 }
 
+/// The thread `tid` of `pid` has ended. `is_collected_soon`: its parent is about to do this work by itself, and nobody has to
+/// be woken up for it. A few of them may wait: what is left of one is its stack.
+pub fn thread_has_ended(pid: Pid, tid: Tid, is_collected_soon: bool) {
+    const TOGETHER: usize = 32;
+    REAPER_QUEUE.enqueue(pid, tid);
+    if !is_collected_soon || REAPER_QUEUE.waiting() >= TOGETHER {
+        REAPER_WAIT_QUEUE.notify_all();
+    }
+}
+
 /// Main loop of reaper kthread.
 /// NEVER returns.
 fn reaper_loop(_arg: usize) -> ! {
@@ -242,7 +256,13 @@ fn reap_entry(entry: ReaperEntry) {
     let Some(pcb) = PROCESS_REGISTRY.find_by_pid(pid) else { return };
     // The other threads go on, even if this one was the first. The last one leaves a process that only has a number and
     // a status for its parent: a parent that never asks must not keep the stacks of the dead.
-    let thread = pcb.take_thread_by_tid(tid);
+    let mut is_dead = false;
+    pcb.for_each_thread_ptr(|thread| {
+        // SAFETY: the threads of a process that is in the registry are alive as long as this one is alone.
+        is_dead |= unsafe { thread.as_ref() }.is_some_and(|thread| thread.tid == tid && thread.state() == TaskState::Dead);
+    });
+    // Its parent may have done this already, and both numbers may be those of somebody else since.
+    let thread = if is_dead { pcb.take_thread_by_tid(tid) } else { core::ptr::null_mut() };
     if !thread.is_null() {
         wait_until_off_cpu(thread);
         // SAFETY: allocated by `Box::into_raw`, dead, and off all CPUs.

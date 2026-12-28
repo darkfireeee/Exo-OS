@@ -11,6 +11,7 @@
 //   • Return terminated PID + exit code.
 // ═══════════════════════════════════════════════════════════════════════════════
 
+use crate::arch::x86_64::smp::kernel_lock;
 use crate::process::core::pcb::{ProcessControlBlock, ProcessState};
 use crate::process::core::pid::{Pid, PID_ALLOCATOR};
 use crate::process::core::registry::PROCESS_REGISTRY;
@@ -148,9 +149,9 @@ pub fn do_waitpid(
     }
 }
 
-/// Wakes the threads of `parent` that wait for a child.
-pub fn wake_waiting_parent(parent: Pid) {
-    WAIT_TABLE.notify(|waiter| waiter.pid.0 == parent.0);
+/// Wakes the threads of `parent` that wait for a child. `false` if there is none.
+pub fn wake_waiting_parent(parent: Pid) -> bool {
+    WAIT_TABLE.notify(|waiter| waiter.pid.0 == parent.0) != 0
 }
 
 #[derive(Clone, Copy)]
@@ -212,12 +213,19 @@ pub(super) fn collect(pid: Pid, parent: Pid) -> bool {
         parent.children_ns.fetch_add(pcb.time_used_ns() + pcb.children_ns.load(Ordering::Acquire), Ordering::AcqRel);
     }
     pcb.set_state(ProcessState::Dead);
-    drop(pcb);
-    crate::memory::virt::address_space::fork_impl::KERNEL_AS_CLONER.leave_addr_space(addr_space_ptr, &|| ());
-    // The next process that has this number starts without restrictions, and without a past.
-    crate::security::zero_trust::clear_process_restrictions(pid.0);
-    crate::security::shield_feed::forget(pid.0);
-    PID_ALLOCATOR.free(pid.0);
+    // The last one of a command takes the copies of its files away.
+    let is_shared = |others: Option<usize>| others.is_none_or(|count| count > 1);
+    let is_light = is_shared(pcb.story.get().map(alloc::sync::Arc::strong_count)) && is_shared(pcb.given_files.lock().as_ref().map(alloc::sync::Arc::strong_count));
+    let forget = || {
+        drop(pcb);
+        crate::memory::virt::address_space::fork_impl::KERNEL_AS_CLONER.leave_addr_space(addr_space_ptr, None);
+        // The next process that has this number starts without restrictions, and without a past.
+        crate::security::zero_trust::clear_process_restrictions(pid.0);
+        crate::security::shield_feed::forget(pid.0);
+        PID_ALLOCATOR.free(pid.0);
+    };
+    // Nobody finds it any more.
+    if is_light { kernel_lock::with_others(forget) } else { forget() }
     true
 }
 

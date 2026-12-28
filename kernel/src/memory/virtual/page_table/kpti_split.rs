@@ -94,7 +94,13 @@ pub unsafe fn new_user_shadow(stack_top: u64) -> Result<u64, AllocError> {
 /// No thread goes back to its program with this table any more.
 pub unsafe fn free_user_shadow(shadow: u64) {
     unsafe fn free_under(table: &PageTable, entries: core::ops::Range<usize>, level: usize) {
-        for entry in entries.map(|index| table[index]).filter(|entry| entry.is_present()) {
+        let mut next = entries.start;
+        while let Some(index) = table.next_used(next..entries.end) {
+            next = index + 1;
+            let entry = table[index];
+            if !entry.is_present() {
+                continue;
+            }
             if level > 2 {
                 free_under(phys_to_table_ref(entry.phys_addr()), 0..512, level - 1);
             }

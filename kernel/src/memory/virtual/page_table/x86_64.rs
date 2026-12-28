@@ -266,6 +266,27 @@ impl PageTable {
         }
     }
 
+    /// The first place of `places` whose entry is not 0. Most tables are nearly empty: they are looked at by eight.
+    #[inline]
+    pub fn next_used(&self, places: core::ops::Range<usize>) -> Option<usize> {
+        const TOGETHER: usize = 8;
+        let mut place = places.start;
+        while place < places.end {
+            if place.is_multiple_of(TOGETHER) && place + TOGETHER <= places.end {
+                let all = self.entries[place..place + TOGETHER].iter().fold(0, |all, entry| all | entry.raw());
+                if all == 0 {
+                    place += TOGETHER;
+                    continue;
+                }
+            }
+            if self.entries[place].raw() != 0 {
+                return Some(place);
+            }
+            place += 1;
+        }
+        None
+    }
+
     /// Creates an empty table (all entries = 0).
     pub const fn new() -> Self {
         PageTable {
@@ -381,4 +402,30 @@ pub unsafe fn write_cr3(pml4: PhysAddr) {
 #[inline]
 pub unsafe fn invlpg(addr: VirtAddr) {
     crate::arch::x86_64::invlpg(addr.as_u64());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_used_place_is_found_once_and_in_order() {
+        let mut table = PageTable::new();
+        assert_eq!(table.next_used(0..512), None);
+        let wanted = [0, 1, 7, 8, 63, 64, 200, 255, 256, 509, 511];
+        for place in wanted {
+            // Not present, and used all the same: a page that nobody may touch.
+            table[place] = PageTableEntry::from_raw(PageTableEntry::FLAG_PROT_NONE);
+        }
+        for (start, end) in [(0, 512), (0, 256), (256, 511), (1, 8), (3, 7), (65, 200), (511, 512), (512, 512)] {
+            let mut found = alloc::vec::Vec::new();
+            let mut next = start;
+            while let Some(place) = table.next_used(next..end) {
+                found.push(place);
+                next = place + 1;
+            }
+            let expected: alloc::vec::Vec<_> = wanted.into_iter().filter(|place| (start..end).contains(place)).collect();
+            assert_eq!(found, expected, "{start}..{end}");
+        }
+    }
 }

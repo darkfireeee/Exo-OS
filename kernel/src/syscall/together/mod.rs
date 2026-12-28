@@ -6,6 +6,7 @@
 //! and the call starts again alone.
 
 mod files;
+mod fork;
 mod memory;
 mod messages;
 mod names;
@@ -14,7 +15,18 @@ mod net;
 pub use files::close_at_the_end;
 
 use crate::arch::x86_64::smp::kernel_lock::share;
+use crate::arch::x86_64::syscall::SyscallFrame;
 use crate::syscall::numbers::*;
+
+/// Same as [`try_together`] for `fork`, that needs the registers of the program.
+#[inline]
+pub fn try_fork(frame: &SyscallFrame) -> Option<i64> {
+    if !fork::is_plain(frame.rax, frame.rdi) {
+        return None;
+    }
+    let _together = share();
+    fork::call(frame)
+}
 
 /// The answer of a call, or `None` if it has to be made alone. Interrupts must be off, as in any system call.
 #[inline]

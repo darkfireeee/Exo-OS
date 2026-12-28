@@ -18,6 +18,7 @@
 // ═══════════════════════════════════════════════════════════════════════════════
 
 use super::stack_ranges;
+use crate::arch::x86_64::smp::kernel_lock;
 use super::pid::{Pid, Tid};
 use crate::process::signal::queue::SigQueue;
 use crate::scheduler::core::task::{
@@ -167,6 +168,33 @@ impl ThreadAddress {
 // KernelStack — dedicated kernel stack of the thread
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Stacks of threads that have ended, still mapped: to map one takes longer than all the rest of a new thread. What these
+/// threads have left there goes away when another one takes it.
+struct Spare {
+    stacks: [Option<(u64, [crate::memory::core::Frame; KSTACK_USABLE_PAGES])>; Self::MOST],
+}
+
+impl Spare {
+    /// 2 MiB of memory, for programs that start others one after the other.
+    const MOST: usize = 16;
+
+    const fn new() -> Self {
+        Self { stacks: [None; Self::MOST] }
+    }
+
+    fn take(&mut self) -> Option<(u64, [crate::memory::core::Frame; KSTACK_USABLE_PAGES])> {
+        self.stacks.iter_mut().find_map(Option::take)
+    }
+
+    /// `false` if there are enough of them.
+    fn keep(&mut self, base: u64, frames: [crate::memory::core::Frame; KSTACK_USABLE_PAGES]) -> bool {
+        let place = self.stacks.iter_mut().find(|place| place.is_none());
+        place.map(|place| *place = Some((base, frames))).is_some()
+    }
+}
+
+static SPARE: crate::scheduler::sync::spinlock::SpinLock<Spare> = crate::scheduler::sync::spinlock::SpinLock::new(Spare::new());
+
 /// Dynamically allocated kernel stack for a thread.
 ///
 /// The normal path allocates a dedicated physical region:
@@ -231,6 +259,16 @@ impl KernelStack {
             return None;
         }
 
+        let spare = SPARE.lock().take();
+        if let Some((base, frames)) = spare {
+            let base = base as *mut u8;
+            // SAFETY: the `KSTACK_SIZE` bytes of a stack that nobody has any more.
+            unsafe { base.write_bytes(0, KSTACK_SIZE) };
+            return Some(Self::of_pages(base, frames));
+        }
+        // The page tables of the kernel have no lock.
+        kernel_lock::be_alone();
+
         let mut frames = [Frame::NULL; KSTACK_USABLE_PAGES];
         for i in 0..KSTACK_USABLE_PAGES {
             frames[i] = match crate::memory::physical::alloc_page(AllocFlags::ZEROED) {
@@ -288,21 +326,15 @@ impl KernelStack {
         tcb_trace(b"kstack: mapped\n");
 
 
-        let base = stack_base_virt.as_u64() as *mut u8;
-        tcb_trace(b"kstack: canary before\n");
-        unsafe {
-            core::ptr::write(base as *mut u64, STACK_CANARY);
-        }
-        tcb_trace(b"kstack: canary after\n");
-        let top = unsafe { base.add(size) } as u64;
-        let top_aligned = (top & !0xF) - 8;
+        Some(Self::of_pages(stack_base_virt.as_u64() as *mut u8, frames))
+    }
 
-        Some(Self {
-            base,
-            size,
-            top: top_aligned,
-            backing: KernelStackBacking::GuardedVmalloc { frames },
-        })
+    /// The stack that these pages are, mapped at `base` one after the other, between two pages that are not.
+    fn of_pages(base: *mut u8, frames: [crate::memory::core::Frame; KSTACK_USABLE_PAGES]) -> Self {
+        // SAFETY: `KSTACK_SIZE` bytes from `base` on, that nobody else has.
+        unsafe { base.cast::<u64>().write(STACK_CANARY) };
+        let top = base as u64 + KSTACK_SIZE as u64;
+        Self { base, size: KSTACK_SIZE, top: (top & !0xF) - 8, backing: KernelStackBacking::GuardedVmalloc { frames } }
     }
 
     /// Address of usable top (initial value of kernel RSP).
@@ -350,6 +382,10 @@ impl Drop for KernelStack {
                 }
             }
             KernelStackBacking::GuardedVmalloc { frames } => {
+                if SPARE.lock().keep(self.base as u64, frames) {
+                    return;
+                }
+                kernel_lock::be_alone();
                 for i in 0..KSTACK_USABLE_PAGES {
                     let virt = crate::memory::core::VirtAddr::new(
                         self.base as u64 + (i * KSTACK_PAGE_SIZE) as u64,
@@ -537,3 +573,24 @@ impl ProcessThread {
 // Atomic fields allow targeted concurrent reads; the complete
 // structure must not be shared as a Sync reference.
 unsafe impl Send for ProcessThread {}
+
+#[cfg(test)]
+mod spare_tests {
+    use super::*;
+    use crate::memory::core::Frame;
+
+    #[test]
+    fn a_stack_is_given_to_one_thread_at_a_time() {
+        let mut spare = Spare::new();
+        let frames = [Frame::NULL; KSTACK_USABLE_PAGES];
+        assert!(spare.take().is_none());
+        for i in 1..=Spare::MOST as u64 {
+            assert!(spare.keep(i << 20, frames));
+        }
+        assert!(!spare.keep(99 << 20, frames), "the others go back to the machine");
+        let mut taken: Vec<u64> = core::iter::from_fn(|| spare.take()).map(|(base, _)| base >> 20).collect();
+        taken.sort_unstable();
+        assert_eq!(taken, (1..=Spare::MOST as u64).collect::<Vec<_>>());
+        assert!(spare.keep(5 << 20, frames) && spare.take().is_some() && spare.take().is_none());
+    }
+}

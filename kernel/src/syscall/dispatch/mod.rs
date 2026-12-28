@@ -41,8 +41,8 @@ use crate::syscall::compat::linux::translate_linux_nr;
 use crate::syscall::fast_path::{try_fast_path, try_without_lock};
 use crate::syscall::numbers::{is_valid_syscall, ENOSYS};
 use crate::syscall::table::get_handler;
-use crate::syscall::together::try_together;
-use finish::finish;
+use crate::syscall::together::{try_fork, try_together};
+use finish::{finish, finish_fork};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Main dispatch entry point
@@ -121,6 +121,11 @@ pub fn dispatch(frame: &mut SyscallFrame) {
     if let Some(result) = try_together(nr, [arg1, arg2, arg3, arg4, arg5, arg6]) {
         frame.rax = result as u64;
         finish(frame, nr);
+        return;
+    }
+    if let Some(result) = try_fork(frame) {
+        frame.rax = result as u64;
+        finish_fork(frame);
         return;
     }
     kernel_lock_enter();
