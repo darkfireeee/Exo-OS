@@ -30,6 +30,17 @@ pub fn blake3_hash(data: &[u8]) -> [u8; 32] {
     *blake3::hash(data).as_bytes()
 }
 
+/// The same for what may be long: `between` is called after each piece, for the others to go on.
+pub fn blake3_hash_in_pieces(data: &[u8], mut between: impl FnMut()) -> [u8; 32] {
+    const PIECE: usize = 64 << 10;
+    let mut hasher = blake3::Hasher::new();
+    for piece in data.chunks(PIECE) {
+        hasher.update(piece);
+        between();
+    }
+    *hasher.finalize().as_bytes()
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Additional methods on BlobId
 // ─────────────────────────────────────────────────────────────────────────────
@@ -115,6 +126,16 @@ pub mod crc32c {
     #[inline]
     pub fn crc32c(data: &[u8]) -> u32 {
         crc32c_update(0, data)
+    }
+
+    #[test]
+    fn a_hash_in_pieces_is_the_same() {
+        let data: alloc::vec::Vec<u8> = (0..200_000u32).map(|i| (i * 7 + (i >> 9)) as u8).collect();
+        for size in [0, 1, 65_535, 65_536, 65_537, 131_072, 200_000] {
+            let mut pieces = 0;
+            assert_eq!(super::blake3_hash_in_pieces(&data[..size], || pieces += 1), super::blake3_hash(&data[..size]), "{size}");
+            assert_eq!(pieces, size.div_ceil(65_536));
+        }
     }
 
     #[test]

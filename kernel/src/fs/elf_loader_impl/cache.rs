@@ -5,7 +5,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use crate::fs::exofs::cache::BLOB_CACHE;
 use crate::fs::exofs::core::ExofsError;
-use crate::fs::exofs::core::blob_id::blake3_hash;
+use crate::fs::exofs::core::blob_id::blake3_hash_in_pieces;
 use crate::fs::exofs::core::types::BlobId;
 use crate::fs::exofs::store;
 use crate::fs::exofs::syscall::blob_names;
@@ -24,7 +24,7 @@ use super::trace::{trace_blob, trace_path};
 /// The bytes of a program, and their BLAKE3: its identity for the network policy.
 #[derive(Clone)]
 pub struct Image {
-    pub bytes: Arc<[u8]>,
+    pub bytes: Arc<Vec<u8>>,
     pub identity: [u8; 32],
 }
 
@@ -46,11 +46,15 @@ pub fn load_image(blob_id: &BlobId) -> Option<Image> {
     }
     let bytes = store::saved_content(blob_id).ok()??;
     // Checked at every read: the disk may give something else the second time.
-    let identity = blake3_hash(&bytes);
+    let identity = blake3_hash_in_pieces(&bytes, || {
+        crate::exophoenix::stall_watch::still_working();
+        // Whoever starts a program has the names, that others wait for by sleeping.
+        crate::scheduler::core::switch::make_room(1);
+    });
     if !system_files::is_known(&identity) {
         return None;
     }
-    let image = Image { bytes: Arc::from(bytes.into_boxed_slice()), identity };
+    let image = Image { bytes: Arc::try_new(bytes).ok()?, identity };
     let mut recent = RECENT.lock();
     if known(&recent).is_none() {
         let slot = recent.next % recent.slots.len();
