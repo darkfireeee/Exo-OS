@@ -119,6 +119,12 @@ impl BlobEntry {
         self.pages.len() as u64
     }
 
+    /// Counts its pages again. One that is not on the disk makes the content so.
+    pub fn count_again(&mut self) {
+        self.dirty_pages = self.pages.values().filter(|slot| slot.is_dirty).count() as u64;
+        self.dirty |= self.dirty_pages != 0;
+    }
+
     /// Pages that cannot leave the memory, unless they are saved.
     pub fn dirty_pages(&self) -> u64 {
         self.dirty_pages

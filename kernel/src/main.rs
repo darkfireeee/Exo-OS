@@ -109,6 +109,7 @@ pub unsafe extern "C" fn kernel_main(
     }
 
     // Every CPU is online with its own GS area and current task: locks can now be attributed.
+    kernel::security::stack_protector::keep_copies();
     kernel::scheduler::sync::held::enable_tracking();
 
     for &b in b"\nOK\n" {

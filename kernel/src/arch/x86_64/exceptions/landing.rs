@@ -32,6 +32,18 @@ impl Landing {
         unsafe { (percpu::landing() as *mut Self).as_mut() }
     }
 
+    /// 0 for none.
+    pub fn address(landing: &Option<&'static mut Self>) -> u64 {
+        landing.as_deref().map_or(0, |landing| core::ptr::from_ref(landing) as u64)
+    }
+
+    /// # Safety
+    /// [`Self::address`] has given this one, and as for [`Self::current`].
+    pub unsafe fn from_address(address: u64) -> Option<&'static mut Self> {
+        // SAFETY: caller's contract.
+        unsafe { (address as *mut Self).as_mut() }
+    }
+
     /// # Safety
     /// As for [`Self::current`].
     pub unsafe fn former(&self) -> Option<&'static mut Self> {

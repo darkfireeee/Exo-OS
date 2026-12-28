@@ -157,7 +157,7 @@ fn debug_e9_str(s: &[u8]) {
 
 #[cfg(all(target_os = "none", not(kani)))]
 #[inline]
-fn debug_e9_usize(mut n: usize) {
+pub(crate) fn debug_e9_usize(mut n: usize) {
     let mut buf = [0u8; 20];
     let mut len = 0usize;
     if n == 0 {
@@ -222,12 +222,11 @@ fn kernel_panic(info: &core::panic::PanicInfo) -> ! {
 #[cfg(all(target_os = "none", not(kani)))]
 #[alloc_error_handler]
 fn alloc_error_handler(layout: core::alloc::Layout) -> ! {
-    disable_interrupts();
-    crate::exophoenix::stall_watch::stop();
     debug_e9_str(b"\n*** ALLOC ERROR size=");
     debug_e9_usize(layout.size());
     debug_e9_str(b" align=");
     debug_e9_usize(layout.align());
     debug_e9_byte(b'\n');
-    halt_cpu()
+    // As any other failure of the kernel: what it was doing is given up.
+    panic!("no memory for the kernel")
 }

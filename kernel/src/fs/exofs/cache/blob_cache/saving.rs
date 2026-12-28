@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 
-use super::cache::BlobCache;
+use super::cache::{cost, stuck_pages, BlobCache};
 use super::entry::Frozen;
 use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult};
 use crate::fs::exofs::store::Unsaved;
@@ -49,6 +49,31 @@ impl BlobCache {
             entry.is_saved(frozen);
             Ok(())
         });
+    }
+
+    /// Counts again, from the contents themselves, all that is told of them together: a fault of the kernel, or damaged code, may
+    /// have left it in the middle of a change. What has to be saved is still marked in each of them.
+    pub fn count_again(&self) {
+        let mut guard = self.inner.lock();
+        let inner = &mut *guard;
+        let mut unsaved = alloc::collections::BTreeSet::new();
+        (inner.held, inner.stuck, inner.cost) = (0, 0, 0);
+        for (id, entry) in &mut inner.map {
+            entry.count_again();
+            inner.held += entry.held();
+            inner.stuck += stuck_pages(id, entry);
+            inner.cost += cost(id, entry);
+            if entry.dirty && !id.is_volatile() {
+                unsaved.insert(*id);
+            }
+        }
+        // The former one may be anything: it is not even taken apart.
+        core::mem::forget(core::mem::replace(&mut inner.unsaved, unsaved));
+        self.inner.is_sound_again();
+    }
+
+    pub fn was_cut(&self) -> bool {
+        self.inner.was_cut()
     }
 
     /// Returns true if entry is present and dirty.

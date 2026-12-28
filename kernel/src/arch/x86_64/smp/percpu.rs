@@ -209,6 +209,23 @@ pub unsafe extern "C" fn arch_current_cpu() -> u32 {
     current_cpu_id()
 }
 
+/// Puts the number of this processor back into its area, and returns it: a fault may have changed it, and everything that each
+/// processor has of its own is found by it. `None`: this is no area.
+pub fn mend_number() -> Option<usize> {
+    if cfg!(test) {
+        return Some(0);
+    }
+    // SAFETY: Ring 0. This register exists on every x86_64.
+    let area = unsafe { crate::arch::x86_64::cpu::msr::read_msr(crate::arch::x86_64::cpu::msr::MSR_GS_BASE) };
+    let cpu = area.checked_sub(per_cpu_ptr(0) as u64)? as usize / core::mem::size_of::<PerCpuData>();
+    if cpu >= MAX_CPUS {
+        return None;
+    }
+    // SAFETY: the area of this processor, that nobody else writes.
+    unsafe { (*per_cpu_ptr(cpu)).cpu_id = cpu as u64 };
+    Some(cpu)
+}
+
 /// Where the list of locks of the current thread ends.
 #[inline(always)]
 pub fn held_end() -> u64 {

@@ -5,7 +5,7 @@
 //! still be damaged without a remedy is these few lines.
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 /// A section of the kernel, and its copies. They never move, and nobody writes them but [`Section::repair`].
 struct Section {
@@ -108,11 +108,18 @@ pub fn was_damaged_lately() -> bool {
     last != 0 && crate::scheduler::timer::monotonic_ns() < last + SHORT_NS
 }
 
+/// Whether damaged code has run since the last time that this was asked: what it has counted may be wrong.
+pub fn take_suspicion() -> bool {
+    IS_SUSPECT.swap(false, Ordering::AcqRel)
+}
+
+static IS_SUSPECT: AtomicBool = AtomicBool::new(false);
 static LAST_NS: AtomicU64 = AtomicU64::new(0);
 
 fn repair_and_tell() {
     let result = repair();
     LAST_NS.store(crate::scheduler::timer::monotonic_ns().max(1), Ordering::Relaxed);
+    IS_SUSPECT.store(true, Ordering::Release);
     crate::arch::x86_64::terminal::debug_write("\n[ExoPhoenix] code noyau abîmé : ".as_bytes());
     crate::arch::x86_64::terminal::debug_write(match result {
         Some(0) => "seule une copie l'était, elle est refaite\n",

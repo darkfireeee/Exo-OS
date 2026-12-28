@@ -100,10 +100,25 @@ impl Door {
         let served = self.served.load(Ordering::Acquire);
         // One that is behind `served` was forgotten: it comes after the others.
         if let Some(first) = waiting.min_by_key(|ticket| ticket.wrapping_sub(served)) {
+            // Those who come later have a ticket that is still to come, whatever has become of the counters.
+            let mut next = self.next.load(Ordering::Relaxed);
+            while (next.wrapping_sub(first) as i32) <= 0 {
+                match self.next.compare_exchange(next, first.wrapping_add(1), Ordering::Relaxed, Ordering::Relaxed) {
+                    Ok(_) => break,
+                    Err(now) => next = now,
+                }
+            }
             self.sharing.store(first, Ordering::Release);
             // Another one that waits may do the same at the same time.
             let _ = self.served.compare_exchange(served, first, Ordering::AcqRel, Ordering::Relaxed);
         }
+    }
+
+    /// Whether one that waits for this ticket is still inside, alone or as one that shares, from before: a fault has made it
+    /// ask again, and it would wait for itself.
+    fn is_still_inside(&self, ticket: u32, wants_to_share: bool, (is_alone, shares): (bool, bool)) -> (bool, bool) {
+        let is_to_come = |counter: &AtomicU32| (counter.load(Ordering::Acquire).wrapping_sub(ticket) as i32) < 0;
+        (is_alone && (wants_to_share || is_to_come(&self.served)), shares && (!wants_to_share || is_to_come(&self.sharing)))
     }
 
     /// Asked by one that is alone inside.
@@ -164,9 +179,9 @@ pub fn is_used() -> bool {
     IS_USED.load(Ordering::Acquire)
 }
 
-/// The processor that is alone in the kernel.
+/// The processor that is alone in the kernel. A number that no processor has is as nobody.
 pub fn owner() -> Option<u32> {
-    Some(OWNER.load(Ordering::Acquire)).filter(|&cpu| cpu != NOBODY)
+    Some(OWNER.load(Ordering::Acquire)).filter(|&cpu| cpu < percpu::MAX_CPUS as u32)
 }
 
 /// True if `cpu` shares the kernel with others.
@@ -237,8 +252,12 @@ pub fn silence(since: u64) -> u64 {
 /// Waits until `counter` has come to `ticket`.
 fn wait_for(counter: &AtomicU32, ticket: u32, me: u32) {
     if counter.load(Ordering::Acquire) != ticket {
+        assert!(OWNER.load(Ordering::Acquire) != me && !is_sharing(me), "a processor waits for itself");
         let since = tsc::read_tsc();
+        let step = if core::ptr::eq(counter, &DOOR.served) { COMES_ALONE } else { COMES_SHARED };
         while counter.load(Ordering::Acquire) != ticket {
+            // The others only know what is noted: it must be what this one waits for.
+            step_of(me).begin(step, ticket);
             answer_others(me, since);
             core::hint::spin_loop();
         }
@@ -301,6 +320,18 @@ pub fn settle() {
     let share = &SHARES[me as usize].0;
     // It had no ticket yet, or somebody else has taken this one.
     let has_ticket = || DOOR.next.load(Ordering::Acquire) != ticket;
+    if matches!(step, COMES_ALONE | COMES_SHARED) && has_ticket() {
+        let inside = (OWNER.load(Ordering::Acquire) == me, share.load(Ordering::Acquire));
+        let (was_alone, was_sharing) = DOOR.is_still_inside(ticket, step == COMES_SHARED, inside);
+        if was_alone {
+            OWNER.store(NOBODY, Ordering::Release);
+            DOOR.leave_alone();
+        }
+        if was_sharing {
+            share.store(false, Ordering::Release);
+            DOOR.leave_shared();
+        }
+    }
     match step {
         COMES_ALONE if has_ticket() && wait_at_least(&DOOR.served, ticket, me) => OWNER.store(me, Ordering::Release),
         COMES_SHARED if has_ticket() && wait_at_least(&DOOR.sharing, ticket, me) => {
@@ -554,6 +585,32 @@ mod tests {
             // One that the door has passed.
             door.reopen([ticket(2)].into_iter());
             assert_eq!(door.served.load(Ordering::Relaxed), ticket(2));
+            // One bit has changed in a ticket: it comes in, and so do all those after it.
+            let far = ticket(5) ^ 1 << 20;
+            door.reopen([far].into_iter());
+            door.leave_alone();
+            let next = door.take_ticket(|_| ());
+            assert_eq!((next, door.served.load(Ordering::Relaxed)), (far.wrapping_add(1), far.wrapping_add(1)));
+        }
+    }
+
+    /// One that is inside asks to come in: only then it is told to leave first, never when it has just come in.
+    #[test]
+    fn nobody_waits_for_itself() {
+        let door = Door { next: AtomicU32::new(8), served: AtomicU32::new(5), sharing: AtomicU32::new(6) };
+        let (alone, sharing, neither) = ((true, false), (false, true), (false, false));
+        for (ticket, wants_to_share, inside, expected) in [
+            (7, false, alone, alone),
+            (7, true, alone, alone),
+            (7, false, sharing, sharing),
+            (7, true, sharing, sharing),
+            // Its turn has come.
+            (5, false, alone, neither),
+            (6, true, sharing, neither),
+            (7, false, neither, neither),
+            (7, true, neither, neither),
+        ] {
+            assert_eq!(door.is_still_inside(ticket, wants_to_share, inside), expected, "{ticket} {wants_to_share} {inside:?}");
         }
     }
 

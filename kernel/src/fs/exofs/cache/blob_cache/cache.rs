@@ -20,7 +20,7 @@ pub(super) struct BlobCacheInner {
     /// Contents that a save has to write.
     pub unsaved: BTreeSet<BlobId>,
     /// Pages of all of them.
-    held: u64,
+    pub(super) held: u64,
     /// Those that cannot leave: not saved, or of pipes and sockets, that exist nowhere else.
     pub stuck: u64,
     /// Blocks that the contents of `unsaved` need on the disk.
@@ -30,11 +30,11 @@ pub(super) struct BlobCacheInner {
 }
 
 /// The pages of a content that cannot leave.
-fn stuck_pages(id: &BlobId, entry: &BlobEntry) -> u64 {
+pub(super) fn stuck_pages(id: &BlobId, entry: &BlobEntry) -> u64 {
     if id.is_volatile() { entry.held() } else { entry.dirty_pages() }
 }
 
-fn cost(id: &BlobId, entry: &BlobEntry) -> u64 {
+pub(super) fn cost(id: &BlobId, entry: &BlobEntry) -> u64 {
     if id.is_volatile() { 0 } else { store::blocks_to_write(entry.len as u64, entry.dirty_pages()) }
 }
 

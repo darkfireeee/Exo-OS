@@ -32,6 +32,24 @@ const fn guard_for(random: u64) -> u64 {
     if guard == 0 { 0x9E37_79B9_7F4A_7C00 } else { guard }
 }
 
+/// Two copies of the guard, for [`mend`].
+static COPIES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Keeps copies of the guard, once it is drawn.
+pub fn keep_copies() {
+    COPIES.iter().for_each(|copy| copy.store(__stack_chk_guard.load(Ordering::Relaxed), Ordering::Relaxed));
+}
+
+/// If the guard itself was damaged, every function would seem to be attacked: what two of the three say is right. Only for a
+/// function that never returns, as [`draw_guard`].
+#[inline(always)]
+pub fn mend() {
+    let [first, second] = [COPIES[0].load(Ordering::Relaxed), COPIES[1].load(Ordering::Relaxed)];
+    if first == second && first != 0 {
+        __stack_chk_guard.store(first, Ordering::SeqCst);
+    }
+}
+
 /// True once the guard cannot be guessed.
 pub fn is_drawn() -> bool {
     __stack_chk_guard.load(Ordering::Relaxed) != 0

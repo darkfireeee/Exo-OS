@@ -540,3 +540,26 @@ fn what_is_not_a_list_is_not_a_folder() {
     assert_eq!(cache.find_name(&id, b"hello"), Err(ExofsError::InvalidMagic));
     assert_eq!(cache.find_name(&BlobId([1; 32]), b"hello"), Err(ExofsError::BlobNotFound));
 }
+
+/// Whatever became of what is told of all the contents together, it is found again in the contents.
+#[test]
+fn the_counts_are_made_again() {
+    let cache = BlobCache::new_const();
+    cache.insert(blob(1), alloc::vec![1; 5 * BLOCK]).unwrap();
+    cache.insert(blob(3), alloc::vec![3; BLOCK]).unwrap();
+    cache.insert_dirty(blob(2), alloc::vec![2; 3 * BLOCK]).unwrap();
+    cache.write_at(blob(1), BLOCK, &[9; 10]).unwrap();
+    let counts = || {
+        let inner = cache.inner.lock();
+        (inner.held, inner.stuck, inner.cost, inner.unsaved.iter().copied().collect::<Vec<_>>())
+    };
+    let good = counts();
+    assert_eq!((good.0, good.1, &good.3[..]), (9, 4, &[blob(1), blob(2)][..]));
+    {
+        let mut inner = cache.inner.lock();
+        (inner.held, inner.stuck, inner.cost) = (u64::MAX, 0, 7);
+        inner.unsaved = [blob(3)].into();
+    }
+    cache.count_again();
+    assert_eq!(counts(), good);
+}

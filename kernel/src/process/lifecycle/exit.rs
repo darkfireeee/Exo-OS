@@ -183,6 +183,8 @@ const TOLD: u8 = 4;
 /// The end of a thread that has met a fault of the kernel while it was ending: what it had left to give back is lost, but its
 /// parent is told.
 pub fn bury(thread: &mut ProcessThread, pcb: &ProcessControlBlock) -> ! {
+    // Nobody will need them, and their place may be what is damaged: a change of thread stores nothing there any more.
+    thread.sched_tcb.fpu_state_ptr = 0;
     let last = match thread.end.load(Ordering::Acquire) {
         LEAVING => pcb.dec_threads() == 0,
         step => step == LAST,

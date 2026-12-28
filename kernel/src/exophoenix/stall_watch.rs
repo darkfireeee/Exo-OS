@@ -135,6 +135,8 @@ pub fn check_owner(since: u64) {
     if kernel_lock::silence(since) < tsc::tsc_ms_to_cycles(STALL_MS) || !ENABLED.load(Ordering::Acquire) {
         return;
     }
+    // Whoever waits may do so for ever because of the code that waits, that nobody else looks at meanwhile.
+    super::vote::something_has_failed();
     if let Some(cpu) = kernel_lock::who_is_inside() {
         let is_for_a_device = is_waiting_for_a_device(cpu);
         if is_for_a_device && kernel_lock::silence(since) < tsc::tsc_ms_to_cycles(DEVICE_MS) {

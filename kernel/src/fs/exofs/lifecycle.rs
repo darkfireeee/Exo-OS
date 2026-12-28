@@ -125,6 +125,9 @@ fn exofs_writeback_kthread(_arg: usize) -> ! {
 }
 
 pub(crate) fn exofs_writeback_dirty() -> Result<(), ExofsError> {
+    if crate::exophoenix::vote::take_suspicion() {
+        crate::fs::exofs::cache::BLOB_CACHE.count_again();
+    }
     // If a mapped file cannot be read, the others are saved before it is reported.
     let mapped = collect_mapped_changes();
     if saving::is_needed() {

@@ -63,6 +63,10 @@ use finish::{finish, finish_fork};
 /// at the end, unless a signal or another program waits.
 #[no_mangle]
 pub fn dispatch(frame: &mut SyscallFrame) {
+    // A program holds nothing: whatever a fault has left there ends here.
+    // SAFETY: this processor comes from a program, so nothing of the kernel is under way on it.
+    unsafe { crate::scheduler::core::preempt::set_depth(0) };
+
     // ── [0] Start instrumentation ──────────────────────────────────────────
     stats::inc_total();
 
