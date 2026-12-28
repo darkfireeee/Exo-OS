@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""The spare kernel (`kernel/src/exophoenix/spare.rs`), on the kernel that is delivered: nothing in it helps this bench.
+
+The processor is sent again and again to the address 0 while it runs the kernel, from outside. After sixty faults in two seconds
+nothing can be done for this kernel any more, and its untouched copy takes its place. Then:
+
+  - a file that was on the disk is there, new programs run, and all the processors work;
+  - it works from any processor, and several times;
+  - a copy that is damaged is not used: the machine starts again as a whole, and says why;
+  - nothing can write in the copy, by any address that the kernel has.
+
+    python3 scripts/qemu/run_replace_check.py --iso exo-os.iso --disk target/iso/exofs-root.img \\
+        --kernel target/x86_64-unknown-none/release/exo-os-kernel
+"""
+from __future__ import annotations
+
+import argparse
+import re
+import shutil
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+from guest import GuestError, Machine, slide_of, symbols
+from run_fault_campaign import CS, REPLACED, RIP, Gdb
+from run_kernel_place_check import rewritable
+
+AGAIN = "la machine redémarre : pas de noyau de rechange intact"
+HOPELESS = "-> arrêt, ".encode()
+MOST_FAULTS = 400
+
+
+class Bench:
+    def __init__(self, args: argparse.Namespace, work: Path) -> None:
+        self.args, self.work, self.failed = args, work, 0
+
+    def check(self, name: str, ok: bool, detail: object = "") -> None:
+        self.failed += not ok
+        print(f"{'PASS' if ok else 'FAIL'}  {name}{'' if ok else f': {str(detail)[-900:]}'}", flush=True)
+
+    def machine(self, name: str, smp: int) -> tuple[Machine, Path]:
+        disk, gdb = self.work / f"{name}.img", self.work / f"{name}.gdb"
+        shutil.copyfile(self.args.disk, disk)
+        return Machine(self.args.iso, disk, smp=smp, extra=("-gdb", f"unix:{gdb},server=on,wait=off")), gdb
+
+    def break_down(self, vm: Machine, gdb: Gdb, cpu: int, end: str) -> bool:
+        """Faults on this processor, one after the other, until the kernel says `end`."""
+        start = len(vm.log())
+        try:
+            for _ in range(MOST_FAULTS):
+                gdb.stop()
+                has_given_up = HOPELESS in vm.log()[start:]
+                if not has_given_up:
+                    gdb.look_at(cpu)
+                    if not gdb.registers()[CS] & 3:
+                        gdb.set_register(RIP, 0)
+                gdb.go_on()
+                if has_given_up:
+                    break
+                time.sleep(0.005)
+        except OSError:
+            # The machine starts again as a whole: the emulator stops there.
+            pass
+        return vm.wait(end.encode(), 10, start)
+
+    def replaced(self) -> None:
+        vm, path = self.machine("replaced", 2)
+        with vm:
+            vm.boot()
+            vm.run("echo written before > /root/kept; sync")
+            gdb = Gdb(path)
+            gdb.ask("?")
+            gdb.go_on()
+            places = []
+            for turn, cpu in enumerate((0, 1, 1, 0), 1):
+                gdb.stop()
+                places.append(slide_of(vm.monitor("info registers"), self.args.kernel))
+                gdb.go_on()
+                start = len(vm.log())
+                self.check(f"turn {turn}: the kernel gives its place, from the processor {cpu}", self.break_down(vm, gdb, cpu, REPLACED), vm.log()[-900:])
+                is_back = vm.wait(b"service graph booted", 180, start)
+                after = vm.log()[start:].decode("utf-8", "replace")
+                self.check(f"turn {turn}: the servers are back", is_back, after)
+                if not is_back:
+                    return
+                time.sleep(1)
+                kept = vm.run(f"cat /root/kept; echo {turn} > /root/turn; cat /root/turn")
+                self.check(f"turn {turn}: the files are there, and can be written", "written before" in kept and f"\n{turn}" in kept, kept)
+                # One that waits for its start has no interrupt table.
+                tables = re.findall(r"IDT= *([0-9a-f]+)", vm.monitor("info registers -a"))
+                self.check(f"turn {turn}: both processors work for it", len(tables) == 2 and len(set(tables)) == 1 and int(tables[0], 16) >> 47 != 0, tables)
+                if took := re.search(r"en marche (\d+) ms", after):
+                    print(f"      the new kernel runs {took[1]} ms after the fault, in this emulator")
+            self.check("each kernel is somewhere else", len(set(places)) == len(places), places)
+            gdb.stop()
+            image = next(at for name, at in symbols(self.args.kernel).items() if name.endswith("spare::SPARE"))
+            tables = vm.monitor("info tlb")
+            start = image + self.offset_of_the_image()
+            bad = rewritable(tables, start, start + 4 * 1024 * 1024)
+            self.check("nobody can write in the copy", not bad and "ffff" in tables, bad)
+            gdb.go_on()
+
+    def offset_of_the_image(self) -> int:
+        """In `Spare`: the tables, the last steps and their stack, what the loader has told twice, and the note."""
+        return 6 * 4096 + 2 * 4096 + 2 * (16 << 10) + 4096
+
+    def damaged(self) -> None:
+        vm, path = self.machine("damaged", 2)
+        with vm:
+            vm.boot()
+            gdb = Gdb(path)
+            gdb.ask("?")
+            slide = slide_of(vm.monitor("info registers"), self.args.kernel)
+            image = next(at for name, at in symbols(self.args.kernel).items() if name.endswith("spare::SPARE"))
+            self.check("one bit changes in the copy", gdb.flip(slide + image + self.offset_of_the_image() + 123_456, 3))
+            gdb.go_on()
+            self.check("a damaged copy is not used: the machine starts again as a whole", self.break_down(vm, gdb, 0, AGAIN), vm.log()[-900:])
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--iso", type=Path, required=True)
+    ap.add_argument("--disk", type=Path, required=True)
+    ap.add_argument("--kernel", type=Path, required=True)
+    args = ap.parse_args()
+    with tempfile.TemporaryDirectory(prefix="exo-replace-") as work:
+        bench = Bench(args, Path(work))
+        for case in (bench.replaced, bench.damaged):
+            try:
+                case()
+            except (GuestError, OSError) as error:
+                bench.check(f"{case.__name__}: the machine works", False, repr(error))
+    return bench.failed != 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

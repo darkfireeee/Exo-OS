@@ -83,12 +83,11 @@ def slide_of(registers: str, kernel: Path) -> int:
     return int(re.search(r"IDT= *([0-9a-f]+)", registers).group(1), 16) - linked
 
 
+@functools.lru_cache
 def host_tool(package: str) -> Path:
-    """A program of this repository for the host. The images may have been built on another machine."""
-    path = REPO / "target/debug" / package
-    if not path.exists():
-        subprocess.run(["cargo", "build", "--locked", "-p", package], cwd=REPO, check=True, capture_output=True)
-    return path
+    """A program of this repository for the host, as its sources are now: one of before makes disks that the kernel refuses."""
+    subprocess.run(["cargo", "build", "--locked", "-p", package], cwd=REPO, check=True, capture_output=True)
+    return REPO / "target/debug" / package
 
 
 BUSES = {

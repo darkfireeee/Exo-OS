@@ -158,6 +158,12 @@ class System:
             console.seek(self.start if start is None else start)
             return ANSI.sub(b"", console.read()).decode("utf-8", "replace").replace("\r", "")
 
+    def wait_for(self, words: str, limit: float) -> None:
+        """Until the machine has said this, has stopped, or the time is over."""
+        end = time.time() + limit
+        while words not in self.text() and time.time() < end and "running" in self.monitor("info status"):
+            time.sleep(0.1)
+
     def looks(self, start: int | None = None) -> list[re.Match]:
         return list(LINE.finditer(self.text(start)))
 
@@ -251,9 +257,12 @@ def numbers(text: str) -> list[int]:
 def judge(system: System) -> dict:
     """Waits for what the programs say, and sums it up."""
     args = system.args
-    end, asked, is_replaced = time.time() + args.wait, False, False
-    while time.time() < end:
+    last, end, asked, is_replaced, said = time.time() + 6 * args.wait, time.time() + args.wait, False, False, 0
+    while time.time() < min(end, last):
         text = system.text()
+        # As long as the kernel says that it does something about it, it is not lost.
+        if (now := len(SEEN.findall(text))) > said:
+            said, end = now, time.time() + args.wait
         # Another kernel has taken the place of this one: what counts is what comes after it.
         if not is_replaced and (after := text.rfind(REPLACED)) >= 0:
             is_replaced, asked, end = True, False, time.time() + args.wait
@@ -262,8 +271,8 @@ def judge(system: System) -> dict:
         if len(looks) >= (1 if is_replaced else 3):
             break
         if DEAD.search(text):
-            # The line that says what comes next may not be there yet.
-            time.sleep(1)
+            # What comes next may take a while: the first processor has to be asked, and the copy checked.
+            system.wait_for(REPLACED, 15)
             if is_replaced or REPLACED not in system.text():
                 break
         status = system.monitor("info status")
@@ -277,7 +286,7 @@ def judge(system: System) -> dict:
                 time.sleep(1)
         time.sleep(0.05)
     text = system.text()
-    result = {"seen": bool(SEEN.search(text)), "log": text[-3000:]}
+    result = {"seen": bool(SEEN.search(text)), "log": text if len(text) < 4000 else text[:2000] + "\n[...]\n" + text[-2000:]}
     if is_replaced:
         text = text[text.rfind(REPLACED):]
     looks = list(LINE.finditer(text))

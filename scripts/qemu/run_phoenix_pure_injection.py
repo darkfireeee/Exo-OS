@@ -18,7 +18,7 @@ Cases:
   uptr      a program asks ExoFS to write its answer into kernel memory, then into a page it can
             only read: the kernel must refuse both and leave the program alive
   text      a kernel function is overwritten, then executed twice: the first fault must repair it
-  mirror    same, but the reference copy is corrupted too: the kernel must halt and say so
+  mirror    same, but the reference copy is corrupted too: the kernel must say so, and give its place to its spare one
   panic     one vCPU is diverted, inside a system call, to an existing `Option::unwrap()` panic
   server    `ud2` inside a system call of a system server (--server)
   lock      `ud2` while a kernel lock is held: the others must get it
@@ -28,7 +28,7 @@ Cases:
   heal-cold .text corruption (not executed) before the very first switch, then one switch
 
 Exit code: 0 when the guest behaves as expected (shell alive, .text clean, and no program ended; for
-`mirror`, an explicit reason), 1 otherwise, 2 on a harness error.
+`mirror`, an explicit reason, then a new shell), 1 otherwise, 2 on a harness error.
 
 Usage (after `make iso-release`, default profile `pure`; needs qemu-system-x86, binutils):
   python3 scripts/qemu/run_phoenix_pure_injection.py --case ud2 --out target/qemu/injection
@@ -645,6 +645,9 @@ def main() -> int:
             if args.repeat > 1:
                 voluntary_switch(guest)
         time.sleep(args.observe)
+        if args.case == "mirror":
+            # The servers and the shell start again.
+            guest.wait_count(b"service graph booted", guest.log()[:mark].count(b"service graph booted") + 1, 120, 0)
 
         survived = any(guest.alive(f"after{i}", 15) for i in range(3))
         after = guest.log()[mark:].decode("utf-8", "replace")
@@ -672,11 +675,11 @@ def main() -> int:
         if "tâche tuée" in after:
             say("a program was ended, that had done nothing wrong")
             rc = 1
-        expected_halt = {"mirror": "code noyau irréparable"}.get(args.case)
-        if expected_halt:
-            honest = not survived and expected_halt in after and "RESURRECTION_OK" not in after
-            say(f"EXPECTED HALT: {'explicit reason given' if honest else 'NOT REPORTED PROPERLY'}")
-            rc = 0 if honest else 1
+        if args.case == "mirror":
+            why, how = after.find("code noyau irréparable"), after.find("noyau remplacé par sa copie intacte")
+            is_replaced = survived and 0 <= why < how
+            say(f"EXPECTED REPLACEMENT: {'explicit reason given, and a new kernel' if is_replaced else 'NOT DONE'}")
+            rc = 0 if is_replaced else 1
     except (HarnessError, TimeoutError) as exc:
         say(f"HARNESS ERROR: {exc}")
         say("0xE9 tail: " + guest.log()[-1500:].decode("utf-8", "replace"))
