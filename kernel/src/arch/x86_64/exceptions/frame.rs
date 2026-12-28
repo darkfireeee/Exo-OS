@@ -1,6 +1,7 @@
 #![allow(unused_imports, dead_code)]
 use core::sync::atomic::{AtomicU64, Ordering};
 use crate::arch::x86_64::read_cr2;
+use crate::arch::x86_64::smp::kernel_lock::kernel_lock_enter;
 
 // ── C ABI Bridges to Scheduler (RULE FPU-02 + RULE IPI-01 DOC3) ─────────
 //
@@ -15,9 +16,6 @@ extern "C" {
     /// Clears CR0.TS and restores FPU context via xrstor.
     /// `tcb_ptr` = GS:[0x20] (current_tcb). If null → simple clts.
     pub fn sched_fpu_handle_nm(tcb_ptr: *mut u8);
-    /// Scheduler timer tick: advances quanta, decides preemption.
-    /// `cpu_id` = GS:[0x10], `current` = GS:[0x20].
-    pub fn scheduler_tick(cpu_id: u32, current: *mut u8);
     /// Bridge arch/ → process/: signal delivery upon Ring 3 exception return.
     /// `tcb_ptr` = GS:[0x20], `excframe` = current &mut ExceptionFrame.
     pub fn proc_signal_on_exception_return(tcb_ptr: *mut u8, excframe: *mut u8);
@@ -103,10 +101,7 @@ pub fn exception_return_to_user_inner(frame: &mut ExceptionFrame, allow_resched:
             frame as *mut ExceptionFrame as *mut u8,
         );
     }
-    // The last look before `iretq`, that would fault in the kernel with the registers of the program.
-    if frame.from_userspace() && !crate::arch::x86_64::syscall::is_user_return_addr(frame.rip) {
-        frame.rip = 0;
-    }
+    check_return_address(frame);
 
     if allow_resched {
         // Timer/IPI IRQs only assert NEED_RESCHED. Ring 3 return is the
@@ -118,6 +113,33 @@ pub fn exception_return_to_user_inner(frame: &mut ExceptionFrame, allow_resched:
             let _ = crate::scheduler::core::switch::schedule_current_if_needed();
         }
     }
+}
+
+/// The last look before `iretq`, that would fault in the kernel with the registers of the program.
+#[inline]
+pub fn check_return_address(frame: &mut ExceptionFrame) {
+    if frame.from_userspace() && !crate::arch::x86_64::syscall::is_user_return_addr(frame.rip) {
+        frame.rip = 0;
+    }
+}
+
+/// Goes back to a program from an interrupt that has not taken the kernel: it is only taken if another thread must run here,
+/// or if a signal waits. Returns what [`leave_if_entered`] wants.
+///
+/// [`leave_if_entered`]: super::irq::leave_if_entered
+#[inline]
+pub fn return_to_user_from_interrupt(frame: &mut ExceptionFrame, mut has_entered: bool) -> bool {
+    if frame.from_userspace() {
+        // SAFETY: the current thread is alive.
+        let current = unsafe { (current_tcb_raw_checked() as *const crate::scheduler::core::task::ThreadControlBlock).as_ref() };
+        if current.is_some_and(|thread| thread.need_resched() || thread.has_signal_pending()) {
+            has_entered |= kernel_lock_enter();
+            exception_return_to_user(frame);
+        } else {
+            check_return_address(frame);
+        }
+    }
+    has_entered
 }
 
 /// Normal return from a Ring 3 exception.

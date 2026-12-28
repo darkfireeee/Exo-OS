@@ -78,22 +78,34 @@ pub fn run_scheduler_idle() -> ! {
         // With interrupts off, nothing can be made ready between the search and `hlt`: `sti` only
         // takes effect once `hlt` has started, so the interrupt that tells about it ends `hlt`.
         disable_interrupts();
-        smp::kernel_lock::kernel_lock_enter();
-        // SAFETY: the calling processor has its idle task, its queue, its IDT and its LAPIC.
-        unsafe {
-            let here = crate::scheduler::core::task::CpuId(smp::percpu::current_cpu_id());
-            while crate::scheduler::core::switch::schedule_idle_cpu_once(here)
-                || crate::scheduler::smp::placement::take_from_the_busiest(1)
-            {
-                interrupt_window();
+        let here = crate::scheduler::core::task::CpuId(smp::percpu::current_cpu_id());
+        // The clock wakes this processor again and again: it leaves the kernel to the others if nobody waits anywhere.
+        if someone_waits(here) {
+            smp::kernel_lock::kernel_lock_enter();
+            // SAFETY: the calling processor has its idle task, its queue, its IDT and its LAPIC.
+            unsafe {
+                while crate::scheduler::core::switch::schedule_idle_cpu_once(here)
+                    || crate::scheduler::smp::placement::take_from_the_busiest(1)
+                {
+                    interrupt_window();
+                }
             }
+            smp::kernel_lock::kernel_lock_leave();
         }
-        smp::kernel_lock::kernel_lock_leave();
         // SAFETY: idle task: nothing is held, and any interrupt may come.
         unsafe {
             core::arch::asm!("sti", "hlt", options(nomem, nostack));
         }
     }
+}
+
+/// True if a thread waits for this processor, or for another one that has too many.
+fn someone_waits(here: crate::scheduler::core::task::CpuId) -> bool {
+    use crate::scheduler::core::runqueue::{most_waiting_elsewhere, waiting};
+    // SAFETY: Ring 0. The task of a processor that has nothing to do is there for good.
+    let idle = unsafe { (smp::percpu::read_current_tcb() as *const crate::scheduler::core::task::ThreadControlBlock).as_ref() };
+    let is_asked = idle.is_none_or(|idle| idle.need_resched());
+    is_asked || waiting(here) != 0 || most_waiting_elsewhere(here) != 0
 }
 
 /// Short spin-loop delay (in approximate nanoseconds)

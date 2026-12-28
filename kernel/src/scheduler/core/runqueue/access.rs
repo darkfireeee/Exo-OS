@@ -83,6 +83,7 @@ impl RunQueueGuard {
     /// disabled, returning saved `RFLAGS` for restoration after `context_switch`.
     #[inline(always)]
     pub fn unlock_keep_irqs(self) -> u64 {
+        self.publish();
         let cpu_idx = self.cpu_idx;
         let irq = unsafe { core::ptr::read(&self.irq) };
         core::mem::forget(self);
@@ -107,9 +108,39 @@ impl DerefMut for RunQueueGuard {
     }
 }
 
+/// How many threads wait in each queue, as its last user has left it: for those who only want to know whether it is worth
+/// taking the kernel.
+#[repr(align(64))]
+struct Waiting(AtomicU32);
+
+static WAITING: [Waiting; MAX_CPUS] = [const { Waiting(AtomicU32::new(0)) }; MAX_CPUS];
+
+/// Threads that wait for the processor `cpu`. No lock is needed, and it may have changed already.
+pub fn waiting(cpu: CpuId) -> u32 {
+    WAITING[cpu.0 as usize % MAX_CPUS].0.load(Ordering::Acquire)
+}
+
+/// The same for the other processor that has the most.
+pub fn most_waiting_elsewhere(here: CpuId) -> u32 {
+    let count = RUNQUEUE_NR_CPUS.load(Ordering::Relaxed);
+    (0..count).filter(|&cpu| cpu != here.0).map(|cpu| waiting(CpuId(cpu))).max().unwrap_or(0)
+}
+
+impl RunQueueGuard {
+    /// Before the lock is given back: who is told that a thread waits (`notify_cpu_reschedule`) then sees it.
+    #[inline(always)]
+    fn publish(&self) {
+        let (told, now) = (&WAITING[self.cpu_idx].0, self.nr_running_usize() as u32);
+        if told.load(Ordering::Relaxed) != now {
+            told.store(now, Ordering::Release);
+        }
+    }
+}
+
 impl Drop for RunQueueGuard {
     #[inline(always)]
     fn drop(&mut self) {
+        self.publish();
         release_rq_spinlock(self.cpu_idx);
     }
 }

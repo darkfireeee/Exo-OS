@@ -293,7 +293,8 @@ define_exception_handler_no_errcode!(exc_virtualization_handler, do_virtualizati
 define_exception_handler_errcode!(exc_ctrl_protection_handler, do_ctrl_protection);
 
 // IRQ and IPI
-define_exception_handler_no_errcode!(irq_timer_handler, do_irq_timer);
+// These take it themselves, if there is something to do.
+define_exception_handler_no_errcode!(irq_timer_handler, do_irq_timer, without_kernel_lock);
 define_exception_handler_no_errcode!(irq_1_handler, do_irq_1);
 define_exception_handler_no_errcode!(irq_2_handler, do_irq_2);
 define_exception_handler_no_errcode!(irq_3_handler, do_irq_3);
@@ -310,8 +311,8 @@ define_exception_handler_no_errcode!(irq_13_handler, do_irq_13);
 define_exception_handler_no_errcode!(irq_14_handler, do_irq_14);
 define_exception_handler_no_errcode!(irq_15_handler, do_irq_15);
 define_exception_handler_no_errcode!(irq_spurious_handler, do_irq_spurious, without_kernel_lock);
-define_exception_handler_no_errcode!(ipi_wakeup_handler, do_ipi_wakeup);
-define_exception_handler_no_errcode!(ipi_reschedule_handler, do_ipi_reschedule);
+define_exception_handler_no_errcode!(ipi_wakeup_handler, do_ipi_wakeup, without_kernel_lock);
+define_exception_handler_no_errcode!(ipi_reschedule_handler, do_ipi_reschedule, without_kernel_lock);
 define_exception_handler_no_errcode!(ipi_tlb_shootdown_handler, do_ipi_tlb_shootdown, without_kernel_lock);
 define_exception_handler_no_errcode!(ipi_cpu_hotplug_handler, do_ipi_cpu_hotplug, without_kernel_lock);
 define_exception_handler_no_errcode!(ipi_panic_handler, do_ipi_panic, without_kernel_lock);

@@ -126,7 +126,10 @@ pub fn handle_nmi(frame: &mut ExceptionFrame) -> bool {
 
 /// Timer interrupt of the processor `cpu`, called once it has left its `InterruptScope`.
 pub fn on_tick(cpu: u32, frame: &mut ExceptionFrame) {
-    kernel_lock::sign_of_life();
+    let has_the_kernel = kernel_lock::owner() == Some(cpu);
+    if has_the_kernel {
+        kernel_lock::sign_of_life();
+    }
     let work = if frame.from_kernel() { Progress::current() } else { None };
     if !KERNEL_STAY[cpu as usize].lock().too_long(work) {
         return;
