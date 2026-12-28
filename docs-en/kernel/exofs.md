@@ -221,6 +221,6 @@ The other numbers of `501..=520` are retired, return `ENOSYS`, and must not be r
 - **Changing names needs `blob_names::lock_names()`**, held from the lookup to the change. Tasks waiting for it sleep, so never take it with a spinlock held. A save does not need it.
 - **Never free the blocks of a file directly.** Call `blob_names::request_removal()`; the save checks the names.
 - **Several processors read and open files at the same time** (`syscall/together/`). What they call must have its own lock, and never wait: `fs_bridge::only_alone` and `ExofsError::PagesAbsent` send them back to do it alone.
-- **Format changes** are made in `store/format.rs`, with a new version in the marks. `tools/exofs_mkroot` writes the version before, that the first start converts.
+- **Format changes** are made in `store/format.rs`, with a new version in the marks. `tools/exofs_mkroot/src/store.rs` writes a new disk in the same format: a test of the store opens what it makes, and checks every block.
 
 Tests (WSL): `make test-exofs` runs the ExoFS suite and `make test` the kernel suite.

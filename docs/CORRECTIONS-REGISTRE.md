@@ -636,7 +636,7 @@ dans le compte exact des instructions, fonction par fonction. Plusieurs étaient
 - [x] **SEC-88 · MAJOR · Exécuté — ExoShield analysait le même fichier à chaque fin d'un programme fils** qui l'avait ouvert, même si rien n'y avait été écrit : plus de 60 % du processeur pendant une boucle de `fork`. *Corrigé :* un contenu déjà lu n'est relu que s'il a changé, ou quand le dernier qui pouvait y écrire s'en va.
 - [x] **NET-29 · MINOR · Mesuré — `network_server` regardait toutes ses places à chaque paquet, même vides, et envoyait deux fois de suite pour rien.** *Corrigé,* et les paquets internes passent de 16 à 64 Kio.
 
-**Encore ouvert :** `tools/exofs_mkroot` écrit l'ancien format, converti au premier démarrage (à chaque démarrage pour une image chargée en mémoire). Un flux TCP
+**Encore ouvert :** un flux TCP
 dans la machine est deux fois plus lent que sous Linux. Les vitesses d'un vrai disque ne sont pas mesurées.
 
 ---

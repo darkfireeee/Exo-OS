@@ -1,6 +1,7 @@
 mod disk;
 mod encryption;
 mod options;
+mod store;
 #[cfg(test)]
 mod tests;
 mod tree;
@@ -8,10 +9,10 @@ mod tree;
 use std::error::Error;
 use std::fs::{self, File};
 use std::path::Path;
-use disk::{DEVICE_BLOCK_SIZE, write_object_catalog, write_payload_blobs, write_superblocks};
-use encryption::{encrypt_image, new_volume_key};
+use disk::{DEVICE_BLOCK_SIZE, blake3_hash, write_superblocks};
+use encryption::{encrypt_image, new_volume_key, random_bytes};
 use options::{MIN_DISK_SIZE, parse_args};
-use tree::{build_payload_blobs, collect_files};
+use tree::{PayloadBlob, build_payload_blobs, collect_files};
 
 fn main() {
     if let Err(err) = run() {
@@ -43,9 +44,8 @@ fn run() -> Result<(), Box<dyn Error>> {
     image.set_len(args.size)?;
 
     let volume_key = args.password.as_deref().map(|password| new_volume_key(password)).transpose()?;
-    let mappings = write_payload_blobs(&mut image, args.size, &payloads)?;
-    write_object_catalog(&mut image, &mappings, args.size)?;
-    write_superblocks(&mut image, args.size, mappings.len() as u64, volume_key.as_ref().map(|(_, closed)| closed))?;
+    write_contents(&mut image, args.size, &payloads)?;
+    write_superblocks(&mut image, args.size, payloads.len() as u64, volume_key.as_ref().map(|(_, closed)| closed))?;
     if let Some((key, _)) = &volume_key {
         encrypt_image(&mut image, args.size, key)?;
     }
@@ -62,6 +62,13 @@ fn run() -> Result<(), Box<dyn Error>> {
         if volume_key.is_some() { ", encrypted" } else { "" }
     );
     Ok(())
+}
+
+/// Each content is known by the hash of its path, as in the kernel.
+fn write_contents(image: &mut File, size: u64, payloads: &[PayloadBlob]) -> Result<(), Box<dyn Error>> {
+    let secret = [u64::from_le_bytes(random_bytes()?), u64::from_le_bytes(random_bytes()?)];
+    let contents: Vec<_> = payloads.iter().map(|payload| (blake3_hash(payload.image_path.as_bytes()), &payload.data[..])).collect();
+    Ok(store::write_store(image, size / DEVICE_BLOCK_SIZE, secret, &contents)?)
 }
 
 fn create_image(path: &Path) -> std::io::Result<File> {

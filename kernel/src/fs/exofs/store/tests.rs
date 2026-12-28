@@ -223,6 +223,35 @@ fn contents_of_every_size_come_back() {
     assert_eq!(nobody, Ok(false));
 }
 
+/// What `exofs-mkroot` writes.
+#[path = "../../../../../tools/exofs_mkroot/src/store.rs"]
+mod new_image;
+
+#[test]
+fn a_disk_made_by_the_tool_is_ready() {
+    let content = |number: u64, size: usize| -> Vec<u8> { (0..size).map(|i| (i / 11 + number as usize * 7) as u8).collect() };
+    let sizes = [0, 1, BLOCK, 8 * BLOCK, 8 * BLOCK + 1, 256 * BLOCK, 600 * BLOCK + 9];
+    let large: Vec<usize> = (0..300).map(|i| sizes[i % 5]).chain([sizes[5], sizes[6]]).collect();
+    // With a list of several blocks, contents on both sides of what is reserved, and nothing at all.
+    for (blocks, sizes) in [(2300, &large[..]), (4096, &large[..]), (20_000, &large[..]), (512, &sizes[..5]), (512, &[])] {
+        let model = Model { files: (0..).zip(sizes).map(|(number, &size)| (number, content(number, size))).collect(), ..Model::default() };
+        let mut image = std::io::Cursor::new(alloc::vec![0xA5; blocks * BLOCK]);
+        let contents: Vec<_> = model.files.iter().map(|(number, content)| (blob(*number).0, &content[..])).collect();
+        new_image::write_store(&mut image, blocks as u64, [3, 4], &contents).unwrap();
+        let disk = new_disk(blocks);
+        disk.restore_storage(image.get_ref());
+        let mut store = open(&disk);
+        assert!(is_like(&store, &model), "{blocks}");
+        assert!(disk.take_ordered_log().is_empty(), "{blocks}: it is as if this system had written it");
+        let mut after = model.clone();
+        let new = content(77, 5 * BLOCK);
+        store.save(&Save { changes: &[change(1, &content(1, 1), &new)], gone: &[], rights: &[] }).unwrap();
+        after.files.insert(1, new);
+        store = open(&disk);
+        assert!(is_like(&store, &after), "{blocks}: after a save");
+    }
+}
+
 #[test]
 fn thousands_of_changes_and_many_starts() {
     for seed in 1..=6 {
