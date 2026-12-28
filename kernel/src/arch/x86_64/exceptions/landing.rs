@@ -40,9 +40,21 @@ impl Landing {
     }
 }
 
+/// A program can open the memory of programs to the kernel (`AC`, by `popf`), as the kernel does for a copy. What it has
+/// interrupted finds it again with its flags.
+#[inline(always)]
+pub(super) fn close_the_memory_of_programs(frame: &ExceptionFrame) {
+    const AC: u64 = 1 << 18;
+    if frame.rflags & AC != 0 {
+        // SAFETY: Ring 0. No copy is under way in this handler.
+        unsafe { crate::memory::protection::smap::clac() };
+    }
+}
+
 /// Called by the stubs: takes the lock of the kernel.
 #[no_mangle]
 extern "C" fn enter_with_kernel_lock(landing: &mut Landing) -> bool {
+    close_the_memory_of_programs(&landing.frame);
     let has_entered = kernel_lock::kernel_lock_enter();
     landing.was_inside = u64::from(!has_entered);
     has_entered
@@ -52,6 +64,7 @@ extern "C" fn enter_with_kernel_lock(landing: &mut Landing) -> bool {
 /// what they are about.
 #[no_mangle]
 extern "C" fn enter_without_kernel_lock(landing: &mut Landing) -> bool {
+    close_the_memory_of_programs(&landing.frame);
     landing.was_inside = u64::from(kernel_lock::is_inside());
     false
 }

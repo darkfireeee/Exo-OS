@@ -41,6 +41,7 @@ pub unsafe extern "C" fn do_nmi(frame: *mut ExceptionFrame) {
     // SAFETY: `frame` is provided by the NMI interrupt stub on IST2, points
     // to a valid ExceptionFrame constructed by CPU on entry to handler.
     let frame = unsafe { &mut *frame };
+    super::landing::close_the_memory_of_programs(frame);
     let _scope = crate::arch::x86_64::smp::percpu::InterruptScope::enter();
 
     if crate::exophoenix::resurrection::handle_nmi(frame)

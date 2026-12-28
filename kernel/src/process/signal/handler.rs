@@ -447,7 +447,9 @@ pub fn setup_signal_frame(
         }
     }
 
-    // Redirect syscall return to handler.
+    // Redirect syscall return to handler. A function counts on its direction (`DF`): what was interrupted finds its own again.
+    const DIRECTION: u64 = 1 << 10;
+    frame.user_rflags &= !DIRECTION;
     frame.user_rip = action.handler;
     frame.user_rsp = sig_rsp;
     frame.user_rdi = sig_n as u64;

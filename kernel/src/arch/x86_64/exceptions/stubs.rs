@@ -47,6 +47,9 @@ macro_rules! define_exception_handler_errcode {
             "push r13",
             "push r14",
             "push r15",
+            // The kernel copies forwards, whatever a program has chosen (`std`), and so does what may be interrupted in a
+            // `memmove`: `iretq` puts the direction back.
+            "cld",
             // ExceptionFrame* in rdi. The CPU may enter here with a stack
             // alignment differing from SysV ABI requirements; align the Rust
             // call stack without moving the frame that the handler receives.
@@ -154,6 +157,7 @@ macro_rules! define_exception_handler_no_errcode {
             "push r13",
             "push r14",
             "push r15",
+            "cld", // as above
             // Before the frame, where to go back if this work is given up: a `Landing`.
             "push 0",
             "push qword ptr gs:[0x38]",
@@ -237,6 +241,7 @@ core::arch::global_asm!(
     "push r13",
     "push r14",
     "push r15",
+    "cld", // as above
     "mov  r12, rsp",
     "xor  r13d, r13d",
     "mov  ecx, {gs_base}",
