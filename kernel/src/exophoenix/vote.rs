@@ -92,9 +92,9 @@ pub fn look_at_some_pages() {
 /// Where all processors go thousands of times each second: damage there does the most harm, and these pages are looked at a
 /// hundred times each second instead of a few.
 #[cfg(target_os = "none")]
-fn hot_places() -> [u64; 11] {
+fn hot_places() -> [u64; 12] {
     use crate::arch::x86_64::exceptions::{irq::do_irq_timer, page_fault::do_page_fault};
-    use crate::arch::x86_64::{smp::kernel_lock::kernel_lock_enter, syscall::syscall_rust_handler};
+    use crate::arch::x86_64::{smp::kernel_lock::{self, kernel_lock_enter}, syscall::syscall_rust_handler};
     use crate::scheduler::core::switch;
     use crate::syscall::{dispatch::dispatch, validation::copy_to_user};
     extern "C" {
@@ -108,6 +108,7 @@ fn hot_places() -> [u64; 11] {
         do_irq_timer as *const () as u64,
         do_page_fault as *const () as u64,
         kernel_lock_enter as *const () as u64,
+        kernel_lock::share as *const () as u64,
         syscall_rust_handler as *const () as u64,
         dispatch as *const () as u64,
         switch::schedule_block as *const () as u64,
