@@ -97,6 +97,13 @@ impl MockBlockDevice {
         storage.copy_from_slice(data);
     }
 
+    /// Nobody will use it, but a thread that was given up has it for ever.
+    pub(crate) fn throw_away(&self) {
+        *self.storage.lock() = Vec::new();
+        *self.op_log.lock() = Vec::new();
+        *self.ordered_log.lock() = Vec::new();
+    }
+
     /// Changes a block without anybody knowing.
     pub(crate) fn change(&self, lba: u64, f: impl FnOnce(&mut [u8])) {
         let size = self.block_size as usize;

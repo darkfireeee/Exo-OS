@@ -86,6 +86,7 @@ fn the_next_save_has_all_that_one_that_was_given_up_had() {
             check(&gone, &after);
         }
         teardown();
+        dev.throw_away();
         if !is_given_up {
             break;
         }
