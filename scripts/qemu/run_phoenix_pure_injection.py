@@ -461,7 +461,8 @@ def check_user_pointers(guest: Guest, gdb: Gdb, sym: Symbols, target: str, say) 
     for name in ("own buffer", "kernel memory", "read-only page"):
         # Stopping at every system call would lose keys: start once the command is typed.
         guest.command("uname", lambda: (gdb.stop(), gdb.hbreak(entry, True), gdb.cont()))
-        again = [time.time() + 20 * i for i in (1, 2, 3)]
+        # The machine stops at each system call of everybody: on a slow computer, the shell needs its time.
+        again = [time.time() + 50 * i for i in (1, 2, 3)]
         while True:
             if time.time() > again[0]:
                 # A key can be lost while GDB stops the machine.
