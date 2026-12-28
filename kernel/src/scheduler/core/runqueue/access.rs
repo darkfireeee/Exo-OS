@@ -59,20 +59,12 @@ fn validate_cpu_rq(cpu: CpuId) -> usize {
 
 #[inline(always)]
 fn acquire_rq_spinlock(idx: usize) {
-    let entry = held::want(core::ptr::from_ref(&RQ_LOCKS[idx].0).cast(), held::give_back_word);
-    while RQ_LOCKS[idx]
-        .0
-        .compare_exchange_weak(0, entry, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        core::hint::spin_loop();
-    }
+    held::take_word(&RQ_LOCKS[idx].0);
 }
 
 #[inline(always)]
 fn release_rq_spinlock(idx: usize) {
-    RQ_LOCKS[idx].0.store(0, Ordering::Release);
-    held::no_longer(core::ptr::from_ref(&RQ_LOCKS[idx].0).cast());
+    held::give_word(&RQ_LOCKS[idx].0);
 }
 
 /// RAII guard for exclusive IRQ-safe access to a CPU's `PerCpuRunQueue`.

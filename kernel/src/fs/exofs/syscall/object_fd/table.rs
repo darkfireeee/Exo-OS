@@ -4,7 +4,7 @@
 
 use crate::scheduler::sync::held;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::AtomicU64;
 
 use super::entry::{current_owner_pid, owner_matches, ObjectFdEntry};
 use super::flags as open_flags;
@@ -30,19 +30,11 @@ impl ObjectFdTable {
     }
 
     fn acquire(&self) {
-        let entry = held::want(core::ptr::from_ref(&self.lock).cast(), held::give_back_word);
-        while self
-            .lock
-            .compare_exchange(0, entry, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            core::hint::spin_loop();
-        }
+        held::take_word(&self.lock);
     }
 
     fn release(&self) {
-        self.lock.store(0, Ordering::Release);
-        held::no_longer(core::ptr::from_ref(&self.lock).cast());
+        held::give_word(&self.lock);
     }
 
     pub fn open(

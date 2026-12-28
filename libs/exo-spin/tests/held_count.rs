@@ -23,6 +23,14 @@ extern "Rust" fn exo_spin_lock_released(lock: *const ()) {
     });
 }
 
+/// What has forgotten that it has a lock: a fault has come in between.
+static FORGOTTEN: AtomicU64 = AtomicU64::new(0);
+
+#[no_mangle]
+extern "Rust" fn exo_spin_lock_is_held(_: *const (), number: u64) -> bool {
+    FORGOTTEN.load(Ordering::Relaxed) != number
+}
+
 fn held() -> usize {
     HELD.with_borrow(Vec::len)
 }
@@ -159,4 +167,35 @@ fn who_writes_is_alone() {
     });
     let both = lock.read();
     assert_eq!((both.0, both.1), (8000, 8000));
+}
+
+/// Locks whose holder is gone without a word: those who wait free them, and only those.
+#[test]
+fn a_lock_that_nobody_has_any_more_is_freed() {
+    let number = |lock: *const ()| HELD.with_borrow(|held| held.iter().rfind(|(other, ..)| *other == lock).expect("taken").2);
+    let mutex = exo_spin::Mutex::new(1);
+    std::mem::forget(mutex.lock());
+    FORGOTTEN.store(number(core::ptr::from_ref(&mutex).cast()), Ordering::Relaxed);
+    assert!(!mutex.was_cut());
+    assert_eq!(*mutex.lock(), 1);
+    assert!(mutex.was_cut());
+
+    let lock = exo_spin::RwLock::new(2);
+    for writes in [true, false] {
+        if writes { std::mem::forget(lock.write()) } else { std::mem::forget(lock.read()) }
+        FORGOTTEN.store(number(core::ptr::from_ref(&lock).cast()), Ordering::Relaxed);
+        assert_eq!(*lock.write(), 2);
+        assert_eq!(*lock.read(), 2);
+    }
+
+    // One that is only slow keeps its lock.
+    let slow = std::sync::Arc::new(exo_spin::Mutex::new(3));
+    let mut guard = slow.lock();
+    let other = slow.clone();
+    let waiting = std::thread::spawn(move || *other.lock());
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(!waiting.is_finished());
+    *guard = 4;
+    drop(guard);
+    assert_eq!(waiting.join().expect("the other one"), 4);
 }

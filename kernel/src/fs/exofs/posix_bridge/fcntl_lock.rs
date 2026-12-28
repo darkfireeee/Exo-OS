@@ -111,19 +111,11 @@ impl FcntlLockTable {
     }
 
     fn lock_acquire(&self) {
-        let entry = held::want(core::ptr::from_ref(&self.spinlock).cast(), held::give_back_word);
-        while self
-            .spinlock
-            .compare_exchange(0, entry, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            core::hint::spin_loop();
-        }
+        held::take_word(&self.spinlock);
     }
 
     fn lock_release(&self) {
-        self.spinlock.store(0, Ordering::Release);
-        held::no_longer(core::ptr::from_ref(&self.spinlock).cast());
+        held::give_word(&self.spinlock);
     }
 
     // ─── Search or create slot for an object_id ───

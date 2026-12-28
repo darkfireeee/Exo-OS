@@ -21,6 +21,45 @@ pub type GiveBack = unsafe fn(*const (), u64) -> bool;
 extern "Rust" {
     fn exo_spin_lock_wanted(lock: *const (), give_back: GiveBack) -> u64;
     fn exo_spin_lock_released(lock: *const ());
+    fn exo_spin_lock_is_held(lock: *const (), number: u64) -> bool;
+}
+
+/// How many times one that waits looks at a lock that never moves, before it asks whether somebody still has it: some
+/// milliseconds.
+const PATIENCE: u32 = 1 << 20;
+
+/// For one that waits for a lock.
+pub struct Waiting {
+    seen: u64,
+    count: u32,
+}
+
+impl Waiting {
+    #[inline(always)]
+    pub const fn new() -> Self {
+        Self { seen: 0, count: 0 }
+    }
+
+    /// Once more in the loop, `holder` being taken. True if this place was freed: the one whose number it has does not know this
+    /// lock any more, since a fault. It would stay taken for ever.
+    #[inline(always)]
+    pub fn look(&mut self, lock: *const (), holder: &AtomicU64) -> bool {
+        let now = holder.load(Ordering::Relaxed);
+        if now != self.seen {
+            *self = Self { seen: now, count: 0 };
+        }
+        self.count += 1;
+        self.count >= PATIENCE && self.ask(lock, holder)
+    }
+
+    #[cold]
+    fn ask(&mut self, lock: *const (), holder: &AtomicU64) -> bool {
+        self.count = 0;
+        // SAFETY: provided by the final binary with this exact signature.
+        let is_held = || unsafe { exo_spin_lock_is_held(lock, self.seen) };
+        // It has not moved for long: it was not given back, then taken again, between two of these.
+        self.seen != 0 && !is_held() && !is_held() && holder.compare_exchange(self.seen, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+    }
 }
 
 #[inline(always)]
@@ -83,7 +122,11 @@ impl<T: ?Sized> Mutex<T> {
     #[inline(always)]
     pub fn lock(&self) -> MutexGuard<'_, T> {
         let (number, holder) = (want(&self.head, unlock), &self.head.holder);
+        let mut waiting = Waiting::new();
         while holder.load(Ordering::Relaxed) != 0 || holder.compare_exchange_weak(0, number, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            if waiting.look((&raw const self.head).cast(), holder) {
+                self.head.was_cut.store(true, Ordering::Relaxed);
+            }
             core::hint::spin_loop();
         }
         MutexGuard { lock: self, _not_send: core::marker::PhantomData }
@@ -201,6 +244,7 @@ impl RwHead {
     /// The place of this reader, once nobody writes.
     #[inline(always)]
     fn enter_to_read(&self, number: u64) -> &AtomicU64 {
+        let mut waiting = Waiting::new();
         loop {
             if self.writer.holder.load(Ordering::Relaxed) == 0 {
                 let take = |place: &&AtomicU64| place.load(Ordering::Relaxed) == 0 && place.compare_exchange(0, number, Ordering::SeqCst, Ordering::Relaxed).is_ok();
@@ -212,18 +256,28 @@ impl RwHead {
                     place.store(0, Ordering::Release);
                 }
             }
+            if waiting.look(core::ptr::from_ref(self).cast(), &self.writer.holder) {
+                self.writer.was_cut.store(true, Ordering::Relaxed);
+            }
             core::hint::spin_loop();
         }
     }
 
     #[inline(always)]
     fn enter_to_write(&self, number: u64) {
+        let (mut waiting, mut for_reader) = (Waiting::new(), Waiting::new());
         loop {
             if self.writer.holder.load(Ordering::Relaxed) == 0 && self.writer.holder.compare_exchange(0, number, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
                 if self.readers.iter().all(|place| place.load(Ordering::SeqCst) == 0) {
                     return;
                 }
                 self.writer.holder.store(0, Ordering::Release);
+            }
+            if waiting.look(core::ptr::from_ref(self).cast(), &self.writer.holder) {
+                self.writer.was_cut.store(true, Ordering::Relaxed);
+            }
+            if let Some(reader) = self.readers.iter().find(|place| place.load(Ordering::Relaxed) != 0) {
+                for_reader.look(core::ptr::from_ref(self).cast(), reader);
             }
             core::hint::spin_loop();
         }

@@ -29,6 +29,25 @@ pub unsafe fn give_back_word(lock: *const (), entry: u64) -> bool {
     unsafe { &*lock.cast::<AtomicU64>() }.compare_exchange(entry, 0, Ordering::Release, Ordering::Relaxed).is_ok()
 }
 
+/// Takes such a lock.
+#[inline(always)]
+pub fn take_word(word: &AtomicU64) {
+    let lock = core::ptr::from_ref(word).cast();
+    let entry = want(lock, give_back_word);
+    let mut waiting = spin::Waiting::new();
+    while word.load(Ordering::Relaxed) != 0 || word.compare_exchange_weak(0, entry, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        waiting.look(lock, word);
+        core::hint::spin_loop();
+    }
+}
+
+/// Gives it back.
+#[inline(always)]
+pub fn give_word(word: &AtomicU64) {
+    word.store(0, Ordering::Release);
+    no_longer(core::ptr::from_ref(word).cast());
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Entry {
@@ -212,6 +231,28 @@ unsafe fn strike_older(last: *mut Entry, lock: *const ()) -> u64 {
     }
 }
 
+/// Whether the one that has written `entry` in a lock still says that it has this one. If not, a fault has come in between, or
+/// has changed the lock itself, and nobody will ever give it back. Only for one that has waited for long, while `entry` did
+/// not move: a lock is written down before it is taken, and struck out after it was given back.
+#[cold]
+pub fn is_held(lock: *const (), entry: u64) -> bool {
+    /// What a lock of the start of the machine holds, before there are lists.
+    const NO_LIST: u64 = 1;
+    entry == NO_LIST || is_an_entry(entry) && {
+        // SAFETY: there is memory there, and any value is an address.
+        unsafe { (&raw const (*(entry as *const Entry)).lock).read_volatile() == lock }
+    }
+}
+
+/// Whether this can be the address of an entry: anything may be in a damaged lock.
+fn is_an_entry(entry: u64) -> bool {
+    #[cfg(target_os = "none")]
+    let is_there = entry >> 47 == 0x1_FFFF && crate::memory::virt::address_space::KERNEL_AS.translate(crate::memory::core::VirtAddr::new(entry)).is_some();
+    #[cfg(not(target_os = "none"))]
+    let is_there = entry > 4096;
+    entry.is_multiple_of(ENTRY) && is_there
+}
+
 /// How many locks this thread has, spinlocks included.
 pub fn count() -> u32 {
     if !tracking_enabled() {
@@ -251,8 +292,10 @@ pub unsafe fn give_back_since(mark: u64) -> u32 {
     // SAFETY: caller's contract.
     unsafe {
         each_since(end, mark, |lock, give_back, entry| {
-            // Struck out first: if this one brings a fault, the next recovery goes on with the one before it.
+            // Struck out first: if this one brings a fault, the next recovery goes on with the one before it, and those who wait
+            // for this lock see that nobody has it ([`is_held`]).
             percpu::set_held_end(entry);
+            (*(entry as *mut Entry)).lock = core::ptr::null();
             count += u32::from(give_back(lock, entry));
         });
         percpu::set_held_end(start_of(end, mark));
@@ -275,6 +318,12 @@ unsafe fn start_of(end: u64, mark: u64) -> u64 {
 #[no_mangle]
 extern "Rust" fn exo_spin_lock_wanted(lock: *const (), give_back: GiveBack) -> u64 {
     want(lock, give_back)
+}
+
+/// Hook of the `spin` crate (`libs/exo-spin`).
+#[no_mangle]
+extern "Rust" fn exo_spin_lock_is_held(lock: *const (), number: u64) -> bool {
+    is_held(lock, number)
 }
 
 /// Hook of the `spin` crate (`libs/exo-spin`).
@@ -425,5 +474,22 @@ mod tests {
             assert_eq!(unsafe { mend_list(start, ROOM, lost) }, Some(first), "{lost:#x}");
         }
         assert_eq!(locks.map(|lock| lock.load(Ordering::Relaxed)), [0, 77, 0]);
+    }
+
+    /// What a lock holds only counts if the entry that it names says the same.
+    #[test]
+    fn a_lock_and_its_entry_say_the_same() {
+        let mut test = Test::new();
+        let entry = test.end;
+        test.take(0x1000);
+        let lock = |at: usize| at as *const ();
+        assert!(is_held(lock(0x1000), entry));
+        // It was taken before there were lists.
+        assert!(is_held(lock(0x1000), 1));
+        // Another lock, a number that was damaged, and one that was given back after a fault.
+        assert!(!is_held(lock(0x2000), entry) && !is_held(lock(0x1000), entry + 8) && !is_held(lock(0x1000), 16));
+        // SAFETY: the entry of this list.
+        unsafe { (*(entry as *mut Entry)).lock = core::ptr::null() };
+        assert!(!is_held(lock(0x1000), entry));
     }
 }
