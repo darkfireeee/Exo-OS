@@ -64,7 +64,7 @@ pub unsafe fn ensure_boot_idle_tcb(
             );
             idle.assign_cpu(CpuId(cpu_id));
             // SAFETY: once for this processor.
-            idle.held_end = unsafe { crate::scheduler::sync::held::idle_list(idx) };
+            (idle.held_list, idle.held_end) = unsafe { crate::scheduler::sync::held::idle_list(idx) };
             idle.set_cpu_affinity_single(CpuId(cpu_id));
             crate::scheduler::policies::mark_idle_thread(&mut idle);
 

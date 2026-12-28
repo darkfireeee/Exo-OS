@@ -13,7 +13,13 @@
 //! - the interrupt that it has not acknowledged, the next tick of the clock that it has not asked for;
 //! - memory that nobody gives back: a few pages, that are lost.
 //!
-//! The code comes first: if it was damaged, it is repaired (`golden_mirror.rs`) before anybody runs it again.
+//! Where a lock was cut, what it protects can be made again from somewhere else, for some of them: the thread whose work was
+//! given up does it before anything else ([`make_whole`]).
+//!
+//! The code comes first: if it was damaged, it is repaired (`vote.rs`) before anybody runs it again.
+//!
+//! A fault in the middle of all this gives the recovery itself up. The next one does without what the first one has looked
+//! at: the program is ended, then it is only buried.
 //!
 //! [`runqueue::make_again`]: crate::scheduler::core::runqueue::make_again
 //! [`switch::undo_switch`]: crate::scheduler::core::switch::undo_switch
@@ -21,7 +27,7 @@
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use super::{golden_mirror, stall_watch};
+use super::{stall_watch, vote};
 use super::task_kill::{self, HaltReason};
 use crate::arch::x86_64::exceptions::cpu_faults::df_debug_field;
 use crate::arch::x86_64::exceptions::exception_return_to_user;
@@ -41,7 +47,7 @@ use crate::scheduler::core::{preempt, runqueue, switch};
 use crate::scheduler::sync::held;
 use crate::scheduler::timer;
 use crate::syscall::numbers::*;
-use crate::syscall::progress;
+use crate::syscall::progress::{self, Far};
 
 /// "GIVE" in the ledger; data = pid.
 const LEDGER_TAG_GIVEN_UP: u64 = 0x4749_5645;
@@ -53,8 +59,10 @@ const TOO_MANY: u64 = 4;
 /// And from this one on, nothing has helped.
 const HOPELESS: u64 = 12;
 
-/// A fault while this processor deals with one: only a halt is left.
-static AT_WORK: [AtomicBool; percpu::MAX_CPUS] = [const { AtomicBool::new(false) }; percpu::MAX_CPUS];
+/// How many recoveries this processor has begun, since the last one that has reached its end.
+static AT_WORK: [AtomicU32; percpu::MAX_CPUS] = [const { AtomicU32::new(0) }; percpu::MAX_CPUS];
+/// From this one on, only a halt is left.
+const LAST_ONE: u32 = 3;
 static GIVEN_UP: AtomicU32 = AtomicU32::new(0);
 
 /// How many pieces of work were given up since the start.
@@ -73,8 +81,8 @@ enum Next {
     Again,
     /// The call was over: the program gets its result.
     Result,
-    /// The call has moved this many bytes: the program gets this number, as if there had been no more.
-    Moved(u64),
+    /// The call has done what it had to, or a part of it: the program gets this result.
+    Give(u64),
     /// A thread of the kernel starts again from its beginning.
     Restart,
     /// The program is ended.
@@ -89,7 +97,7 @@ impl Next {
             Self::GoBack => "interruption abandonnée",
             Self::Fail => "appel abandonné, programme prévenu",
             Self::Again => "appel recommencé",
-            Self::Result | Self::Moved(_) => "appel déjà fini",
+            Self::Result | Self::Give(_) => "appel déjà fini",
             Self::Restart => "tâche du noyau relancée",
             Self::End => "tâche tuée",
             Self::Bury => "fin de tâche abrégée",
@@ -107,8 +115,7 @@ struct Call {
     has_waited: bool,
     /// What it had done was undone.
     is_undone: bool,
-    /// The bytes that it has moved, if it knows (`syscall/progress.rs`).
-    moved: Option<u64>,
+    far: Far,
 }
 
 /// Whether a system call that has stopped anywhere can simply be made again.
@@ -122,17 +129,19 @@ fn can_start_again(call: Call) -> bool {
         // What they were waiting for has not come yet.
         SYS_READ | SYS_READV | SYS_FUTEX | SYS_WAIT4 | SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT | SYS_ACCEPT | SYS_RECVFROM | SYS_RECVMSG
         | SYS_SELECT | SYS_PSELECT6 | SYS_PAUSE => call.has_waited,
-        SYS_FORK | SYS_VFORK | SYS_CLONE | SYS_EXECVE => call.is_undone,
+        SYS_FORK | SYS_VFORK | SYS_CLONE | SYS_EXECVE | SYS_OPEN | SYS_OPENAT | SYS_CLOSE => call.is_undone,
         _ => false,
     }
 }
 
 /// Counts one more fault of this thread. Returns how many in a row.
-fn one_more(thread: &mut ThreadControlBlock, now_ns: u64) -> u64 {
-    let [count, last] = &mut thread.faults;
-    *count = if *count != 0 && now_ns.saturating_sub(*last) < IN_A_ROW_NS { *count + 1 } else { 1 };
-    *last = now_ns;
-    *count
+fn one_more(faults: &mut u64, now_ns: u64) -> u64 {
+    // The number is in the last byte, and the time in the others.
+    const NUMBER: u64 = 0xFF;
+    let (count, last) = (*faults & NUMBER, *faults & !NUMBER);
+    let count = if count != 0 && now_ns.saturating_sub(last) < IN_A_ROW_NS { (count + 1).min(NUMBER) } else { 1 };
+    *faults = now_ns & !NUMBER | count;
+    count
 }
 
 fn choose(call: Option<Call>, in_a_row: u64) -> Next {
@@ -140,8 +149,9 @@ fn choose(call: Option<Call>, in_a_row: u64) -> Next {
         _ if in_a_row >= TOO_MANY => Next::End,
         None => Next::GoBack,
         Some(call) if call.is_over => Next::Result,
-        Some(Call { moved: Some(count @ 1..), .. }) => Next::Moved(count),
-        Some(call) if call.moved == Some(0) || can_start_again(call) => Next::Again,
+        Some(Call { far: Far::Moved(count), .. }) => Next::Give(count),
+        Some(Call { far: Far::Done, .. }) => Next::Give(0),
+        Some(call) if call.far == Far::Nowhere || can_start_again(call) => Next::Again,
         // Nothing says what the program has: neither the former one, nor the new one.
         Some(Call { number: SYS_EXECVE, .. }) => Next::End,
         Some(_) => Next::Fail,
@@ -154,6 +164,7 @@ fn choose(call: Option<Call>, in_a_row: u64) -> Next {
 /// `frame` has the registers of this call, that `own` has made. The processor is alone in the kernel.
 unsafe fn undo(frame: *mut SyscallFrame, own: &ProcessThread, pcb: &ProcessControlBlock) -> bool {
     const CLONE_THREAD: u64 = 0x10000;
+    const O_EXCL: u64 = 0o200;
     signal::wait::undo_temporary_mask(own);
     // SAFETY: caller's contract.
     let frame = unsafe { &mut *frame };
@@ -161,6 +172,17 @@ unsafe fn undo(frame: *mut SyscallFrame, own: &ProcessThread, pcb: &ProcessContr
         SYS_EXECVE => exec::undo(own, pcb),
         // Two threads would have the same stack.
         SYS_CLONE if frame.rdi & CLONE_THREAD != 0 => false,
+        // The file is made, or empty, twice: that is the same as once. At worst, a descriptor stays open that nobody knows.
+        SYS_OPEN => frame.rsi & O_EXCL == 0,
+        SYS_OPENAT => frame.rdx & O_EXCL == 0,
+        SYS_CLOSE => {
+            let is_still_open = i32::try_from(frame.rdi).is_ok_and(|fd| pcb.files.lock().get(fd).is_some());
+            if !is_still_open {
+                frame.rax = 0;
+                frame.set_over();
+            }
+            is_still_open
+        }
         SYS_FORK | SYS_CLONE | SYS_VFORK => match fork::undo(own) {
             fork::Half::Nothing => true,
             fork::Half::Child(child) => {
@@ -182,14 +204,25 @@ unsafe fn undo(frame: *mut SyscallFrame, own: &ProcessThread, pcb: &ProcessContr
 /// # Safety
 /// Interrupts are off. Nothing that runs on the stack of the current thread since `landing` will run again.
 pub unsafe fn give_up(cause: &str, rip: u64, landing: Option<&'static mut Landing>) -> HaltReason {
+    // Before anything else, that may need it.
+    let Some(repaired) = vote::repair() else { return HaltReason::CodeUnrepairable };
     if !held::tracking_enabled() {
         return HaltReason::NoUserTask;
     }
     let cpu = percpu::current_cpu_id() as usize;
-    if AT_WORK[cpu].swap(true, Ordering::AcqRel) {
+    let failed = AT_WORK[cpu].fetch_add(1, Ordering::AcqRel);
+    if failed >= LAST_ONE {
         return HaltReason::AlreadyDying;
     }
-    let Ok(repaired) = golden_mirror::repair_after_fault() else { return HaltReason::CodeUnrepairable };
+    // Then what this fault has interrupted is the recovery before, and it knows no better place to go back to.
+    let landing = landing.filter(|_| failed == 0);
+    // No lock can be taken before this.
+    // SAFETY: caller's contract. The current thread is alive.
+    unsafe {
+        if let Some(thread) = switch::current_thread_raw().as_ref() {
+            held::mend(thread.held_list, thread.is_idle());
+        }
+    }
     // The fault may have cut a user copy short: close its SMAP window.
     // SAFETY: Ring 0.
     unsafe { crate::memory::protection::smap::clac() };
@@ -202,12 +235,16 @@ pub unsafe fn give_up(cause: &str, rip: u64, landing: Option<&'static mut Landin
     };
     // SAFETY: the current thread is alive, and runs here.
     let Some(thread) = (unsafe { switch::current_thread_raw().as_mut() }) else { return HaltReason::NoUserTask };
-    let in_a_row = one_more(thread, timer::monotonic_ns());
+    let in_a_row = one_more(&mut thread.faults, timer::monotonic_ns());
     if in_a_row >= HOPELESS {
         return HaltReason::Hopeless;
     }
     // What this interrupt has interrupted in the kernel brings the fault back each time: it is given up as well.
-    while in_a_row >= TOO_MANY - 1 && landing.as_ref().is_some_and(|landing| landing.frame.from_kernel()) {
+    const DEEPEST: usize = 8;
+    for _ in 0..DEEPEST {
+        if in_a_row < TOO_MANY - 1 || landing.as_ref().is_none_or(|landing| !landing.frame.from_kernel()) {
+            break;
+        }
         // SAFETY: as above.
         landing = landing.and_then(|landing| unsafe { landing.former() });
     }
@@ -220,6 +257,7 @@ pub unsafe fn give_up(cause: &str, rip: u64, landing: Option<&'static mut Landin
         let locks = held::give_back_since(mark);
         preempt::set_depth(depth);
         percpu::set_irq_depth(irq_depth);
+        percpu::set_landing(landing.as_deref().map_or(0, |landing| core::ptr::from_ref(landing) as u64));
         locks
     };
     if is_interrupt {
@@ -239,7 +277,9 @@ pub unsafe fn give_up(cause: &str, rip: u64, landing: Option<&'static mut Landin
             runqueue::make_again(all_threads);
         }
         // What was given up may have been about to wake somebody: they all look again at what they wait for.
-        crate::syscall::fs_bridge::notify_io_event(None);
+        if failed == 0 {
+            crate::syscall::fs_bridge::notify_io_event(None);
+        }
     }
     let is_program = !thread.is_kthread() && !thread.is_idle();
 
@@ -250,6 +290,7 @@ pub unsafe fn give_up(cause: &str, rip: u64, landing: Option<&'static mut Landin
         (_, None) if is_program => return HaltReason::NoUserTask,
         (None, None) => Next::Restart,
         (_, Some((own, _))) if own.is_leaving() => Next::Bury,
+        (_, Some((_, pcb))) if failed != 0 && pcb.pid != Pid::INIT => if failed == 1 { Next::End } else { Next::Bury },
         (_, own) => {
             // SAFETY: the registers of a program that is in a system call are at the top of its stack.
             let is_whole = landing.is_some() || unsafe { (*call).is_whole() };
@@ -259,8 +300,8 @@ pub unsafe fn give_up(cause: &str, rip: u64, landing: Option<&'static mut Landin
                 // SAFETY: alone in the kernel: this is no interrupt.
                 let is_undone = !was_over && own.as_ref().is_some_and(|(own, pcb)| unsafe { undo(call, own, pcb) });
                 // SAFETY: as above.
-                let (is_over, moved) = unsafe { ((*call).is_over(), progress::of(&*call)) };
-                Call { number, is_over, has_waited: undone.is_some(), is_undone, moved }
+                let (is_over, far) = unsafe { ((*call).is_over(), progress::of(&*call)) };
+                Call { number, is_over, has_waited: undone.is_some(), is_undone, far }
             });
             match choose(stopped, in_a_row) {
                 // Its registers were being stored, or it has none yet: nothing says how it could go on.
@@ -271,12 +312,14 @@ pub unsafe fn give_up(cause: &str, rip: u64, landing: Option<&'static mut Landin
             }
         }
     };
-    report(cause, rip, thread.pid.0, repaired, locks, next);
+    // SAFETY: only read. A program that is not in a call has its last one there.
+    let number = if is_program && landing.is_none() { Some(unsafe { (*call).rax }) } else { None };
+    report(cause, rip, thread.pid.0, Given { repaired: repaired + vote::found(), locks, number, failed }, next);
     GIVEN_UP.fetch_add(1, Ordering::Relaxed);
     if !goes_on_inside {
         crate::security::exoledger::exo_ledger_append(crate::security::exoledger::ActionTag::Custom { tag: LEDGER_TAG_GIVEN_UP, data: u64::from(thread.pid.0) });
     }
-    AT_WORK[cpu].store(false, Ordering::Release);
+    AT_WORK[cpu].store(0, Ordering::Release);
 
     // This may be the stack for double faults: the rest is done on that of the thread, where nothing is left.
     // SAFETY: caller's contract.
@@ -291,9 +334,11 @@ pub unsafe fn give_up(cause: &str, rip: u64, landing: Option<&'static mut Landin
                     // `syscall` is two bytes long.
                     Next::Again => (*call).rcx -= 2,
                     Next::Fail => (*call).rax = EIO as u64,
-                    Next::Moved(count) => (*call).rax = count,
+                    Next::Give(result) => (*call).rax = result,
                     _ => {}
                 }
+                // If a fault comes in what is left to do, this is what the program gets.
+                (*call).set_over();
                 landing::run_below(call, end_of_call)
             }
         }
@@ -305,6 +350,10 @@ pub unsafe fn give_up(cause: &str, rip: u64, landing: Option<&'static mut Landin
 unsafe extern "C" fn end_of_interrupt(landing: *mut Landing) -> ! {
     // SAFETY: caller's contract.
     unsafe {
+        // Work of the kernel that goes on has its locks, and an interrupt changes nothing of what is made again.
+        if (*landing).was_inside == 0 {
+            make_whole();
+        }
         if (*landing).frame.from_userspace() {
             exception_return_to_user(&mut (*landing).frame);
         }
@@ -320,6 +369,7 @@ unsafe extern "C" fn end_of_interrupt(landing: *mut Landing) -> ! {
 /// # Safety
 /// `frame` has the registers of the program of the current thread, and nothing below them is needed any more.
 unsafe extern "C" fn end_of_call(frame: *mut SyscallFrame) -> ! {
+    make_whole();
     // SAFETY: caller's contract.
     unsafe {
         crate::syscall::dispatch::post_dispatch(&mut *frame);
@@ -333,6 +383,7 @@ unsafe extern "C" fn end_of_call(frame: *mut SyscallFrame) -> ! {
 /// # Safety
 /// Nothing of what it did is needed any more, and the processor is alone in the kernel.
 unsafe extern "C" fn end(_call: *mut SyscallFrame) -> ! {
+    make_whole();
     // SAFETY: caller's contract.
     if let Some((own, pcb)) = unsafe { switch::current_thread_raw().as_ref() }.and_then(own_records) {
         // SAFETY: as above.
@@ -344,6 +395,7 @@ unsafe extern "C" fn end(_call: *mut SyscallFrame) -> ! {
 /// # Safety
 /// As for [`end`].
 unsafe extern "C" fn bury(_call: *mut SyscallFrame) -> ! {
+    make_whole();
     // SAFETY: caller's contract.
     match unsafe { switch::current_thread_raw().as_ref() }.and_then(own_records) {
         Some((own, pcb)) => crate::process::lifecycle::exit::bury(own, pcb),
@@ -381,6 +433,7 @@ fn own_records(thread: &ThreadControlBlock) -> Option<Records> {
 /// # Safety
 /// The current thread is this one, and nothing that is on its stack is needed any more.
 unsafe fn restart(thread: &mut ThreadControlBlock) -> HaltReason {
+    make_whole();
     if thread.is_idle() {
         kernel_lock::kernel_lock_leave();
         // SAFETY: caller's contract.
@@ -391,14 +444,47 @@ unsafe fn restart(thread: &mut ThreadControlBlock) -> HaltReason {
     unsafe { switch::start_again(stack_top, entry, argument) }
 }
 
-fn report(cause: &str, rip: u64, pid: u32, repaired: usize, locks: u32, next: Next) {
+/// Makes again, from what is still sure, what somebody was changing when the fault has come. By the thread whose work was given
+/// up, that has nothing else to do: a fault in here gives up no more than this.
+fn make_whole() {
+    static IS_AT_IT: AtomicBool = AtomicBool::new(false);
+    // The fault has come in here: whoever needs it will see that it was cut.
+    if IS_AT_IT.swap(true, Ordering::AcqRel) {
+        IS_AT_IT.store(false, Ordering::Release);
+        return;
+    }
+    if crate::fs::exofs::store::read_again_if_cut().is_err() {
+        debug_write("\n[ExoPhoenix] le disque n'a pas pu être relu\n".as_bytes());
+    }
+    IS_AT_IT.store(false, Ordering::Release);
+}
+
+struct Given {
+    /// Words of the code that were wrong.
+    repaired: usize,
+    locks: u32,
+    /// The system call.
+    number: Option<u64>,
+    /// Recoveries that have met a fault themselves, just before.
+    failed: u32,
+}
+
+fn report(cause: &str, rip: u64, pid: u32, given: Given, next: Next) {
+    let Given { repaired, locks, number, failed } = given;
     debug_write("\n[ExoPhoenix] Faute Ring 0 : ".as_bytes());
     debug_write(cause.as_bytes());
     df_debug_field(b" pid=0x", u64::from(pid));
     df_debug_field(b" rip=0x", rip);
+    if let Some(number) = number {
+        df_debug_field(" appel=0x".as_bytes(), number);
+    }
     debug_write(b" -> ");
+    if failed != 0 {
+        df_debug_field("reprises manquées : 0x".as_bytes(), u64::from(failed));
+        debug_write(b", ");
+    }
     if repaired != 0 {
-        df_debug_field("code noyau réparé (octets: 0x".as_bytes(), repaired as u64);
+        df_debug_field("code noyau réparé (mots: 0x".as_bytes(), repaired as u64);
         debug_write(b"), ");
     }
     if locks != 0 {
@@ -438,10 +524,19 @@ mod tests {
     /// A pipe has given its bytes: they are not lost, and not asked for twice.
     #[test]
     fn bytes_that_have_moved_are_told() {
-        let knows = |number, moved| Some(Call { number, moved: Some(moved), ..Call::default() });
+        let knows = |number, far| Some(Call { number, far, ..Call::default() });
         for call in [SYS_READ, SYS_WRITE] {
-            assert_eq!(choose(knows(call, 0), 1), Next::Again);
-            assert_eq!(choose(knows(call, 300), 1), Next::Moved(300));
+            assert_eq!(choose(knows(call, Far::Nowhere), 1), Next::Again);
+            assert_eq!(choose(knows(call, Far::Moved(300)), 1), Next::Give(300));
+        }
+    }
+
+    /// The name is gone: to remove it again would say that it was never there.
+    #[test]
+    fn a_change_that_is_made_is_a_success() {
+        for number in [SYS_UNLINK, SYS_RENAME, SYS_MKDIR, SYS_RMDIR] {
+            let stopped = |far| choose(Some(Call { number, far, ..Call::default() }), 1);
+            assert_eq!([Far::Nowhere, Far::Done, Far::Unknown].map(stopped), [Next::Again, Next::Give(0), Next::Fail]);
         }
     }
 
@@ -458,13 +553,13 @@ mod tests {
 
     #[test]
     fn a_program_that_never_stops_is_ended() {
-        let mut thread = crate::scheduler::core::task::test_thread();
+        let mut faults = 0;
         let step = IN_A_ROW_NS / 2;
-        let counts: alloc::vec::Vec<u64> = (1..=TOO_MANY).map(|i| one_more(&mut thread, i * step)).collect();
+        let counts: alloc::vec::Vec<u64> = (1..=TOO_MANY).map(|i| one_more(&mut faults, i * step)).collect();
         assert_eq!(counts, (1..=TOO_MANY).collect::<alloc::vec::Vec<_>>());
         assert_eq!(choose(stopped(SYS_STAT), TOO_MANY), Next::End);
         assert_eq!(choose(None, TOO_MANY), Next::End);
         // One that has worked meanwhile starts from the beginning.
-        assert_eq!(one_more(&mut thread, TOO_MANY * step + IN_A_ROW_NS), 1);
+        assert_eq!(one_more(&mut faults, TOO_MANY * step + IN_A_ROW_NS), 1);
     }
 }

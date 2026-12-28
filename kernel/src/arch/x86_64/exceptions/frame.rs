@@ -176,6 +176,7 @@ pub fn queue_signal_for_current(sig: crate::process::signal::Signal, address: u6
     // by scheduler for this CPU, alive during handler.
     let tcb = unsafe { &*(tcb_raw as *const crate::scheduler::core::task::ThreadControlBlock) };
     let pid = crate::process::core::pid::Pid(tcb.pid.0);
+    crate::exophoenix::vote::something_has_failed();
     crate::process::signal::delivery::force_signal(pid, tcb.tid, sig, address);
 }
 

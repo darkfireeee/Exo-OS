@@ -71,15 +71,6 @@ pub unsafe extern "C" fn do_irq_timer(frame: *mut ExceptionFrame) {
     // SAFETY: LAPIC initialized before timer IRQs are enabled.
     crate::arch::x86_64::apic::eoi();
 
-    if crate::arch::x86_64::apic::local_apic::lapic_timer_owner()
-        == crate::arch::x86_64::apic::local_apic::LapicTimerOwner::ExoNmiWatchdog
-    {
-        let has_entered = kernel_lock_enter();
-        crate::security::exonmi::tick();
-        leave_if_entered(has_entered);
-        return;
-    }
-
     let cpu_id = current_cpu_id_checked();
 
     crate::arch::x86_64::apic::local_apic::rearm_scheduler_timer_tick();

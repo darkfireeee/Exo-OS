@@ -220,7 +220,7 @@ core::arch::global_asm!(
     // Push order: first → high address, last → low address = [rsp]
     // MUST match SyscallFrame field order exactly
     "push  0",                   // [rsp+144] kept_rcx: the frame is not whole
-    "push  0",                   // [rsp+136] kept_r11: nobody knows how far the call is
+    "push  -1",                  // [rsp+136] kept_r11: the call has not begun (`NOT_BEGUN`)
     "push  0",                   // [rsp+128] keeps_all
     "push  rcx",                 // [rsp+120] return RIP (SYSCALL saves in rcx)
     "push  r11",                 // [rsp+112] userspace RFLAGS (SYSCALL saves in r11)

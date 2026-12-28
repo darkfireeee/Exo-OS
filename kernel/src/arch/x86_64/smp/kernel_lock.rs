@@ -95,6 +95,17 @@ impl Door {
         self.sharing.store(self.served.load(Ordering::Relaxed).wrapping_add(1), Ordering::Release);
     }
 
+    /// Lets in the first of those that wait with one of these tickets. Nobody is inside.
+    fn reopen(&self, waiting: impl Iterator<Item = u32>) {
+        let served = self.served.load(Ordering::Acquire);
+        // One that is behind `served` was forgotten: it comes after the others.
+        if let Some(first) = waiting.min_by_key(|ticket| ticket.wrapping_sub(served)) {
+            self.sharing.store(first, Ordering::Release);
+            // Another one that waits may do the same at the same time.
+            let _ = self.served.compare_exchange(served, first, Ordering::AcqRel, Ordering::Relaxed);
+        }
+    }
+
     /// Asked by one that is alone inside.
     fn has_others(&self) -> bool {
         self.next.load(Ordering::Relaxed) != self.served.load(Ordering::Relaxed).wrapping_add(1)
@@ -192,6 +203,12 @@ pub fn as_one_that_shares<T>(work: impl FnOnce() -> T) -> T {
 pub fn is_inside() -> bool {
     let me = percpu::current_cpu_id();
     is_used() && (OWNER.load(Ordering::Acquire) == me || is_sharing(me))
+}
+
+/// True if `cpu` waits for its turn to enter the kernel.
+pub fn is_at_the_door(cpu: u32) -> bool {
+    let step = step_of(cpu).0.load(Ordering::Acquire) & !u64::from(u32::MAX);
+    matches!(step, COMES_ALONE | COMES_SHARED)
 }
 
 /// A processor that keeps the others out.
@@ -310,6 +327,21 @@ pub fn settle() {
         _ => {}
     }
     step_of(me).end();
+}
+
+/// For one that has waited for long, although nobody is in the kernel: somebody has left without a word. A fault has changed
+/// what it knew, and not where it was.
+pub fn reopen() {
+    if who_is_inside().is_none() {
+        let waiting = (0..percpu::MAX_CPUS as u32).filter(|&cpu| is_at_the_door(cpu)).map(|cpu| step_of(cpu).0.load(Ordering::Acquire) as u32);
+        DOOR.reopen(waiting);
+    }
+}
+
+/// This processor runs a program, and the others believe that it is in the kernel.
+pub fn say_goodbye() {
+    stop_sharing();
+    kernel_lock_leave();
 }
 
 /// For whoever comes in: this may be the handler of a fault that has come while this processor was at the door.
@@ -502,6 +534,27 @@ mod tests {
             }
         });
         assert_eq!(numbers.0.into_inner(), (u64::from(TURNS), u64::from(TURNS)));
+    }
+
+    /// One has gone without giving its ticket back. The others come in all the same, in their order.
+    #[test]
+    fn a_door_that_nobody_keeps_opens_again() {
+        let new = |at| AtomicU32::new(at);
+        for start in [0, u32::MAX - 1] {
+            let ticket = |i: u32| start.wrapping_add(i);
+            // The first one is lost. One that wants to be alone and two that share wait.
+            let door = Door { next: new(ticket(4)), served: new(start), sharing: new(ticket(1)) };
+            let mut waiting = std::vec![ticket(3), ticket(1), ticket(2)];
+            for i in 1..4 {
+                door.reopen(waiting.iter().copied());
+                assert_eq!((door.served.load(Ordering::Relaxed), door.sharing.load(Ordering::Relaxed)), (ticket(i), ticket(i)));
+                waiting.retain(|&own| own != ticket(i));
+                door.leave_alone();
+            }
+            // One that the door has passed.
+            door.reopen([ticket(2)].into_iter());
+            assert_eq!(door.served.load(Ordering::Relaxed), ticket(2));
+        }
     }
 
     /// One that was alone lets the others in for a while. Nobody who wants to be alone comes in before it has left.

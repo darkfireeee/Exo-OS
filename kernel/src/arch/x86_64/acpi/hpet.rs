@@ -56,6 +56,47 @@ fn hpet_read(offset: u64) -> u64 {
     unsafe { read_volatile((base + offset) as *const u64) }
 }
 
+/// Writes a 64-bit HPET register
+#[inline]
+fn hpet_write(offset: u64, value: u64) {
+    let base = HPET_BASE.load(Ordering::Relaxed);
+    // SAFETY: as above.
+    unsafe { core::ptr::write_volatile((base + offset) as *mut u64, value) }
+}
+
+// ── An interrupt that comes regularly ─────────────────────────────────────────
+
+/// The first timer: its configuration, then its comparator.
+const TIMER: u64 = 0x100;
+const COMPARATOR: u64 = 0x108;
+const INTERRUPTS: u64 = 1 << 2;
+const PERIODIC: u64 = 1 << 3;
+const CAN_BE_PERIODIC: u64 = 1 << 4;
+/// The next value of the comparator is where it starts, and the one after it is the period.
+const SET_START: u64 = 1 << 6;
+const LINE_SHIFT: u32 = 9;
+
+/// Has the first timer send an interrupt each `period_ms`, for good, by a line of the I/O APIC that `is_free`. Returns this
+/// line. `None` if there is no such timer.
+pub fn send_regularly(period_ms: u64, is_free: impl Fn(u32) -> bool) -> Option<u32> {
+    if !hpet_available() {
+        return None;
+    }
+    let had = hpet_read(TIMER);
+    if had & CAN_BE_PERIODIC == 0 {
+        return None;
+    }
+    // PCI devices share those from 16 on, and the old timer (PIT) may still be sending something by the line 2.
+    let line = (3..32).chain(0..3).find(|&line| had >> (32 + line) & 1 != 0 && is_free(line))?;
+    let kept = had & 0xFFFF_FFFF & !(0x1F << LINE_SHIFT | 1 << 14 | 1 << 8 | 1 << 1);
+    let period = hpet_freq_hz() * period_ms / 1000;
+    hpet_write(TIMER, kept & !INTERRUPTS);
+    hpet_write(TIMER, kept | u64::from(line) << LINE_SHIFT | PERIODIC | SET_START | INTERRUPTS);
+    hpet_write(COMPARATOR, hpet_read_counter() + period);
+    hpet_write(COMPARATOR, period);
+    Some(line)
+}
+
 // ── Initialization ───────────────────────────────────────────────────────────
 
 /// Initializes the HPET from the ACPI table

@@ -10,6 +10,7 @@ use crate::fs::exofs::core::{BlobId, ExofsError};
 use crate::fs::exofs::syscall::blob_names;
 use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
 use crate::security::capability::files;
+use crate::syscall::progress;
 use crate::syscall::validation::write_user_typed;
 
 /// FIX-10: Returns `true` for kernel/system-owned directory hierarchies that
@@ -411,6 +412,7 @@ pub fn fs_mkdir(path: &[u8], mode: u32, pid: u32) -> Result<i64, FsBridgeError> 
     }
     // From here to the end, no other program changes a name.
     let _names = blob_names::lock_names();
+    progress::begin();
     let found = find_path(path, false)?;
     if found.is_root() {
         return Err(FsBridgeError::Exists);
@@ -440,6 +442,7 @@ pub fn fs_rmdir(path: &[u8], pid: u32) -> Result<i64, FsBridgeError> {
     }
     // From here to the end, no other program changes a name.
     let _names = blob_names::lock_names();
+    progress::begin();
     let found = find_path(path, false)?;
     let (blob_id, kind) = found.existing()?;
     if found.is_root() {
@@ -453,6 +456,8 @@ pub fn fs_rmdir(path: &[u8], pid: u32) -> Result<i64, FsBridgeError> {
     if count_names(&blob_id)? != 0 {
         return Err(FsBridgeError::NotEmpty);
     }
+    // Said before, for a fault between the two: a save only frees what has no name any more.
+    blob_names::request_removal(blob_id);
     take_name(&found.folder, found.name())?;
     name_removed(blob_id, pid)?;
     Ok(0)
@@ -469,6 +474,7 @@ pub fn fs_unlink(path: &[u8], pid: u32) -> Result<i64, FsBridgeError> {
     }
     // From here to the end, no other program changes a name.
     let _names = blob_names::lock_names();
+    progress::begin();
     let found = find_path(path, false)?;
     let (blob_id, kind) = found.existing()?;
     if found.is_root() {
@@ -480,6 +486,8 @@ pub fn fs_unlink(path: &[u8], pid: u32) -> Result<i64, FsBridgeError> {
         return Err(FsBridgeError::IsDir);
     }
     crate::security::activity::removing(&found.path, &blob_id, pid);
+    // Said before, for a fault between the two: a save only frees what has no name any more.
+    blob_names::request_removal(blob_id);
     take_name(&found.folder, found.name())?;
     name_removed(blob_id, pid)?;
     Ok(0)
@@ -496,6 +504,7 @@ pub fn fs_rename(old_path: &[u8], new_path: &[u8], pid: u32) -> Result<i64, FsBr
     }
     // From here to the end, no other program changes a name.
     let _names = blob_names::lock_names();
+    progress::begin();
     let old = find_path(old_path, false)?;
     let (src_blob_id, src_kind) = old.existing()?;
     let new = find_path(new_path, false)?;
@@ -543,6 +552,7 @@ pub fn fs_rename(old_path: &[u8], new_path: &[u8], pid: u32) -> Result<i64, FsBr
     // Whatever the instant at which a save freezes the directories, the file has a name,
     // and a replaced target is either still there or already the new file.
     let new_name = NameChange::Give(new.name(), blob_id_to_object_id(src_blob_id), src_kind);
+    replaced.into_iter().for_each(blob_names::request_removal);
     if old.folder == new.folder {
         change_names(&new.folder, &[NameChange::Take(old.name()), new_name])?;
     } else {

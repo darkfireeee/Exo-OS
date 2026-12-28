@@ -21,7 +21,7 @@ macro_rules! define_exception_handler_errcode {
             // [rsp+32] = RSP  (if Ring 3 → Ring 0 switch)
             // [rsp+40] = SS   (if Ring 3 → Ring 0 switch)
             "test qword ptr [rsp + 16], 3", // CS & 3 != 0 ⇒ Ring 3
-            "jz   1f",                      // ZF=1 ⇒ Ring 0 (kernel), skip swapgs
+            "jz   6f",                      // ZF=1 ⇒ Ring 0 (kernel)
             "swapgs",
             "mov  gs:[0x50], rax", // preserve rax during CR3 switch
             "mov  rax, gs:[0x40]", // kpti_kernel_cr3
@@ -30,6 +30,30 @@ macro_rules! define_exception_handler_errcode {
             "mov  cr3, rax",
             "3:",
             "mov  rax, gs:[0x50]",
+            "jmp  1f",
+            // From the kernel: it may have been about to come in, or to go back, with the data (GS) or the addresses (CR3)
+            // that are not its own.
+            "6:",
+            "push rax",
+            "push rcx",
+            "push rdx",
+            "mov  ecx, 0xC0000101", // GS base: that of the kernel is in the upper half, that of a program never
+            "rdmsr",
+            "test edx, edx",
+            "js   7f",
+            "swapgs",
+            "7:",
+            "mov  rax, cr3",
+            "cmp  rax, gs:[0x48]", // kpti_user_cr3
+            "jne  8f",
+            "mov  rax, gs:[0x40]", // kpti_kernel_cr3
+            "test rax, rax",
+            "jz   8f",
+            "mov  cr3, rax",
+            "8:",
+            "pop  rdx",
+            "pop  rcx",
+            "pop  rax",
             "1:",
             // Save callee-saved + scratch registers
             "push rax",
@@ -132,7 +156,7 @@ macro_rules! define_exception_handler_no_errcode {
             "push 0",
             // [rsp+ 0]=0, [rsp+ 8]=RIP, [rsp+16]=CS, [rsp+24]=RFLAGS ...
             "test qword ptr [rsp + 16], 3", // CS & 3 != 0 ⇒ Ring 3
-            "jz   1f",
+            "jz   6f",
             "swapgs",
             "mov  gs:[0x50], rax", // preserve rax during CR3 switch
             "mov  rax, gs:[0x40]", // kpti_kernel_cr3
@@ -141,6 +165,29 @@ macro_rules! define_exception_handler_no_errcode {
             "mov  cr3, rax",
             "3:",
             "mov  rax, gs:[0x50]",
+            "jmp  1f",
+            // As above.
+            "6:",
+            "push rax",
+            "push rcx",
+            "push rdx",
+            "mov  ecx, 0xC0000101", // GS base: that of the kernel is in the upper half, that of a program never
+            "rdmsr",
+            "test edx, edx",
+            "js   7f",
+            "swapgs",
+            "7:",
+            "mov  rax, cr3",
+            "cmp  rax, gs:[0x48]", // kpti_user_cr3
+            "jne  8f",
+            "mov  rax, gs:[0x40]", // kpti_kernel_cr3
+            "test rax, rax",
+            "jz   8f",
+            "mov  cr3, rax",
+            "8:",
+            "pop  rdx",
+            "pop  rcx",
+            "pop  rax",
             "1:",
             "push rax",
             "push rbx",
@@ -215,7 +262,7 @@ macro_rules! define_exception_handler_no_errcode {
 }
 
 // ASM stubs for all exceptions
-define_exception_handler_no_errcode!(exc_divide_error_handler, do_divide_error);
+define_exception_handler_no_errcode!(exc_divide_error_handler, do_divide_error, enter_after_a_fault);
 define_exception_handler_no_errcode!(exc_debug_handler, do_debug);
 // Nothing holds an NMI back: it can come between the entry of a system call and its `swapgs`, or its
 // change of CR3. The saved CS then says "kernel" while GS and CR3 are still those of the program: this
@@ -290,23 +337,23 @@ core::arch::global_asm!(
     gs_base = const crate::arch::x86_64::cpu::msr::MSR_GS_BASE,
 );
 define_exception_handler_no_errcode!(exc_breakpoint_handler, do_breakpoint);
-define_exception_handler_no_errcode!(exc_overflow_handler, do_overflow);
-define_exception_handler_no_errcode!(exc_bound_range_handler, do_bound_range);
-define_exception_handler_no_errcode!(exc_invalid_opcode_handler, do_invalid_opcode);
-define_exception_handler_no_errcode!(exc_device_not_avail_handler, do_device_not_avail);
+define_exception_handler_no_errcode!(exc_overflow_handler, do_overflow, enter_after_a_fault);
+define_exception_handler_no_errcode!(exc_bound_range_handler, do_bound_range, enter_after_a_fault);
+define_exception_handler_no_errcode!(exc_invalid_opcode_handler, do_invalid_opcode, enter_after_a_fault);
+define_exception_handler_no_errcode!(exc_device_not_avail_handler, do_device_not_avail, enter_after_a_fault);
 define_exception_handler_errcode!(exc_double_fault_handler, do_double_fault, enter_without_kernel_lock);
-define_exception_handler_errcode!(exc_invalid_tss_handler, do_invalid_tss);
-define_exception_handler_errcode!(exc_segment_not_present_handler, do_segment_not_present);
-define_exception_handler_errcode!(exc_stack_fault_handler, do_stack_fault);
-define_exception_handler_errcode!(exc_general_protection_handler, do_general_protection);
+define_exception_handler_errcode!(exc_invalid_tss_handler, do_invalid_tss, enter_after_a_fault);
+define_exception_handler_errcode!(exc_segment_not_present_handler, do_segment_not_present, enter_after_a_fault);
+define_exception_handler_errcode!(exc_stack_fault_handler, do_stack_fault, enter_after_a_fault);
+define_exception_handler_errcode!(exc_general_protection_handler, do_general_protection, enter_after_a_fault);
 // It takes the lock itself: most of its work does not need it.
 define_exception_handler_errcode!(exc_page_fault_handler, do_page_fault, enter_without_kernel_lock);
-define_exception_handler_no_errcode!(exc_x87_fp_handler, do_x87_fp);
-define_exception_handler_errcode!(exc_alignment_check_handler, do_alignment_check);
+define_exception_handler_no_errcode!(exc_x87_fp_handler, do_x87_fp, enter_after_a_fault);
+define_exception_handler_errcode!(exc_alignment_check_handler, do_alignment_check, enter_after_a_fault);
 define_exception_handler_no_errcode!(exc_machine_check_handler, do_machine_check, enter_without_kernel_lock);
-define_exception_handler_no_errcode!(exc_simd_fp_handler, do_simd_fp);
-define_exception_handler_no_errcode!(exc_virtualization_handler, do_virtualization);
-define_exception_handler_errcode!(exc_ctrl_protection_handler, do_ctrl_protection);
+define_exception_handler_no_errcode!(exc_simd_fp_handler, do_simd_fp, enter_after_a_fault);
+define_exception_handler_no_errcode!(exc_virtualization_handler, do_virtualization, enter_after_a_fault);
+define_exception_handler_errcode!(exc_ctrl_protection_handler, do_ctrl_protection, enter_after_a_fault);
 
 // IRQ and IPI
 // These take it themselves, if there is something to do.

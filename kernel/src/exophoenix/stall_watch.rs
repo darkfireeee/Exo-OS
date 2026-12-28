@@ -2,8 +2,8 @@
 //!
 //! **Interrupts off.** It no longer sees its own timer, so another one has to notice. All the
 //! others soon wait for it to leave the kernel (`kernel_lock.rs`): the first that has seen no sign
-//! of life for `STALL_MS` sends it an NMI, which `cli` does not mask. A machine with a single
-//! processor has nobody to notice: the boot log says so.
+//! of life for `STALL_MS` sends it an NMI, which `cli` does not mask. If nobody else can notice, because there is nobody else
+//! or because the clocks themselves are stuck, a timer of the board does (`security/exonmi.rs`).
 //!
 //! **Interrupts on.** Its timer still runs and sees one task stay in the kernel for
 //! `STALL_TICKS` ticks, without a system call, a context switch, a piece of a long call or a return to user mode.
@@ -52,6 +52,10 @@ pub fn waiting_for_a_device<T>(request: impl FnOnce() -> T) -> T {
     let result = request();
     here.store(former, Ordering::Relaxed);
     result
+}
+
+pub fn is_waiting_for_a_device(cpu: u32) -> bool {
+    WAITS_FOR_A_DEVICE[cpu as usize].load(Ordering::Relaxed)
 }
 
 /// What was given up may have been waiting.
@@ -108,11 +112,16 @@ impl KernelStay {
 
 /// Starts the watch. Called by the first processor at the end of boot.
 pub fn start() {
-    if smp_cpu_count() <= 1 {
-        debug_write("[ExoPhoenix] un seul cœur : blocages non surveillés\n".as_bytes());
+    let has_a_timer = crate::security::exonmi::start();
+    if smp_cpu_count() <= 1 && !has_a_timer {
+        debug_write("[ExoPhoenix] un seul cœur et pas de compteur HPET : blocages non surveillés\n".as_bytes());
         return;
     }
     ENABLED.store(true, Ordering::Release);
+}
+
+pub fn is_on() -> bool {
+    ENABLED.load(Ordering::Acquire)
 }
 
 /// Ends the watch: the kernel is about to halt on purpose.
@@ -127,7 +136,7 @@ pub fn check_owner(since: u64) {
         return;
     }
     if let Some(cpu) = kernel_lock::who_is_inside() {
-        let is_for_a_device = WAITS_FOR_A_DEVICE[cpu as usize].load(Ordering::Relaxed);
+        let is_for_a_device = is_waiting_for_a_device(cpu);
         if is_for_a_device && kernel_lock::silence(since) < tsc::tsc_ms_to_cycles(DEVICE_MS) {
             return;
         }
@@ -137,6 +146,8 @@ pub fn check_owner(since: u64) {
         kernel_lock::sign_of_life();
         NMI_TARGET.store(cpu, Ordering::Release);
         ipi::send_ipi_nmi(percpu::per_cpu(cpu as usize).lapic_id as u32);
+    } else {
+        kernel_lock::reopen();
     }
 }
 
@@ -147,10 +158,19 @@ pub fn handle_nmi(frame: &mut ExceptionFrame) -> bool {
         return false;
     }
     // It runs. It may have left the kernel in the meantime.
-    if IS_SECOND.load(Ordering::Acquire) && frame.from_kernel() && (kernel_lock::owner() == Some(me) || kernel_lock::is_sharing(me)) {
-        return_into_stalled_entry(frame, DEADLOCK);
+    if IS_SECOND.load(Ordering::Acquire) && (kernel_lock::owner() == Some(me) || kernel_lock::is_sharing(me)) {
+        if frame.from_kernel() {
+            return_into_stalled_entry(frame, DEADLOCK);
+        } else {
+            kernel_lock::say_goodbye();
+        }
     }
     true
+}
+
+/// For an NMI that has found this processor stuck: what it has interrupted does not go on.
+pub fn give_up_what_was_interrupted(frame: &mut ExceptionFrame) {
+    return_into_stalled_entry(frame, DEADLOCK);
 }
 
 /// Timer interrupt of the processor `cpu`, called once it has left its `InterruptScope`.

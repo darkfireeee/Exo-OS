@@ -235,7 +235,8 @@ pub const SCHED_SERVER_BIT: u64 = 1 << 16;
 //   [92]  pid:         ProcessId  direct PID (compat process/signal)
 //   [96]  signal_mask: AtomicU64  blocked signals bitmask
 //   [104] landing:     u64        where to go back if its work is given up, while it does not run
-//   [112] faults:      [u64; 2]   of the kernel, while it worked for this thread: how many in a row, and when (recovery.rs)
+//   [112] faults:      u64        of the kernel, while it worked for this thread: how many in a row, and when (recovery.rs)
+//   [120] held_list:   u64        start of its list of locks (sync/held.rs)
 //
 // Cache-lines 3-4 [128..256] — cold
 //   [128] run_time_acc:  AtomicU64  time on a processor (ns), until its last switch
@@ -279,7 +280,8 @@ pub struct ThreadControlBlock {
     pub pid: ProcessId,         // [92]  direct field (compat)
     pub signal_mask: AtomicU64, // [96]
     pub landing: u64,           // [104]
-    pub faults: [u64; 2],       // [112]
+    pub faults: u64,            // [112]
+    pub held_list: u64,         // [120] where the list of its locks starts
     // ═══ Cache-lines 3-4 [128..256] ══════════════════════════════════════════
     pub run_time_acc: AtomicU64,        // [128]
     pub switch_count: u64,              // [136]
@@ -447,7 +449,8 @@ impl ThreadControlBlock {
             pid,
             signal_mask: AtomicU64::new(0),
             landing: 0,
-            faults: [0; 2],
+            faults: 0,
+            held_list: 0,
             run_time_acc: AtomicU64::new(0),
             switch_count: 0,
             _cold_reserve: cold_reserve,

@@ -44,7 +44,9 @@ impl Entry {
 
 /// Room for the locks of a thread. It has three or four at most.
 #[repr(C, align(16))]
-pub struct List(UnsafeCell<[Entry; 64]>);
+pub struct List(UnsafeCell<[Entry; ROOM]>);
+
+const ROOM: usize = 64;
 
 // SAFETY: only its thread uses it, or whoever makes it.
 unsafe impl Sync for List {}
@@ -63,36 +65,82 @@ pub fn tracking_enabled() -> bool {
     TRACKING.load(Ordering::Acquire)
 }
 
-/// Makes an empty list there. Returns its end.
+/// Makes an empty list there. Returns its start and its end.
 ///
 /// # Safety
 /// The place is for this list only, for as long as its thread lives.
-pub unsafe fn new_list(at: *mut List) -> u64 {
+pub unsafe fn new_list(at: *mut List) -> (u64, u64) {
     let first = at.cast::<Entry>();
-    // SAFETY: caller's contract.
+    // SAFETY: caller's contract. Only the first one ends the list, but `mend` reads the others.
     unsafe {
-        first.write(Entry::START);
-        first.add(1) as u64
+        (0..ROOM).for_each(|i| first.add(i).write(Entry::START));
+        (first as u64, first.add(1) as u64)
     }
 }
 
 /// For the threads that have no record of their own: the idle ones. They have a few locks at most.
 #[repr(C, align(16))]
-struct IdleList(UnsafeCell<[Entry; 16]>);
+struct IdleList(UnsafeCell<[Entry; IDLE_ROOM]>);
+
+const IDLE_ROOM: usize = 16;
 
 // SAFETY: each processor only uses its own.
 unsafe impl Sync for IdleList {}
 
-static IDLE_LISTS: [IdleList; percpu::MAX_CPUS] = [const { IdleList(UnsafeCell::new([Entry::START; 16])) }; percpu::MAX_CPUS];
+static IDLE_LISTS: [IdleList; percpu::MAX_CPUS] = [const { IdleList(UnsafeCell::new([Entry::START; IDLE_ROOM])) }; percpu::MAX_CPUS];
 
-/// The list of the idle thread of `cpu`, empty.
+/// The list of the idle thread of `cpu`, empty: its start and its end.
 ///
 /// # Safety
 /// Once for each processor, before it uses it.
-pub unsafe fn idle_list(cpu: usize) -> u64 {
-    // SAFETY: caller's contract.
-    unsafe { new_list(IDLE_LISTS[cpu].0.get().cast()) }
+pub unsafe fn idle_list(cpu: usize) -> (u64, u64) {
+    let start = IDLE_LISTS[cpu].0.get() as u64;
+    (start, start + ENTRY)
 }
+
+const ENTRY: u64 = core::mem::size_of::<Entry>() as u64;
+
+/// Puts the end of the list of the current thread back into it, if it is anywhere else: what the processor or the thread
+/// remembers of it was damaged, and no lock can be taken any more. `start`: where the list of this thread starts.
+///
+/// Each lock that is taken holds the address of its entry, so those that this thread has are found again, and given back.
+/// Those of them that are no simple word stay as they are.
+///
+/// # Safety
+/// The work of the current thread is given up. Its interrupts are off.
+pub unsafe fn mend(start: u64, is_idle: bool) {
+    // SAFETY: caller's contract.
+    unsafe {
+        if let Some(end) = mend_list(start, if is_idle { IDLE_ROOM } else { ROOM }, percpu::held_end()) {
+            percpu::set_held_end(end);
+        }
+    }
+}
+
+/// The new end of a list of `room` entries, if `end` is not in it.
+///
+/// # Safety
+/// The list starts at `start`, and nobody else uses it.
+unsafe fn mend_list(start: u64, room: usize, end: u64) -> Option<u64> {
+    let first = start + ENTRY;
+    if (first..=start + room as u64 * ENTRY).contains(&end) && (end - start).is_multiple_of(ENTRY) {
+        return None;
+    }
+    const WORDS: [GiveBack; 3] = [give_back_word, super::spinlock::give_back, spin::GIVE_BACK];
+    for i in 1..room as u64 {
+        // SAFETY: caller's contract: inside of the list. A lock is never given back to the memory while somebody may look at
+        // it, and an entry that is no longer used gives nothing back: its lock holds something else.
+        unsafe {
+            let at = start + i * ENTRY;
+            let Entry { lock, give_back: Some(give_back) } = (at as *const Entry).read() else { break };
+            if !lock.is_null() && WORDS.iter().any(|&word| core::ptr::fn_addr_eq(word, give_back)) {
+                give_back(lock, at);
+            }
+        }
+    }
+    Some(first)
+}
+
 
 /// Writes down a lock that this thread is about to take. Returns what the lock has to hold once it is taken, never 0.
 #[inline(always)]
@@ -267,7 +315,7 @@ mod tests {
         fn new() -> Self {
             let mut list = alloc::boxed::Box::new(List(UnsafeCell::new([Entry { lock: core::ptr::dangling(), give_back: Some(nothing) }; 64])));
             // SAFETY: the place of this list.
-            let end = unsafe { new_list(&mut *list) };
+            let (_, end) = unsafe { new_list(&mut *list) };
             Self { _list: list, end }
         }
 
@@ -346,5 +394,32 @@ mod tests {
         [5, 6, 5].into_iter().for_each(|lock| list.take(lock));
         list.give(5);
         assert_eq!(list.since(0), [6, 5]);
+    }
+
+    /// What the thread remembers of its list is anywhere: the locks that it has are found, and the others stay.
+    #[test]
+    fn a_list_whose_end_is_lost_is_found_again() {
+        let mut list = alloc::boxed::Box::new(List(UnsafeCell::new([Entry::START; ROOM])));
+        // SAFETY: the place of this list, and a few locks.
+        let (start, first) = unsafe { new_list(&mut *list) };
+        let locks: [AtomicU64; 3] = core::array::from_fn(|_| AtomicU64::new(0));
+        let mut end = first;
+        for lock in &locks {
+            lock.store(end, Ordering::Relaxed);
+            // SAFETY: as above.
+            end = unsafe { push(end, core::ptr::from_ref(lock).cast(), give_back_word) };
+        }
+        // Somebody else has the second one by now.
+        locks[1].store(77, Ordering::Relaxed);
+        for sound in [first, end, start + ROOM as u64 * ENTRY] {
+            // SAFETY: this list.
+            assert_eq!(unsafe { mend_list(start, ROOM, sound) }, None);
+        }
+        assert_ne!(locks[0].load(Ordering::Relaxed), 0);
+        for lost in [0, start, end + 1, end ^ 1 << 40, start + ROOM as u64 * ENTRY + ENTRY] {
+            // SAFETY: as above.
+            assert_eq!(unsafe { mend_list(start, ROOM, lost) }, Some(first), "{lost:#x}");
+        }
+        assert_eq!(locks.map(|lock| lock.load(Ordering::Relaxed)), [0, 77, 0]);
     }
 }

@@ -83,7 +83,7 @@ fn try_process_thread_box(
 
     unsafe {
         // It stays there as long as the thread lives.
-        sched_tcb.held_end = held::new_list(core::ptr::addr_of_mut!((*raw).held));
+        (sched_tcb.held_list, sched_tcb.held_end) = held::new_list(core::ptr::addr_of_mut!((*raw).held));
         core::ptr::addr_of_mut!((*raw).sched_tcb).write(sched_tcb);
         core::ptr::addr_of_mut!((*raw).kernel_stack).write(kernel_stack);
         core::ptr::addr_of_mut!((*raw).pid).write(pid);

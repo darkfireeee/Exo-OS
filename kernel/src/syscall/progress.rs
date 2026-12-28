@@ -1,14 +1,34 @@
-//! How far the current system call is, for the calls that move bytes from one place to another.
+//! How far the current system call is, for the calls that change something in one step.
 //!
 //! If the kernel meets a fault in the middle (`exophoenix/recovery.rs`), nothing says by itself whether bytes have already left
-//! a pipe, or have already gone into it. A call that tells it here can be made again, or gets the right result: its program
-//! never knows.
+//! a pipe, or whether a name has already gone. A call that tells it here can be made again, or gets the right result: its
+//! program never knows.
 //!
-//! [`moved`] comes right after the one instruction that makes the bytes belong to the other side.
+//! [`moved`] or [`done`] comes right after the one step that makes the change real.
 
 use crate::arch::x86_64::syscall::SyscallFrame;
 
-/// Where the current call keeps it: 0 if nobody has asked for it, else the number of bytes plus one.
+/// The call was only looked at so far: its number, and whether it is allowed. `syscall_entry_asm` starts with it.
+const NOT_BEGUN: u64 = u64::MAX;
+const DONE: u64 = u64::MAX - 1;
+/// Nobody tells how far it is.
+const UNKNOWN: u64 = 0;
+
+/// What is known of a call that was given up.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Far {
+    /// It did not tell.
+    #[default]
+    Unknown,
+    /// It has changed nothing yet.
+    Nowhere,
+    /// So many bytes have changed side.
+    Moved(u64),
+    /// What was asked for is done, and its result is 0.
+    Done,
+}
+
+/// Where the current call keeps it: one of the above, or the number of bytes plus one.
 fn place() -> Option<&'static mut u64> {
     if cfg!(test) {
         return None;
@@ -21,7 +41,7 @@ fn place() -> Option<&'static mut u64> {
     is_program.then(|| unsafe { &mut *core::ptr::addr_of_mut!((*frame).kept_r11) })
 }
 
-/// This call tells each byte that it moves from now on. None so far.
+/// This call tells each change that it makes from now on. None so far.
 #[inline]
 pub fn begin() {
     if let Some(place) = place() {
@@ -29,23 +49,39 @@ pub fn begin() {
     }
 }
 
-/// The call goes another way, that may not tell.
+/// The call begins, or goes another way, that may not tell.
 #[inline]
 pub fn forget(frame: &mut SyscallFrame) {
     if frame.keeps_all == 0 {
-        frame.kept_r11 = 0;
+        frame.kept_r11 = UNKNOWN;
     }
 }
 
 /// `count` more bytes have changed side.
 #[inline]
 pub fn moved(count: usize) {
-    if let Some(place) = place().filter(|place| **place != 0) {
+    if let Some(place) = place().filter(|place| !matches!(**place, UNKNOWN | DONE | NOT_BEGUN)) {
         *place += count as u64;
     }
 }
 
-/// How many bytes a call that was given up has moved. `None` if it did not tell.
-pub fn of(frame: &SyscallFrame) -> Option<u64> {
-    if frame.keeps_all == 0 { frame.kept_r11.checked_sub(1) } else { None }
+/// What the program has asked for is done. What is left would not be missed.
+#[inline]
+pub fn done() {
+    if let Some(place) = place().filter(|place| !matches!(**place, UNKNOWN | NOT_BEGUN)) {
+        *place = DONE;
+    }
+}
+
+/// How far a call that was given up is.
+pub fn of(frame: &SyscallFrame) -> Far {
+    if frame.keeps_all != 0 {
+        return Far::Unknown;
+    }
+    match frame.kept_r11 {
+        UNKNOWN => Far::Unknown,
+        NOT_BEGUN | 1 => Far::Nowhere,
+        DONE => Far::Done,
+        moved => Far::Moved(moved - 1),
+    }
 }

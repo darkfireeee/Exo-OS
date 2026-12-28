@@ -112,18 +112,19 @@ pub fn dispatch(frame: &mut SyscallFrame) {
         }
     }
 
+    // They only look. What comes after them may change something before it tells how far it is.
     if let Some(result) = try_without_lock(nr, arg1, arg2) {
         stats::inc_fast_path();
         frame.rax = result as u64;
         finish(frame, nr);
         return;
     }
-    if let Some(result) = try_together(nr, [arg1, arg2, arg3, arg4, arg5, arg6]) {
+    if let Some(result) = try_together(nr, [arg1, arg2, arg3, arg4, arg5, arg6], || crate::syscall::progress::forget(frame)) {
         frame.rax = result as u64;
         finish(frame, nr);
         return;
     }
-    // What it was about to do was not done, and nobody tells how far the rest is until it says so itself.
+    // What it was about to do was not done.
     crate::syscall::progress::forget(frame);
     if let Some(result) = try_fork(frame) {
         frame.rax = result as u64;

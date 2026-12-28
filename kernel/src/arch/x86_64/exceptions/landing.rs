@@ -60,6 +60,16 @@ extern "C" fn enter_with_kernel_lock(landing: &mut Landing) -> bool {
     has_entered
 }
 
+/// As [`enter_with_kernel_lock`], for an exception that the kernel itself should never bring: its code may be damaged, that of
+/// the lock as well.
+#[no_mangle]
+extern "C" fn enter_after_a_fault(landing: &mut Landing) -> bool {
+    if landing.frame.from_kernel() {
+        crate::exophoenix::vote::repair_quietly();
+    }
+    enter_with_kernel_lock(landing)
+}
+
 /// For the handlers that do not take the lock of the kernel, or only later: its owner may be waiting for them, or be
 /// what they are about.
 #[no_mangle]

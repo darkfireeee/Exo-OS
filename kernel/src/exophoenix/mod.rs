@@ -18,6 +18,7 @@ pub mod ssr;
 pub mod stage0;
 pub mod stall_watch;
 pub mod task_kill;
+pub mod vote;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]

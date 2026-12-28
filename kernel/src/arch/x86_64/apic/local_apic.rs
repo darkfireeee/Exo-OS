@@ -91,7 +91,6 @@ pub enum LapicTimerOwner {
     None = 0,
     BootWatchdog = 1,
     SchedulerTick = 2,
-    ExoNmiWatchdog = 3,
 }
 
 impl LapicTimerOwner {
@@ -100,7 +99,6 @@ impl LapicTimerOwner {
         match raw {
             x if x == Self::BootWatchdog as u8 => Self::BootWatchdog,
             x if x == Self::SchedulerTick as u8 => Self::SchedulerTick,
-            x if x == Self::ExoNmiWatchdog as u8 => Self::ExoNmiWatchdog,
             _ => Self::None,
         }
     }

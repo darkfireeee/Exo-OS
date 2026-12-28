@@ -30,7 +30,12 @@ pub fn try_fork(frame: &SyscallFrame) -> Option<i64> {
 
 /// The answer of a call, or `None` if it has to be made alone. Interrupts must be off, as in any system call.
 #[inline]
-pub fn try_together(nr: u64, args: [u64; 6]) -> Option<i64> {
+pub fn try_together(nr: u64, args: [u64; 6], begin: impl FnOnce()) -> Option<i64> {
+    let share = || {
+        let together = share();
+        begin();
+        together
+    };
     // Decided before the kernel is entered: the calls that are not in the list wait for their turn only once.
     match nr {
         SYS_MMAP if memory::is_ordinary_mmap(&args) => {
