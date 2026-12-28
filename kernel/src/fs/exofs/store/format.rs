@@ -9,6 +9,7 @@
 
 use alloc::vec::Vec;
 
+use super::past::Point;
 use crate::fs::exofs::core::blob_id::crc32c::crc32c_update;
 use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult};
 use crate::fs::exofs::syscall::attributes::{decode_record, encode_record, Attributes, RECORD};
@@ -30,22 +31,30 @@ pub(super) fn sum(bytes: &[u8]) -> u32 {
 pub struct Place {
     pub block: u64,
     pub sum: u32,
+    /// How many points there were when it was written (`past.rs`).
+    pub born: u32,
 }
 
 pub(super) const PLACE: usize = 16;
 
 impl Place {
-    pub const NOWHERE: Self = Self { block: 0, sum: 0 };
+    pub const NOWHERE: Self = Self { block: 0, sum: 0, born: 0 };
+    /// There was one, and nobody knows where it is any more. Whoever reads it gets an error, not zeros.
+    pub const LOST: Self = Self { block: 0, sum: 1, born: 0 };
+    /// Bits of the number of a block: 4 PiB. `born` has the others: a point each hour for a thousand years.
+    const BLOCK_BITS: u32 = 40;
 
     fn write(self, out: &mut Vec<u8>, index: u32) {
-        out.extend_from_slice(&self.block.to_le_bytes());
+        out.extend_from_slice(&(self.block | u64::from(self.born) << Self::BLOCK_BITS).to_le_bytes());
         out.extend_from_slice(&self.sum.to_le_bytes());
         out.extend_from_slice(&index.to_le_bytes());
     }
 
     fn read(bytes: &[u8; PLACE]) -> (Self, u32) {
         let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = *bytes;
-        let place = Self { block: u64::from_le_bytes([a, b, c, d, e, f, g, h]), sum: u32::from_le_bytes([i, j, k, l]) };
+        let both = u64::from_le_bytes([a, b, c, d, e, f, g, h]);
+        let (block, born) = (both & ((1 << Self::BLOCK_BITS) - 1), (both >> Self::BLOCK_BITS) as u32);
+        let place = Self { block, sum: u32::from_le_bytes([i, j, k, l]), born };
         (place, u32::from_le_bytes([m, n, o, p]))
     }
 }
@@ -103,13 +112,25 @@ impl<'a> Reader<'a> {
 /// One thing that is new. All of them say how it is from now on, not how it differs: twice is the same as once.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Record {
-    /// A content has this size, and these places. `is_whole`: and no other, those that are not told are empty.
-    Content { blob: BlobId, size: u64, is_whole: bool, places: Vec<(u32, Place)> },
+    /// A content has this size, and these places. `is_whole`: and no other, those that are not told are empty. `since`: how many
+    /// points there were when it was saved.
+    Content { blob: BlobId, since: u32, size: u64, is_whole: bool, places: Vec<(u32, Place)> },
     Gone(BlobId),
-    Rights(BlobId, Attributes),
+    Rights(BlobId, u32, Attributes),
     NoRights(BlobId),
     Taken(Run),
     Free(Run),
+    /// Blocks that only the points from `born` to `died` need.
+    Kept { born: u32, died: u32, run: Run },
+    /// The clock of the store, in seconds.
+    Clock(u64),
+    Point(u32, Point),
+    /// This one is over, with all that only it was seeing.
+    PointOver(u32),
+    /// The next one is of the past: it was there until `died` points were made.
+    Until(u32),
+    /// Some blocks are said to be taken, and nobody knows which: they are to be looked for.
+    Look,
 }
 
 const CONTENT: u8 = 1;
@@ -118,9 +139,15 @@ const RIGHTS_OF: u8 = 3;
 const NO_RIGHTS: u8 = 4;
 const TAKEN: u8 = 5;
 const FREE: u8 = 6;
+const KEPT: u8 = 7;
+const CLOCK: u8 = 8;
+const POINT: u8 = 9;
+const POINT_OVER: u8 = 10;
+const UNTIL: u8 = 11;
+const LOOK: u8 = 12;
 
 /// Of a content, without its places.
-const CONTENT_SIZE: usize = 1 + 32 + 8 + 1 + 4;
+const CONTENT_SIZE: usize = 1 + 32 + 4 + 8 + 1 + 4;
 /// A record never has more places than this: it fits in one block with the rest.
 pub(super) const PLACES_AT_ONCE: usize = (BLOCK - BATCH - CONTENT_SIZE) / PLACE;
 
@@ -129,8 +156,13 @@ impl Record {
         match self {
             Self::Content { places, .. } => CONTENT_SIZE + places.len() * PLACE,
             Self::Gone(_) | Self::NoRights(_) => 1 + 32,
-            Self::Rights(..) => 1 + RIGHTS,
+            Self::Rights(..) => 1 + 4 + RIGHTS,
             Self::Taken(_) | Self::Free(_) => 1 + 16,
+            Self::Kept { .. } => 1 + 8 + 16,
+            Self::Clock(_) => 1 + 8,
+            Self::Point(..) => 1 + 4 + 24,
+            Self::PointOver(_) | Self::Until(_) => 1 + 4,
+            Self::Look => 1,
         }
     }
 
@@ -141,9 +173,10 @@ impl Record {
             out.extend_from_slice(&run.count.to_le_bytes());
         };
         match self {
-            Self::Content { blob, size, is_whole, places } => {
+            Self::Content { blob, since, size, is_whole, places } => {
                 out.push(CONTENT);
                 out.extend_from_slice(&blob.0);
+                out.extend_from_slice(&since.to_le_bytes());
                 out.extend_from_slice(&size.to_le_bytes());
                 out.push(u8::from(*is_whole));
                 out.extend_from_slice(&(places.len() as u32).to_le_bytes());
@@ -153,8 +186,9 @@ impl Record {
                 out.push(GONE);
                 out.extend_from_slice(&blob.0);
             }
-            Self::Rights(blob, rights) => {
+            Self::Rights(blob, since, rights) => {
                 out.push(RIGHTS_OF);
+                out.extend_from_slice(&since.to_le_bytes());
                 encode_record(out, blob, rights);
                 out.extend_from_slice(&rights.more_names.to_le_bytes());
             }
@@ -164,6 +198,29 @@ impl Record {
             }
             Self::Taken(blocks) => run(out, TAKEN, blocks),
             Self::Free(blocks) => run(out, FREE, blocks),
+            Self::Kept { born, died, run: blocks } => {
+                run(out, KEPT, blocks);
+                out.extend_from_slice(&born.to_le_bytes());
+                out.extend_from_slice(&died.to_le_bytes());
+            }
+            Self::Clock(seconds) => {
+                out.push(CLOCK);
+                out.extend_from_slice(&seconds.to_le_bytes());
+            }
+            Self::Point(number, Point { made, at, until }) => {
+                out.push(POINT);
+                out.extend_from_slice(&number.to_le_bytes());
+                [made, at, until].into_iter().for_each(|time| out.extend_from_slice(&time.to_le_bytes()));
+            }
+            Self::PointOver(number) => {
+                out.push(POINT_OVER);
+                out.extend_from_slice(&number.to_le_bytes());
+            }
+            Self::Until(died) => {
+                out.push(UNTIL);
+                out.extend_from_slice(&died.to_le_bytes());
+            }
+            Self::Look => out.push(LOOK),
         }
     }
 }
@@ -178,7 +235,8 @@ fn each_record(bytes: &[u8], f: &mut dyn FnMut(Record) -> ExofsResult<()>) -> Ex
         reader.byte()?;
         f(match tag {
             CONTENT => {
-                let (blob, size, is_whole, count) = (reader.blob()?, reader.u64()?, reader.byte()? != 0, reader.u32()? as usize);
+                let (blob, since, size) = (reader.blob()?, reader.u32()?, reader.u64()?);
+                let (is_whole, count) = (reader.byte()? != 0, reader.u32()? as usize);
                 let mut places = Vec::new();
                 if count > PLACES_AT_ONCE {
                     return Err(ExofsError::CorruptedStructure);
@@ -188,16 +246,26 @@ fn each_record(bytes: &[u8], f: &mut dyn FnMut(Record) -> ExofsResult<()>) -> Ex
                     let (place, index) = Place::read(reader.array()?);
                     places.push((index, place));
                 }
-                Record::Content { blob, size, is_whole, places }
+                Record::Content { blob, since, size, is_whole, places }
             }
             GONE => Record::Gone(reader.blob()?),
             RIGHTS_OF => {
+                let since = reader.u32()?;
                 let (blob, rights) = decode_record(reader.bytes(RECORD)?);
-                Record::Rights(blob, Attributes { more_names: reader.u32()? as i32, ..rights })
+                Record::Rights(blob, since, Attributes { more_names: reader.u32()? as i32, ..rights })
             }
             NO_RIGHTS => Record::NoRights(reader.blob()?),
             TAKEN => Record::Taken(reader.run()?),
             FREE => Record::Free(reader.run()?),
+            KEPT => {
+                let run = reader.run()?;
+                Record::Kept { born: reader.u32()?, died: reader.u32()?, run }
+            }
+            CLOCK => Record::Clock(reader.u64()?),
+            POINT => Record::Point(reader.u32()?, Point { made: reader.u64()?, at: reader.u64()?, until: reader.u64()? }),
+            POINT_OVER => Record::PointOver(reader.u32()?),
+            UNTIL => Record::Until(reader.u32()?),
+            LOOK => Record::Look,
             _ => return Err(ExofsError::CorruptedStructure),
         })?;
     }
@@ -366,15 +434,21 @@ mod tests {
 
     fn records() -> Vec<Record> {
         let blob = |number| BlobId([number; 32]);
-        let place = |number: u64| Place { block: 1000 + number, sum: number as u32 + 7 };
+        let place = |number: u64| Place { block: 1000 + number, sum: number as u32 + 7, born: number as u32 % 3 * 0x7F_FFFF };
         alloc::vec![
-            Record::Content { blob: blob(1), size: 0, is_whole: true, places: Vec::new() },
-            Record::Content { blob: blob(2), size: 1 << 40, is_whole: false, places: (0..PLACES_AT_ONCE as u32).map(|i| (i * 3, place(i.into()))).collect() },
+            Record::Content { blob: blob(1), since: 0, size: 0, is_whole: true, places: Vec::new() },
+            Record::Content { blob: blob(2), since: 9, size: 1 << 40, is_whole: false, places: (0..PLACES_AT_ONCE as u32).map(|i| (i * 3, place(i.into()))).collect() },
             Record::Gone(blob(3)),
-            Record::Rights(blob(4), Attributes { mode: 0o100_640, uid: 1000, gid: 7, label: 0x0303, ..Attributes::default() }),
+            Record::Rights(blob(4), 70_000, Attributes { mode: 0o100_640, uid: 1000, gid: 7, label: 0x0303, ..Attributes::default() }),
             Record::NoRights(blob(5)),
             Record::Taken(Run { start: 5, count: 1 }),
             Record::Free(Run { start: u64::MAX, count: 9 }),
+            Record::Kept { born: 1, died: 2, run: Run { start: 77, count: 3 } },
+            Record::Clock(1 << 33),
+            Record::Point(5, Point { made: 1_800_000_000, at: 3600, until: 7200 }),
+            Record::PointOver(4),
+            Record::Until(3),
+            Record::Look,
         ]
     }
 
@@ -421,7 +495,7 @@ mod tests {
         assert_eq!(Root::read(&[0; BLOCK]), None);
         assert_eq!(Root { checkpoint: [(0..=PIECES as u64).map(run).collect(), Vec::new()], ..root }.write(), Err(ExofsError::NoSpace));
 
-        let places = core::array::from_fn(|i| Place { block: i as u64 * 5, sum: i as u32 });
+        let places = core::array::from_fn(|i| Place { block: i as u64 * 5, sum: i as u32, born: 0 });
         let table = write_table(&places);
         assert_eq!(read_table(table[..].try_into().unwrap()), places);
     }

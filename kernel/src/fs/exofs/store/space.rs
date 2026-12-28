@@ -7,6 +7,9 @@ use super::format::Run;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 
 /// The free blocks of the disk, in runs that never touch each other.
+///
+/// Each run is written down twice, and both are looked at before any of its blocks is used: if a fault of the kernel has damaged
+/// one of them, a block of a file must not pass for a free one.
 #[derive(Clone, Default)]
 pub(super) struct Space {
     /// First block, and how many.
@@ -39,9 +42,24 @@ impl Space {
         self.sizes.insert((run.count, run.start));
     }
 
-    fn remove(&mut self, run: Run) {
-        self.runs.remove(&run.start);
-        self.sizes.remove(&(run.count, run.start));
+    fn remove(&mut self, run: Run) -> ExofsResult<()> {
+        let is_there = self.runs.remove(&run.start) == Some(run.count);
+        if self.sizes.remove(&(run.count, run.start)) && is_there { Ok(()) } else { Err(ExofsError::CorruptedStructure) }
+    }
+
+    /// There is not enough room, says the count: is it that of the runs?
+    pub fn is_full(&self) -> ExofsError {
+        if self.runs.values().sum::<u64>() == self.free { ExofsError::NoSpace } else { ExofsError::CorruptedStructure }
+    }
+
+    /// As a fault of the kernel may leave it.
+    #[cfg(test)]
+    pub fn damage(&mut self, how: u32) {
+        match how % 3 {
+            0 => self.free = 0,
+            1 => self.runs.values_mut().for_each(|count| *count += 1),
+            _ => self.sizes.clear(),
+        }
     }
 
     /// The free run that has this block.
@@ -62,11 +80,11 @@ impl Space {
         }
         let mut whole = run;
         if let Some(before) = run.start.checked_sub(1).and_then(|block| self.around(block)) {
-            self.remove(before);
+            self.remove(before)?;
             whole = Run { start: before.start, count: before.count + whole.count };
         }
         if let Some(after) = next.filter(|next| next.start == end) {
-            self.remove(after);
+            self.remove(after)?;
             whole.count += after.count;
         }
         self.insert(whole);
@@ -81,13 +99,13 @@ impl Space {
             return Ok(());
         }
         let around = self.around(run.start).filter(|around| end <= around.end()).ok_or(ExofsError::CorruptedStructure)?;
-        self.remove(around);
+        self.remove(around)?;
         for rest in [Run { start: around.start, count: run.start - around.start }, Run { start: end, count: around.end() - end }] {
             if rest.count != 0 {
                 self.insert(rest);
             }
         }
-        self.free -= run.count;
+        self.free = self.free.checked_sub(run.count).ok_or(ExofsError::CorruptedStructure)?;
         Ok(())
     }
 
@@ -95,7 +113,7 @@ impl Space {
     /// together should be together.
     pub fn take(&mut self, count: u64, near: u64) -> ExofsResult<Vec<Run>> {
         if count > self.free {
-            return Err(ExofsError::NoSpace);
+            return Err(self.is_full());
         }
         let mut taken = Vec::new();
         let mut left = count;
@@ -134,6 +152,54 @@ mod tests {
         assert_eq!(space.runs.len(), space.sizes.len());
         assert_eq!(space.free, space.runs.values().sum::<u64>());
         space.runs().collect()
+    }
+
+    /// One bit changes somewhere: what is taken was free all the same, or nothing is.
+    #[test]
+    fn a_damaged_run_never_gives_a_block_that_is_used() {
+        let mut good = Space::new();
+        for start in (100..2000).step_by(100) {
+            good.give(run(start, start / 50)).unwrap();
+        }
+        let is_free = |run: Run| (run.start..run.end()).all(|block| good.around(block).is_some());
+        let (mut refused, mut given) = (0, 0);
+        for bit in 0..64 {
+            for at in 0..good.runs.len() {
+                for which in 0..5 {
+                    let mut space = good.clone();
+                    let (&start, &count) = good.runs.iter().nth(at).unwrap();
+                    match which {
+                        0 => *space.runs.get_mut(&start).unwrap() ^= 1 << bit,
+                        1 => {
+                            space.runs.remove(&start);
+                            space.runs.insert(start ^ 1 << bit, count);
+                        }
+                        2 => {
+                            space.sizes.remove(&(count, start));
+                            space.sizes.insert((count ^ 1 << bit, start));
+                        }
+                        3 => {
+                            space.sizes.remove(&(count, start));
+                            space.sizes.insert((count, start ^ 1 << bit));
+                        }
+                        _ => space.free ^= 1 << bit,
+                    }
+                    for (count, near) in [(1, 0), (3, start), (count, start), (30, 0), (200, 500)] {
+                        match space.clone().take(count, near) {
+                            Ok(taken) => {
+                                assert!(taken.iter().all(|&run| is_free(run)), "bit {bit} of {which}, run {at}: {taken:?}");
+                                given += 1;
+                            }
+                            Err(error) => {
+                                assert_eq!(error, ExofsError::CorruptedStructure);
+                                refused += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(refused > 1000 && given > 1000, "{refused} {given}");
     }
 
     #[test]

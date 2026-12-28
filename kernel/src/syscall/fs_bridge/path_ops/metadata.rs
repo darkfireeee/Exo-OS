@@ -218,7 +218,7 @@ pub fn fs_chown(path: &[u8], uid: u32, gid: u32, pid: u32) -> Result<i64, FsBrid
     if !caller_has_root_creds(pid) {
         return Err(FsBridgeError::OpNotPermitted);
     }
-    set_owner(blob_id, uid, gid);
+    set_owner(blob_id, uid, gid)?;
     Ok(0)
 }
 
@@ -236,7 +236,7 @@ pub fn fs_fchown(fd: u32, uid: u32, gid: u32, pid: u32) -> Result<i64, FsBridgeE
     if !caller_has_root_creds(pid) {
         return Err(FsBridgeError::OpNotPermitted);
     }
-    set_owner(entry.blob_id, uid, gid);
+    set_owner(entry.blob_id, uid, gid)?;
     Ok(0)
 }
 

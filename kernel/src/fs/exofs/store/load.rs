@@ -4,9 +4,9 @@ use alloc::vec::Vec;
 
 use super::disk::Disk;
 use super::engine::{blocks_of, has_tables, nth, places_of, Content, State};
-use super::format::{self, is_log, log_blocks, open_checkpoint, open_log, read_table, sum, Bytes, Place, Record, Root, Run, Secret, BLOCK};
+use super::format::{self, is_log, log_blocks, open_checkpoint, open_log, read_table, sum, Bytes, Place, Record, Root, Run, Secret, BLOCK, PLACES_AT_ONCE};
 use super::space::Space;
-use crate::fs::exofs::core::{ExofsError, ExofsResult};
+use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult};
 
 /// Two places for each root, and eight roots before the first place is used again.
 const ROOTS: [u64; 2] = [8, 16];
@@ -233,44 +233,119 @@ pub(super) fn load(disk: &Disk) -> ExofsResult<Found<State>> {
     state.space.give(Run { start: root.blocks - TAIL, count: disk.blocks() - root.blocks })?;
     read_log(disk, &root, &mut state)?;
     state.root = Some(root);
-    if state.damaged != 0 {
+    if state.damaged != 0 || state.must_look {
         find_free_blocks(disk, &mut state)?;
+        state.must_look = false;
         // The next save writes everything again, in both copies.
         state.is_in_doubt = true;
     }
     Ok(Found::It(state))
 }
 
-/// Some records are lost: the blocks that nothing refers to are looked for.
-fn find_free_blocks(disk: &Disk, state: &mut State) -> ExofsResult<()> {
-    let mut space = all_space(disk.blocks())?;
-    let mut damaged = 0;
-    let mut take = |block: u64| {
-        if block != 0 && space.take_these(Run { start: block, count: 1 }).is_err() {
-            damaged += 1;
-        }
-    };
-    let runs = state.root.iter().flat_map(|root| root.log.iter().chain(root.checkpoint.iter().flatten()));
-    runs.for_each(|run| (run.start..run.end()).for_each(&mut take));
-    for content in state.contents.values() {
-        for place in &content.places {
-            take(place.block);
-            if has_tables(content.size) && *place != Place::NOWHERE {
-                // Without its table, a part of a content is lost, and so are its blocks.
-                let table = disk.read_one(place.block).ok().filter(|bytes| sum(&bytes[..]) == place.sum);
-                table.iter().for_each(|bytes| read_table(bytes).iter().for_each(|place| take(place.block)));
+/// Every place of a content, its tables included. Without its table, a part of a content is lost, and so are its blocks.
+fn each_place(disk: &Disk, content: &Content, act: &mut dyn FnMut(Place)) -> ExofsResult<()> {
+    for &place in &content.places {
+        act(place);
+        if has_tables(content.size) && place.block != 0 {
+            match disk.read_one(place.block) {
+                Ok(bytes) if sum(&bytes[..]) == place.sum => read_table(&bytes).into_iter().for_each(&mut *act),
+                Err(ExofsError::NoMemory) => return Err(ExofsError::NoMemory),
+                _ => {}
             }
         }
     }
+    Ok(())
+}
+
+/// Some records are lost: the blocks that nothing refers to are looked for.
+fn find_free_blocks(disk: &Disk, state: &mut State) -> ExofsResult<()> {
+    let mut space = all_space(disk.blocks())?;
+    let mut take = |block: u64| space.take_these(Run { start: block, count: 1 }).is_ok();
+    let mut damaged = 0;
+    let runs = state.root.iter().flat_map(|root| root.log.iter().chain(root.checkpoint.iter().flatten()));
+    runs.for_each(|run| (run.start..run.end()).for_each(|block| damaged += u64::from(!take(block))));
+    for content in state.contents.values() {
+        each_place(disk, content, &mut |place| damaged += u64::from(place.block != 0 && !take(place.block)))?;
+    }
+    let newest = state.contents.values().map(|content| content.since).chain(state.rights.values().map(|(since, _)| *since)).max();
+    state.past.rebuild(newest.unwrap_or(0), |content, act| each_place(disk, content, act), take)?;
     state.space = space;
     state.damaged += damaged;
     Ok(())
+}
+
+/// Follows the contents that need several records in a checkpoint: each one starts with the last place of the one before, and only
+/// the last one is not full. When one of them is lost, what it said is told to be lost: it must not be taken for zeros.
+#[derive(Default)]
+struct Parts {
+    /// The content that is not complete, until when it was there, and its last place that is known.
+    open: Option<(BlobId, Option<u32>, (u32, Place))>,
+}
+
+impl Parts {
+    fn apply(&mut self, state: &mut State, record: Record, blocks: u64) -> ExofsResult<()> {
+        let Record::Content { blob, since, size, is_whole, ref places } = record else {
+            // What comes before a record of the past is not between two of them.
+            if !matches!(record, Record::Until(_)) {
+                self.end(state)?;
+            }
+            return apply(state, record, blocks);
+        };
+        let (died, first, last) = (state.until, places.first().copied(), places.last().copied());
+        let last = last.filter(|_| places.len() == PLACES_AT_ONCE);
+        let before = self.open.filter(|(open, until, _)| !is_whole && (*open, *until) == (blob, died));
+        match (before, first) {
+            (Some((.., known)), Some(first)) if known == first => apply(state, record, blocks)?,
+            _ if is_whole => {
+                self.end(state)?;
+                apply(state, record, blocks)?;
+            }
+            _ if state.damaged == 0 => return Err(ExofsError::CorruptedStructure),
+            // One is lost before this one, that may be the first of all.
+            (before, first) => {
+                if before.is_none() {
+                    self.end(state)?;
+                    state.until = died;
+                    apply(state, Record::Content { blob, since, size, is_whole: true, places: Vec::new() }, blocks)?;
+                    state.until = died;
+                }
+                let from = before.map_or(0, |(.., (index, _))| index + 1);
+                apply(state, record, blocks)?;
+                lose(state, blob, died, from, first.map(|(index, _)| index));
+            }
+        }
+        self.open = last.map(|last| (blob, died, last));
+        Ok(())
+    }
+
+    /// Nothing more comes for the content that is open.
+    fn end(&mut self, state: &mut State) -> ExofsResult<()> {
+        let Some((blob, died, (last, _))) = self.open.take() else { return Ok(()) };
+        if state.damaged == 0 {
+            return Err(ExofsError::CorruptedStructure);
+        }
+        lose(state, blob, died, last + 1, None);
+        Ok(())
+    }
+}
+
+/// Nobody knows any more what the places of a content were from `from` on.
+fn lose(state: &mut State, blob: BlobId, died: Option<u32>, from: u32, to: Option<u32>) {
+    let content = match died {
+        Some(died) => state.past.content_until_mut(blob, died),
+        None => state.contents.get_mut(&blob),
+    };
+    if let Some(content) = content {
+        let to = to.map_or(content.places.len(), |to| to as usize);
+        content.places.iter_mut().take(to).skip(from as usize).for_each(|place| *place = Place::LOST);
+    }
 }
 
 fn read_checkpoint(disk: &Disk, root: &Root, state: &mut State) -> ExofsResult<()> {
     const AT_ONCE: u64 = 64;
     let [first, second] = &root.checkpoint;
     let mut bytes = Vec::new();
+    let mut parts = Parts::default();
     // The first block is a copy of the root.
     let mut index = 1;
     while index < root.checkpoint_blocks {
@@ -283,7 +358,7 @@ fn read_checkpoint(disk: &Disk, root: &Root, state: &mut State) -> ExofsResult<(
         bytes.resize(count as usize * BLOCK, 0);
         let is_read = disk.read(start, &mut bytes).is_ok();
         for block in bytes.as_chunks::<BLOCK>().0 {
-            let mut apply = |record| apply(state, record, disk.blocks());
+            let mut apply = |record| parts.apply(state, record, disk.blocks());
             let result = if is_read { open_checkpoint(block, root.generation, index, &mut apply) } else { Err(ExofsError::IoError) };
             match result {
                 Err(ExofsError::ChecksumMismatch | ExofsError::IoError) => {
@@ -300,7 +375,7 @@ fn read_checkpoint(disk: &Disk, root: &Root, state: &mut State) -> ExofsResult<(
             index += 1;
         }
     }
-    Ok(())
+    parts.end(state)
 }
 
 /// The saves since the checkpoint, up to the first one that is not whole: the power went while it was written.
@@ -345,15 +420,18 @@ fn apply(state: &mut State, record: Record, blocks: u64) -> ExofsResult<()> {
     }
 }
 
-fn apply_to_good(state: &mut State, record: Record, blocks: u64) -> ExofsResult<()> {
+pub(super) fn apply_to_good(state: &mut State, record: Record, blocks: u64) -> ExofsResult<()> {
     let bad = Err(ExofsError::CorruptedStructure);
+    // Only for the record that comes next.
+    let until = state.until.take();
     match record {
-        Record::Content { blob, size, is_whole, places } => {
+        Record::Content { blob, since, size, is_whole, places } => {
             let count = places_of(size) as usize;
             if blocks_of(size) > blocks {
                 return bad;
             }
-            let mut content = match state.contents.get(&blob) {
+            let former = until.map_or_else(|| state.contents.get(&blob), |died| state.past.content_until(blob, died));
+            let mut content = match former {
                 Some(old) if !is_whole => {
                     if has_tables(old.size) != has_tables(size) {
                         return bad;
@@ -363,7 +441,7 @@ fn apply_to_good(state: &mut State, record: Record, blocks: u64) -> ExofsResult<
                 None if !is_whole => return bad,
                 _ => Content::default(),
             };
-            content.size = size;
+            (content.size, content.since) = (size, since);
             content.places.truncate(count);
             content.places.try_reserve_exact(count - content.places.len()).map_err(|_| ExofsError::NoMemory)?;
             content.places.resize(count, Place::NOWHERE);
@@ -371,14 +449,30 @@ fn apply_to_good(state: &mut State, record: Record, blocks: u64) -> ExofsResult<
                 let is_good = place.block == 0 || is_inside(Run { start: place.block, count: 1 }, blocks);
                 *content.places.get_mut(index as usize).filter(|_| is_good).ok_or(ExofsError::CorruptedStructure)? = place;
             }
-            state.put(blob, content);
+            match until {
+                Some(died) => state.past.put_content(blob, died, content),
+                None => state.put(blob, content),
+            }
         }
         Record::Gone(blob) => state.remove(&blob),
-        Record::Rights(blob, rights) => state.put_rights(blob, Some(rights)),
+        Record::Rights(blob, since, rights) => match until {
+            Some(died) => state.past.put_rights(blob, died, (since, rights)),
+            None => state.put_rights(blob, Some((since, rights))),
+        },
         Record::NoRights(blob) => state.put_rights(blob, None),
         Record::Taken(run) => state.space.take_these(run)?,
         Record::Free(run) if is_inside(run, blocks) => state.space.give(run)?,
-        Record::Free(_) => return bad,
+        Record::Kept { born, died, run } if is_inside(run, blocks) => state.past.put_blocks(born, died, run),
+        Record::Free(_) | Record::Kept { .. } => return bad,
+        Record::Clock(seconds) => state.set_clock(seconds),
+        Record::Point(number, point) => state.past.add_point(number, point)?,
+        Record::PointOver(number) => {
+            for run in state.past.end_point(number) {
+                state.space.give(run)?;
+            }
+        }
+        Record::Until(died) => state.until = Some(died),
+        Record::Look => state.must_look = true,
     }
     Ok(())
 }

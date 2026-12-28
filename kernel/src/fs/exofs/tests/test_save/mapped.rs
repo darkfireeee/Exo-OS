@@ -150,7 +150,8 @@ fn an_unreadable_mapped_file_does_not_stop_the_others() {
 fn an_unchanged_shared_mapping_costs_nothing() {
     let dev = start();
     write_file("/m", &bytes(1, 300));
-    commit();
+    // With the first point of the store, that is due.
+    write_back();
     let _page = map_shared_page("/m", 0);
     let mut out = [0u8; 300];
     let fd = open_rw("/m");

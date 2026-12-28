@@ -6,8 +6,9 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use super::disk::Writer;
-use super::engine::{nth, Content, Plan, Save, State, Store};
+use super::engine::{nth, Content, Plan, Save, State, Store, RIGHTS_SIZE};
 use super::format::{self, new_batch, seal_checkpoint, Bytes, Place, Record, Root, Run, BLOCK, PLACES_AT_ONCE};
+use super::past::{former_size, Left};
 use super::space::Space;
 use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult};
 use crate::fs::exofs::syscall::attributes::Attributes;
@@ -28,7 +29,12 @@ impl Store {
     pub(super) fn checkpoint_with(&self, mut save: Option<(&mut Plan, &Save)>) -> Result<(), (ExofsError, bool)> {
         let known = |error| (error, true);
         let mut state = self.state.lock();
-        let more = save.as_ref().map_or(0, |(plan, _)| plan.records.iter().map(Record::size).sum::<usize>() as u64);
+        let former = |(plan, save): &(&mut Plan, &Save)| {
+            let blobs = plan.contents.iter().map(|(blob, _)| blob).chain(save.gone);
+            let contents = blobs.filter_map(|blob| state.contents.get(blob)).filter(|content| state.past.sees(content.since, state.past.last));
+            contents.map(former_size).sum::<u64>() + (save.rights.len() + save.gone.len()) as u64 * (RIGHTS_SIZE + 5)
+        };
+        let more = save.as_ref().map_or(0, |save| save.0.records.iter().map(Record::size).sum::<usize>() as u64 + former(save));
         let old = state.root.clone().ok_or(known(ExofsError::InternalError))?;
         let turn = state.turn;
         // The first one is the copy of the root.
@@ -48,7 +54,7 @@ impl Store {
         }
         // What will be free once this checkpoint is the one that counts.
         let mut after = state.space.clone();
-        let left = save.as_ref().map(|(plan, _)| &plan.left[..]).unwrap_or_default();
+        let left = save.as_ref().map(|(plan, _)| &plan.left.free[..]).unwrap_or_default();
         let freed = left.iter().chain(&state.leaving).chain(old.checkpoint.iter().flatten());
         freed.copied().try_for_each(|run| after.give(run)).map_err(known)?;
         let root = Root {
@@ -96,7 +102,7 @@ impl Store {
         state.is_in_doubt = false;
         if let Some((plan, save)) = &mut save {
             Self::publish(&mut state, plan, save);
-            plan.left.clear();
+            plan.left.free.clear();
         }
         Ok(())
     }
@@ -120,6 +126,17 @@ impl Store {
         let mut out = CheckpointWriter { root, copies: [Writer::new(&self.disk), Writer::new(&self.disk)], batch: new_batch(), index: 1 };
         // A few at a time: the others read the disk meanwhile.
         const AT_ONCE: usize = 64;
+        // The points come first: the rest is about them.
+        let (last, points, clock, must_look) = {
+            let state = self.state.lock();
+            (state.past.last, state.past.points().collect::<Vec<_>>(), state.clock_now(), state.must_look)
+        };
+        if must_look {
+            out.record(&Record::Look)?;
+        }
+        points.into_iter().try_for_each(|(number, point)| out.record(&Record::Point(number, point)))?;
+        out.record(&Record::PointOver(if self.state.lock().past.has(last) { 0 } else { last }))?;
+        out.record(&Record::Clock(clock))?;
         let mut next = Some(BlobId::ZERO);
         while let Some(from) = next.take() {
             let some: Vec<(BlobId, Content)> = {
@@ -130,26 +147,56 @@ impl Store {
                 }
                 some
             };
-            for (blob, content) in some.iter().filter(|(blob, _)| changes.is_none_or(|changes| !changes.contents.contains_key(blob))) {
-                out.content(blob, content)?;
+            for (blob, content) in &some {
+                if changes.is_none_or(|changes| !changes.contents.contains_key(blob)) {
+                    out.content(blob, content, None)?;
+                } else if self.state.lock().past.sees(content.since, last) {
+                    // This save replaces it, or removes it.
+                    out.content(blob, content, Some(last))?;
+                }
             }
         }
         for (blob, content) in changes.iter().flat_map(|changes| &changes.contents) {
-            content.map_or(Ok(()), |content| out.content(blob, content))?;
+            content.map_or(Ok(()), |content| out.content(blob, content, None))?;
         }
+        let mut next = Some((BlobId::ZERO, 0));
+        while let Some(from) = next.take() {
+            let mut some = self.state.lock().past.contents(from, AT_ONCE + 1);
+            if some.len() > AT_ONCE {
+                next = some.pop().map(|(key, _)| key);
+            }
+            some.iter().try_for_each(|((blob, died), content)| out.content(blob, content, Some(*died)))?;
+        }
+
         let mut next = Some(BlobId::ZERO);
         while let Some(from) = next.take() {
-            let mut some: Vec<(BlobId, Attributes)> = self.state.lock().rights.range(from..).take(AT_ONCE + 1).map(|(blob, rights)| (*blob, *rights)).collect();
+            let mut some: Vec<(BlobId, (u32, Attributes))> = self.state.lock().rights.range(from..).take(AT_ONCE + 1).map(|(blob, rights)| (*blob, *rights)).collect();
             if some.len() > AT_ONCE {
                 next = some.pop().map(|(blob, _)| blob);
             }
-            for (blob, rights) in some.iter().filter(|(blob, _)| changes.is_none_or(|changes| !changes.rights.contains_key(blob))) {
-                out.record(&Record::Rights(*blob, *rights))?;
+            for (blob, (since, rights)) in &some {
+                if changes.is_none_or(|changes| !changes.rights.contains_key(blob)) {
+                    out.record(&Record::Rights(*blob, *since, *rights))?;
+                } else if self.state.lock().past.sees(*since, last) {
+                    out.former_rights(blob, last, *since, rights)?;
+                }
             }
         }
         for (blob, rights) in changes.iter().flat_map(|changes| &changes.rights) {
-            rights.map_or(Ok(()), |rights| out.record(&Record::Rights(*blob, rights)))?;
+            rights.map_or(Ok(()), |rights| out.record(&Record::Rights(*blob, last, rights)))?;
         }
+        let mut next = Some((BlobId::ZERO, 0));
+        while let Some(from) = next.take() {
+            let mut some = self.state.lock().past.rights(from, AT_ONCE + 1);
+            if some.len() > AT_ONCE {
+                next = some.pop().map(|(key, _)| key);
+            }
+            some.iter().try_for_each(|((blob, died), (since, rights))| out.former_rights(blob, *died, *since, rights))?;
+        }
+
+        let kept: Vec<_> = self.state.lock().past.blocks().collect();
+        kept.into_iter().try_for_each(|(born, died, run)| out.record(&Record::Kept { born, died, run }))?;
+        changes.iter().flat_map(|changes| changes.left.records()).try_for_each(|record| out.record(&record))?;
         space.runs().try_for_each(|run| out.record(&Record::Free(run)))?;
         out.end()?;
         self.disk.flush()
@@ -169,13 +216,14 @@ pub(super) fn reserve(state: &State, more: u64) -> u64 {
 struct Changes<'a> {
     contents: BTreeMap<BlobId, Option<&'a Content>>,
     rights: BTreeMap<BlobId, Option<Attributes>>,
+    left: &'a Left,
 }
 
 impl<'a> Changes<'a> {
     fn of(plan: &'a Plan, save: &Save) -> Self {
         let gone = save.gone.iter().map(|blob| (*blob, None));
         let contents = plan.contents.iter().map(|(blob, content)| (*blob, Some(content))).chain(gone).collect();
-        Self { contents, rights: save.gone.iter().map(|blob| (*blob, None)).chain(save.rights.iter().copied()).collect() }
+        Self { contents, rights: save.gone.iter().map(|blob| (*blob, None)).chain(save.rights.iter().copied()).collect(), left: &plan.left }
     }
 }
 
@@ -187,23 +235,40 @@ struct CheckpointWriter<'a> {
 }
 
 impl CheckpointWriter<'_> {
-    fn content(&mut self, blob: &BlobId, content: &Content) -> ExofsResult<()> {
-        let mut is_first = true;
-        let mut places = (0..).zip(content.places.iter().copied()).filter(|(_, place)| *place != Place::NOWHERE).peekable();
-        while is_first || places.peek().is_some() {
-            let some = places.by_ref().take(PLACES_AT_ONCE).collect();
-            self.record(&Record::Content { blob: *blob, size: content.size, is_whole: is_first, places: some })?;
-            is_first = false;
+    /// `died`: it is a former one, that was there until so many points were made.
+    ///
+    /// After a record that is full there is always another one, that starts with the last place of it: if one of them is lost,
+    /// the others show it (`Parts` in `load.rs`).
+    fn content(&mut self, blob: &BlobId, content: &Content, died: Option<u32>) -> ExofsResult<()> {
+        let mut places = (0..).zip(content.places.iter().copied()).filter(|(_, place)| *place != Place::NOWHERE);
+        let mut last = None;
+        loop {
+            let some: Vec<_> = last.into_iter().chain(places.by_ref()).take(PLACES_AT_ONCE).collect();
+            let next = some.last().copied().filter(|_| some.len() == PLACES_AT_ONCE);
+            self.records(died, &Record::Content { blob: *blob, since: content.since, size: content.size, is_whole: last.is_none(), places: some })?;
+            if next.is_none() {
+                return Ok(());
+            }
+            last = next;
         }
+    }
+
+    fn former_rights(&mut self, blob: &BlobId, died: u32, since: u32, rights: &Attributes) -> ExofsResult<()> {
+        self.records(Some(died), &Record::Rights(*blob, since, *rights))
+    }
+
+    /// A record, and what it needs before it, in the same block: another one may be lost.
+    fn records(&mut self, died: Option<u32>, record: &Record) -> ExofsResult<()> {
+        let until = died.map(Record::Until);
+        if self.batch.len() + until.as_ref().map_or(0, Record::size) + record.size() > BLOCK {
+            self.block()?;
+        }
+        until.iter().chain([record]).for_each(|record| record.write(&mut self.batch));
         Ok(())
     }
 
     fn record(&mut self, record: &Record) -> ExofsResult<()> {
-        if self.batch.len() + record.size() > BLOCK {
-            self.block()?;
-        }
-        record.write(&mut self.batch);
-        Ok(())
+        self.records(None, record)
     }
 
     /// Writes the block that is full, in both copies.

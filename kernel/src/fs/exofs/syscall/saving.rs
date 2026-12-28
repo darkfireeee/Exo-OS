@@ -13,10 +13,11 @@ use crate::security::activity::on_disk;
 /// Right to save, held by one task at a time.
 static BUSY: TaskLock = TaskLock::new();
 
-/// The save of the current thread stops here, for good.
+/// The save of the current thread stops here, for good. `tell`: once it is done.
 #[cfg(test)]
-pub fn give_up() -> ! {
+pub fn give_up(tell: impl FnOnce()) -> ! {
     BUSY.give_up();
+    tell();
     loop {
         std::thread::park();
     }
@@ -213,6 +214,12 @@ pub fn save_changes() -> ExofsResult<()> {
     let Some(store) = store::mounted()? else { return Ok(()) };
     let set = SaveSet::with_the_copies(&store)?;
     set.save(&store)
+}
+
+/// Does something with the store that must not happen during a save. `CommitInProgress` if there is one.
+pub(super) fn while_nobody_saves(act: impl FnOnce(&Store) -> ExofsResult<()>) -> ExofsResult<()> {
+    let _turn = BUSY.try_lock().ok_or(ExofsError::CommitInProgress)?;
+    store::mounted()?.map_or(Ok(()), |store| act(&store))
 }
 
 /// Same, by the thread that saves now and then: it also makes room in the log, so that who saves next does not have to.

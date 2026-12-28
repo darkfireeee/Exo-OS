@@ -8,6 +8,7 @@
 //! - `give_back`  : A file as it was before an attack.
 //! - `metadata`   : Directory reading (getdents64), permissions, attributes, statx, synchronization.
 
+pub mod former;
 pub mod give_back;
 pub mod metadata;
 pub mod names;

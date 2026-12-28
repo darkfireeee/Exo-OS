@@ -3,13 +3,16 @@
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::Ordering;
 
-use super::engine::{has_tables, Change, Save, Store};
-use super::format::{Place, Run, BLOCK, PLACES_AT_ONCE};
+use super::engine::{has_tables, Change, Save, Store, TEST_NS};
+use super::format::{Place, Run, BLOCK, PLACES_AT_ONCE, TABLE};
 use super::page::Page;
 use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult};
 use crate::fs::exofs::syscall::attributes::Attributes;
 use crate::fs::exofs::tests::support::{FailMode, MockBlockDevice, OrderedOp};
+
+mod damaged;
 
 /// More of them for a longer attack.
 const SEEDS: u64 = 6;
@@ -42,6 +45,20 @@ type Files = BTreeMap<u64, Vec<u8>>;
 struct Model {
     files: Files,
     owners: BTreeMap<u64, u32>,
+    /// What there was at each point.
+    points: BTreeMap<u32, (Files, BTreeMap<u64, u32>)>,
+}
+
+impl Model {
+    /// The next point, if the store makes it.
+    fn point(&mut self, number: Option<u32>) {
+        self.points.extend(number.map(|number| (number, (self.files.clone(), self.owners.clone()))));
+    }
+
+    fn end_points(&mut self, store: &Store) {
+        let there: BTreeSet<u32> = store.points().into_iter().map(|(number, _)| number).collect();
+        self.points.retain(|number, _| there.contains(number));
+    }
 }
 
 /// What a program does between two saves.
@@ -143,12 +160,26 @@ fn content(store: &Store, id: &BlobId) -> ExofsResult<Vec<u8>> {
     Ok(out)
 }
 
+/// Every point has all that there was, and nothing else.
+fn is_past_like(store: &Store, model: &Model) -> bool {
+    let numbers: BTreeSet<u64> = model.points.values().flat_map(|(files, _)| files.keys()).chain(model.files.keys()).copied().collect();
+    store.points().iter().map(|(number, _)| number).eq(model.points.keys())
+        && model.points.iter().all(|(&point, (files, owners))| {
+            numbers.iter().all(|number| match (store.version(point, &blob(*number)), files.get(number)) {
+                (None, None) => true,
+                (Some((id, rights)), Some(bytes)) => content(store, &id).unwrap() == *bytes && rights.map(|rights| rights.uid) == owners.get(number).copied(),
+                _ => false,
+            })
+        })
+}
+
 fn is_like(store: &Store, model: &Model) -> bool {
     let state = store.state.lock();
     let numbers: BTreeSet<_> = state.contents.keys().copied().collect();
-    let owners: BTreeMap<_, _> = state.rights.iter().map(|(id, rights)| (*id, rights.uid)).collect();
+    let owners: BTreeMap<_, _> = state.rights.iter().map(|(id, (_, rights))| (*id, rights.uid)).collect();
     drop(state);
-    numbers == model.files.keys().map(|&number| blob(number)).collect()
+    is_past_like(store, model)
+        && numbers == model.files.keys().map(|&number| blob(number)).collect()
         && owners == model.owners.iter().map(|(&number, &owner)| (blob(number), owner)).collect()
         && model.files.iter().all(|(&number, bytes)| content(store, &blob(number)).unwrap() == *bytes)
 }
@@ -162,11 +193,13 @@ pub(crate) fn check_blocks(store: &Store) {
         uses.extend(state.leaving.iter().map(|&run| (run, "leaving")));
         uses.extend(root.log.iter().map(|&run| (run, "log")));
         uses.extend(root.checkpoint.iter().flatten().map(|&run| (run, "checkpoint")));
+        uses.extend(state.past.blocks().map(|(.., run)| (run, "past")));
+        assert_eq!(state.past.count, state.past.blocks().map(|(.., run)| run.count).sum::<u64>());
         uses.push((Run { start: 0, count: 24 }, "roots"));
         uses.extend([64, 128, 192].map(|start| (Run { start, count: 1 }, "marks")));
         uses.push((Run { start: store.disk.blocks() - 2, count: 2 }, "tail"));
-        let records: u64 = state.contents.values().map(|content| 47 * (content.places.len() as u64 / PLACES_AT_ONCE as u64 + 1) + 16 * content.places.len() as u64).sum();
-        assert_eq!(state.records, records + 73 * state.rights.len() as u64);
+        let records: u64 = state.contents.values().map(super::engine::record_size).sum();
+        assert_eq!(state.records, records + 77 * state.rights.len() as u64);
         (uses, state.contents.values().cloned().collect::<Vec<_>>(), store.disk.blocks())
     };
     let one = |place: &Place| Run { start: place.block, count: 1 };
@@ -266,6 +299,7 @@ fn thousands_of_changes_and_many_starts() {
             if turn % 9 == 0 {
                 store.tidy().unwrap();
             }
+            some_points(&store, &mut model, &mut random);
             if random.below(10) == 0 {
                 store = open(&disk);
             }
@@ -275,6 +309,18 @@ fn thousands_of_changes_and_many_starts() {
             }
         }
         assert!(is_like(&open(&disk), &model));
+    }
+}
+
+/// Now and then a point, that stays for some hours, and time goes by.
+fn some_points(store: &Store, model: &mut Model, random: &mut Random) {
+    if random.below(4) == 0 {
+        model.point(store.make_point(1, 3600 * random.below(6)).unwrap());
+    }
+    TEST_NS.fetch_add(random.below(3000) * 1_000_000_000, Ordering::Relaxed);
+    if random.below(3) == 0 {
+        store.end_points().unwrap();
+        model.end_points(store);
     }
 }
 
@@ -342,6 +388,26 @@ fn a_power_cut_leaves_all_of_a_save_or_nothing() {
                 todo.save(&store).unwrap();
                 assert!(is_like(&open(&disk), &next));
             }
+        });
+        disk.restore_storage(&done);
+        model = next;
+        // The same for a point that is made, or that is over.
+        let store = open(&disk);
+        disk.clear_ordered_log();
+        let mut next = model.clone();
+        if turn % 2 == 0 {
+            next.point(store.make_point(1, 3600 * (turn % 7)).unwrap());
+        } else {
+            TEST_NS.fetch_add(3_600_000_000_000, Ordering::Relaxed);
+            store.end_points().unwrap();
+            next.end_points(&store);
+        }
+        let ops = disk.take_ordered_log();
+        let image = core::mem::replace(&mut { done }, disk.snapshot_storage());
+        let done = disk.snapshot_storage();
+        each_cut(&disk, &image, &ops, &mut Random(turn + 9), || {
+            let store = open(&disk);
+            assert!(is_like(&store, &model) || is_like(&store, &next), "turn {turn}: a part of a point");
         });
         disk.restore_storage(&done);
         model = next;
@@ -426,80 +492,6 @@ fn a_small_save_is_small_whatever_the_disk_has() {
     assert_eq!(ops.iter().filter(|op| matches!(op, OrderedOp::Flush)).count(), 2);
     model.files.insert(5, changed);
     assert!(is_like(&open(&disk), &model));
-}
-
-#[test]
-fn one_damaged_copy_changes_nothing() {
-    let disk = new_disk(2048);
-    let (store, mut model) = many_files(&disk, 300);
-    // Some of it in the log.
-    for number in 0..20 {
-        let old = model.files[&number].clone();
-        store.save(&Save { changes: &[change(number, &old, b"new")], ..Save::default() }).unwrap();
-        model.files.insert(number, b"new".to_vec());
-    }
-    let root = store.state.lock().root.clone().unwrap();
-    let image = disk.snapshot_storage();
-    let places = super::load::root_place(root.generation);
-    let first: Vec<u64> = [places[0]].into_iter().chain(root.log[0].start..root.log[0].end())
-        .chain(root.checkpoint[0].iter().flat_map(|run| run.start..run.end())).collect();
-    let second: Vec<u64> = [places[1]].into_iter().chain(root.log[1].start..root.log[1].end())
-        .chain(root.checkpoint[1].iter().flat_map(|run| run.start..run.end())).collect();
-    for copy in [&first, &second] {
-        for damage in 0..3 {
-            for (i, &block) in copy.iter().enumerate() {
-                match damage {
-                    // One bit, one block out of two, or all of them.
-                    0 if i % 7 == 3 => disk.change(block, |bytes| bytes[100 + i % 50] ^= 4),
-                    1 if i % 2 == 0 => disk.change(block, |bytes| bytes.fill(0xA5)),
-                    2 => disk.inject_failure(block, 1, FailMode::FailRead),
-                    _ => {}
-                }
-            }
-            assert!(is_like(&open(&disk), &model));
-            disk.clear_failures();
-            disk.restore_storage(&image);
-        }
-    }
-}
-
-#[test]
-fn what_is_lost_with_both_copies_is_the_only_loss() {
-    let disk = new_disk(2048);
-    let (store, model) = many_files(&disk, 500);
-    let root = store.state.lock().root.clone().unwrap();
-    let place = |copy: &[Run]| super::engine::nth(copy, 1).unwrap();
-    root.checkpoint.iter().for_each(|copy| disk.change(place(copy), |bytes| bytes.fill(0)));
-    let store = Store::open(disk.clone()).unwrap();
-    check_blocks(&store);
-    let found = store.state.lock().contents.len();
-    assert!((400..500).contains(&found) && store.state.lock().damaged != 0, "{found}");
-    let good = model.files.iter().filter(|(number, bytes)| content(&store, &blob(**number)).is_ok_and(|found| found == **bytes)).count();
-    assert_eq!(good, found);
-    // The next save puts everything right.
-    store.save(&Save { changes: &[change(1000, &[], b"after")], ..Save::default() }).unwrap();
-    assert_eq!(content(&open(&disk), &blob(1000)).unwrap(), b"after");
-}
-
-#[test]
-fn a_wrong_block_is_never_given_for_a_good_one() {
-    let disk = new_disk(2048);
-    let store = open(&disk);
-    let bytes: Vec<u8> = (0..600 * BLOCK).map(|i| (i / 5) as u8).collect();
-    store.save(&Save { changes: &[change(1, &[], &bytes)], ..Save::default() }).unwrap();
-    let place = store.state.lock().contents[&blob(1)].places[1];
-    let block = store.table(place).unwrap()[10].block;
-    disk.change(block, |bytes| bytes[4000] ^= 1);
-    let store = open(&disk);
-    let mut pages = alloc::vec![None; 600];
-    assert_eq!(store.read(&blob(1), 256 + 10, &mut pages[..1]), Err(ExofsError::ChecksumMismatch));
-    // The blocks around are good.
-    assert_eq!(store.read(&blob(1), 0, &mut pages[..266]), Ok(true));
-    assert_eq!(store.read(&blob(1), 267, &mut pages[267..]), Ok(true));
-    assert_eq!(pages[599].as_ref().unwrap()[..], bytes[599 * BLOCK..]);
-    // And a damaged table.
-    disk.change(place.block, |bytes| bytes[0] ^= 1);
-    assert_eq!(open_unchecked(&disk).read(&blob(1), 300, &mut pages[..1]), Err(ExofsError::ChecksumMismatch));
 }
 
 fn open_unchecked(disk: &Arc<MockBlockDevice>) -> Store {
@@ -666,4 +658,56 @@ fn a_file_that_looks_like_a_root_is_only_a_file() {
     let before = disk.snapshot_storage();
     assert!(Store::open(disk.clone()).is_err());
     assert!(disk.snapshot_storage() == before);
+}
+
+/// What a program can do to lose what a point has: write, shorten, remove, all of it, again and again, and set every clock that
+/// it can reach. Only the time that goes by for the store ends a point.
+#[test]
+fn nothing_but_time_ends_a_point() {
+    const HOUR_NS: u64 = 3_600_000_000_000;
+    let disk = new_disk(4096);
+    let (mut store, mut model) = many_files(&disk, 40);
+    let large = alloc::vec![9u8; 300 * BLOCK];
+    store.save(&Save { changes: &[change(3, &model.files[&3], &large)], ..Save::default() }).unwrap();
+    model.files.insert(3, large.clone());
+    model.point(store.make_point(1_800_000_000, 24 * 3600).unwrap());
+    let point = model.points[&1].clone();
+    // Nothing new: no other point.
+    assert_eq!(store.make_point(1_800_000_001, 1), Ok(None));
+    for turn in 0..30u8 {
+        let mut spoilt = large.clone();
+        spoilt.iter_mut().for_each(|byte| *byte ^= turn + 1);
+        let old = model.files.get(&3).cloned().unwrap_or_default();
+        store.save(&Save { changes: &[change(3, &old, &spoilt)], ..Save::default() }).unwrap();
+        model.files.insert(3, spoilt);
+        if turn == 20 {
+            let all: Vec<BlobId> = model.files.keys().map(|&number| blob(number)).collect();
+            let rights: Vec<_> = all.iter().map(|&id| (id, None)).collect();
+            store.save(&Save { gone: &all, rights: &rights, ..Save::default() }).unwrap();
+            (model.files, model.owners) = Default::default();
+        }
+        assert_eq!(store.end_points(), Ok(0));
+        // As much as it was: what comes after the point is not kept.
+        assert!(store.kept_blocks() < 400, "{}", store.kept_blocks());
+        if turn % 7 == 0 {
+            store = open(&disk);
+        }
+        assert!(is_like(&store, &model), "turn {turn}");
+        check_blocks(&store);
+    }
+    assert_eq!(model.points[&1], point);
+    // The machine was off: this does not count.
+    TEST_NS.fetch_add(23 * HOUR_NS, Ordering::Relaxed);
+    assert_eq!(store.end_points(), Ok(0));
+    store.tidy_now().unwrap();
+    TEST_NS.fetch_add(1000 * HOUR_NS, Ordering::Relaxed);
+    let store = open(&disk);
+    assert_eq!((store.end_points(), store.points().len()), (Ok(0), 1));
+    assert!(is_like(&store, &model));
+    TEST_NS.fetch_add(HOUR_NS, Ordering::Relaxed);
+    assert_eq!((store.end_points(), store.kept_blocks()), (Ok(1), 0));
+    assert_eq!(store.version(1, &blob(3)), None);
+    model.points.clear();
+    check_blocks(&store);
+    assert!(is_like(&open(&disk), &model));
 }

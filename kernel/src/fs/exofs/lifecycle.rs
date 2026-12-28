@@ -6,7 +6,7 @@
 use crate::fs::exofs::core::error::ExofsError;
 use crate::fs::exofs::platform::boot_trace_pair;
 use crate::fs::exofs::recovery::boot_recovery::boot_recovery_sequence;
-use crate::fs::exofs::syscall::saving;
+use crate::fs::exofs::syscall::{points, saving};
 use crate::process::lifecycle::create::{create_kthread, KthreadParams};
 use crate::rust_core::sync::atomic::{AtomicBool, Ordering};
 use crate::scheduler::core::task::Priority;
@@ -135,6 +135,11 @@ pub(crate) fn exofs_writeback_dirty() -> Result<(), ExofsError> {
             Ok(()) | Err(ExofsError::CommitInProgress) => {}
             Err(e) => return Err(e),
         }
+    }
+    // Only of what the disk has: what comes now belongs to the next one.
+    match points::look_at_the_clock() {
+        Ok(()) | Err(ExofsError::CommitInProgress) => {}
+        Err(e) => return Err(e),
     }
     mapped
 }

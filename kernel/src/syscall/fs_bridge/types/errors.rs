@@ -92,6 +92,8 @@ pub enum FsBridgeError {
     TooManyRefs,
     /// Program that may be running (ETXTBSY).
     TextBusy,
+    /// Something that is kept as it was (EROFS).
+    ReadOnly,
     /// Nothing has changed, and the call has to start again alone in the kernel.
     Alone,
     /// Any other error of a service, such as the network: the program gets the same.
@@ -136,6 +138,7 @@ impl FsBridgeError {
             FsBridgeError::TooManyFds => -24, // EMFILE
             FsBridgeError::TooManyRefs => -109, // ETOOMANYREFS
             FsBridgeError::TextBusy => -26,   // ETXTBSY
+            FsBridgeError::ReadOnly => -30,   // EROFS
             // Alone, there is nothing to start again.
             FsBridgeError::Alone if !shares_now() => -5, // EIO
             FsBridgeError::Alone => START_AGAIN_ALONE,

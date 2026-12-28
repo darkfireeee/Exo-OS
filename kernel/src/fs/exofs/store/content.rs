@@ -74,7 +74,7 @@ impl Store {
 
     /// The rights that the disk has, once the machine starts.
     pub fn rights(&self) -> Vec<(BlobId, Attributes)> {
-        self.state.lock().rights.iter().map(|(blob, rights)| (*blob, *rights)).collect()
+        self.state.lock().rights.iter().map(|(blob, (_, rights))| (*blob, *rights)).collect()
     }
 
     /// Records that were lost, because neither of their copies was good.
@@ -143,7 +143,7 @@ impl Store {
             } else {
                 content.places[index as usize]
             };
-            match self.disk.read_one(place.block).ok().filter(|_| place != Place::NOWHERE) {
+            match self.disk.read_one(place.block).ok().filter(|_| place.block != 0) {
                 Some(block) => out.extend_from_slice(&block[..]),
                 None => out.resize(out.len() + BLOCK, 0),
             }

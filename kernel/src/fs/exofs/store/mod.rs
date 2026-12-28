@@ -15,10 +15,12 @@ mod format;
 mod load;
 mod mounted;
 mod page;
+mod past;
 mod salvage;
 mod space;
 #[cfg(test)]
 mod tests;
+mod versions;
 
 pub use content::{blocks_to_write, Room, Unsaved};
 pub use disk::{pause, progress};
@@ -32,3 +34,5 @@ pub use format::BLOCK;
 #[cfg(any(test, feature = "phoenix-fault-injection"))]
 pub use load::a_torn_root_is_left_out;
 pub use page::Page;
+pub use past::Point;
+pub use versions::point_of;

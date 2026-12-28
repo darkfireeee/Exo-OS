@@ -213,7 +213,7 @@ pub(super) fn convert(disk: &Disk) -> ExofsResult<Option<State>> {
             Some(rights) => rights,
             None => attributes::decode_damaged_list(&bytes)?,
         };
-        rights.into_iter().filter(|(blob, _)| list.contains_key(blob)).for_each(|(blob, rights)| state.put_rights(blob, Some(rights)));
+        rights.into_iter().filter(|(blob, _)| list.contains_key(blob)).for_each(|(blob, rights)| state.put_rights(blob, Some((0, rights))));
     }
     // What has no name is a file that was removed, or what a save of the old system wrote for itself.
     if let Some(names) = &names {
@@ -255,7 +255,7 @@ pub(super) fn convert(disk: &Disk) -> ExofsResult<Option<State>> {
                     }
                     new
                 };
-                places.push(Place { block: place, sum: sum(block) });
+                places.push(Place { block: place, sum: sum(block), born: 0 });
             }
             Ok(())
         })?;
@@ -263,7 +263,7 @@ pub(super) fn convert(disk: &Disk) -> ExofsResult<Option<State>> {
             // It was damaged, and it stays so: nobody must take it for good.
             places.iter_mut().for_each(|place| place.sum ^= 1);
         }
-        let mut content = Content { size: old.size, places, version: 0 };
+        let mut content = Content { size: old.size, places, ..Content::default() };
         if has_tables(old.size) {
             let mut tables = Vec::new();
             tables.try_reserve_exact(places_of(old.size) as usize).map_err(|_| ExofsError::NoMemory)?;
@@ -272,7 +272,7 @@ pub(super) fn convert(disk: &Disk) -> ExofsResult<Option<State>> {
                 let bytes = write_table(&table);
                 let block = space.take(1, part[0].block)?[0].start;
                 disk.write(block, &bytes)?;
-                tables.push(Place { block, sum: sum(&bytes) });
+                tables.push(Place { block, sum: sum(&bytes), born: 0 });
             }
             content.places = tables;
         }
@@ -284,8 +284,8 @@ pub(super) fn convert(disk: &Disk) -> ExofsResult<Option<State>> {
             (Some(_), count) => count.map_or(0, |count| count as i32 - 1),
         };
         if more_names != 0 {
-            let rights = state.rights.get(&old.blob).copied().unwrap_or_default();
-            state.put_rights(old.blob, Some(attributes::Attributes { more_names, ..rights }));
+            let (_, rights) = state.rights.get(&old.blob).copied().unwrap_or_default();
+            state.put_rights(old.blob, Some((0, attributes::Attributes { more_names, ..rights })));
         }
     }
     state.space = space;

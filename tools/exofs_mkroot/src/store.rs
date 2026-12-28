@@ -22,7 +22,7 @@ const TABLE: usize = BLOCK / PLACE;
 
 /// What is before the records of a block, and what the record of a content has besides its places.
 const BATCH: usize = 24;
-const CONTENT: usize = 46;
+const CONTENT: usize = 50;
 const PLACES_AT_ONCE: usize = (BLOCK - BATCH - CONTENT) / PLACE;
 /// Of the record of a run of blocks.
 const RUN: usize = 17;
@@ -115,10 +115,11 @@ fn places_of(size: usize) -> usize {
     if blocks > DIRECT { blocks.div_ceil(TABLE) } else { blocks }
 }
 
-/// The sizes of the records of a content.
-fn records_of(size: usize) -> impl Iterator<Item = usize> {
-    let places = places_of(size);
-    (0..places.div_ceil(PLACES_AT_ONCE).max(1)).map(move |i| CONTENT + PLACE * (places - i * PLACES_AT_ONCE).min(PLACES_AT_ONCE))
+/// The places of each record of a content that has `places` of them. After one that is full there is always another one, that starts
+/// with its last place: the kernel sees when one is lost.
+fn records_of(places: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
+    let all = move |start: usize| start..places.min(start + PLACES_AT_ONCE);
+    std::iter::successors(Some(all(0)), move |last| (last.len() == PLACES_AT_ONCE).then(|| all(last.end - 1)))
 }
 
 /// The records of a checkpoint, each one whole in its block.
@@ -152,7 +153,7 @@ pub fn write_store<T: Write + Seek>(image: &mut T, blocks: u64, secret: [u64; 2]
         return Err(too_small());
     }
     // The list first: how long it is only depends on the sizes. It has a copy of the root before it, and what is free after.
-    let sizes = contents.iter().flat_map(|(_, content)| records_of(content.len())).chain([RUN; 8]);
+    let sizes = contents.iter().flat_map(|(_, content)| records_of(places_of(content.len()))).map(|places| CONTENT + PLACE * places.len()).chain([RUN; 8]);
     let checkpoint = 1 + Batches::count(sizes);
     let log = (blocks / 256).clamp(8, 2048);
     let rooms = [MARKS[2] + 1, blocks / 2].map(|start| ((start, log), (start + log, checkpoint)));
@@ -174,18 +175,15 @@ pub fn write_store<T: Write + Seek>(image: &mut T, blocks: u64, secret: [u64; 2]
             });
             places = tables.collect::<io::Result<_>>()?;
         }
-        let mut indexed = (0u32..).zip(places).peekable();
-        for is_first in std::iter::once(true).chain(std::iter::repeat(false)) {
-            if !is_first && indexed.peek().is_none() {
-                break;
-            }
-            let some: Vec<(u32, Place)> = indexed.by_ref().take(PLACES_AT_ONCE).collect();
+        for some in records_of(places.len()) {
             let mut record = Vec::from([1]);
             record.extend_from_slice(blob);
+            // No point was ever made on this disk.
+            record.extend_from_slice(&0u32.to_le_bytes());
             record.extend_from_slice(&(content.len() as u64).to_le_bytes());
-            record.push(u8::from(is_first));
+            record.push(u8::from(some.start == 0));
             record.extend_from_slice(&(some.len() as u32).to_le_bytes());
-            some.into_iter().for_each(|(index, place)| write_place(&mut record, place, index));
+            some.for_each(|index| write_place(&mut record, places[index], index as u32));
             batches.add(&record);
         }
     }

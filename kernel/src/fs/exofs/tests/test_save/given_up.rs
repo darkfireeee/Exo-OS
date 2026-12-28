@@ -66,10 +66,7 @@ fn the_next_save_has_all_that_one_that_was_given_up_had() {
         let (dev, gone, before, after) = with_changes();
         let (tell, end) = mpsc::channel();
         let tell_fault = tell.clone();
-        at_operation(&dev, at, move || {
-            tell_fault.send(None).expect("told");
-            give_up()
-        });
+        at_operation(&dev, at, move || give_up(|| tell_fault.send(None).expect("told")));
         std::thread::spawn(move || tell.send(Some(save_changes())));
         let is_given_up = end.recv().expect("an end").inspect(|result| assert_eq!(*result, Ok(()))).is_none();
         dev.clear_interleave_hook();

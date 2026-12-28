@@ -112,8 +112,20 @@ pub fn update(blob: BlobId, change: impl FnOnce(&mut Attributes)) {
     });
 }
 
+/// The rights of a former version (`syscall/fs_bridge/path_ops/former.rs`): they are never saved, and nobody changes them.
+pub(crate) fn lend(former: BlobId, rights: Attributes) {
+    TABLE.lock().all.insert(former, rights);
+}
+
+pub(crate) fn take_back(former: &BlobId) {
+    TABLE.lock().all.remove(former);
+}
+
 fn change_record(blob: BlobId, change: impl FnOnce(&mut Attributes)) {
     use alloc::collections::btree_map::Entry;
+    if crate::fs::exofs::store::point_of(&blob).is_some() {
+        return;
+    }
     let mut table = TABLE.lock();
     let is_changed = match table.all.entry(blob) {
         Entry::Occupied(mut entry) => {

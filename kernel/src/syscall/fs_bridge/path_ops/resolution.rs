@@ -4,6 +4,7 @@
 //! and what the name leads to. Nothing here remembers a path: a folder may be renamed at any time.
 
 use super::super::*;
+use super::former;
 use alloc::vec::Vec;
 
 use crate::fs::exofs::cache::blob_cache::NameChange;
@@ -117,6 +118,9 @@ fn folder_error(error: ExofsError) -> FsBridgeError {
 
 /// Finds one name in a folder.
 fn find_name(folder: &BlobId, name: &[u8]) -> Result<Option<(BlobId, u8)>, FsBridgeError> {
+    if let Some(found) = former::find(folder, name) {
+        return found;
+    }
     let found = in_folder(folder, || BLOB_CACHE.find_name(folder, name));
     let found = match found {
         // The first path that this disk has ever seen.
@@ -126,21 +130,37 @@ fn find_name(folder: &BlobId, name: &[u8]) -> Result<Option<(BlobId, u8)>, FsBri
         }
         found => found?,
     };
-    Ok(found.map(|(object, kind)| (object_id_to_blob_id(object), kind)))
+    former::as_seen_from(folder, found.map(|(object, kind)| (object_id_to_blob_id(object), kind)))
 }
 
 /// How many names a folder has.
 pub fn count_names(folder: &BlobId) -> Result<usize, FsBridgeError> {
+    if let Some(count) = former::count(folder) {
+        return count;
+    }
     in_folder(folder, || BLOB_CACHE.count_names(folder))
 }
 
 /// Calls `take` for the names of a folder: see `BlobCache::list_names`.
 pub fn list_names(folder: &BlobId, from: u64, mut take: impl FnMut(u64, &[u8], ObjectId, u8) -> bool) -> Result<(), FsBridgeError> {
+    if let Some(listed) = former::list(folder, from, &mut take) {
+        return listed;
+    }
     in_folder(folder, || BLOB_CACHE.list_names(folder, from, &mut take))
+}
+
+/// A former folder does not change, and a former content has no other name.
+fn check_are_now(folder: &BlobId, changes: &[NameChange]) -> Result<(), FsBridgeError> {
+    former::check_is_now(folder)?;
+    changes.iter().try_for_each(|change| match change {
+        NameChange::Give(_, object, _) => former::check_is_now(&object_id_to_blob_id(*object)),
+        NameChange::Take(_) => Ok(()),
+    })
 }
 
 /// Changes one or two names of a folder in a single step. The names must be locked.
 pub(super) fn change_names(folder: &BlobId, changes: &[NameChange]) -> Result<(), FsBridgeError> {
+    check_are_now(folder, changes)?;
     in_folder(folder, || BLOB_CACHE.change_names(&[(*folder, changes)]))?;
     progress::done();
     Ok(())
@@ -148,6 +168,8 @@ pub(super) fn change_names(folder: &BlobId, changes: &[NameChange]) -> Result<()
 
 /// Takes a name from one folder and gives one in another folder, in a single step. The names must be locked.
 pub(super) fn move_name(from: &BlobId, taken: NameChange, to: &BlobId, given: NameChange) -> Result<(), FsBridgeError> {
+    former::check_is_now(from)?;
+    check_are_now(to, core::slice::from_ref(&given))?;
     let changes: [(BlobId, &[NameChange]); 2] = [(*from, &[taken]), (*to, &[given])];
     blob_load::with_all([from, to], || BLOB_CACHE.change_names(&changes)).map_err(folder_error)?;
     progress::done();

@@ -9,6 +9,7 @@ use super::disk::{Disk, Writer};
 use super::format::{self, new_batch, read_table, seal_log, sum, write_table, Bytes, Place, Record, Root, Run, BATCH, BLOCK, PLACES_AT_ONCE, TABLE};
 use super::load::Found;
 use super::page::Page;
+use super::past::{Left, Past};
 use super::space::Space;
 use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult};
 use crate::fs::exofs::recovery::boot_recovery::BlockDevice;
@@ -26,6 +27,8 @@ pub(super) struct Content {
     pub places: Vec<Place>,
     /// Another one at each save.
     pub version: u64,
+    /// How many points there were when it was saved (`past.rs`).
+    pub since: u32,
 }
 
 pub(super) fn blocks_of(size: u64) -> u64 {
@@ -70,7 +73,12 @@ pub(super) struct State {
     /// `None`: nothing was ever saved on this disk.
     pub root: Option<Root>,
     pub contents: BTreeMap<BlobId, Content>,
-    pub rights: BTreeMap<BlobId, Attributes>,
+    /// With their `since`.
+    pub rights: BTreeMap<BlobId, (u32, Attributes)>,
+    /// Former versions, for the points.
+    pub past: Past,
+    /// The contents that have another number as former versions (`versions.rs`), and this number first.
+    pub versions: BTreeMap<BlobId, BlobId>,
     pub space: Space,
     /// Free once the next save is there to stay: the disk may still refer to them, since a save has failed.
     pub leaving: Vec<Run>,
@@ -83,8 +91,14 @@ pub(super) struct State {
     pub(super) is_saving: bool,
     /// How many times all of it was read again ([`Store::read_again`]).
     pub(super) turn: u64,
-    /// Bytes of all the records of the contents and of their rights.
+    /// Bytes of all the records of the contents and of their rights, without the past.
     pub records: u64,
+    /// The clock of the store when it was last written, and the one of the machine at this instant, in ns.
+    clock: (u64, u64),
+    /// What the last record of a checkpoint has said of the next one.
+    pub until: Option<u32>,
+    /// See [`Record::Look`].
+    pub must_look: bool,
     pub version: u64,
     /// Blocks of the checkpoint, or ends of the log, of which neither copy was good.
     pub damaged: u64,
@@ -94,8 +108,8 @@ pub(super) struct State {
 impl State {
     pub fn new() -> Self {
         Self {
-            root: None, contents: BTreeMap::new(), rights: BTreeMap::new(), space: Space::new(), leaving: Vec::new(), sequence: 1, log_at: 0,
-            is_in_doubt: false, is_saving: false, turn: 0, records: 0, version: 0, damaged: 0, tables: Tables::default(),
+            root: None, contents: BTreeMap::new(), rights: BTreeMap::new(), past: Past::default(), versions: BTreeMap::new(), space: Space::new(), leaving: Vec::new(), sequence: 1, log_at: 0,
+            is_in_doubt: false, is_saving: false, turn: 0, records: 0, clock: (0, machine_ns()), until: None, must_look: false, version: 0, damaged: 0, tables: Tables::default(),
         }
     }
 
@@ -103,28 +117,62 @@ impl State {
         self.version += 1;
         content.version = self.version;
         self.records += record_size(&content);
+        let now = content.since;
         if let Some(old) = self.contents.insert(blob, content) {
             self.records -= record_size(&old);
+            self.past.keep_content(blob, now, old);
         }
+        self.past.is_other = true;
     }
 
-    pub fn put_rights(&mut self, blob: BlobId, rights: Option<Attributes>) {
-        let had = match rights {
+    /// `rights`: with their `since`.
+    pub fn put_rights(&mut self, blob: BlobId, rights: Option<(u32, Attributes)>) {
+        let (now, had) = match rights {
             Some(rights) => {
                 self.records += RIGHTS_SIZE;
-                self.rights.insert(blob, rights)
+                (rights.0, self.rights.insert(blob, rights))
             }
-            None => self.rights.remove(&blob),
+            None => (self.past.last, self.rights.remove(&blob)),
         };
-        self.records -= had.map_or(0, |_| RIGHTS_SIZE);
+        if let Some(had) = had {
+            self.records -= RIGHTS_SIZE;
+            self.past.keep_rights(blob, now, had);
+        }
+        self.past.is_other = true;
     }
 
     /// Its rights go with it.
     pub fn remove(&mut self, blob: &BlobId) {
         if let Some(old) = self.contents.remove(blob) {
             self.records -= record_size(&old);
+            self.past.keep_content(*blob, self.past.last, old);
         }
         self.put_rights(*blob, None);
+    }
+
+    /// The content that has this number, or had it at the point that the number tells.
+    pub fn find(&self, blob: &BlobId) -> Option<&Content> {
+        match super::versions::point_of(blob) {
+            None => self.contents.get(blob),
+            Some(point) => self.at(point, self.versions.get(blob)?),
+        }
+    }
+
+    /// A content as the point `number` sees it.
+    pub fn at(&self, number: u32, blob: &BlobId) -> Option<&Content> {
+        if !self.past.has(number) {
+            return None;
+        }
+        self.contents.get(blob).filter(|content| content.since < number).or_else(|| self.past.content(number, blob))
+    }
+
+    pub fn set_clock(&mut self, seconds: u64) {
+        self.clock = (seconds, machine_ns());
+    }
+
+    /// Seconds that this store was in use, since it was made.
+    pub fn clock_now(&self) -> u64 {
+        self.clock.0 + machine_ns().saturating_sub(self.clock.1) / 1_000_000_000
     }
 
     /// Blocks of one copy of a checkpoint that has this and `more` bytes of records, with some room for what its own blocks
@@ -133,16 +181,31 @@ impl State {
         const FREE_SIZE: u64 = 17;
         let runs = (self.space.pieces() + 4 * format::PIECES + self.leaving.len()) as u64;
         // A block may end before a record that does not fit: a quarter at most stays empty.
-        let bytes = self.records + more + runs * FREE_SIZE;
+        let bytes = self.records + self.past.records() + more + runs * FREE_SIZE;
         bytes.div_ceil((BLOCK - BATCH) as u64 * 3 / 4) + 1
     }
 }
 
-pub(super) const RIGHTS_SIZE: u64 = 1 + super::format::RIGHTS as u64;
+pub(super) const RIGHTS_SIZE: u64 = 1 + 4 + super::format::RIGHTS as u64;
 
-fn record_size(content: &Content) -> u64 {
-    let places = content.places.len() as u64;
-    47 * (places / PLACES_AT_ONCE as u64 + 1) + 16 * places
+/// The clock of the machine, that starts with it.
+#[cfg(not(test))]
+fn machine_ns() -> u64 {
+    crate::scheduler::timer::monotonic_ns()
+}
+
+#[cfg(test)]
+pub(super) static TEST_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+fn machine_ns() -> u64 {
+    TEST_NS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+pub(super) fn record_size(content: &Content) -> u64 {
+    let (places, more) = (content.places.len() as u64, content.places.len() as u64 / (PLACES_AT_ONCE as u64 - 1));
+    // Each one but the first says a place again: see `CheckpointWriter::content`.
+    51 * (more + 1) + 16 * (places + more)
 }
 
 /// A content as a save finds it: its new size, and its blocks that are not those of the disk.
@@ -177,7 +240,7 @@ pub struct Store {
 pub(super) struct Plan {
     pub contents: Vec<(BlobId, Content)>,
     pub taken: Vec<Run>,
-    pub left: Vec<Run>,
+    pub left: Left,
     tables: Vec<(u64, Table)>,
     pub records: Vec<Record>,
     /// That of the state that `taken` comes from.
@@ -195,19 +258,6 @@ impl Giver<'_> {
         self.1 = Run { start: self.1.start + 1, count: self.1.count - 1 };
         Ok(self.1.start - 1)
     }
-}
-
-/// Adds a block to those that a save leaves.
-fn leave(left: &mut Vec<Run>, block: u64) -> ExofsResult<()> {
-    match left.last_mut() {
-        _ if block == 0 => {}
-        Some(last) if last.end() == block => last.count += 1,
-        _ => {
-            left.try_reserve(1).map_err(|_| ExofsError::NoMemory)?;
-            left.push(Run { start: block, count: 1 });
-        }
-    }
-    Ok(())
 }
 
 impl Store {
@@ -233,7 +283,7 @@ impl Store {
 
     /// Size of a content, and a number that changes each time it is saved.
     pub fn content(&self, blob: &BlobId) -> Option<(u64, u64)> {
-        self.state.lock().contents.get(blob).map(|content| (content.size, content.version))
+        self.state.lock().find(blob).map(|content| (content.size, content.version))
     }
 
     pub(super) fn table(&self, place: Place) -> ExofsResult<Table> {
@@ -243,6 +293,9 @@ impl Store {
         if let Some(table) = self.state.lock().tables.known.get(&place.block) {
             return Ok(table.clone());
         }
+        if place.block == 0 {
+            return Err(ExofsError::ChecksumMismatch);
+        }
         let bytes = self.disk.read_one(place.block)?;
         if sum(&bytes[..]) != place.sum {
             return Err(ExofsError::ChecksumMismatch);
@@ -250,6 +303,29 @@ impl Store {
         let table = Arc::try_new(read_table(&bytes)).map_err(|_| ExofsError::NoMemory)?;
         self.state.lock().tables.keep(place.block, table.clone());
         Ok(table)
+    }
+
+    /// The same, for a save. One that cannot be read must not stop it, nor those of all the other files: what it said is lost.
+    fn table_to_change(&self, place: Place) -> ExofsResult<Table> {
+        const TURNS: usize = 3;
+        let mut result = self.table(place);
+        for _ in 1..TURNS {
+            if !matches!(result, Err(ExofsError::ChecksumMismatch | ExofsError::IoError)) {
+                break;
+            }
+            result = self.table(place);
+        }
+        match result {
+            Err(ExofsError::ChecksumMismatch | ExofsError::IoError) => {
+                let mut state = self.state.lock();
+                state.damaged += 1;
+                // The next start finds the blocks that it named.
+                state.must_look = true;
+                drop(state);
+                Arc::try_new([Place::LOST; TABLE]).map_err(|_| ExofsError::NoMemory)
+            }
+            result => result,
+        }
     }
 
     /// The blocks `first..first + out.len()` of a content, `None` for zeros. `Ok(false)` if the disk does not have it.
@@ -273,7 +349,7 @@ impl Store {
             let index = first + places.len() as u64;
             let (place, is_table) = {
                 let state = self.state.lock();
-                let content = state.contents.get(blob).ok_or(ExofsError::BlobNotFound)?;
+                let content = state.find(blob).ok_or(ExofsError::BlobNotFound)?;
                 let is_table = has_tables(content.size);
                 let at = if is_table { index / TABLE as u64 } else { index };
                 (content.places.get(at as usize).copied().unwrap_or(Place::NOWHERE), is_table)
@@ -293,6 +369,9 @@ impl Store {
         while done < places.len() {
             let start = places[done].block;
             if start == 0 {
+                if places[done] != Place::NOWHERE {
+                    return Err(ExofsError::ChecksumMismatch);
+                }
                 out[done] = None;
                 done += 1;
                 continue;
@@ -341,6 +420,8 @@ impl Store {
         new.version += state.version;
         new.contents.values_mut().for_each(|content| content.version += state.version);
         new.turn = state.turn + 1;
+        // Files of former versions that are open stay so.
+        new.versions = state.versions.clone();
         // Half of the former one may be anything: it is not even taken apart.
         core::mem::forget(core::mem::replace(&mut *state, new));
         self.state.is_sound_again();
@@ -354,16 +435,27 @@ impl Store {
         if save.changes.is_empty() && save.gone.is_empty() && save.rights.is_empty() {
             return Ok(());
         }
+        match self.save_once(save) {
+            // This is what is known of the disk here, that makes no sense: something has damaged it. The disk itself is right.
+            Err(ExofsError::CorruptedStructure | ExofsError::InternalError) => {
+                self.read_again()?;
+                self.save_once(save)
+            }
+            result => result,
+        }
+    }
+
+    fn save_once(&self, save: &Save) -> ExofsResult<()> {
         self.is_whole()?;
         if self.state.lock().root.is_none() {
             self.start_new_disk()?;
         }
-        let turn = {
+        let (turn, view) = {
             let mut state = self.state.lock();
             state.is_saving = true;
-            state.turn
+            (state.turn, state.past.view())
         };
-        let mut plan = Plan { turn, ..Plan::default() };
+        let mut plan = Plan { turn, left: Left { view, ..Left::default() }, ..Plan::default() };
         let result = self.make(save, &mut plan).and_then(|()| self.write_records(&mut plan, save));
         let mut state = self.state.lock();
         // Read again meanwhile: what this save has taken is unknown there, and the disk may have it.
@@ -397,6 +489,10 @@ impl Store {
             let state = self.state.lock();
             let (mut needed, mut for_files, mut is_a_file_larger) = (0, 0, false);
             for change in save.changes {
+                if blocks_of(change.size) > self.disk.blocks() {
+                    // Nobody asks for it (`blob_load::check_size`), and `load.rs` would refuse the whole disk.
+                    return Err(ExofsError::NoSpace);
+                }
                 let old = state.contents.get(&change.blob);
                 let blocks = change.blocks.iter().filter(|(_, page)| page.is_some()).count() + pieces_to_write(old, change)?.len();
                 needed += blocks as u64;
@@ -406,9 +502,9 @@ impl Store {
                 }
             }
             if is_a_file_larger {
-                let more = save.changes.iter().map(|change| 47 + 16 * places_of(change.size)).sum::<u64>() + save.rights.len() as u64 * RIGHTS_SIZE;
+                let more = save.changes.iter().map(|change| 51 + 16 * places_of(change.size)).sum::<u64>() + save.rights.len() as u64 * RIGHTS_SIZE;
                 if state.space.free() < for_files + reserve(&state, more) {
-                    return Err(ExofsError::NoSpace);
+                    return Err(state.space.is_full());
                 }
             }
             needed
@@ -422,13 +518,14 @@ impl Store {
         let runs = plan.taken.clone();
         let mut free = Giver(runs.iter(), Run { start: 0, count: 0 });
         let mut writer = Writer::new(&self.disk);
+        let born = plan.left.view.last;
         for change in save.changes {
             let mut places = Vec::new();
             places.try_reserve_exact(change.blocks.len()).map_err(|_| ExofsError::NoMemory)?;
             for (index, page) in &change.blocks {
                 let place = match page {
                     Some(page) => {
-                        let place = Place { block: free.next()?, sum: sum(&page[..]) };
+                        let place = Place { block: free.next()?, sum: sum(&page[..]), born };
                         writer.write(place.block, page)?;
                         place
                     }
@@ -460,12 +557,12 @@ impl Store {
     }
 
     /// Leaves the blocks of a content from the place `from` of its record on.
-    pub(super) fn leave_all(&self, content: &Content, from: usize, left: &mut Vec<Run>) -> ExofsResult<()> {
+    fn leave_all(&self, content: &Content, from: usize, left: &mut Left) -> ExofsResult<()> {
         for &place in content.places.iter().skip(from) {
             if has_tables(content.size) && place != Place::NOWHERE {
-                self.table(place)?.iter().try_for_each(|place| leave(left, place.block))?;
+                self.table_to_change(place)?.iter().try_for_each(|&place| left.add(place))?;
             }
-            leave(left, place.block)?;
+            left.add(place)?;
         }
         Ok(())
     }
@@ -475,26 +572,27 @@ impl Store {
         let old = self.state.lock().contents.get(&change.blob).cloned().unwrap_or_default();
         let (had_tables, has) = (has_tables(old.size), has_tables(change.size));
         let count = places_of(change.size) as usize;
-        let mut new = Content { size: change.size, places: Vec::new(), version: 0 };
+        let since = plan.left.view.last;
+        let mut new = Content { size: change.size, places: Vec::new(), version: 0, since };
         new.places.try_reserve_exact(count).map_err(|_| ExofsError::NoMemory)?;
         let mut changed: Vec<u32> = Vec::new();
         if !has {
             // All its places are in the record.
             let kept = change.kept.min(count as u64) as usize;
-            let table = if had_tables { Some(self.table(old.places[0])?) } else { None };
+            let table = if had_tables { Some(self.table_to_change(old.places[0])?) } else { None };
             let before = |i: usize| table.as_ref().map_or_else(|| old.places.get(i).copied().unwrap_or_default(), |table| table[i]);
             new.places.extend((0..kept).map(before));
             new.places.resize(count, Place::NOWHERE);
             for &(index, place) in written {
-                leave(&mut plan.left, core::mem::replace(&mut new.places[index as usize], place).block)?;
+                plan.left.add(core::mem::replace(&mut new.places[index as usize], place))?;
             }
             match table {
                 Some(table) => {
-                    table[kept..].iter().try_for_each(|place| leave(&mut plan.left, place.block))?;
-                    leave(&mut plan.left, old.places[0].block)?;
+                    table[kept..].iter().try_for_each(|&place| plan.left.add(place))?;
+                    plan.left.add(old.places[0])?;
                     self.leave_all(&old, 1, &mut plan.left)?;
                 }
-                None => old.places.iter().skip(kept).try_for_each(|place| leave(&mut plan.left, place.block))?,
+                None => old.places.iter().skip(kept).try_for_each(|&place| plan.left.add(place))?,
             }
             changed.extend(0..count as u32);
         } else {
@@ -507,7 +605,7 @@ impl Store {
             for piece in pieces_to_write(Some(&old), change)? {
                 let first = piece as u64 * TABLE as u64;
                 let mut table = if had_tables {
-                    *self.table(new.places[piece])?
+                    *self.table_to_change(new.places[piece])?
                 } else if piece == 0 {
                     core::array::from_fn(|i| old.places.get(i).copied().unwrap_or_default())
                 } else {
@@ -515,15 +613,15 @@ impl Store {
                 };
                 // What is past what is kept, or past the end.
                 for place in table.iter_mut().skip(kept.saturating_sub(first).min(TABLE as u64) as usize) {
-                    leave(&mut plan.left, core::mem::take(place).block)?;
+                    plan.left.add(core::mem::take(place))?;
                 }
                 while let Some((index, place)) = written.next_if(|(index, _)| *index < first + TABLE as u64) {
-                    leave(&mut plan.left, core::mem::replace(&mut table[(index - first) as usize], *place).block)?;
+                    plan.left.add(core::mem::replace(&mut table[(index - first) as usize], *place))?;
                 }
-                leave(&mut plan.left, new.places[piece].block)?;
+                plan.left.add(new.places[piece])?;
                 let bytes = write_table(&table);
                 let bytes: &Bytes = bytes[..].try_into().map_err(|_| ExofsError::InternalError)?;
-                new.places[piece] = Place { block: free.next()?, sum: sum(bytes) };
+                new.places[piece] = Place { block: free.next()?, sum: sum(bytes), born: since };
                 writer.write(new.places[piece].block, bytes)?;
                 plan.tables.push((new.places[piece].block, Arc::try_new(table).map_err(|_| ExofsError::NoMemory)?));
                 changed.push(piece as u32);
@@ -549,7 +647,7 @@ impl Store {
                 break;
             }
             let places = part.unwrap_or_default().iter().map(|&i| (i, new.places[i as usize])).collect();
-            plan.records.push(Record::Content { blob: change.blob, size: change.size, is_whole: is_whole && is_first, places });
+            plan.records.push(Record::Content { blob: change.blob, since, size: change.size, is_whole: is_whole && is_first, places });
             is_first = false;
         }
         plan.contents.push((change.blob, new));
@@ -560,17 +658,40 @@ impl Store {
     fn write_records(&self, plan: &mut Plan, save: &Save) -> Result<(), (ExofsError, bool)> {
         let known = |error| (error, true);
         for (blob, rights) in save.rights {
-            plan.records.push(rights.map_or(Record::NoRights(*blob), |rights| Record::Rights(*blob, rights)));
+            plan.records.push(rights.map_or(Record::NoRights(*blob), |rights| Record::Rights(*blob, plan.left.view.last, rights)));
         }
         plan.records.extend(plan.taken.iter().copied().map(Record::Taken));
-        plan.records.extend(plan.left.iter().copied().map(Record::Free));
+        plan.records.extend(plan.left.free.iter().copied().map(Record::Free));
+        plan.records.extend(plan.left.records());
+        let (clock, must_look) = {
+            let state = self.state.lock();
+            (state.clock_now(), state.must_look)
+        };
+        plan.records.push(Record::Clock(clock));
+        plan.records.extend(must_look.then_some(Record::Look));
         let mut batch = new_batch();
         batch.try_reserve(plan.records.iter().map(Record::size).sum::<usize>()).map_err(|_| known(ExofsError::NoMemory))?;
         plan.records.iter().for_each(|record| record.write(&mut batch));
 
+        if !self.write_log(batch, plan.turn)? {
+            return self.checkpoint_with(Some((plan, save)));
+        }
+        let unknown = |error| (error, false);
+        let mut state = self.state.lock();
+        Self::publish(&mut state, plan, save);
+        for run in core::mem::take(&mut plan.left.free) {
+            state.space.give(run).map_err(unknown)?;
+        }
+        Ok(())
+    }
+
+    /// Adds a group of records to the log: they are real once it returns `true`. `false`: there is no room for them. `turn`:
+    /// that of the state that they were made for.
+    pub(super) fn write_log(&self, mut batch: Vec<u8>, turn: u64) -> Result<bool, (ExofsError, bool)> {
+        let known = |error| (error, true);
         let (log, at, sequence, fits) = {
             let state = self.state.lock();
-            if state.turn != plan.turn {
+            if state.turn != turn {
                 return Err(known(ExofsError::IoError));
             }
             let root = state.root.as_ref().ok_or(known(ExofsError::InternalError))?;
@@ -580,7 +701,7 @@ impl Store {
             (root.log, state.log_at, state.sequence, !state.is_in_doubt && used + blocks < room)
         };
         if !fits {
-            return self.checkpoint_with(Some((plan, save)));
+            return Ok(false);
         }
         seal_log(&mut batch, sequence).map_err(known)?;
         // What the records refer to is on the disk before them.
@@ -594,16 +715,12 @@ impl Store {
         self.disk.flush().map_err(unknown)?;
 
         let mut state = self.state.lock();
-        if state.turn != plan.turn {
+        if state.turn != turn {
             return Err(unknown(ExofsError::IoError));
         }
         state.sequence += 1;
         state.log_at = (at + (batch.len() / BLOCK) as u64) % log[0].count;
-        Self::publish(&mut state, plan, save);
-        for run in core::mem::take(&mut plan.left) {
-            state.space.give(run).map_err(unknown)?;
-        }
-        Ok(())
+        Ok(true)
     }
 
     pub(super) fn publish(state: &mut State, plan: &mut Plan, save: &Save) {
@@ -611,7 +728,11 @@ impl Store {
             state.put(blob, content);
         }
         save.gone.iter().for_each(|blob| state.remove(blob));
-        save.rights.iter().for_each(|(blob, rights)| state.put_rights(*blob, *rights));
+        let last = plan.left.view.last;
+        save.rights.iter().for_each(|(blob, rights)| state.put_rights(*blob, rights.map(|rights| (last, rights))));
+        for (born, runs) in core::mem::take(&mut plan.left.kept) {
+            runs.into_iter().for_each(|run| state.past.put_blocks(born, last, run));
+        }
         plan.tables.drain(..).for_each(|(block, table)| state.tables.keep(block, table));
         plan.taken.clear();
     }
