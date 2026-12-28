@@ -50,6 +50,15 @@ pub fn is_ready() -> bool {
     matches!(*MOUNTED.lock(), Mounted::Yes(_)) || !virtio_adapter::has_global_disk()
 }
 
+/// After a fault of the kernel, by the thread whose work was given up. Without it, the next save does it.
+pub fn read_again_if_cut() -> ExofsResult<()> {
+    let store = match &*MOUNTED.lock() {
+        Mounted::Yes(store) => store.clone(),
+        _ => return Ok(()),
+    };
+    store.read_again_if_cut()
+}
+
 /// True if the disk has this content, whatever the memory has.
 pub fn has(blob: &BlobId) -> ExofsResult<bool> {
     Ok(mounted()?.is_some_and(|store| store.has(blob)))

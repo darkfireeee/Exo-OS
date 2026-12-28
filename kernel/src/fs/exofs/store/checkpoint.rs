@@ -16,6 +16,7 @@ impl Store {
     /// Writes a checkpoint if the log is more than half full. For the thread that saves now and then: whoever saves later will
     /// not have to.
     pub fn tidy(&self) -> ExofsResult<()> {
+        self.is_whole()?;
         let is_long = {
             let state = self.state.lock();
             state.root.as_ref().is_some_and(|root| 2 * ((state.log_at + root.log[0].count - root.log_at) % root.log[0].count) > root.log[0].count)
@@ -29,6 +30,7 @@ impl Store {
         let mut state = self.state.lock();
         let more = save.as_ref().map_or(0, |(plan, _)| plan.records.iter().map(Record::size).sum::<usize>() as u64);
         let old = state.root.clone().ok_or(known(ExofsError::InternalError))?;
+        let turn = state.turn;
         // The first one is the copy of the root.
         let blocks = 1 + state.checkpoint_blocks(more);
         let mut copies: [Vec<Run>; 2] = [Vec::new(), Vec::new()];
@@ -61,10 +63,17 @@ impl Store {
             secret: old.secret,
         };
         let changes = save.as_ref().map(|(plan, save)| Changes::of(plan, save));
+        state.is_saving = true;
         drop(state);
 
         let result = self.write_checkpoint(&root, changes.as_ref(), &after);
         let mut state = self.state.lock();
+        if state.turn != turn {
+            // Read again meanwhile. The next save does it once more: the disk may have this checkpoint since.
+            state.is_saving = true;
+            return Err((ExofsError::IoError, false));
+        }
+        state.is_saving = false;
         if let Err((error, is_known)) = result {
             for &run in root.checkpoint.iter().flatten() {
                 if is_known {

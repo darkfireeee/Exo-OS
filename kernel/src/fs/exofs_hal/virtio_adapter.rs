@@ -15,7 +15,7 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, Ordering};
 use exo_virtio_blk::hal::{install_hal_ops, ExoHalOps};
 use exo_virtio_blk::ExoVirtioBlkDevice;
-use spin::Mutex;
+use spin::{Mutex, MutexGuard};
 
 pub const DEFAULT_VIRTIO_BLK_CAPACITY_BYTES: usize = 512 * 1024 * 1024;
 
@@ -31,11 +31,21 @@ impl VirtioBlockAdapter {
             device: Mutex::new(device),
         })
     }
+
+    /// The device, ready for a request.
+    fn lock(&self) -> ExofsResult<MutexGuard<'_, ExoVirtioBlkDevice>> {
+        let mut device = self.device.lock();
+        if self.device.was_cut() {
+            device.start_again().map_err(|_| ExofsError::IoError)?;
+            self.device.is_sound_again();
+        }
+        Ok(device)
+    }
 }
 
 impl BlockDevice for VirtioBlockAdapter {
     fn read_block(&self, lba: u64, buf: &mut [u8]) -> ExofsResult<()> {
-        let mut dev = self.device.lock();
+        let mut dev = self.lock()?;
         dev.read_blocks(lba, buf)
             .map_err(|_| crate::fs::exofs::core::error::ExofsError::IoError)
     }
@@ -49,7 +59,7 @@ impl BlockDevice for VirtioBlockAdapter {
     }
 
     fn write_block(&self, lba: u64, buf: &[u8]) -> ExofsResult<()> {
-        let mut dev = self.device.lock();
+        let mut dev = self.lock()?;
         dev.write_blocks(lba, buf)
             .map_err(|_| crate::fs::exofs::core::error::ExofsError::IoError)
     }
@@ -63,8 +73,7 @@ impl BlockDevice for VirtioBlockAdapter {
     }
 
     fn flush(&self) -> ExofsResult<()> {
-        self.device
-            .lock()
+        self.lock()?
             .flush()
             .map_err(|_| crate::fs::exofs::core::error::ExofsError::IoError)
     }

@@ -81,8 +81,13 @@ fn locks_whose_guards_are_gone_come_back() {
     std::mem::forget((mutex.lock(), shared.read(), shared.read(), changed.write()));
     assert_eq!(held(), 4);
     assert!(mutex.try_lock().is_none());
+    assert!(!mutex.was_cut());
     assert_eq!((give_everything_back(), held()), (4, 0));
     assert_eq!(mutex.lock()[99], 7);
+    // Whoever knows what it should hold can look at it.
+    assert!(mutex.was_cut());
+    mutex.is_sound_again();
+    assert!(!mutex.was_cut());
     // Only a lock that nobody reads any more can be written.
     *shared.write() += 1;
     *changed.write() = "y";
@@ -97,6 +102,7 @@ fn a_lock_that_is_only_wanted_stays_where_it_is() {
     let (at, give_back, number) = HELD.with_borrow(|held| held[0]);
     // SAFETY: a lock of this test.
     assert!(!unsafe { give_back(at, number + 1000) });
+    assert!(!lock.was_cut());
     assert!(std::thread::scope(|scope| scope.spawn(|| lock.try_lock().is_none()).join().unwrap()));
     // SAFETY: as above.
     assert!(unsafe { give_back(at, number) });

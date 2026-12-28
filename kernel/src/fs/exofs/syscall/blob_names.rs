@@ -43,32 +43,51 @@ pub(crate) fn try_lock_names() -> Option<TaskLockGuard<'static>> {
 
 /// Blobs that lost a name and may have to be removed from the disk (RAM only: the
 /// names themselves are saved in the same step as the removal).
-static PENDING_REMOVALS: SpinLock<Vec<BlobId>> = SpinLock::new(Vec::new());
+static PENDING_REMOVALS: SpinLock<Removals> = SpinLock::new(Removals { asked: Vec::new(), saving: Vec::new() });
+
+struct Removals {
+    asked: Vec<BlobId>,
+    /// Those of a save that is not over. They stay here if it fails, or if a fault of the kernel cuts it short.
+    saving: Vec<BlobId>,
+}
 
 /// Asks the next save to free `blob` if nothing names it any more.
 pub(crate) fn request_removal(blob: BlobId) {
     let mut pending = PENDING_REMOVALS.lock();
     // Out of memory: the blob stays on disk without a name, no content is at risk.
-    if pending.try_reserve(1).is_ok() {
-        pending.push(blob);
+    if pending.asked.try_reserve(1).is_ok() {
+        pending.asked.push(blob);
     }
 }
 
 pub(crate) fn has_requests() -> bool {
-    !PENDING_REMOVALS.lock().is_empty()
+    let pending = PENDING_REMOVALS.lock();
+    !pending.asked.is_empty() || !pending.saving.is_empty()
 }
 
-/// Takes the list of requested removals, without duplicates.
-pub(crate) fn take_requested_removals() -> Vec<BlobId> {
-    let mut list = core::mem::take(&mut *PENDING_REMOVALS.lock());
-    list.sort_unstable();
-    list.dedup();
-    list
+/// The requested removals, without duplicates. The next save has them as well, until [`removals_are_saved`].
+pub(crate) fn take_requested_removals() -> ExofsResult<Vec<BlobId>> {
+    let Removals { asked, saving } = &mut *PENDING_REMOVALS.lock();
+    saving.try_reserve(asked.len()).map_err(|_| ExofsError::NoMemory)?;
+    saving.append(asked);
+    saving.sort_unstable();
+    saving.dedup();
+    let mut list = Vec::new();
+    list.try_reserve_exact(saving.len()).map_err(|_| ExofsError::NoMemory)?;
+    list.extend_from_slice(saving);
+    Ok(list)
+}
+
+/// All that [`take_requested_removals`] has given is done, or was asked again.
+pub(crate) fn removals_are_saved() {
+    PENDING_REMOVALS.lock().saving.clear();
 }
 
 #[cfg(test)]
 pub(crate) fn reset_requested_removals() {
-    PENDING_REMOVALS.lock().clear();
+    let mut pending = PENDING_REMOVALS.lock();
+    pending.asked.clear();
+    pending.saving.clear();
 }
 
 /// True if the content of a removed file is still needed: it is open, or it is a program that runs.

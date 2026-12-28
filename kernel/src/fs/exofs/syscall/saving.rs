@@ -13,6 +13,15 @@ use crate::security::activity::on_disk;
 /// Right to save, held by one task at a time.
 static BUSY: TaskLock = TaskLock::new();
 
+/// The save of the current thread stops here, for good.
+#[cfg(test)]
+pub fn give_up() -> ! {
+    BUSY.give_up();
+    loop {
+        std::thread::park();
+    }
+}
+
 #[cfg(test)]
 pub fn is_busy() -> bool {
     BUSY.is_locked()
@@ -37,7 +46,6 @@ impl SaveSet {
             if !on_disk::before_a_save() {
                 break;
             }
-            set.give_back();
             set = Self::collect(store)?;
         }
         Ok(set)
@@ -46,10 +54,8 @@ impl SaveSet {
     fn collect(store: &Store) -> ExofsResult<Self> {
         // Taken before the content is frozen: the directory that lost the name was
         // changed first, so it is part of what is frozen just below.
-        let requested = blob_names::take_requested_removals();
-        let (contents, mut rights) = BLOB_CACHE.freeze_dirty(attributes::take_changed).inspect_err(|_| {
-            requested.iter().copied().for_each(blob_names::request_removal);
-        })?;
+        let requested = blob_names::take_requested_removals()?;
+        let (contents, mut rights) = BLOB_CACHE.freeze_dirty(attributes::take_changed)?;
         // A file that came and went between two saves.
         rights.retain(|(blob, rights)| rights.is_some() || store.has_rights(blob));
         let mut set = Self { contents, gone: Vec::new(), rights };
@@ -58,12 +64,6 @@ impl SaveSet {
         let Self { rights, gone, .. } = &mut set;
         rights.retain(|(blob, _)| gone.binary_search(blob).is_err());
         Ok(set)
-    }
-
-    /// Asks for all of it again: nothing was saved.
-    fn give_back(&self) {
-        self.gone.iter().copied().for_each(blob_names::request_removal);
-        attributes::give_back(&self.rights);
     }
 
     fn is_saving(&self, blob: &BlobId) -> bool {
@@ -113,9 +113,10 @@ impl SaveSet {
             Err(ExofsError::NoSpace) => self.save_what_fits(store),
             result => result,
         };
-        if result.is_err() {
-            // What is on the disk already is skipped by the next save.
-            self.give_back();
+        // Otherwise the next save has all of it again.
+        if result.is_ok() {
+            blob_names::removals_are_saved();
+            attributes::are_saved();
         }
         result
     }

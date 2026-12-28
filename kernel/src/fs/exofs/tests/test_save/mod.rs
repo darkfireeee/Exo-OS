@@ -5,7 +5,9 @@
 mod at_once;
 mod cuts;
 mod during;
+
 mod full;
+mod given_up;
 mod histories;
 mod large;
 mod mapped;

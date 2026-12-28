@@ -30,13 +30,15 @@ impl BlobCache {
     /// A user operation that changes two blobs (a rename changes two directories)
     /// is therefore seen in the order it was done, never backwards. `also` belongs to the same instant.
     pub fn freeze_dirty<T>(&self, also: impl FnOnce() -> ExofsResult<T>) -> ExofsResult<(Vec<Frozen>, T)> {
-        let mut inner = self.inner.lock();
+        let inner = &mut *self.inner.lock();
         let mut out = Vec::new();
         out.try_reserve_exact(inner.unsaved.len()).map_err(|_| ExofsError::NoMemory)?;
-        let ids = core::mem::take(&mut inner.unsaved);
-        let result = ids.iter().filter_map(|id| inner.map.get_mut(id).map(|entry| entry.freeze(*id))).try_for_each(|frozen| frozen.map(|frozen| out.push(frozen)));
-        inner.unsaved = ids;
-        result?;
+        // The list stays where it is: a fault of the kernel in the middle must not lose it.
+        for id in &inner.unsaved {
+            if let Some(entry) = inner.map.get_mut(id) {
+                out.push(entry.freeze(*id)?);
+            }
+        }
         Ok((out, also()?))
     }
 

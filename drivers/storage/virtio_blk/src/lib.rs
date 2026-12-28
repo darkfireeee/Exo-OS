@@ -36,7 +36,7 @@ impl From<VirtioError> for ExoVirtioBlkError {
 const REGION_PAGES: usize = 64;
 
 enum Backend {
-    LegacyPci(VirtIOBlk<ExoHal, LegacyPciTransport>, Region),
+    LegacyPci(VirtIOBlk<ExoHal, LegacyPciTransport>, Region, u16),
     #[cfg(test)]
     Sparse(test_backend::SparseBackend),
 }
@@ -47,13 +47,28 @@ pub struct ExoVirtioBlkDevice {
 
 impl ExoVirtioBlkDevice {
     pub fn new_legacy_pci(io_base: u16) -> Result<Self, ExoVirtioBlkError> {
-        let transport = LegacyPciTransport::new(io_base);
-        let block = VirtIOBlk::<ExoHal, _>::new(transport)?;
+        let block = VirtIOBlk::<ExoHal, _>::new(LegacyPciTransport::new(io_base))?;
         if block.readonly() {
             return Err(ExoVirtioBlkError::ReadOnly);
         }
         let region = Region::new(REGION_PAGES).ok_or(ExoVirtioBlkError::NoMemory)?;
-        Ok(Self { backend: Backend::LegacyPci(block, region) })
+        Ok(Self { backend: Backend::LegacyPci(block, region, io_base) })
+    }
+
+    /// Whoever used it has stopped anywhere, maybe while the device was at work: it forgets all that it was asked, and starts
+    /// again with a new queue.
+    pub fn start_again(&mut self) -> Result<(), ExoVirtioBlkError> {
+        match &mut self.backend {
+            Backend::LegacyPci(block, _, io_base) => {
+                // The first thing that it does is to stop the device.
+                let new = VirtIOBlk::new(LegacyPciTransport::new(*io_base))?;
+                // The former queue may be in any state, and its end would stop the device: its few pages are lost.
+                core::mem::forget(core::mem::replace(block, new));
+                Ok(())
+            }
+            #[cfg(test)]
+            Backend::Sparse(_) => Ok(()),
+        }
     }
 
     #[cfg(test)]
@@ -72,7 +87,7 @@ impl ExoVirtioBlkDevice {
 
     pub fn total_blocks(&self) -> u64 {
         match &self.backend {
-            Backend::LegacyPci(block, _) => block.capacity() / SECTORS_PER_EXOFS_BLOCK,
+            Backend::LegacyPci(block, ..) => block.capacity() / SECTORS_PER_EXOFS_BLOCK,
             #[cfg(test)]
             Backend::Sparse(sparse) => sparse.total_blocks(),
         }
@@ -95,7 +110,7 @@ impl ExoVirtioBlkDevice {
     pub fn read_blocks(&mut self, block_id: u64, buf: &mut [u8]) -> Result<(), ExoVirtioBlkError> {
         let mut sector = self.sector_of(block_id, buf.len())?;
         match &mut self.backend {
-            Backend::LegacyPci(block, region) => {
+            Backend::LegacyPci(block, region, _) => {
                 for part in buf.chunks_mut(region.len()) {
                     let bytes = region.bytes(part.len());
                     block.read_blocks(sector, bytes)?;
@@ -113,7 +128,7 @@ impl ExoVirtioBlkDevice {
     pub fn write_blocks(&mut self, block_id: u64, buf: &[u8]) -> Result<(), ExoVirtioBlkError> {
         let mut sector = self.sector_of(block_id, buf.len())?;
         match &mut self.backend {
-            Backend::LegacyPci(block, region) => {
+            Backend::LegacyPci(block, region, _) => {
                 for part in buf.chunks(region.len()) {
                     let bytes = region.bytes(part.len());
                     bytes.copy_from_slice(part);
@@ -129,7 +144,7 @@ impl ExoVirtioBlkDevice {
 
     pub fn flush(&mut self) -> Result<(), ExoVirtioBlkError> {
         match &mut self.backend {
-            Backend::LegacyPci(block, _) => {
+            Backend::LegacyPci(block, ..) => {
                 block.flush()?;
                 Ok(())
             }

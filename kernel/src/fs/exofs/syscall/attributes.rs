@@ -78,13 +78,15 @@ struct Table {
     all: BTreeMap<BlobId, Attributes>,
     /// Those that are not on the disk yet as they are here.
     changed: BTreeSet<BlobId>,
+    /// Those of a save that is not over. They stay here if it fails, or if a fault of the kernel cuts it short.
+    saving: BTreeSet<BlobId>,
     /// One that is in `changed`: whoever writes a file writes it again and again.
     last_changed: BlobId,
 }
 
 impl Table {
     const fn new() -> Self {
-        Self { all: BTreeMap::new(), changed: BTreeSet::new(), last_changed: BlobId::ZERO }
+        Self { all: BTreeMap::new(), changed: BTreeSet::new(), saving: BTreeSet::new(), last_changed: BlobId::ZERO }
     }
 }
 
@@ -224,24 +226,25 @@ pub(crate) fn decode_record(record: &[u8]) -> (BlobId, Attributes) {
 
 // ── The disk ──────────────────────────────────────────────────────────────────
 
-/// Takes what has to be saved. Nothing is lost if it fails.
+/// What has to be saved. The next save has it as well, until [`are_saved`].
 pub(crate) fn take_changed() -> ExofsResult<Changed> {
-    let mut table = TABLE.lock();
+    let table = &mut *TABLE.lock();
     let mut out = Vec::new();
-    out.try_reserve_exact(table.changed.len()).map_err(|_| ExofsError::NoMemory)?;
-    let changed = core::mem::take(&mut table.changed);
+    out.try_reserve_exact(table.changed.len() + table.saving.len()).map_err(|_| ExofsError::NoMemory)?;
     table.last_changed = BlobId::ZERO;
-    out.extend(changed.into_iter().map(|blob| (blob, table.all.get(&blob).copied())));
+    table.saving.append(&mut table.changed);
+    out.extend(table.saving.iter().map(|blob| (*blob, table.all.get(blob).copied())));
     Ok(out)
 }
 
-/// They were not saved.
-pub(crate) fn give_back(changed: &Changed) {
-    TABLE.lock().changed.extend(changed.iter().map(|(blob, _)| *blob));
+/// The disk has all that [`take_changed`] has given.
+pub(crate) fn are_saved() {
+    TABLE.lock().saving.clear();
 }
 
 pub(crate) fn has_changed() -> bool {
-    !TABLE.lock().changed.is_empty()
+    let table = TABLE.lock();
+    !table.changed.is_empty() || !table.saving.is_empty()
 }
 
 /// Called at boot. Files that had lost their last name were still open when the machine stopped: nobody needs them now.
@@ -252,6 +255,7 @@ pub(crate) fn restore(store: &Store) {
     table.all = all.into_iter().collect();
     table.last_changed = BlobId::ZERO;
     table.changed = gone.into_iter().map(|(blob, _)| blob).collect();
+    table.saving.clear();
 }
 
 // ── The list of the system before this one ────────────────────────────────────

@@ -79,6 +79,10 @@ pub(super) struct State {
     pub log_at: u64,
     /// A save has failed half-way: nobody knows which root or which end of the log the disk has.
     pub is_in_doubt: bool,
+    /// Between the start and the end of a save. One that starts with it finds what a fault of the kernel has left.
+    pub(super) is_saving: bool,
+    /// How many times all of it was read again ([`Store::read_again`]).
+    pub(super) turn: u64,
     /// Bytes of all the records of the contents and of their rights.
     pub records: u64,
     pub version: u64,
@@ -91,7 +95,7 @@ impl State {
     pub fn new() -> Self {
         Self {
             root: None, contents: BTreeMap::new(), rights: BTreeMap::new(), space: Space::new(), leaving: Vec::new(), sequence: 1, log_at: 0,
-            is_in_doubt: false, records: 0, version: 0, damaged: 0, tables: Tables::default(),
+            is_in_doubt: false, is_saving: false, turn: 0, records: 0, version: 0, damaged: 0, tables: Tables::default(),
         }
     }
 
@@ -176,6 +180,8 @@ pub(super) struct Plan {
     pub left: Vec<Run>,
     tables: Vec<(u64, Table)>,
     pub records: Vec<Record>,
+    /// That of the state that `taken` comes from.
+    pub(super) turn: u64,
 }
 
 /// Gives the blocks of `runs` one after the other.
@@ -307,6 +313,40 @@ impl Store {
         Ok(())
     }
 
+    /// Reads all that the disk has again, if a fault of the kernel has stopped somebody in the middle of a change of what is
+    /// here: the disk is never in the middle of one.
+    pub fn read_again_if_cut(&self) -> ExofsResult<()> {
+        if self.state.was_cut() { self.read_again() } else { Ok(()) }
+    }
+
+    /// To be called before a save, or a checkpoint: the one before may have been given up anywhere.
+    pub(super) fn is_whole(&self) -> ExofsResult<()> {
+        let was_given_up = self.state.lock().is_saving;
+        if was_given_up { self.read_again() } else { self.read_again_if_cut() }
+    }
+
+    /// As if a fault of the kernel had stopped somebody that was changing it.
+    #[cfg(test)]
+    pub fn cut(&self) {
+        self.state.cut();
+    }
+
+    fn read_again(&self) -> ExofsResult<()> {
+        let mut new = match super::load::load(&self.disk)? {
+            Found::It(state) => state,
+            Found::Unfinished | Found::Nothing => State::new(),
+        };
+        let mut state = self.state.lock();
+        // Each content is another one than before, for those who remember its version.
+        new.version += state.version;
+        new.contents.values_mut().for_each(|content| content.version += state.version);
+        new.turn = state.turn + 1;
+        // Half of the former one may be anything: it is not even taken apart.
+        core::mem::forget(core::mem::replace(&mut *state, new));
+        self.state.is_sound_again();
+        Ok(())
+    }
+
     // ── Saving ───────────────────────────────────────────────────────────────
 
     /// Makes all of `save` real in one step. If it fails, nothing of it is. One save at a time.
@@ -314,15 +354,24 @@ impl Store {
         if save.changes.is_empty() && save.gone.is_empty() && save.rights.is_empty() {
             return Ok(());
         }
+        self.is_whole()?;
         if self.state.lock().root.is_none() {
             self.start_new_disk()?;
         }
-        let mut plan = Plan::default();
+        let turn = {
+            let mut state = self.state.lock();
+            state.is_saving = true;
+            state.turn
+        };
+        let mut plan = Plan { turn, ..Plan::default() };
         let result = self.make(save, &mut plan).and_then(|()| self.write_records(&mut plan, save));
+        let mut state = self.state.lock();
+        // Read again meanwhile: what this save has taken is unknown there, and the disk may have it.
+        state.is_saving = state.turn != turn;
         match result {
             Ok(()) => Ok(()),
+            Err((error, _)) if state.turn != turn => Err(error),
             Err((error, is_known)) => {
-                let mut state = self.state.lock();
                 for run in plan.taken {
                     if is_known {
                         state.space.give(run)?;
@@ -521,6 +570,9 @@ impl Store {
 
         let (log, at, sequence, fits) = {
             let state = self.state.lock();
+            if state.turn != plan.turn {
+                return Err(known(ExofsError::IoError));
+            }
             let root = state.root.as_ref().ok_or(known(ExofsError::InternalError))?;
             let room = root.log[0].count;
             let used = (state.log_at + room - root.log_at) % room;
@@ -542,6 +594,9 @@ impl Store {
         self.disk.flush().map_err(unknown)?;
 
         let mut state = self.state.lock();
+        if state.turn != plan.turn {
+            return Err(unknown(ExofsError::IoError));
+        }
         state.sequence += 1;
         state.log_at = (at + (batch.len() / BLOCK) as u64) % log[0].count;
         Self::publish(&mut state, plan, save);

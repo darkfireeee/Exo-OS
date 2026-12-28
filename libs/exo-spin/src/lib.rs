@@ -11,7 +11,7 @@
 
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub use raw::Once;
 
@@ -37,10 +37,18 @@ fn no_longer<T: ?Sized>(lock: &T) {
 
 // ── Mutex ─────────────────────────────────────────────────────────────────────
 
+/// What gives a `Mutex` back needs, whatever it protects.
 #[derive(Default)]
-pub struct Mutex<T: ?Sized> {
+#[repr(C)]
+struct Head {
     /// 0, or the number of the one that has it.
     holder: AtomicU64,
+    was_cut: AtomicBool,
+}
+
+#[derive(Default)]
+pub struct Mutex<T: ?Sized> {
+    head: Head,
     data: UnsafeCell<T>,
 }
 
@@ -51,22 +59,31 @@ unsafe impl<T: ?Sized + Send> Sync for Mutex<T> {}
 
 impl<T> Mutex<T> {
     pub const fn new(value: T) -> Self {
-        Self { holder: AtomicU64::new(0), data: UnsafeCell::new(value) }
+        Self { head: Head { holder: AtomicU64::new(0), was_cut: AtomicBool::new(false) }, data: UnsafeCell::new(value) }
     }
 }
 
 /// # Safety
-/// `lock` is the `holder` of a `Mutex`.
+/// `lock` is the `head` of a `Mutex`.
 unsafe fn unlock(lock: *const (), number: u64) -> bool {
     // SAFETY: caller's contract.
-    unsafe { &*lock.cast::<AtomicU64>() }.compare_exchange(number, 0, Ordering::Release, Ordering::Relaxed).is_ok()
+    let head = unsafe { &*lock.cast::<Head>() };
+    let has_it = head.holder.load(Ordering::Relaxed) == number;
+    if has_it {
+        head.was_cut.store(true, Ordering::Relaxed);
+        head.holder.store(0, Ordering::Release);
+    }
+    has_it
 }
+
+/// What the kernel gets with each `Mutex`.
+pub const GIVE_BACK: GiveBack = unlock;
 
 impl<T: ?Sized> Mutex<T> {
     #[inline(always)]
     pub fn lock(&self) -> MutexGuard<'_, T> {
-        let number = want(&self.holder, unlock);
-        while self.holder.load(Ordering::Relaxed) != 0 || self.holder.compare_exchange_weak(0, number, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        let (number, holder) = (want(&self.head, unlock), &self.head.holder);
+        while holder.load(Ordering::Relaxed) != 0 || holder.compare_exchange_weak(0, number, Ordering::Acquire, Ordering::Relaxed).is_err() {
             core::hint::spin_loop();
         }
         MutexGuard { lock: self, _not_send: core::marker::PhantomData }
@@ -74,12 +91,22 @@ impl<T: ?Sized> Mutex<T> {
 
     #[inline(always)]
     pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
-        let number = want(&self.holder, unlock);
-        if self.holder.compare_exchange(0, number, Ordering::Acquire, Ordering::Relaxed).is_err() {
-            no_longer(&self.holder);
+        let number = want(&self.head, unlock);
+        if self.head.holder.compare_exchange(0, number, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            no_longer(&self.head);
             return None;
         }
         Some(MutexGuard { lock: self, _not_send: core::marker::PhantomData })
+    }
+
+    /// Whoever had it was stopped by a fault, maybe in the middle of a change. True until [`Self::is_sound_again`].
+    pub fn was_cut(&self) -> bool {
+        self.head.was_cut.load(Ordering::Relaxed)
+    }
+
+    /// What it protects was made again.
+    pub fn is_sound_again(&self) {
+        self.head.was_cut.store(false, Ordering::Relaxed);
     }
 }
 
@@ -121,8 +148,8 @@ impl<T: ?Sized> DerefMut for MutexGuard<'_, T> {
 impl<T: ?Sized> Drop for MutexGuard<'_, T> {
     #[inline(always)]
     fn drop(&mut self) {
-        self.lock.holder.store(0, Ordering::Release);
-        no_longer(&self.lock.holder);
+        self.lock.head.holder.store(0, Ordering::Release);
+        no_longer(&self.lock.head);
     }
 }
 

@@ -111,6 +111,13 @@ impl TaskLock {
     pub(crate) fn is_locked(&self) -> bool {
         self.owner.load(Ordering::Relaxed) != 0
     }
+
+    /// As when the work of the current task, that has it, is given up after a fault. It does nothing more.
+    #[cfg(test)]
+    pub(crate) fn give_up(&self) {
+        // SAFETY: this lock.
+        assert!(unsafe { give_back(core::ptr::from_ref(self).cast(), 0) });
+    }
 }
 
 /// Gives back a lock whose guard will never be dropped, if the current task has it.
