@@ -93,6 +93,8 @@ impl RogueDevice {
         // It starts after 100 ms.
         let (start, limit) = (tsc::read_tsc(), tsc::tsc_ms_to_cycles(1500).max(1));
         while self.read(COMMAND) & RUN != 0 && tsc::read_tsc().wrapping_sub(start) < limit {
+            // This wait has an end: it is not taken for a processor that is stuck.
+            crate::exophoenix::stall_watch::still_working();
             core::hint::spin_loop();
         }
         INTEL_VTD.poll_hardware_dmar_fault().filter(|fault| fault.source_id == self.bdf.as_u16() && fault.fault_addr == phys)
