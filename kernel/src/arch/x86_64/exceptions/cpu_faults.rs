@@ -43,7 +43,9 @@ pub unsafe extern "C" fn do_nmi(frame: *mut ExceptionFrame) {
     // to a valid ExceptionFrame constructed by CPU on entry to handler.
     let frame = unsafe { &mut *frame };
     super::landing::close_the_memory_of_programs(frame);
-    crate::exophoenix::spare::handle_nmi();
+    if crate::exophoenix::spare::handle_nmi() {
+        return;
+    }
     let _scope = crate::arch::x86_64::smp::percpu::InterruptScope::enter();
 
     let has_stopped = crate::exophoenix::interrupts::answer_by_nmi();

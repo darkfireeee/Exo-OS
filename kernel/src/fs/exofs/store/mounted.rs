@@ -27,7 +27,7 @@ pub fn mounted() -> ExofsResult<Option<Arc<Store>>> {
     }
     let Some(device) = virtio_adapter::current_global_disk() else { return Ok(None) };
     // Not under the lock: this reads the disk.
-    let opened = Store::open(device);
+    let opened = Store::open(device).inspect(crate::exophoenix::heritage::save_on);
     let mut mounted = MOUNTED.lock();
     if let Mounted::Yes(store) = &*mounted {
         return Ok(Some(store.clone()));
@@ -42,6 +42,14 @@ pub fn mounted() -> ExofsResult<Option<Arc<Store>>> {
             *mounted = Mounted::Refused;
             Err(error)
         }
+    }
+}
+
+/// The number of the last save that the disk has. `None` without a disk, or if nobody has read it yet.
+pub fn sequence() -> Option<u64> {
+    match &*MOUNTED.lock() {
+        Mounted::Yes(store) => Some(store.sequence()),
+        _ => None,
     }
 }
 

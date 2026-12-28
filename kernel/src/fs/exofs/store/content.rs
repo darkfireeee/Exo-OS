@@ -68,6 +68,11 @@ impl Store {
         Ok(out)
     }
 
+    /// Grows with each save.
+    pub fn sequence(&self) -> u64 {
+        self.state.lock().sequence
+    }
+
     pub fn has_rights(&self, blob: &BlobId) -> bool {
         self.state.lock().rights.contains_key(blob)
     }

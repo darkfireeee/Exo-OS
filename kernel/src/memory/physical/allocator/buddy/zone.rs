@@ -530,6 +530,10 @@ impl BuddyZone {
     }
 
     #[inline(always)]
+    pub(super) fn one_more_frame(&self) {
+        self.total_frames.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn total_frames_count(&self) -> usize {
         self.total_frames.load(Ordering::Relaxed)
     }

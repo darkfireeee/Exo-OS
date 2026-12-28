@@ -112,6 +112,10 @@ extern "C" {
 pub unsafe fn context_switch(prev: &mut ThreadControlBlock, next: &mut ThreadControlBlock) {
     #[cfg(target_arch = "x86_64")]
     crate::arch::x86_64::smp::kernel_lock::must_be_alone();
+    if crate::exophoenix::heritage::is_at_work() {
+        // Nobody runs any more: what this kernel was writing would wait for ever.
+        crate::exophoenix::spare::take_over();
+    }
     let cpu_idx = percpu::current_cpu_id() as usize;
     UNDER_WAY[cpu_idx].begin(prev, next);
     // It gives its place now: asked for before it fell asleep, it would give it once more as soon as it is back.

@@ -39,6 +39,16 @@ impl Page {
         Arc::try_new(page).map(Self).map_err(|_| ExofsError::NoMemory)
     }
 
+    /// The page that is there.
+    ///
+    /// # Safety
+    /// A whole page, that the memory of the kernel would give for a [`Page`], and that nobody else has.
+    pub unsafe fn of(place: *mut u8) -> ExofsResult<Self> {
+        // SAFETY: caller's contract: same size, same alignment, and any bytes are bytes.
+        let page = unsafe { Box::from_raw(place.cast::<Aligned>()) };
+        Arc::try_new(page).map(Self).map_err(|_| ExofsError::NoMemory)
+    }
+
     /// Its bytes, to change them. `None` if somebody else has it.
     pub fn alone(&mut self) -> Option<&mut Bytes> {
         Arc::get_mut(&mut self.0).map(|page| &mut page.0)

@@ -11,6 +11,7 @@ pub mod fault_inject;
 pub mod forge;
 pub mod golden_mirror;
 pub mod handoff;
+pub mod heritage;
 pub mod interrupts;
 pub mod recovery;
 pub mod resurrection;

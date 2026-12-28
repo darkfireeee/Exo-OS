@@ -25,7 +25,7 @@ mod versions;
 pub use content::{blocks_to_write, Room, Unsaved};
 pub use disk::{pause, progress};
 pub use engine::{Change, Save, Store};
-pub use mounted::{has, is_on, is_ready, mounted, read_again_if_cut, saved_content};
+pub use mounted::{has, is_on, is_ready, mounted, read_again_if_cut, saved_content, sequence};
 #[cfg(test)]
 pub use mounted::forget;
 #[cfg(test)]

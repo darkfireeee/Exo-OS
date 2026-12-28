@@ -192,6 +192,20 @@ pub unsafe fn start() {
     IS_USED.store(true, Ordering::Release);
 }
 
+/// The other processors are stopped for good, wherever they were: the calling one is alone in the kernel from now on.
+pub fn take_for_good() {
+    for Share(shares, step) in &SHARES {
+        shares.store(false, Ordering::Release);
+        step.end();
+    }
+    let ticket = DOOR.next.load(Ordering::Acquire);
+    DOOR.served.store(ticket, Ordering::Release);
+    DOOR.sharing.store(ticket, Ordering::Release);
+    DOOR.next.store(ticket.wrapping_add(1), Ordering::Release);
+    OWNER.store(percpu::current_cpu_id(), Ordering::Release);
+    sign_of_life();
+}
+
 /// True once every processor may run tasks.
 pub fn is_used() -> bool {
     IS_USED.load(Ordering::Acquire)

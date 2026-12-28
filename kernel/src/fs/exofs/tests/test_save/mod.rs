@@ -11,6 +11,7 @@ mod full;
 mod given_up;
 mod histories;
 mod large;
+mod left;
 mod mapped;
 mod naming;
 mod removed;

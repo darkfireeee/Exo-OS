@@ -181,12 +181,18 @@ To avoid synchronous ExoFS disk I/O and decryption on the switch hot path (under
 
 Before its first instruction changes anything, the kernel copies its own image (`.text`, constants, `.data`: 4.9 MiB) and what the loader has told, with a checksum. When it would have stopped:
 
-1. the first processor takes over: another one asks it with an NMI, since a first processor that is stopped as the others starts the firmware;
+1. the first processor takes over: another one asks it with an NMI, since a first processor that is stopped as the others starts the firmware. It has one second to come, then ten to be done;
 2. the checksum of the copy is verified;
-3. the other processors are stopped (`INIT`), the HPET is silenced, all PCI devices lose the right to read or write memory, and the local APIC is put back to rest;
-4. a few instructions, in a page of their own with tables and a stack of their own, write the copy over the kernel, clear what it expects to be empty, and jump to its first instruction.
+3. the other processors are stopped (`INIT`), and all PCI devices lose the right to read or write memory;
+4. this kernel writes a letter for the next one (`heritage/`): what files have that the disk has not;
+5. the HPET is silenced, and the local APIC is put back to rest;
+6. a few instructions, in a page of their own with tables and a stack of their own, write the copy over the kernel, clear what it expects to be empty, and jump to its first instruction.
 
-Neither the firmware nor the loader runs. The new kernel draws another place for itself, with random numbers that do not tell the former ones. Files are as after a power cut: the disk is never in the middle of a change ([ExoFS](../kernel/exofs.md)). `init` starts the servers; the programs of the user are lost.
+Neither the firmware nor the loader runs. The new kernel draws another place for itself, with random numbers that do not tell the former ones. `init` starts the servers; the programs of the user are lost. Files are as they were:
+
+- The letter names the pages of the file cache that were not saved, with their contents, sizes and rights. Nothing is copied: the new kernel gives these pages to nobody, and makes this last save itself, in one step, as soon as it knows the disk and before anybody reads it.
+- Each page of the letter, and each page that it names, has a seal. One wrong bit, a page that is not free memory, or a disk that has gone on without this kernel: nothing of it is used, and files are as after a power cut. The disk is never in the middle of a change ([ExoFS](../kernel/exofs.md)).
+- The kernel that writes it is damaged. It does so on a stack of its own, in four steps (locks of the others, files changed through memory, copies of ExoShield, files). A step that brings a fault, that waits for somebody, or that gives no sign for two seconds is given up, and the next one goes on.
 
 - Nobody can write in the copy: it is read-only in the image and in the map of the whole memory.
 - If the checksum is wrong, if a fault comes during the change, or after five kernels in a row that have not lasted a minute, the machine starts again as a whole (firmware included).

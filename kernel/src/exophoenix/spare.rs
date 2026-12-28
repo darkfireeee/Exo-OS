@@ -5,14 +5,15 @@
 //! other processors stopped, the damaged kernel is written over with the copy, and the copy starts as if the loader had just
 //! put it there. The firmware and the loader are not asked for anything: on a server, they are most of a start.
 //!
-//! What a disk has is never in the middle of a change (`fs/exofs/store`), so the files are as after a power cut. Programs are
-//! started again by `init`.
+//! What a disk has is never in the middle of a change (`fs/exofs/store`), and what it did not have yet is left to the copy
+//! (`heritage/`): files are as they were. Programs are started again by `init`.
 //!
 //! The last steps run while the kernel is being written over: they are a few instructions in a page of their own, with tables
 //! of their own.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+use super::heritage;
 use crate::arch::x86_64::boot::change_over::{self, copy};
 use crate::arch::x86_64::boot::high_half;
 use crate::arch::x86_64::terminal::debug_write;
@@ -64,6 +65,8 @@ struct Note {
     all: AtomicU64,
     /// The clock of the processor when the last one gave its place.
     at: AtomicU64,
+    /// The letter that the last one has left (`heritage/`), 0 if there is none.
+    left: AtomicU64,
 }
 
 const READY: u64 = 0x5350_4152_454B_4552;
@@ -120,6 +123,7 @@ pub unsafe fn keep(magic: u32, info: u64, start: u64, end: u64) {
         note.state.store(0, Ordering::Relaxed);
         note.soon.store(0, Ordering::Relaxed);
         note.all.store(0, Ordering::Relaxed);
+        note.left.store(0, Ordering::Relaxed);
         let size = (end - start) as usize;
         let Some(told) = size_of_info(magic, info).filter(|_| size <= IMAGE) else { return };
         copy(start as *const u8, &raw mut (*spare).image as *mut u8, size);
@@ -138,6 +142,16 @@ fn sums_now(size: usize) -> [u64; 2] {
     let spare = spare();
     // SAFETY: only addresses inside of it.
     unsafe { [sum((&raw const (*spare).image).cast(), size / 8), sum((&raw const (*spare).info).cast(), INFO / 8)] }
+}
+
+/// The letter of the kernel before this one, 0 if it has not left any.
+pub fn left() -> u64 {
+    if cfg!(test) || note().state.load(Ordering::Acquire) == READY { note().left.load(Ordering::Acquire) } else { 0 }
+}
+
+/// This letter is for the next kernel. 0: there is none any more.
+pub fn leave(letter: u64) {
+    note().left.store(letter, Ordering::Release);
 }
 
 /// How many times the kernel was replaced since the machine has started.
@@ -200,12 +214,45 @@ const COMES_IN_MS: u64 = 1_000;
 #[cfg(target_os = "none")]
 const IS_DONE_IN_MS: u64 = 10_000;
 
-/// Called first by the handler of the interrupts that nothing holds back.
+/// Called first by the handler of the interrupts that nothing holds back. `true`: there is nothing else to do.
 #[inline]
-pub fn handle_nmi() {
+pub fn handle_nmi() -> bool {
+    if WHO.load(Ordering::Acquire) != 0 {
+        // It is already leaving: whoever else asks has nothing to add.
+        if heritage::is_stuck() {
+            take_over();
+        }
+        return true;
+    }
     if IS_ASKED.load(Ordering::Acquire) && crate::arch::x86_64::smp::percpu::current_cpu_id() == 0 {
         take_over();
     }
+    false
+}
+
+/// What the kernel that leaves runs on: not the stack of whatever has stopped, nor that of an interrupt that may come again.
+#[cfg(target_os = "none")]
+#[repr(C, align(16))]
+struct Stack([u8; 64 << 10]);
+#[cfg(target_os = "none")]
+static mut STACK: Stack = Stack([0; 64 << 10]);
+
+/// Leaves what can be, then gives the place. Called again when a part of this was cut.
+///
+/// # Safety
+/// The other processors are stopped for good, this is the first one, and its interrupts are off.
+#[cfg(target_os = "none")]
+unsafe fn leave_on_own_stack() -> ! {
+    unsafe extern "C" fn leave(_top: *mut Stack) -> ! {
+        // SAFETY: caller's contract. Nothing that was interrupted goes on, and this has its own stack.
+        unsafe {
+            change_over::let_nmis_come();
+            heritage::write();
+            give_the_place()
+        }
+    }
+    // SAFETY: caller's contract: nobody else uses this stack, and what it had is given up.
+    unsafe { crate::arch::x86_64::exceptions::landing::run_below((&raw mut STACK).add(1), leave) }
 }
 
 /// Gives the place to the spare kernel, or starts the machine again if there is none, if it is damaged, or if it has not been
@@ -213,13 +260,15 @@ pub fn handle_nmi() {
 /// finished to start: a machine that cannot start stops, and says why.
 #[cfg(target_os = "none")]
 pub fn take_over() {
-    use crate::arch::x86_64::acpi::hpet;
-    use crate::arch::x86_64::apic::{self, ipi};
-    use crate::arch::x86_64::boot::multiboot2_trampoline::uefi_entry;
+    use crate::arch::x86_64::apic::ipi;
     use crate::arch::x86_64::smp::percpu;
     use crate::arch::x86_64::cpu::tsc::tsc_delay_ms;
 
     crate::arch::x86_64::disable_interrupts();
+    if heritage::is_at_work() {
+        // SAFETY: it has begun: only the first processor runs.
+        unsafe { leave_on_own_stack() }
+    }
     if !crate::scheduler::sync::held::tracking_enabled() && times() == 0 {
         return;
     }
@@ -254,10 +303,23 @@ pub fn take_over() {
     note.at.store(crate::arch::x86_64::cpu::tsc::read_tsc(), Ordering::Relaxed);
     debug_write("\n[ExoPhoenix] noyau remplacé par sa copie intacte\n".as_bytes());
 
-    // Nothing else may write in memory, nor interrupt, from here on.
+    // Nothing else may write in memory from here on.
     ipi::stop_the_others();
-    hpet::stop_interrupts();
     crate::drivers::stop_all_cards();
+    // SAFETY: as it says.
+    unsafe { leave_on_own_stack() }
+}
+
+/// The last steps of this kernel.
+///
+/// # Safety
+/// As for [`leave_on_own_stack`].
+#[cfg(target_os = "none")]
+unsafe fn give_the_place() -> ! {
+    use crate::arch::x86_64::{acpi::hpet, apic, boot::multiboot2_trampoline::uefi_entry};
+
+    let note = note();
+    hpet::stop_interrupts();
     apic::local_apic::reset();
 
     let slide = crate::memory::core::layout::kernel_slide();

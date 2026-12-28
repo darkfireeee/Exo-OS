@@ -298,6 +298,17 @@ pub unsafe fn give_back_since(mark: u64) -> u32 {
     count
 }
 
+/// Gives back what another thread has. `end`: that of its list.
+///
+/// # Safety
+/// Nothing of this thread will run any more.
+pub unsafe fn give_back_list(end: u64) {
+    if end != 0 {
+        // SAFETY: caller's contract. Each lock is only given back if it holds this entry.
+        unsafe { each_since(end, 0, |lock, give_back, entry| _ = give_back(lock, entry)) };
+    }
+}
+
 /// # Safety
 /// `end` is that of a list that nobody else uses.
 unsafe fn start_of(end: u64, mark: u64) -> u64 {

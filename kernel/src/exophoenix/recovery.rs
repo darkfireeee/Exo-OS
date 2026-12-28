@@ -337,6 +337,10 @@ impl Fault {
 /// # Safety
 /// Interrupts are off. Nothing that runs on the stack of the current thread since `landing` will run again.
 pub unsafe fn give_up(fault: Fault, landing: Option<&'static mut Landing>) -> HaltReason {
+    if super::heritage::is_at_work() {
+        // This kernel is leaving: only what it was writing is given up.
+        super::spare::take_over();
+    }
     // Before anything else, that may need them. This function never returns to one that has the former guard.
     crate::security::stack_protector::mend();
     // Another watch may be about to find this processor stuck as well, in what comes next.
@@ -590,7 +594,7 @@ pub fn look_after_the_threads() {
 }
 
 /// Gives each thread to `f`.
-fn all_threads(f: &mut dyn FnMut(NonNull<ThreadControlBlock>)) {
+pub(super) fn all_threads(f: &mut dyn FnMut(NonNull<ThreadControlBlock>)) {
     PROCESS_REGISTRY.for_each(|pcb| {
         pcb.for_each_thread_ptr(|thread| {
             // SAFETY: those that a process has are alive.

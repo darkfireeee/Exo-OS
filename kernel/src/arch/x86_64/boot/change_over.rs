@@ -23,6 +23,33 @@ pub unsafe fn clear(at: *mut u8, size: usize) {
     }
 }
 
+/// Interrupts that nothing holds back (NMI) may come again: none does as long as the processor deals with one, and only `iretq`
+/// says that it is done.
+///
+/// # Safety
+/// Nothing that was interrupted by one will run again, and this does not run on the stack that they use.
+#[cfg(target_os = "none")]
+pub unsafe fn let_nmis_come() {
+    // SAFETY: goes on just after, on the same stack, with the same flags and segments.
+    unsafe {
+        core::arch::asm!(
+            "mov  {at}, rsp",
+            "mov  {word:e}, ss",
+            "push {word}",
+            "push {at}",
+            "pushfq",
+            "mov  {word:e}, cs",
+            "push {word}",
+            "lea  {word}, [rip + 2f]",
+            "push {word}",
+            "iretq",
+            "2:",
+            at = out(reg) _,
+            word = out(reg) _,
+        );
+    }
+}
+
 /// What the last steps need, in the order in which they read it. Physical addresses.
 #[repr(C)]
 pub struct Last {
