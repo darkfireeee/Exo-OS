@@ -684,7 +684,7 @@ dans la machine est deux fois plus lent que sous Linux. Les vitesses d'un vrai d
 
 ## 8. Questions à trancher
 
-1. **Que doit faire ExoPhoenix après une vraie faute ?** Tranché le 22 décembre 2026 : **tuer la tâche fautive et continuer**. Fait. Démarrer réellement Kernel B (PHX-05) viendra ensuite.
+1. **Que doit faire ExoPhoenix après une vraie faute ?** Tranché le 22 décembre 2026 : **tuer la tâche fautive et continuer**. Fait. Le 28 décembre 2026 : le travail est abandonné et la tâche continue (PHX-11) ; en dernier recours, une copie intacte du noyau prend sa place (PHX-16).
 2. **F10 :** sans réseau d'abord, ou avec une carte PCIe précise ?
 3. **Faut-il ordonnancer les tâches sur les autres cœurs ?** Tranché le 24 décembre 2026 : **oui** (CPU-01).
 
@@ -704,4 +704,4 @@ dans la machine est deux fois plus lent que sous Linux. Les vitesses d'un vrai d
 
 1. **PRV-06** : relancer TLC et publier la sortie.
 2. **PRV-01 à PRV-04** : nuancer l'introduction, refaire les mesures sur le code actuel.
-3. PHX-05, PHX-07, PHX-08, puis démo réseau externe, VT-d et F10.
+3. PHX-08, garder les programmes quand le noyau est remplacé, puis démo réseau externe et F10.
