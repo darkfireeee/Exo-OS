@@ -19,6 +19,7 @@
 //! gs:[0x50]  = u64 : syscall_scratch — ASM scratch during CR3 switch
 //! gs:[0x58]  = u64 : held_end      — end of the list of locks of current thread (`scheduler/sync/held.rs`)
 //! gs:[0x60]  = u64 : landing       — where to go back if this work is given up (`exceptions/landing.rs`)
+//! gs:[0x68]  = u64 : current_again — `!current_tcb`
 //! ```
 
 use crate::arch::x86_64::cpu::msr;
@@ -58,6 +59,8 @@ pub struct PerCpuData {
     pub syscall_scratch: u64, // 0x50
     pub held_end: u64,        // 0x58
     pub landing: u64,         // 0x60
+    /// `!current_tcb`: which of the two is right, after a fault, is told by the queue of this processor ([`mend_current`]).
+    pub current_again: u64,   // 0x68
 
     // Rust data (offsets unconstrained by ASM)
     pub online: bool,
@@ -93,8 +96,8 @@ const _: () = assert!(
     "PerCpuData.preempt_depth must stay at GS:0x30"
 );
 const _: () = assert!(
-    core::mem::offset_of!(PerCpuData, held_end) == 0x58 && core::mem::offset_of!(PerCpuData, landing) == 0x60,
-    "PerCpuData.held_end and landing must stay at GS:0x58 and GS:0x60"
+    core::mem::offset_of!(PerCpuData, held_end) == 0x58 && core::mem::offset_of!(PerCpuData, landing) == 0x60 && core::mem::offset_of!(PerCpuData, current_again) == 0x68,
+    "PerCpuData.held_end, landing and current_again must stay at GS:0x58, GS:0x60 and GS:0x68"
 );
 
 // ── Global Per-CPU Data Table ─────────────────────────────────────────────────
@@ -226,6 +229,50 @@ pub fn mend_number() -> Option<usize> {
     Some(cpu)
 }
 
+/// Puts back which thread runs here, if something has changed it: everything is found by it. `queue`: what the queue of this
+/// processor says.
+///
+/// # Safety
+/// After [`mend_number`].
+pub unsafe fn mend_current(cpu: usize, queue: u64) {
+    // SAFETY: the area of this processor, that nobody else writes.
+    let area = unsafe { &mut *per_cpu_ptr(cpu) };
+    let current = most_likely(area.current_tcb, !area.current_again, queue);
+    (area.current_tcb, area.current_again) = (current, !current);
+}
+
+/// At each entry of the kernel, with interrupts off: a wrong thread would be changed instead of the one that runs here.
+#[inline(always)]
+pub fn check_current() {
+    #[cfg(not(test))]
+    {
+        let sum: u64;
+        // SAFETY: GS points to the area of this processor.
+        unsafe { core::arch::asm!("mov {0}, gs:[0x20]", "xor {0}, gs:[0x68]", out(reg) sum, options(nostack, readonly)) };
+        if sum != u64::MAX {
+            find_current();
+        }
+    }
+}
+
+#[cfg(not(test))]
+#[cold]
+#[inline(never)]
+fn find_current() {
+    use crate::scheduler::core::{runqueue, task::CpuId};
+    if let Some(cpu) = mend_number() {
+        // SAFETY: the queue of this processor, that nobody else changes: only read.
+        unsafe {
+            let queue = runqueue::run_queue(CpuId(cpu as u32)).current.map_or(0, |thread| thread.as_ptr() as u64);
+            mend_current(cpu, queue);
+        }
+    }
+}
+
+fn most_likely(first: u64, second: u64, third: u64) -> u64 {
+    if second == third { second } else { first }
+}
+
 /// Where the list of locks of the current thread ends.
 #[inline(always)]
 pub fn held_end() -> u64 {
@@ -302,7 +349,9 @@ pub fn set_current_tcb(tcb: *mut crate::scheduler::core::task::ThreadControlBloc
         unsafe {
             core::arch::asm!(
                 "mov gs:[0x20], {}",
+                "mov gs:[0x68], {}",
                 in(reg) tcb_ptr,
+                in(reg) !tcb_ptr,
                 options(nostack, preserves_flags),
             );
         }
@@ -609,6 +658,17 @@ pub fn init_percpu_for_ap(cpu_id: u32, kernel_stack_top: u64, lapic_id: u32) {
 #[cfg(test)]
 mod p2_7_gs_tests {
     use super::*;
+
+    /// Any bit of any of the three.
+    #[test]
+    fn the_current_thread_is_told_three_times() {
+        const RIGHT: u64 = 0xffff_8000_0123_4580;
+        for wrong in (0..64).map(|bit| RIGHT ^ 1 << bit) {
+            assert_eq!([most_likely(wrong, RIGHT, RIGHT), most_likely(RIGHT, wrong, RIGHT), most_likely(RIGHT, RIGHT, wrong)], [RIGHT; 3]);
+        }
+        // In the middle of a switch, the queue is late.
+        assert_eq!(most_likely(RIGHT, RIGHT, 0), RIGHT);
+    }
 
     /// P2-7 / Test 1 — gs:[0x20] current_tcb: write then read back.
     ///

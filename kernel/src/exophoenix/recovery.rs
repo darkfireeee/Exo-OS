@@ -38,7 +38,7 @@ use crate::arch::x86_64::terminal::debug_write;
 use crate::arch::x86_64::cpu::tsc;
 use crate::arch::x86_64::apic;
 use crate::fs::exofs::cache::BLOB_CACHE;
-use crate::memory::virt::address_space::tlb;
+use crate::memory::virt::address_space::{tlb, UserAddressSpace};
 use crate::process::core::pcb::ProcessControlBlock;
 use crate::process::core::pid::{Pid, Tid};
 use crate::process::core::registry::PROCESS_REGISTRY;
@@ -345,6 +345,11 @@ pub unsafe fn give_up(fault: Fault, landing: Option<&'static mut Landing>) -> Ha
         return HaltReason::NoUserTask;
     }
     let Some(cpu) = percpu::mend_number() else { return HaltReason::NoUserTask };
+    // SAFETY: the queue of this processor, that nobody else changes: only read.
+    unsafe {
+        let queue = runqueue::run_queue(CpuId(cpu as u32)).current.map_or(0, |thread| thread.as_ptr() as u64);
+        percpu::mend_current(cpu, queue);
+    }
     let at_work = &AT_WORK[cpu];
     let failed = at_work.begin();
     if failed >= LAST_ONE {
@@ -449,7 +454,12 @@ pub unsafe fn give_up(fault: Fault, landing: Option<&'static mut Landing>) -> Ha
                 let (is_over, far) = unsafe { ((*call).is_over(), progress::of(&*call)) };
                 Call { number, is_over, has_waited: undone.is_some(), is_undone, far }
             });
-            Some(match choose(stopped, in_a_row) {
+            let is_lost = own.as_ref().is_some_and(|(_, pcb)| {
+                let memory = pcb.address_space_ptr() as *const UserAddressSpace;
+                // SAFETY: that of the current process, that is alive.
+                unsafe { memory.as_ref() }.is_some_and(UserAddressSpace::is_half_changed)
+            });
+            Some(match if is_lost { Next::End } else { choose(stopped, in_a_row) } {
                 // Its registers were being stored, or it has none yet: nothing says how it could go on.
                 _ if !is_whole => if own.as_ref().is_some_and(|(_, pcb)| pcb.pid == Pid::INIT) { return None } else { Next::End },
                 // Without it, there is no system.
@@ -555,7 +565,6 @@ unsafe extern "C" fn bury(_call: *mut SyscallFrame) -> ! {
     }
 }
 
-/// Gives each thread to `f`.
 /// When an idle processor looks at the threads again (TSC).
 static NEXT_LOOK: AtomicU64 = AtomicU64::new(0);
 const LOOK_MS: u64 = 250;
@@ -575,6 +584,7 @@ pub fn look_after_the_threads() {
     kernel_lock::kernel_lock_leave();
 }
 
+/// Gives each thread to `f`.
 fn all_threads(f: &mut dyn FnMut(NonNull<ThreadControlBlock>)) {
     PROCESS_REGISTRY.for_each(|pcb| {
         pcb.for_each_thread_ptr(|thread| {
@@ -643,9 +653,8 @@ fn make_whole() {
         IS_AT_IT.store(false, Ordering::Release);
         return;
     }
-    if BLOB_CACHE.was_cut() || vote::take_suspicion() {
-        BLOB_CACHE.count_again();
-    }
+    // Even if nobody was changing it: what the fault has spoilt may have been stored before it was noticed.
+    BLOB_CACHE.count_again();
     if crate::fs::exofs::store::read_again_if_cut().is_err() {
         debug_write("\n[ExoPhoenix] le disque n'a pas pu être relu\n".as_bytes());
     }

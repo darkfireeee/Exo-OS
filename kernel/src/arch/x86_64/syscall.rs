@@ -430,6 +430,7 @@ pub unsafe extern "C" fn syscall_rust_handler(frame: *mut SyscallFrame) {
     // `dispatch` takes the lock of the kernel once it needs it.
     // SAFETY: frame is a valid SyscallFrame built by the entry ASM
     let frame = &mut *frame;
+    crate::arch::x86_64::smp::percpu::check_current();
 
     // FIX-B-02 (Security_Audit_Pass2 §B-02): apply_ibrs() on syscall entry path.
     // On CPUs without Enhanced IBRS (EIBRS), IBRS must be enabled on each

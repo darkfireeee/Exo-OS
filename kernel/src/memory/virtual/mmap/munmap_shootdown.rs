@@ -81,9 +81,12 @@ fn unmap_range(user_as: &UserAddressSpace, addr: u64, len: usize, pause: &dyn Fn
     while cursor < end_raw {
         let piece = end_of_piece(user_as, cursor, end_raw);
         while cursor < piece {
+            // Pages that no area has would be found by whoever gets these addresses next.
+            let changing = user_as.changing();
             match user_as.unmap_vma_range_next(VirtAddr::new(cursor), VirtAddr::new(piece)) {
                 Ok(Some(removed)) => {
                     unmap_and_shootdown_range(user_as, removed.start, removed.end, removed.backing);
+                    drop(changing);
                     cursor = removed.end.as_u64();
                     if let Some(pages) = removed.pages {
                         SharedPages::leave(pages, pause);

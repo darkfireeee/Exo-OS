@@ -41,6 +41,8 @@ pub struct UserAddressSpace {
     remote_refs: AtomicU32,
     /// Processes that have this memory: more than one after `clone(CLONE_VM)`. The last one frees it.
     owners: AtomicU32,
+    /// Changes of the areas that have begun, and not ended.
+    changes: AtomicU32,
     /// Bytes of all the areas: what `RLIMIT_AS` bounds, without a walk.
     mapped: AtomicU64,
     pml4_phys: PhysAddr,
@@ -60,6 +62,16 @@ struct UserAsInner {
     mmap_hint: VirtAddr,
 }
 
+/// A change of the areas is being made ([`UserAddressSpace::changing`]).
+pub struct Changing<'a>(&'a UserAddressSpace);
+
+impl Drop for Changing<'_> {
+    fn drop(&mut self) {
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+        self.0.changes.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 // SAFETY: UserAddressSpace is thread-safe via its internal Mutex.
 unsafe impl Sync for UserAddressSpace {}
 unsafe impl Send for UserAddressSpace {}
@@ -77,6 +89,7 @@ impl UserAddressSpace {
             pt_lock: Mutex::new(()),
             remote_refs: AtomicU32::new(0),
             owners: AtomicU32::new(1),
+            changes: AtomicU32::new(0),
             mapped: AtomicU64::new(0),
             pml4_phys,
             pid,
@@ -312,12 +325,26 @@ impl UserAddressSpace {
         true
     }
 
+    /// To be kept as long as the areas do not say what the pages are.
+    pub fn changing(&self) -> Changing<'_> {
+        self.changes.fetch_add(1, Ordering::Relaxed);
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+        Changing(self)
+    }
+
+    /// Asked after a fault of the kernel, by a processor that is alone in it: whether nobody can tell any more what this memory
+    /// has. The program must not go on: it could find something else than what it has written.
+    pub fn is_half_changed(&self) -> bool {
+        self.changes.load(Ordering::Relaxed) != 0
+    }
+
     /// Registers a new VMA in the address space.
     ///
     /// # Safety
     /// The descriptor must have been allocated by the slab and the caller
     /// yields ownership to the VmaTree.
     pub unsafe fn insert_vma(&self, vma: *mut VmaDescriptor) -> bool {
+        let _changing = self.changing();
         let mut inner = self.inner.lock();
         // SAFETY: a descriptor that the caller gives, not in any tree yet.
         let size = unsafe { (*vma).size() } as u64;
@@ -330,6 +357,7 @@ impl UserAddressSpace {
 
     /// Removes the VMA starting at `start`.
     pub fn remove_vma(&self, start: VirtAddr) -> Option<*mut VmaDescriptor> {
+        let _changing = self.changing();
         let mut inner = self.inner.lock();
         let result = inner.vma_tree.remove(start);
         if let Some(vma) = result {
@@ -348,6 +376,7 @@ impl UserAddressSpace {
         range_start: VirtAddr,
         range_end: VirtAddr,
     ) -> Result<Option<VmaDescriptor>, bool> {
+        let _changing = self.changing();
         let mut inner = self.inner.lock();
         let Some(vma) = inner.vma_tree.find_first_overlapping(range_start, range_end) else {
             return Ok(None);
@@ -411,6 +440,11 @@ impl UserAddressSpace {
     pub fn forget_areas(&self, pause: &dyn Fn()) {
         let mut areas = core::mem::take(&mut self.inner.lock().vma_tree);
         self.mapped.store(0, Ordering::Relaxed);
+        if self.is_half_changed() {
+            // What they lead to may be anything. The pages are found by their tables.
+            core::mem::forget(areas);
+            return;
+        }
         areas.for_each_mut(|area| {
             if let Some(pages) = area.pages.take() {
                 SharedPages::leave(pages, pause);
@@ -471,6 +505,7 @@ impl UserAddressSpace {
         if cursor.as_u64() >= range_end.as_u64() {
             return Ok(None);
         }
+        let _changing = self.changing();
         let mut inner = self.inner.lock();
         let Some(vma_ref) = inner.vma_tree.find(cursor) else {
             return Err(ProtectError::NotMapped);

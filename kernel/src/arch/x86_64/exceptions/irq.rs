@@ -66,6 +66,7 @@ pub unsafe extern "C" fn do_irq_timer(frame: *mut ExceptionFrame) {
     // SAFETY: identical to do_divide_error — valid pointer passed by ASM stub.
     let frame = unsafe { &mut *frame };
     let scope = InterruptScope::enter();
+    crate::arch::x86_64::smp::percpu::check_current();
 
     // 1. APIC EOI — acknowledged first to minimize APIC latency.
     // SAFETY: LAPIC initialized before timer IRQs are enabled.

@@ -37,7 +37,7 @@ static DOOR: Door = Door::new();
 /// The processor that is alone in the kernel.
 static OWNER: AtomicU32 = AtomicU32::new(NOBODY);
 /// The processors that share it.
-static SHARES: [Share; percpu::MAX_CPUS] = [const { Share(AtomicBool::new(false), Step(AtomicU64::new(0))) }; percpu::MAX_CPUS];
+static SHARES: [Share; percpu::MAX_CPUS] = [const { Share(Flag(AtomicU64::new(0)), Step(AtomicU64::new(0))) }; percpu::MAX_CPUS];
 
 /// Who may enter, in the order in which they came.
 struct Door {
@@ -129,7 +129,25 @@ impl Door {
 
 /// Alone in its cache line: only its own processor writes it, at every entry.
 #[repr(align(64))]
-struct Share(AtomicBool, Step);
+struct Share(Flag, Step);
+
+/// Whether a processor shares the kernel. One that has only one bit for this would believe that it is inside, and run with
+/// everybody else, as soon as something changes this bit: anything but [`Flag::YES`] is no.
+struct Flag(AtomicU64);
+
+impl Flag {
+    const YES: u64 = 0x9E37_79B9_7F4A_7C15;
+
+    #[inline(always)]
+    fn load(&self, ordering: Ordering) -> bool {
+        self.0.load(ordering) == Self::YES
+    }
+
+    #[inline(always)]
+    fn store(&self, shares: bool, ordering: Ordering) {
+        self.0.store(if shares { Self::YES } else { 0 }, ordering);
+    }
+}
 
 /// What a processor is about to do at the door, and with which number: a fault may come in the middle ([`settle`]).
 struct Step(AtomicU64);
@@ -501,6 +519,19 @@ mod tests {
         drop(share());
         must_be_alone();
         assert_eq!((owner(), who_is_inside()), (None, None));
+    }
+
+    #[test]
+    fn one_wrong_bit_lets_nobody_in() {
+        let flag = Flag(AtomicU64::new(0));
+        for bit in 0..64 {
+            flag.0.store(1 << bit, Ordering::Relaxed);
+            assert!(!flag.load(Ordering::Relaxed));
+        }
+        flag.store(true, Ordering::Relaxed);
+        assert!(flag.load(Ordering::Relaxed));
+        flag.store(false, Ordering::Relaxed);
+        assert!(!flag.load(Ordering::Relaxed));
     }
 
     fn wait(counter: &AtomicU32, ticket: u32) {

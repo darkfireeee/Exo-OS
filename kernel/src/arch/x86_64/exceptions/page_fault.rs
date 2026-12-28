@@ -219,6 +219,7 @@ pub unsafe extern "C" fn do_page_fault(frame: *mut ExceptionFrame) {
     if crate::arch::x86_64::user_store::gave_up(frame) {
         return;
     }
+    crate::arch::x86_64::smp::percpu::check_current();
 
     // CR2 contains the virtual address that caused the fault.
     let address = crate::arch::x86_64::read_cr2();
