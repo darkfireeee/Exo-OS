@@ -103,7 +103,7 @@ def shown(value: int, unit: str) -> str:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--linux", type=Path, required=True, help="vmlinuz")
+    ap.add_argument("--linux", type=Path, help="vmlinuz; without it, only Exo-OS is measured")
     ap.add_argument("--iso", type=Path, default=REPO / "target/iso/exo-os.iso")
     ap.add_argument("--root", type=Path, default=REPO / "target/exofs-rootfs", help="folder that `make rootfs-image` has filled")
     ap.add_argument("--what", default="single,crowd", help="single, crowd (a folder with many files), several (processors), held (long calls)")
@@ -125,8 +125,9 @@ def main() -> int:
                        cwd=REPO, check=True, stdout=subprocess.DEVNULL)
         shutil.rmtree(root)
         for what in args.what.split(","):
-            with ThreadPoolExecutor() as both:
-                texts = [both.submit(run, args, program, folder, what) for run in (on_linux, on_exo)]
+            # One after the other in real time: this computer may not have as many processors as both machines together.
+            with ThreadPoolExecutor(1 if args.real else 2) as both:
+                texts = [both.submit(run, args, program, folder, what) for run in (on_linux if args.linux else lambda *_: "", on_exo)]
                 linux, exo = (text.result() for text in texts)
             if what in ("several", "held"):
                 print("\n".join(f"{who:6} {line.strip()}" for who, text in (("Linux", linux), ("Exo-OS", exo)) for line in text.splitlines() if "cmp:" in line))

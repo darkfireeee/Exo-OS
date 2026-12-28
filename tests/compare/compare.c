@@ -503,8 +503,8 @@ static void loop(const char *what, const char *dir) {
 }
 /* `n` programs that do the same thing, each on its processor: how much is done in all. */
 static void several(const char *dir) {
-    const char *names[] = {"computation", "getpid", "new pages", "read of 4 KiB in memory", "fork and wait", "pipes"};
-    for (int what = 0; what < 6; what++) {
+    const char *names[] = {"computation", "getpid", "new pages", "read of 4 KiB in memory", "fork and wait", "pipes", "stat", "open and close"};
+    for (int what = 0; what < 8; what++) {
         u64 first = 0;
         for (int n = 1; n <= 4; n *= 2) {
             volatile u64 *s = shared;
@@ -518,7 +518,7 @@ static void several(const char *dir) {
                     leaf[5] += k;
                     path(name1, dir, leaf);
                     int f = -1, p[2];
-                    if (what == 3) {
+                    if (what == 3 || what > 5) {
                         f = S3(OPEN, name1, 0102 | 01000, 0600);
                         S3(WRITE, f, buf, sizeof buf);
                     }
@@ -555,6 +555,14 @@ static void several(const char *dir) {
                             done++;
                             break;
                         }
+                        case 6:
+                            for (int i = 0; i < 100; i++) S2(STAT, name1, buf + 4096);
+                            done += 100;
+                            break;
+                        case 7:
+                            for (int i = 0; i < 100; i++) S1(CLOSE, S2(OPEN, name1, 0));
+                            done += 100;
+                            break;
                         default:
                             for (int i = 0; i < 100; i++) {
                                 S3(WRITE, p[1], buf, 64);

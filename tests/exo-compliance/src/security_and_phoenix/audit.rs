@@ -97,6 +97,7 @@ pub fn run_security_audit(part: &str, exit_qemu: bool) -> ! {
         ("VAR-53", || run_isolated_tier("VAR-53")),
         ("VAR-54", || run_isolated_tier("VAR-54")),
         ("VAR-55", || run_isolated_tier("VAR-55")),
+        ("VAR-56", || run_isolated_tier("VAR-56")),
     ];
 
     let (which, parts) = part.split_once('/').and_then(|(which, parts)| Some((which.parse().ok()?, parts.parse().ok()?))).unwrap_or((1, 1));

@@ -12,6 +12,7 @@ use std::env;
 use runner::{run_case, run_helper, run_self_check, run_supervisor};
 
 mod advice;
+mod at_once;
 mod connections;
 mod balance;
 mod cores;
