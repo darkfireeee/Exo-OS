@@ -25,7 +25,7 @@ from pathlib import Path
 
 from guest import REPO, GuestError, Machine
 
-SOURCE = REPO / "tests/compare/compare.c"
+SOURCES = REPO / "tests/compare"
 LINE = re.compile(r"cmp: (.+): (\d+) (ns|MiB/s)$")
 # `rep movs` is one instruction for a real processor, and one for each byte here.
 PROCESSOR = "max,-erms,-fsrm"
@@ -39,10 +39,10 @@ GOALS = {
 }
 
 
-def build(folder: Path) -> Path:
-    program = folder / "cmp"
+def build(folder: Path, source: str = "compare") -> Path:
+    program = folder / source
     flags = "-O2 -static -nostdlib -nostartfiles -ffreestanding -fno-stack-protector -fno-pic -no-pie -fno-builtin"
-    subprocess.run(["gcc", *flags.split(), "-o", program, SOURCE], check=True)
+    subprocess.run(["gcc", *flags.split(), "-o", program, SOURCES / f"{source}.c"], check=True)
     return program
 
 
