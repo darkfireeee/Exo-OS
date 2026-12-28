@@ -79,6 +79,25 @@ fn a_child_of_an_old_program_does_not_wait_for_the_others_to_get_as_old() {
     assert!(time_of(child) > time_of(parent));
 }
 
+/// Its record says in which queue a thread waits, before its first turn too: this is where it is looked for, and the clock of
+/// this processor is the one that its turn is counted from if it goes to another one.
+#[test]
+fn a_thread_that_waits_knows_where() {
+    use super::super::task::Priority;
+    for (policy, priority) in [(SchedPolicy::Normal, Priority::NORMAL_DEFAULT), (SchedPolicy::RoundRobin, Priority(9))] {
+        let mut queue = PerCpuRunQueue::new(CpuId(3));
+        let [new, other] = [(); 2].map(|()| {
+            let mut thread = Box::new(test_thread());
+            (thread.policy, thread.priority) = (policy, priority);
+            thread.set_state(TaskState::Runnable);
+            &*Box::leak(thread)
+        });
+        assert_eq!(new.current_cpu(), CpuId(0));
+        assert!(queue.enqueue_new(new.into(), None) && queue.enqueue(other.into()));
+        assert_eq!((new.current_cpu(), other.current_cpu()), (CpuId(3), CpuId(3)), "{policy:?}");
+    }
+}
+
 #[test]
 fn a_new_program_shares_with_one_that_has_been_alone_for_long() {
     let mut queue = PerCpuRunQueue::new(CpuId(1));

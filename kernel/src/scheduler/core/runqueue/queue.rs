@@ -122,6 +122,8 @@ impl PerCpuRunQueue {
             debug_assert!(false, "RunQueue::enqueue: file pleine ou échec d'enfilage pour {policy:?}");
             return false;
         }
+        // It is looked for where its record says that it is: before its first turn, nobody else has written it there.
+        tcb_ref.assign_cpu(self.cpu);
         self.nr_running.fetch_add(1, Ordering::Relaxed);
         true
     }
