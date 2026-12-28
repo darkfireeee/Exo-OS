@@ -5,9 +5,10 @@
 //!
 //! Some pieces of work were made for several processors at once ([`share`]). They are together in
 //! the kernel, but never with one that wants it alone. So each of them only has to get on with the
-//! others of the list: `arch/x86_64/together.rs`, `syscall/together`. Before it sleeps, it goes on
-//! alone ([`be_alone`]): a change of task, a tick of the clock or a request to forget addresses never
-//! happens otherwise, which [`must_be_alone`] checks.
+//! others of the list: `arch/x86_64/together.rs`, `syscall/together`, the copy of the memory of a program
+//! by `fork` and its release at the end ([`with_others`]). Before it sleeps, it goes on
+//! alone ([`be_alone`]): a change of task or a request to forget addresses never happens otherwise, which
+//! [`must_be_alone`] checks. A tick of the clock only comes in if it has something to do there (`scheduler/timer/tick.rs`).
 //!
 //! - It belongs to a processor, not to a task. It is taken on the way in, from user mode or from
 //!   `hlt`, and given back on the way out. A switch between two tasks keeps it.
@@ -77,6 +78,11 @@ impl Door {
         self.served.fetch_add(1, Ordering::Release);
     }
 
+    /// The one that is alone lets those that share come in, and is one of them from now on.
+    fn go_on_shared(&self) {
+        self.sharing.store(self.served.load(Ordering::Relaxed).wrapping_add(1), Ordering::Release);
+    }
+
     /// Asked by one that is alone inside.
     fn has_others(&self) -> bool {
         self.next.load(Ordering::Relaxed) != self.served.load(Ordering::Relaxed).wrapping_add(1)
@@ -117,9 +123,27 @@ pub fn is_sharing(cpu: u32) -> bool {
 }
 
 /// True if the calling processor shares the kernel with others.
+#[cfg(not(test))]
 #[inline]
 pub fn shares_now() -> bool {
     is_used() && is_sharing(percpu::current_cpu_id())
+}
+
+#[cfg(test)]
+std::thread_local!(static SHARES_IN_TEST: core::cell::Cell<bool> = const { core::cell::Cell::new(false) });
+
+#[cfg(test)]
+pub fn shares_now() -> bool {
+    SHARES_IN_TEST.get()
+}
+
+/// Runs `work` as a processor that shares the kernel does.
+#[cfg(test)]
+pub fn as_one_that_shares<T>(work: impl FnOnce() -> T) -> T {
+    SHARES_IN_TEST.set(true);
+    let result = work();
+    SHARES_IN_TEST.set(false);
+    result
 }
 
 /// A processor that keeps the others out.
@@ -196,10 +220,30 @@ fn stop_sharing() {
 ///
 /// Others may have done anything meanwhile: what the caller was about to wait for may be there already.
 pub fn be_alone() {
+    #[cfg(test)]
+    SHARES_IN_TEST.set(false);
     if shares_now() {
         stop_sharing();
         kernel_lock_enter();
     }
+}
+
+/// Does a piece of work with the others that share the kernel, for one that is alone: work that is on the list above. It is
+/// alone again afterwards.
+///
+/// To be called only where another task could run: the others may have done anything meanwhile.
+pub fn with_others<T>(work: impl FnOnce() -> T) -> T {
+    let me = percpu::current_cpu_id();
+    if !is_used() || owner() != Some(me) {
+        return work();
+    }
+    let _interrupts_off = crate::arch::x86_64::irqs_off();
+    SHARES[me as usize].0.store(true, Ordering::Release);
+    OWNER.store(NOBODY, Ordering::Release);
+    DOOR.go_on_shared();
+    let result = work();
+    be_alone();
+    result
 }
 
 /// Enters the kernel alone. Returns true if [`kernel_lock_leave`] must be called on the way out, and
@@ -280,6 +324,8 @@ mod tests {
         struct Numbers(core::cell::UnsafeCell<(u64, u64)>);
         // SAFETY: what this test checks.
         unsafe impl Sync for Numbers {}
+        /// Some go on with the others: they only read from then on.
+        const LET_IN: u32 = 5;
         const TURNS: u32 = 20_000;
         // The numbers of the tickets start again from zero on the way.
         let start = u32::MAX - 3 * TURNS;
@@ -301,7 +347,17 @@ mod tests {
                                 (*numbers).1 += 1;
                             }
                             assert_eq!(inside.load(Ordering::Relaxed), 0, "somebody else has come");
-                            door.leave_alone();
+                            if turn % LET_IN == 0 {
+                                inside.fetch_add(1, Ordering::Relaxed);
+                                door.go_on_shared();
+                                // SAFETY: as below.
+                                let (a, b) = unsafe { *numbers };
+                                assert_eq!(a, b);
+                                inside.fetch_sub(1, Ordering::Relaxed);
+                                door.leave_shared();
+                            } else {
+                                door.leave_alone();
+                            }
                         } else {
                             door.enter_shared(wait, || {
                                 inside.fetch_add(1, Ordering::Relaxed);
@@ -317,6 +373,30 @@ mod tests {
             }
         });
         assert_eq!(numbers.0.into_inner(), (u64::from(TURNS), u64::from(TURNS)));
+    }
+
+    /// One that was alone lets the others in for a while. Nobody who wants to be alone comes in before it has left.
+    #[test]
+    fn one_alone_goes_on_with_the_others() {
+        let door = Door::new();
+        let is_there = |counter: &AtomicU32, ticket| assert_eq!(counter.load(Ordering::Relaxed), ticket, "it would wait");
+        let must_wait = |counter: &AtomicU32, ticket| assert_ne!(counter.load(Ordering::Relaxed), ticket, "it would come in");
+        door.enter_alone(is_there);
+        door.go_on_shared();
+        door.enter_shared(is_there, || {});
+        let last = core::cell::Cell::new(0);
+        door.enter_alone(|counter, ticket| {
+            must_wait(counter, ticket);
+            last.set(ticket);
+        });
+        door.leave_shared();
+        assert_ne!(door.served.load(Ordering::Relaxed), last.get());
+        door.leave_shared();
+        assert_eq!(door.served.load(Ordering::Relaxed), last.get());
+        door.leave_alone();
+        door.enter_shared(is_there, || {});
+        door.leave_shared();
+        door.enter_alone(is_there);
     }
 
     #[test]
