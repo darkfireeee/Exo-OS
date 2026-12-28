@@ -111,6 +111,8 @@ unsafe fn ata_read_sectors(lba: u32, count: u8, buf: &mut [u8]) -> Result<(), ()
     let mut s = 0u8;
     while s < count {
         wait_drq()?;
+        // The processor carries each word itself: a long transfer is not one that is stuck.
+        crate::exophoenix::stall_watch::still_working();
         let mut w = 0;
         while w < ATA_SECTOR / 2 {
             let word = inw(ATA_IO + REG_DATA);
@@ -133,6 +135,8 @@ unsafe fn ata_write_sectors(lba: u32, count: u8, buf: &[u8]) -> Result<(), ()> {
     let mut s = 0u8;
     while s < count {
         wait_drq()?;
+        // The processor carries each word itself: a long transfer is not one that is stuck.
+        crate::exophoenix::stall_watch::still_working();
         let mut w = 0;
         while w < ATA_SECTOR / 2 {
             let word = (buf[off] as u16) | ((buf[off + 1] as u16) << 8);
