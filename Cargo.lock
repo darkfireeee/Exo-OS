@@ -742,6 +742,7 @@ dependencies = [
  "exo-verity",
  "exo-virtio-blk",
  "exo-wire",
+ "exofs-mkroot",
  "log",
  "multiboot2",
  "pci_types",

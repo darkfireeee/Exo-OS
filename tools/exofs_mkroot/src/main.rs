@@ -1,7 +1,6 @@
 mod disk;
 mod encryption;
 mod options;
-mod store;
 #[cfg(test)]
 mod tests;
 mod tree;
@@ -11,6 +10,7 @@ use std::fs::{self, File};
 use std::path::Path;
 use disk::{DEVICE_BLOCK_SIZE, blake3_hash, write_superblocks};
 use encryption::{encrypt_image, new_volume_key, random_bytes};
+use exofs_mkroot::store;
 use options::{MIN_DISK_SIZE, parse_args};
 use tree::{PayloadBlob, build_payload_blobs, collect_files};
 

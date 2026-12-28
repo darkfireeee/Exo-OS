@@ -223,10 +223,6 @@ fn contents_of_every_size_come_back() {
     assert_eq!(nobody, Ok(false));
 }
 
-/// What `exofs-mkroot` writes.
-#[path = "../../../../../tools/exofs_mkroot/src/store.rs"]
-mod new_image;
-
 #[test]
 fn a_disk_made_by_the_tool_is_ready() {
     let content = |number: u64, size: usize| -> Vec<u8> { (0..size).map(|i| (i / 11 + number as usize * 7) as u8).collect() };
@@ -237,7 +233,7 @@ fn a_disk_made_by_the_tool_is_ready() {
         let model = Model { files: (0..).zip(sizes).map(|(number, &size)| (number, content(number, size))).collect(), ..Model::default() };
         let mut image = std::io::Cursor::new(alloc::vec![0xA5; blocks * BLOCK]);
         let contents: Vec<_> = model.files.iter().map(|(number, content)| (blob(*number).0, &content[..])).collect();
-        new_image::write_store(&mut image, blocks as u64, [3, 4], &contents).unwrap();
+        exofs_mkroot::store::write_store(&mut image, blocks as u64, [3, 4], &contents).unwrap();
         let disk = new_disk(blocks);
         disk.restore_storage(image.get_ref());
         let mut store = open(&disk);

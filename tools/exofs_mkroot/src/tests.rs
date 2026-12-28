@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use super::disk::{DEVICE_BLOCK_SIZE, write_superblocks};
 use super::encryption::{encrypt_image, new_volume_key};
 use super::options::InputFile;
-use super::store::sum;
+use exofs_mkroot::store::sum;
 use super::tree::{PayloadBlob, build_payload_blobs, collect_files};
 use super::*;
 

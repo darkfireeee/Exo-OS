@@ -2,8 +2,6 @@
 //! the kernel (`store/tests.rs`) reads what is written here.
 
 use std::io::{self, Error, ErrorKind, Seek, SeekFrom, Write};
-// The kernel, that has a test with this file, does not import them by itself.
-use std::vec::Vec;
 
 pub const BLOCK: usize = 4096;
 /// The smallest disk, in blocks.

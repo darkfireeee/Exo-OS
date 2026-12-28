@@ -53,6 +53,7 @@ pci_types        = { version = "0.10.1", default-features = false }
 
 [dev-dependencies]
 ed25519-dalek    = { workspace = true }
+exofs-mkroot     = { path = "../tools/exofs_mkroot" }   # the disks that it makes
 
 [build-dependencies]
 blake3 = { workspace = true }
