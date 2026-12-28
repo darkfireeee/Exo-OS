@@ -8,6 +8,10 @@ port 0xE9 log, shell round-trips typed through QMP, and vCPU registers read over
 Cases:
   control   no fault: proves the harness and the shell round-trip work
   switch    voluntary `admin switch` (SYS_PHOENIX_FORCE): positive control of the cycle
+  switch-cut  a fault in the middle of a switch, while the other processors are stopped: they go on, and the next
+            switch works
+  switch-deaf  a processor loops with its interrupts off when a switch asks everybody to stop: the switch is made, and
+            no processor is lost
   ud2       one vCPU is diverted, inside a system call, to an existing `ud2` of the kernel .text
   pf        one vCPU is diverted, inside a system call, to an unmapped kernel address (#PF)
   deadlock  one vCPU is parked in Ring 0 on a `jmp $` with IF=0; needs --smp 2 or more, and
@@ -37,7 +41,6 @@ Usage (after `make iso-release`, default profile `pure`; needs qemu-system-x86, 
 from __future__ import annotations
 
 import argparse
-import json
 from pathlib import Path
 import re
 import shutil
@@ -45,16 +48,17 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
-from guest import answer, monitor, slide_of
+from guest import answer, ask, monitor, slide_of
 
 KEYS = {
     "\n": ["ret"], " ": ["spc"], "/": ["slash"], ".": ["dot"], "-": ["minus"],
     "_": ["shift", "minus"],
 }
 ANSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]")
-CASES = ("control", "switch", "ud2", "pf", "deadlock", "deadlock-lock", "loop", "loop-lock", "text", "mirror", "panic", "server", "lock", "irq", "counters", "heal", "heal-cold", "uptr")
+CASES = ("control", "switch", "switch-cut", "switch-deaf", "ud2", "pf", "deadlock", "deadlock-lock", "loop", "loop-lock", "text", "mirror", "panic", "server", "lock", "irq", "counters", "heal", "heal-cold", "uptr")
 
 
 class HarnessError(RuntimeError):
@@ -251,9 +255,7 @@ class Guest:
         self._qmp("qmp_capabilities")
 
     def _qmp(self, command: str, arguments: dict | None = None) -> None:
-        req = {"execute": command} | ({"arguments": arguments} if arguments else {})
-        self.qmp.sendall((json.dumps(req) + "\r\n").encode())
-        self.qmp.recv(65536)
+        ask(self.qmp, command, arguments)
 
     def log(self) -> bytes:
         return ANSI.sub(b"", self.e9.read_bytes()) if self.e9.exists() else b""
@@ -358,6 +360,51 @@ def voluntary_switch(guest: Guest) -> None:
             break
     if b"switch completed" not in said:
         raise HarnessError("voluntary switch did not complete")
+
+
+def disturb_a_switch(case: str, guest: Guest, gdb: Gdb, sym: Symbols, entry: int, say) -> None:
+    """`switch-cut`: sends the processor that makes a switch to an unmapped address, once the others are stopped. `switch-deaf`:
+    another one, that had nothing to do, loops with its interrupts off when the switch begins."""
+    said: list[str] = []
+
+    def switch() -> None:
+        try:
+            voluntary_switch(guest)
+        except HarnessError as error:
+            said.append(str(error))
+
+    gdb.stop()
+    gdb.hbreak(entry, True)
+    gdb.cont()
+    typing = threading.Thread(target=switch)
+    typing.start()
+    tid = re.search(r"thread:([0-9a-f]+)", gdb.wait_stop(60)).group(1)
+    gdb.hbreak(entry, False)
+    say(f"vCPU{int(tid, 16) - 1} stopped in a switch, at {sym.at(gdb.regs(tid)['rip'])}")
+    if case == "switch-cut":
+        say("rip -> 0xffffdead00000000")
+        gdb.set_reg(tid, 16, 0xFFFF_DEAD_0000_0000)
+    else:
+        # The first processor if it can be: the machine depends on it more than on the others.
+        others = {other: gdb.regs(other) for other in gdb.threads() if other != tid}
+        deaf = min((other for other, regs in others.items() if not regs["cs"] & 3), key=lambda other: int(other, 16), default=None)
+        if deaf is None:
+            raise HarnessError("all processors run programs")
+        loop = find_self_jump(gdb, sym)
+        say(f"vCPU{int(deaf, 16) - 1}, at {sym.at(others[deaf]['rip'])}: IF=0, rip -> {loop:#x} (`jmp $`)")
+        gdb.set_reg(deaf, 17, others[deaf]["eflags"] & ~0x200, 4)
+        gdb.set_reg(deaf, 16, loop)
+    gdb.cont()
+    typing.join()
+    say(f"this switch: {said[0] if said else 'completed'}")
+    if (case == "switch-cut") != bool(said):
+        raise HarnessError("not what was expected of this switch")
+    time.sleep(2)
+    # One that was started again and that nobody has told what to do has no interrupt table of the kernel.
+    tables = re.findall(r"IDT= *([0-9a-f]+)", monitor(guest.qmp, "info registers -a"))
+    say(f"interrupt tables: {', '.join(tables)}")
+    if len(set(tables)) != 1:
+        raise HarnessError("a processor is lost")
 
 
 def current_task(gdb: Gdb, sym: Symbols, cpu: int) -> tuple[int, int]:
@@ -477,6 +524,10 @@ def inject(case: str, guest: Guest, gdb: Gdb, sym: Symbols, target: str, server:
     """Injects the fault. Returns False when corrupted .text was left unrepaired."""
     entry = sym.find(target)
     say(f"injection point: {target} = {entry:#x}")
+    if case in ("switch-cut", "switch-deaf"):
+        disturb_a_switch(case, guest, gdb, sym, entry, say)
+        voluntary_switch(guest)
+        return True
     if case == "heal":
         voluntary_switch(guest)
     gdb.stop()
@@ -594,7 +645,8 @@ def main() -> int:
         "server": "syscall_rust_handler", "lock": "OpenFileTable>::close_on_exec",
         "deadlock-lock": "OpenFileTable>::close_on_exec",
         "loop-lock": "OpenFileTable>::close_on_exec",
-        "irq": "rest_of_tick", "counters": "syscall_rust_handler", "uptr": "syscall_rust_handler",
+        "switch-cut": "switch::give_back_the_machine",
+        "switch-deaf": "exoledger::exo_ledger_append_p0", "irq": "rest_of_tick", "counters": "syscall_rust_handler", "uptr": "syscall_rust_handler",
     }.get(args.case, "sys_uname")
 
     lines: list[str] = []

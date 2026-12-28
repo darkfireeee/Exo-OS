@@ -33,7 +33,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from compare_with_linux import PROCESSOR, build, initrd
-from guest import ANSI, KEYS, REPO, host_tool, monitor
+from guest import ANSI, KEYS, REPO, ask, host_tool, monitor
 
 KINDS = ("stop", "register", "code", "data")
 WITNESSES = ("clock", "memory", "files", "pipes", "programs", "sockets", "folders")
@@ -139,8 +139,7 @@ class System:
         self.qmp.connect(str(qmp))
         self.qmp.settimeout(120)
         self.qmp.recv(65536)
-        self.qmp.sendall(b'{"execute": "qmp_capabilities"}\r\n')
-        self.qmp.recv(65536)
+        ask(self.qmp, "qmp_capabilities")
         self.gdb_path = gdb
         self.start = 0
 
@@ -170,8 +169,7 @@ class System:
     def type(self, text: str) -> None:
         for letter in text:
             keys = [{"type": "qcode", "data": key} for key in KEYS.get(letter, [letter])]
-            self.qmp.sendall((json.dumps({"execute": "send-key", "arguments": {"keys": keys, "hold-time": 30}}) + "\r\n").encode())
-            self.qmp.recv(65536)
+            ask(self.qmp, "send-key", {"keys": keys, "hold-time": 30})
             time.sleep(0.15)
 
     def begin(self) -> None:

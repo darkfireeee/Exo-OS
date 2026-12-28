@@ -42,7 +42,7 @@ RELEASE_KERNEL = REPO / "target/x86_64-unknown-none/release/exo-os-kernel"
 # ExoPhoenix fault injection on the unmodified image: (case, CPUs, seconds observed, ends well).
 # `False`: the machine cannot go on and must stop by itself, saying why.
 PHOENIX = [
-    ("switch", 4, 3, True), ("ud2", 1, 3, True), ("ud2", 4, 3, True), ("pf", 4, 3, True),
+    ("switch", 4, 3, True), ("switch-cut", 4, 3, True), ("switch-deaf", 4, 3, True), ("ud2", 1, 3, True), ("ud2", 4, 3, True), ("pf", 4, 3, True),
     ("panic", 4, 3, True), ("server", 4, 12, True), ("text", 4, 3, True), ("uptr", 4, 3, True),
     ("counters", 4, 2, True), ("heal", 4, 2, True), ("heal-cold", 4, 2, True),
     ("deadlock", 2, 16, True), ("loop", 1, 16, True),
