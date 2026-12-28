@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use super::stories::{now_ns, secret_of, size_of_file, wake_the_shield};
+use crate::fs::exofs::cache::BLOB_CACHE;
 use crate::fs::exofs::core::types::BlobId;
 use crate::fs::exofs::syscall::object_fd::OBJECT_TABLE;
 use crate::scheduler::sync::spinlock::SpinLock;
@@ -27,6 +28,8 @@ struct Waiting {
     path: [u8; PATH],
     is_closed: bool,
     is_given: bool,
+    /// The content that was given last: see `BlobCache::version`.
+    given: Option<u64>,
     /// The administrator says that it is not what it looks like.
     is_forgiven: bool,
 }
@@ -83,7 +86,7 @@ fn add(path: &[u8], blob: &BlobId, pid: u32, is_closed: bool, is_forgiven: bool)
         return false;
     }
     let number = NEXT.fetch_add(1, Ordering::Relaxed);
-    waiting.push(Waiting { number, blob: *blob, pid, path: shortened(path), is_closed, is_given: false, is_forgiven });
+    waiting.push(Waiting { number, blob: *blob, pid, path: shortened(path), is_closed, is_given: false, given: None, is_forgiven });
     true
 }
 
@@ -97,9 +100,17 @@ pub fn written(path: &[u8], blob: &BlobId, pid: u32) {
     }
 }
 
+/// One of those that could write in it has left.
+///
+/// As long as others can, the same content is not read twice: each child of a program closes all its files when it ends. The
+/// last one always counts: something may have come through the memory.
 pub fn closed(blob: &BlobId) {
+    let is_the_last = !is_being_written(blob);
+    let now = BLOB_CACHE.version(blob);
     if let Some(file) = WAITING.lock().iter_mut().find(|file| file.blob == *blob) {
-        (file.is_closed, file.is_given) = (true, false);
+        if is_the_last || now.is_none() || file.given != now {
+            (file.is_closed, file.is_given) = (true, false);
+        }
     }
 }
 
@@ -193,7 +204,8 @@ pub struct Offered {
 pub fn next() -> Option<Offered> {
     let mut waiting = WAITING.lock();
     let file = waiting.iter_mut().find(|file| file.is_closed && !file.is_given)?;
-    file.is_given = true;
+    // Taken before it is read: what changes meanwhile is something else.
+    (file.is_given, file.given) = (true, BLOB_CACHE.version(&file.blob));
     let (number, pid, path, blob, is_forgiven) = (file.number, file.pid, file.path, file.blob, file.is_forgiven.into());
     drop(waiting);
     Some(Offered { number, pid, is_forgiven, size: (size_of_file(&blob).unwrap_or(0) as u64).min(LARGEST), path })
@@ -301,6 +313,39 @@ mod tests {
         assert!(judged(bad.number, true) && rights::is_in_quarantine(&file) && !is_clean(&file));
         assert!(OBJECT_TABLE.close(third));
         assert_eq!(may_start(b"/home/a", &file, 70), Known::Refused);
+    }
+
+    /// A program that writes a file starts others again and again, and each of them has the file open until it ends.
+    #[test]
+    fn the_same_content_is_not_read_for_each_child() {
+        use crate::fs::exofs::syscall::object_fd::open_flags::O_RDWR;
+        let _guard = started();
+        let file = blob(7002);
+        BLOB_CACHE.insert_dirty(file, b"first".to_vec()).expect("insert");
+        written(b"/home/a", &file, 70);
+        let parent = OBJECT_TABLE.open(file, O_RDWR, 0, 0, 0).expect("open");
+        let child_ends = || {
+            let child = OBJECT_TABLE.open(file, O_RDWR, 0, 0, 0).expect("open");
+            assert!(OBJECT_TABLE.close(child));
+            closed(&file);
+            next()
+        };
+        let first = child_ends().expect("nobody has read it");
+        // While it is read, and after.
+        assert_eq!(child_ends(), None);
+        assert!(judged(first.number, false));
+        assert_eq!(child_ends(), None);
+        BLOB_CACHE.write_at(file, 0, b"other").expect("write");
+        let second = child_ends().expect("it has changed");
+        // Changed after it was given: it is read once more, even if the answer comes first.
+        BLOB_CACHE.write_at(file, 0, b"third").expect("write");
+        assert!(judged(second.number, false));
+        let third = child_ends().expect("it has changed again");
+        assert!(judged(third.number, false) && !is_clean(&file));
+        assert!(OBJECT_TABLE.close(parent));
+        closed(&file);
+        assert!(judged(next().expect("the last one has left").number, false) && is_clean(&file));
+        BLOB_CACHE.invalidate(&file);
     }
 
     #[test]
