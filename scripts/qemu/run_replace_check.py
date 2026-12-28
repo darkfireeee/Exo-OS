@@ -5,7 +5,7 @@ The processor is sent again and again to the address 0 while it runs the kernel,
 nothing can be done for this kernel any more, and its untouched copy takes its place. Then:
 
   - a file that was on the disk is there, new programs run, and all the processors work;
-  - it works from any processor, and several times;
+  - it works from any processor, and several times, even with an interrupt that nothing holds back (NMI) still to come;
   - a copy that is damaged is not used: the machine starts again as a whole, and says why;
   - nothing can write in the copy, by any address that the kernel has.
 
@@ -39,30 +39,44 @@ class Bench:
         self.failed += not ok
         print(f"{'PASS' if ok else 'FAIL'}  {name}{'' if ok else f': {str(detail)[-900:]}'}", flush=True)
 
+    def address(self, name: str) -> int:
+        return next(at for symbol, at in symbols(self.args.kernel).items() if symbol.endswith(name))
+
     def machine(self, name: str, smp: int) -> tuple[Machine, Path]:
         disk, gdb = self.work / f"{name}.img", self.work / f"{name}.gdb"
         shutil.copyfile(self.args.disk, disk)
         return Machine(self.args.iso, disk, smp=smp, extra=("-gdb", f"unix:{gdb},server=on,wait=off")), gdb
 
-    def break_down(self, vm: Machine, gdb: Gdb, cpu: int, end: str) -> bool:
-        """Faults on this processor, one after the other, until the kernel says `end`."""
+    def break_down(self, vm: Machine, gdb: Gdb, cpu: int, end: str, late: int | None = None) -> bool:
+        """Faults on this processor, one after the other, until the kernel says `end`. Once the first processor is at `late`, that
+        it gets to in an NMI, another NMI comes for everybody."""
         start = len(vm.log())
+        if late:
+            gdb.stop()
+            gdb.ask(f"Z1,{late:x},1")
+            gdb.go_on()
         try:
             for _ in range(MOST_FAULTS):
                 gdb.stop()
                 has_given_up = HOPELESS in vm.log()[start:]
+                if late:
+                    gdb.look_at(0)
+                    if gdb.registers()[RIP] == late:
+                        vm.monitor("nmi")
+                        gdb.ask(f"z1,{late:x},1")
+                        late = None
                 if not has_given_up:
                     gdb.look_at(cpu)
                     if not gdb.registers()[CS] & 3:
                         gdb.set_register(RIP, 0)
                 gdb.go_on()
-                if has_given_up:
+                if has_given_up and not late:
                     break
                 time.sleep(0.005)
         except OSError:
             # The machine starts again as a whole: the emulator stops there.
             pass
-        return vm.wait(end.encode(), 10, start)
+        return not late and vm.wait(end.encode(), 10, start)
 
     def replaced(self) -> None:
         vm, path = self.machine("replaced", 2)
@@ -78,7 +92,9 @@ class Bench:
                 places.append(slide_of(vm.monitor("info registers"), self.args.kernel))
                 gdb.go_on()
                 start = len(vm.log())
-                self.check(f"turn {turn}: the kernel gives its place, from the processor {cpu}", self.break_down(vm, gdb, cpu, REPLACED), vm.log()[-900:])
+                late = places[-1] + self.address("ipi::stop_the_others") if turn == 2 else None
+                what = f"from the processor {cpu}{', with an NMI to come' if late else ''}"
+                self.check(f"turn {turn}: the kernel gives its place, {what}", self.break_down(vm, gdb, cpu, REPLACED, late), vm.log()[-900:])
                 is_back = vm.wait(b"service graph booted", 180, start)
                 after = vm.log()[start:].decode("utf-8", "replace")
                 self.check(f"turn {turn}: the servers are back", is_back, after)
@@ -94,7 +110,7 @@ class Bench:
                     print(f"      the new kernel runs {took[1]} ms after the fault, in this emulator")
             self.check("each kernel is somewhere else", len(set(places)) == len(places), places)
             gdb.stop()
-            image = next(at for name, at in symbols(self.args.kernel).items() if name.endswith("spare::SPARE"))
+            image = self.address("spare::SPARE")
             tables = vm.monitor("info tlb")
             start = image + self.offset_of_the_image()
             bad = rewritable(tables, start, start + 4 * 1024 * 1024)
@@ -112,7 +128,7 @@ class Bench:
             gdb = Gdb(path)
             gdb.ask("?")
             slide = slide_of(vm.monitor("info registers"), self.args.kernel)
-            image = next(at for name, at in symbols(self.args.kernel).items() if name.endswith("spare::SPARE"))
+            image = self.address("spare::SPARE")
             self.check("one bit changes in the copy", gdb.flip(slide + image + self.offset_of_the_image() + 123_456, 3))
             gdb.go_on()
             self.check("a damaged copy is not used: the machine starts again as a whole", self.break_down(vm, gdb, 0, AGAIN), vm.log()[-900:])
