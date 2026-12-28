@@ -144,8 +144,14 @@ fn ends(blob: &BlobId, offset: usize, count: usize) -> [Part<'_>; 2] {
     [(blob, offset, 1), (blob, offset.saturating_add(count), 1)]
 }
 
+/// The last look before a content changes: a former version never does, whoever has let this come so far.
+fn check_is_now(blob: &BlobId) -> ExofsResult<()> {
+    if store::point_of(blob).is_some() { Err(ExofsError::PermissionDenied) } else { Ok(()) }
+}
+
 /// Changes part of a blob, which is created if it does not exist.
 pub(crate) fn write_at(blob: BlobId, offset: usize, bytes: &[u8]) -> ExofsResult<usize> {
+    check_is_now(&blob)?;
     load_or_create(blob)?;
     with_pages(&ends(&blob, offset, bytes.len()), None, || BLOB_CACHE.write_at(blob, offset, bytes))
 }
@@ -153,6 +159,7 @@ pub(crate) fn write_at(blob: BlobId, offset: usize, bytes: &[u8]) -> ExofsResult
 /// Adds `bytes` at the end of a blob, and returns where they are. The end is read and the bytes are put in one step of
 /// the cache: of two programs that add at once, the second one finds the other end.
 pub(crate) fn append(blob: BlobId, bytes: &[u8]) -> ExofsResult<usize> {
+    check_is_now(&blob)?;
     loop {
         load_or_create(blob)?;
         let start = BLOB_CACHE.len(&blob).unwrap_or(0);
@@ -165,6 +172,7 @@ pub(crate) fn append(blob: BlobId, bytes: &[u8]) -> ExofsResult<usize> {
 
 /// Changes the size of a blob, which is created if it does not exist.
 pub(crate) fn resize(blob: BlobId, size: usize) -> ExofsResult<()> {
+    check_is_now(&blob)?;
     load_or_create(blob)?;
     with_pages(&[(&blob, size, 1)], None, || BLOB_CACHE.resize(blob, size))
 }
@@ -187,8 +195,15 @@ pub(crate) fn has_much_room(blob: &BlobId, offset: usize, size: usize) -> bool {
     is_there && blocks(size) + 2 + unsaved.blocks <= room.free
 }
 
+/// A size larger than the disk is refused, even if most of it would be zeros, that take no room.
+fn check_size(blob: BlobId, size: usize) -> ExofsResult<()> {
+    let most = store::mounted()?.filter(|_| !blob.is_volatile()).map_or(BLOB_CACHE.max_bytes(), |store| store.room().total * BLOCK as u64);
+    if size as u64 <= most { Ok(()) } else { Err(ExofsError::NoSpace) }
+}
+
 /// Runs `change`, that writes `size` bytes in a blob, if there is room for it.
 fn with_room<T>(blob: BlobId, offset: usize, size: usize, mut change: impl FnMut() -> ExofsResult<T>) -> ExofsResult<T> {
+    check_size(blob, offset.saturating_add(size))?;
     let mut attempt = || if has_much_room(&blob, offset, size) { change() } else { Err(ExofsError::NoSpace) };
     match attempt() {
         Err(ExofsError::NoSpace) if !blob.is_volatile() && store::mounted()?.is_some() => {
@@ -206,12 +221,9 @@ pub(crate) fn write(blob: BlobId, offset: usize, bytes: &[u8]) -> ExofsResult<us
     with_room(blob, offset, bytes.len(), || write_at(blob, offset, bytes))
 }
 
-/// [`resize`], for a program. What is added is zeros, that take no room: a size larger than the disk is refused all the same.
+/// [`resize`], for a program.
 pub(crate) fn set_size(blob: BlobId, size: usize) -> ExofsResult<()> {
-    let most = store::mounted()?.map_or(BLOB_CACHE.max_bytes(), |store| store.room().total * BLOCK as u64);
-    if size as u64 > most {
-        return Err(ExofsError::NoSpace);
-    }
+    check_size(blob, size)?;
     resize(blob, size)
 }
 

@@ -11,9 +11,9 @@ use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
 use crate::fs::exofs::core::{BlobId, ExofsError};
 use crate::fs::exofs::syscall::saving::save_changes;
 use crate::fs::exofs::store;
-use crate::syscall::fs_bridge::{fs_sync, fs_truncate, fs_unlink, FsBridgeError};
+use crate::syscall::fs_bridge::{fs_close, fs_fallocate, fs_ftruncate, fs_lseek, fs_pwrite64, fs_sync, fs_truncate, fs_unlink, fs_write, FsBridgeError};
 use super::support::{
-    BS, PID, blob_of, bytes, commit, fill_disk, free_blocks, mkdir, names, read, start,
+    BS, PID, blob_of, bytes, commit, fill_disk, free_blocks, mkdir, names, open_rw, read, start,
     try_to_write, write_file, write_unasked,
 };
 
@@ -39,6 +39,33 @@ fn a_file_too_big_for_the_disk_does_not_stop_the_others() {
     // The file that did not fit is listed, empty, and can be removed.
     assert_eq!(read("/d/huge"), Some(Vec::new()));
     fs_unlink(b"/d/huge", PID).expect("remove the empty file");
+    teardown();
+}
+
+/// One byte written far after the end of a file, further than the whole disk: the disk must still be good at the next start.
+#[test]
+fn a_byte_beyond_the_size_of_the_disk_does_not_spoil_it() {
+    start();
+    write_file("/good", &bytes(1, 100));
+    write_file("/far", b"x");
+    commit();
+    let blocks = store::mounted().unwrap().expect("a disk").room().total;
+    let byte = [7u8];
+    let mut refused = 0;
+    for at in [blocks * BS as u64 - 1, blocks * BS as u64, blocks * BS as u64 + 5, 1 << 40, 1 << 52, i64::MAX as u64 - 1, i64::MAX as u64] {
+        let fd = open_rw("/far");
+        refused += u32::from(fs_pwrite64(fd, byte.as_ptr() as u64, 1, at, PID).is_err());
+        refused += u32::from(fs_lseek(fd, at as i64, 0, PID).is_err() || fs_write(fd, byte.as_ptr() as u64, 1, PID).is_err());
+        refused += u32::from(fs_ftruncate(fd, at + 1, PID).is_err());
+        refused += u32::from(fs_fallocate(fd, 0, at, 1, PID).is_err());
+        fs_close(fd, PID).expect("close");
+        save_changes().expect("save");
+        assert_store_accounting();
+        simulate_reboot();
+        assert_eq!(read("/good"), Some(bytes(1, 100)), "{at:#x}");
+        assert!(store::mounted().is_ok(), "{at:#x}");
+    }
+    assert_eq!(refused, 6 * 4);
     teardown();
 }
 
