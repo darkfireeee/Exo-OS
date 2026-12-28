@@ -173,9 +173,9 @@ class System:
             time.sleep(3)
             self.type("/bin/witness run /root\n")
         self._until(lambda: len(self.looks(0)) >= 3, 400, "the programs do not work")
-        wrong = [look[0] for look in self.looks(0)[-1:] if not is_well(look)]
-        if wrong:
-            raise OSError(f"before any fault: {wrong}")
+        last = self.looks(0)[-1]
+        if not is_well(last):
+            raise OSError(f"before any fault: {last[0]}")
         self.monitor("stop")
         self.monitor("savevm base")
         self.gdb = Gdb(self.gdb_path)
@@ -197,7 +197,7 @@ class System:
 
 
 def is_well(look: re.Match) -> bool:
-    return look[2] == "1" * len(WITNESSES) and look[7] == look[8] == look[9] == "0"
+    return look[2] == "1" * len(WITNESSES) and look[7] == look[8] == look[9] == "0" and not any(numbers(look[3]) + numbers(look[4]))
 
 
 def in_the_kernel(gdb: Gdb, rng: random.Random, processors: int) -> list[int]:
@@ -246,7 +246,7 @@ def numbers(text: str) -> list[int]:
     return [int(number) for number in text.split(",")]
 
 
-def judge(system: System, before: re.Match) -> dict:
+def judge(system: System) -> dict:
     """Waits for what the programs say, and sums it up."""
     args = system.args
     end, asked = time.time() + args.wait, False
@@ -271,8 +271,8 @@ def judge(system: System, before: re.Match) -> dict:
     if len(looks) < 2 or DEAD.search(text):
         return result | {"end": "machine lost"}
     last = looks[-1]
-    then, now = ([numbers(look[i]) for i in (3, 4)] for look in (before, last))
-    refused, wrong = ([b - a for a, b in zip(old, new)] for old, new in zip(then, now))
+    # Both were zero before the fault (`is_well`).
+    refused, wrong = numbers(last[3]), numbers(last[4])
     result |= {"gap": max(int(look[6]) for look in looks) / 1000, "line": last[0], "works": last[2]}
     if any(wrong) or any(int(look[i]) == -1000 for look in looks for i in (7, 8)):
         return result | {"end": "something wrong"}
@@ -300,10 +300,9 @@ def campaign(args, number: int, count: int, work: Path, program: Path, disk: Pat
             what = damage(system.gdb, kind, registers, rng)
             if not what:
                 continue
-            looks = system.looks(0)
             system.start = system.console.stat().st_size
             system.gdb.go_on()
-            result = judge(system, looks[-1])
+            result = judge(system)
             system.gdb.stop()
         except OSError as error:
             print(f"machine {number}: {error}", file=sys.stderr, flush=True)

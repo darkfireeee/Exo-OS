@@ -165,18 +165,23 @@ static void folders(void) {
     round++;
     u64 stat[18];
     NEEDS(S2(MKDIR, folder_, 0755));
-    int is_right = S2(STAT, other_, stat) == -2;
-    i64 f = S3(OPEN, other_, 0xc1, 0600), r = f;
+    enum { NONE = -2 };
+    i64 is_there = S2(STAT, other_, stat), f = S3(OPEN, other_, 0xc1, 0600), r = f, looked = 0, unlinked = 0;
     if (f >= 0) {
         r = S3(WRITE, f, "0123456789", 1 + round % 10);
         S1(CLOSE, f);
-        is_right &= S2(STAT, other_, stat) == 0 && stat[6] == 1 + round % 10;
-        is_right &= S1(UNLINK, other_) == 0;
+        looked = S2(STAT, other_, stat);
+        unlinked = S1(UNLINK, other_);
     }
     i64 gone = S1(84, folder_);
     NEEDS(r);
+    /* That a file is not there, when it is, is an answer, and a wrong one. Any other error says that there is no answer. */
+    SAME(is_there != 0 && looked != NONE && unlinked != NONE);
+    NEEDS(is_there == NONE ? 0 : is_there);
+    NEEDS(looked);
+    NEEDS(unlinked);
     NEEDS(gone);
-    SAME(is_right);
+    SAME(f < 0 || stat[6] == 1 + round % 10);
     own->beats++;
 }
 static void (*const works[WITNESSES])(void) = {clock_, memory, files, pipes, programs, sockets, folders};
