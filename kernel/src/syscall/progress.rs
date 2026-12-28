@@ -4,7 +4,8 @@
 //! a pipe, or whether a name has already gone. A call that tells it here can be made again, or gets the right result: its
 //! program never knows.
 //!
-//! [`moved`] or [`done`] comes right after the one step that makes the change real.
+//! [`moved`] or [`done`] comes right after the one step that makes the change real, and [`changing`] before a step that is more
+//! than one instruction.
 
 use crate::arch::x86_64::syscall::SyscallFrame;
 
@@ -12,6 +13,8 @@ use crate::arch::x86_64::syscall::SyscallFrame;
 const NOT_BEGUN: u64 = u64::MAX;
 const DONE: u64 = u64::MAX - 1;
 const UNSURE: u64 = u64::MAX - 2;
+/// In the middle of the one step that makes the change real.
+const CHANGING: u64 = u64::MAX - 3;
 /// Nobody tells how far it is.
 const UNKNOWN: u64 = 0;
 
@@ -68,6 +71,15 @@ pub fn unsure() {
     }
 }
 
+/// The step that makes the change real begins here, and ends with [`done`]. In between, the call can neither be made again nor be
+/// said done.
+#[inline]
+pub fn changing() {
+    if let Some(place) = place().filter(|place| **place == 1) {
+        *place = CHANGING;
+    }
+}
+
 /// The call begins, or goes another way, that may not tell.
 #[inline]
 pub fn forget(frame: &mut SyscallFrame) {
@@ -79,7 +91,7 @@ pub fn forget(frame: &mut SyscallFrame) {
 /// `count` more bytes have changed side.
 #[inline]
 pub fn moved(count: usize) {
-    if let Some(place) = place().filter(|place| !matches!(**place, UNKNOWN | UNSURE | DONE | NOT_BEGUN)) {
+    if let Some(place) = place().filter(|place| !matches!(**place, UNKNOWN | UNSURE | CHANGING | DONE | NOT_BEGUN)) {
         *place += count as u64;
     }
 }
@@ -99,7 +111,7 @@ pub fn of(frame: &SyscallFrame) -> Far {
     }
     match frame.kept_r11 {
         UNKNOWN => Far::Unknown,
-        UNSURE => Far::Unsure,
+        UNSURE | CHANGING => Far::Unsure,
         NOT_BEGUN | 1 => Far::Nowhere,
         DONE => Far::Done,
         moved => Far::Moved(moved - 1),

@@ -386,6 +386,7 @@ impl BlobCache {
             inner.change(folder, |list| list.with_index(|index, list| index.prepare(list, changes)))?;
         }
         let mut counts = Counts::default();
+        crate::syscall::progress::changing();
         for (folder, changes) in changes {
             inner.change(folder, |list| list.change_names(changes, &mut counts))?;
         }

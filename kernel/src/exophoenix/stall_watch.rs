@@ -211,7 +211,7 @@ fn cause(kind: u64) -> &'static str {
 
 extern "C" fn stalled_entry(rip: u64, kind: u64) -> ! {
     // SAFETY: interrupts are off, and the stuck code does not come back. What it has interrupted is where it was.
-    let reason = unsafe { recovery::give_up(recovery::Fault::new(cause(kind), rip), Landing::current()) };
+    let reason = unsafe { recovery::give_up(recovery::Fault { is_stuck: true, ..recovery::Fault::new(cause(kind), rip) }, Landing::current()) };
     task_kill::report_halt(cause(kind), rip, reason);
     ipi::broadcast_ipi_panic();
     halt_cpu()

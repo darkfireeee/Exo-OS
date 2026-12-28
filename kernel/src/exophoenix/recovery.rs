@@ -45,7 +45,7 @@ use crate::process::core::registry::PROCESS_REGISTRY;
 use crate::process::core::tcb::{ProcessThread, KSTACK_SIZE};
 use crate::process::lifecycle::{create, exec, fork};
 use crate::process::signal;
-use crate::scheduler::core::task::ThreadControlBlock;
+use crate::scheduler::core::task::{CpuId, ThreadControlBlock};
 use crate::scheduler::core::{preempt, runqueue, switch};
 use crate::scheduler::sync::held;
 use crate::scheduler::timer;
@@ -86,19 +86,45 @@ struct Storm {
     count: AtomicU32,
 }
 
-static STORM: Storm = Storm { since: AtomicU64::new(0), count: AtomicU32::new(0) };
+static STORM: Storm = Storm::new();
 const STORM_MS: u64 = 2_000;
 /// So many of them in [`STORM_MS`]: only another kernel can help.
 const STORM_FAULTS: u32 = 60;
+/// Processors that were stuck, for a second each time: whatever holds them is still there.
+static STUCK: Storm = Storm::new();
+const STUCK_MS: u64 = 20_000;
+const STUCK_FAULTS: u32 = 5;
+
+/// Faults of the same instruction, whoever comes there: something that it uses is damaged, and stays so.
+static PLACE: (AtomicU64, Storm) = (AtomicU64::new(0), Storm::new());
+const PLACE_MS: u64 = 10_000;
+const PLACE_FAULTS: u32 = 10;
+
+/// Counts one more. Whether nothing can be done here any more.
+fn is_hopeless(fault: &Fault, now: u64) -> bool {
+    let period = tsc::tsc_ms_to_cycles;
+    let (place, there) = &PLACE;
+    if place.swap(fault.rip, Ordering::Relaxed) != fault.rip {
+        there.count.store(0, Ordering::Relaxed);
+    }
+    let is_a_storm = STORM.is_there(now, period(STORM_MS), STORM_FAULTS);
+    let is_always_there = !fault.is_stuck && there.is_there(now, period(PLACE_MS), PLACE_FAULTS);
+    let is_always_stuck = fault.is_stuck && STUCK.is_there(now, period(STUCK_MS), STUCK_FAULTS);
+    is_a_storm || is_always_there || is_always_stuck
+}
 
 impl Storm {
-    /// Counts one more. `true` if there are too many.
-    fn is_there(&self, now: u64, period: u64) -> bool {
+    const fn new() -> Self {
+        Self { since: AtomicU64::new(0), count: AtomicU32::new(0) }
+    }
+
+    /// Counts one more. `true` if there are more than `most` in a `period`.
+    fn is_there(&self, now: u64, period: u64, most: u32) -> bool {
         if now.wrapping_sub(self.since.load(Ordering::Relaxed)) > period {
             self.since.store(now, Ordering::Relaxed);
             self.count.store(0, Ordering::Relaxed);
         }
-        self.count.fetch_add(1, Ordering::Relaxed) >= STORM_FAULTS
+        self.count.fetch_add(1, Ordering::Relaxed) >= most
     }
 }
 
@@ -288,16 +314,18 @@ pub struct Fault {
     /// The kernel was still on the stack of the program, or on it again: between `syscall` and the first register that it stores,
     /// or after the last one that it has given back.
     pub is_outside: bool,
+    /// Nothing has failed: this work has no end.
+    pub is_stuck: bool,
 }
 
 impl Fault {
     pub fn new(cause: &'static str, rip: u64) -> Self {
-        Self { cause, rip, is_outside: false }
+        Self { cause, rip, is_outside: false, is_stuck: false }
     }
 
     /// That of an exception of the kernel.
     pub fn at(cause: &'static str, frame: &ExceptionFrame) -> Self {
-        Self { cause, rip: frame.rip, is_outside: frame.from_kernel() && frame.rsp >> 63 == 0 }
+        Self { cause, rip: frame.rip, is_outside: frame.from_kernel() && frame.rsp >> 63 == 0, is_stuck: false }
     }
 }
 
@@ -309,7 +337,7 @@ impl Fault {
 pub unsafe fn give_up(fault: Fault, landing: Option<&'static mut Landing>) -> HaltReason {
     // Before anything else, that may need them. This function never returns to one that has the former guard.
     crate::security::stack_protector::mend();
-    if STORM.is_there(tsc::read_tsc(), tsc::tsc_ms_to_cycles(STORM_MS)) {
+    if is_hopeless(&fault, tsc::read_tsc()) {
         return HaltReason::Hopeless;
     }
     let Some(repaired) = vote::repair() else { return HaltReason::CodeUnrepairable };
@@ -528,6 +556,25 @@ unsafe extern "C" fn bury(_call: *mut SyscallFrame) -> ! {
 }
 
 /// Gives each thread to `f`.
+/// When an idle processor looks at the threads again (TSC).
+static NEXT_LOOK: AtomicU64 = AtomicU64::new(0);
+const LOOK_MS: u64 = 250;
+
+/// For a processor that has nothing to do, with its interrupts off: looks after threads that everybody has forgotten
+/// (`runqueue::find_the_lost`). Now and then, one processor at a time.
+pub fn look_after_the_threads() {
+    let (now, next) = (tsc::read_tsc(), NEXT_LOOK.load(Ordering::Relaxed));
+    if now < next || NEXT_LOOK.compare_exchange(next, now + tsc::tsc_ms_to_cycles(LOOK_MS), Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    kernel_lock::kernel_lock_enter();
+    // SAFETY: alone in the kernel, without any lock.
+    if held::tracking_enabled() && unsafe { runqueue::find_the_lost(CpuId(percpu::current_cpu_id()), all_threads) } {
+        debug_write("\n[ExoPhoenix] des tâches n'étaient plus dans aucune file : remises\n".as_bytes());
+    }
+    kernel_lock::kernel_lock_leave();
+}
+
 fn all_threads(f: &mut dyn FnMut(NonNull<ThreadControlBlock>)) {
     PROCESS_REGISTRY.for_each(|pcb| {
         pcb.for_each_thread_ptr(|thread| {
@@ -653,13 +700,12 @@ mod tests {
     #[test]
     fn a_storm_of_faults_is_seen() {
         const PERIOD: u64 = 1000;
-        let new = || Storm { since: AtomicU64::new(0), count: AtomicU32::new(0) };
-        let (storm, rain) = (new(), new());
-        let first = (0..1000).find(|&at| storm.is_there(5_000 + at, PERIOD));
+        let (storm, rain) = (Storm::new(), Storm::new());
+        let first = (0..1000).find(|&at| storm.is_there(5_000 + at, PERIOD, STORM_FAULTS));
         assert_eq!(first, Some(u64::from(STORM_FAULTS)));
-        assert!(!(0..10_000).any(|i| rain.is_there(5_000 + i * PERIOD / 40, PERIOD)));
+        assert!(!(0..10_000).any(|i| rain.is_there(5_000 + i * PERIOD / 40, PERIOD, STORM_FAULTS)));
         // It ends with the period.
-        assert!(!storm.is_there(5_000 + 2 * PERIOD, PERIOD));
+        assert!(!storm.is_there(5_000 + 2 * PERIOD, PERIOD, STORM_FAULTS));
     }
 
     #[test]

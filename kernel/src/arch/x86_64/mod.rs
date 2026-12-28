@@ -102,6 +102,7 @@ pub fn run_scheduler_idle() -> ! {
         // With interrupts off, nothing can be made ready between the search and `hlt`: `sti` only
         // takes effect once `hlt` has started, so the interrupt that tells about it ends `hlt`.
         disable_interrupts();
+        crate::exophoenix::recovery::look_after_the_threads();
         let here = crate::scheduler::core::task::CpuId(smp::percpu::current_cpu_id());
         // The clock wakes this processor again and again: it leaves the kernel to the others if nobody waits anywhere.
         if someone_waits(here) {
