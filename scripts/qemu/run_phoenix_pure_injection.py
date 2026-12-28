@@ -589,7 +589,7 @@ def main() -> int:
         "server": "syscall_rust_handler", "lock": "OpenFileTable>::close_on_exec",
         "deadlock-lock": "OpenFileTable>::close_on_exec",
         "loop-lock": "OpenFileTable>::close_on_exec",
-        "irq": "scheduler_tick", "counters": "syscall_rust_handler", "uptr": "syscall_rust_handler",
+        "irq": "rest_of_tick", "counters": "syscall_rust_handler", "uptr": "syscall_rust_handler",
     }.get(args.case, "sys_uname")
 
     lines: list[str] = []

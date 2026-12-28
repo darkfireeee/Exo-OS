@@ -132,6 +132,7 @@ pub unsafe fn own_tick(cpu_id: u32, current: *const ThreadControlBlock) -> Rest 
 ///
 /// # Safety
 /// As for [`own_tick`], and the processor is alone in the kernel.
+#[inline(never)]
 pub unsafe fn rest_of_tick(cpu_id: u32, rest: Rest) {
     crate::arch::x86_64::smp::kernel_lock::must_be_alone();
     if rest.balance {
