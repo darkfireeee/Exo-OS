@@ -130,6 +130,7 @@ impl Space {
             let run = Run { start: run.start, count: run.count.min(left) };
             taken.try_reserve(1).map_err(|_| ExofsError::NoMemory).and_then(|()| self.take_these(run)).inspect_err(|_| {
                 for run in taken.drain(..) {
+                    // At worst, nobody has these blocks until the next start: the first error is the one to tell.
                     let _ = self.give(run);
                 }
             })?;

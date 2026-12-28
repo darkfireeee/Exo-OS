@@ -284,7 +284,7 @@ mod tests {
         // Three things to do, eight times: a point, another content, the end of the oldest point.
         for case in 0..3u32.pow(8) {
             let (mut past, mut now, mut seen) = (Past::default(), None::<Content>, BTreeMap::new());
-            let mut left = 0;
+            let (mut replaced, mut freed) = (0, 0);
             for step in 0..8 {
                 match case / 3u32.pow(step) % 3 {
                     0 => {
@@ -296,13 +296,14 @@ mod tests {
                         let last = past.last;
                         if let Some(old) = now.replace(content(last, u64::from(step) + 1)) {
                             let run = Run { start: old.size * 100, count: 1 };
-                            if past.sees(old.since, last) { past.put_blocks(old.since, last, run) } else { left += 1 }
+                            if past.sees(old.since, last) { past.put_blocks(old.since, last, run) } else { freed += 1 }
+                            replaced += 1;
                             past.keep_content(BLOB, last, old);
                         }
                     }
                     _ => {
                         if let Some((number, _)) = seen.pop_first() {
-                            left += past.end_point(number).len();
+                            freed += past.end_point(number).len();
                         }
                     }
                 }
@@ -316,10 +317,9 @@ mod tests {
                     }
                 }
                 if seen.is_empty() {
-                    assert_eq!((past.count, past.contents.len()), (0, 0), "case {case}, step {step}");
+                    assert_eq!((past.count, past.contents.len(), freed), (0, 0, replaced), "case {case}, step {step}");
                 }
             }
-            let _ = left;
         }
     }
 
