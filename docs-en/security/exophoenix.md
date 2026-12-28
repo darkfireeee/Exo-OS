@@ -2,7 +2,7 @@
 
 ExoPhoenix is how Exo-OS survives faults of its own kernel. The kernel keeps its state in a 64 KiB physical **Shared Status Region (SSR v7)**, freezes its other processors when it has to, checks its code and repairs it from an IOMMU-excluded **Golden RAM Mirror**, and restarts its servers in bounded time, in three recovery strata.
 
-> **One kernel, not two.** The design has a **Kernel A** that works and a **Kernel B** that watches it and takes over, and these names are still those of the memory map and of the states below. Kernel B does not run: the code that was meant for it was never called, and was removed. What is described here is done by the kernel that runs, for itself. When it cannot go on (a second fault during a recovery, code that cannot be repaired), it stops and says why. A second kernel is the next step (`PHX-05` in [`CORRECTIONS-REGISTRE.md`](../../docs/CORRECTIONS-REGISTRE.md)).
+> **One kernel works, and another one waits.** The design has a **Kernel A** that works and a **Kernel B** that watches it, and these names are still those of the memory map and of the states below. No second kernel runs beside the first: what is described here is done by the kernel that runs, for itself. When it cannot go on, an untouched copy of it takes its place and starts from its beginning ([§6](#6-the-spare-kernel-sparers)). It does not know the programs that were running: they are lost, and `init` starts the servers again.
 
 > **Clarification:** ExoPhoenix is implemented in `kernel/src/exophoenix/` and `libs/exo-phoenix-ssr/`. The logical Stratum 1 (hardware DPL 3) `servers/exo_shield/` service is a separate component (see [ExoShield](./exoshield.md)).
 >
@@ -28,7 +28,9 @@ kernel/src/exophoenix/
 ├── golden_mirror.rs    # RO Golden RAM Mirror (<= 8 MiB) & CR0.WP=0 physical self-healing
 ├── stall_watch.rs      # NMI to a processor that is stuck in the kernel
 ├── recovery.rs         # Real Ring 0 fault: give up the work under way, and go on
-├── task_kill.rs        # The end of a program that nothing else helps, and the reason of a halt
+├── vote.rs             # Three copies of the code: the two that agree repair the third
+├── spare.rs            # An untouched copy of the kernel, that takes its place when nothing else is left
+├── task_kill.rs        # The end of a program that nothing else helps, and why this kernel stops
 ├── resurrection.rs     # Controlled-test recovery landing pads (#UD) & hardware #NMI (IST_NMI)
 └── fault_inject/     # Gated by #[cfg(feature = "phoenix-fault-injection")] (excluded in pure builds)
 ```
@@ -150,28 +152,51 @@ To avoid synchronous ExoFS disk I/O and decryption on the switch hot path (under
   | `execve`, or a program whose registers were not all stored yet | the program is ended: nothing says how it could go on |
   | a program that was ending | its parent is told, what it had left to give back is lost |
 
-  A program that brings the kernel to a fault four times in a row, less than a second apart, is ended. PID 1 never is.
+  A program that brings the kernel to a fault four times in a row, less than three seconds apart, is ended. PID 1 never is.
 - **What makes this possible**
   - *Locks* (`scheduler/sync/held.rs`). Each thread has the list of its locks in its record, out of reach of a stack that overflows. A lock is written down before it is taken, and once taken it holds the address of its entry (`libs/exo-spin`, `SpinLock`): whether a thread has it can be told between any two instructions. The places in the lines of those who wait are in the same list.
   - *The way back* (`exceptions/landing.rs`). Each interrupt and each exception leaves a `Landing`: what the processor had when it came. The registers of a system call are always at the top of the stack, and say when they are complete.
   - *The queues of threads* are made again from the threads themselves (`runqueue/again.rs`), and a change of thread that was under way is undone (`switch::undo_switch`).
   - *The door of the kernel* (`kernel_lock::settle`). A processor writes down what it is about to do there, so that it can be finished for it.
-- **Damaged code** is repaired from the golden mirror before anybody runs it again. A hash for each page tells which one is right, the code or its copy; if neither is, the kernel halts. The clock of the first processor also compares one page each millisecond: damage is found within a second, even if it never brings a fault.
-- **The kernel halts**, and says why, if a second fault comes during the recovery, if a thread meets twelve of them in a row, if code cannot be repaired, and on `#CP`, `#TS`, `#DB`, `#VE` and `#MC`.
-- **Limits**: a few pages of memory may be lost each time. Data that a lock protects, other than the queues of threads, are taken as they are: a fault in the middle of a change can leave them wrong.
+  - *Which thread runs here* (`percpu.rs`). Each processor has it twice, and its queue has it as well: the majority is right. It is looked at at each entry of the kernel.
+  - *Changes of several names* (`blob_cache/undo.rs`). What a rename is about to write over is noted first. If a fault cuts it, whoever takes the lock next puts it back: the rename is done as a whole, or not at all.
+- **A program does not go on with a memory that may be wrong**: if the fault has come while its areas were changing (`mmap`, `munmap`, `mprotect`), it is ended.
+- **Damaged code** is repaired before anybody runs it again. A hash for each page tells which one is right, the code or its copies; if none is, the spare kernel takes over. The clock of the first processor also compares one page each millisecond: damage is found within a second, even if it never brings a fault. The code that runs most (entry of the system calls, clock, page faults, changes of thread) is compared every few milliseconds.
+- **A fault during the recovery** makes it start again without the step that has brought it: each step is one that it can do without.
+- **This kernel stops**, says why, and gives its place to the spare one: after fourteen faults in one recovery, twelve in a row in one thread, sixty anywhere in two seconds; when processors were stuck five times in twenty seconds, or when nobody has left the kernel for fifteen; when code cannot be repaired; and on `#CP`, `#TS`, `#DB`, `#VE` and `#MC`.
+- **Limits**: a few pages of memory may be lost each time. What a lock protects is made again only where it can be: the queues of threads, the counts of the file cache, the names of a folder, what is known of the disk (read from it again), and its driver. The rest is taken as it is: a fault in the middle of a change can leave it wrong.
 - **Evidence**: `scripts/qemu/run_phoenix_pure_injection.py` (chosen faults) and `scripts/qemu/run_fault_campaign.py` (faults at random, the same on Linux), both on the image that is delivered (QEMU TCG only).
 - **Controlled resurrection test (`resurrection.rs`)**: `recover_kernel_a()` and its landing pad exist only in `EXOPHOENIX_RESCUE_TEST=1` builds. The landing pad halts the CPU: it does not restart Kernel A.
 - **A processor that is stuck (`stall_watch.rs`)**
   - *Interrupts off.* The others soon wait for it to leave the kernel. After 500 ms without a sign of life, the first of them sends it an NMI, which `cli` does not mask: it only shows that the processor runs, and was not stopped with its virtual machine. If it is still in the same piece of work after as long again, a second NMI returns into `stalled_entry()`, and this work is given up as above. While it waits for a disk, it has 10 s. Long system calls make room every 2 ms, so they never come close.
   - *Interrupts on.* Its own timer sees that the same task has been in the kernel for 3 s without any progress.
-  - Limit: on a machine with a single processor, nobody notices the first case (the boot log says so).
+  - *The clocks themselves* (`security/exonmi.rs`). A timer of the board (HPET) sends an NMI to every processor twice a second. One whose clock has not moved twice in a row, while it works in the kernel, gives up this work. A machine with a single processor is watched as well. Without this timer, the boot log says so.
 - **Hardware `#NMI` (`IST_NMI`)**: `do_nmi()` executes on a dedicated TSS `IST_NMI` stack.
 - **Fault injection isolation**: `fault_inject/` and runtime landing-pad arming helpers are strictly gated behind `#[cfg(feature = "phoenix-fault-injection")]` — never compiled into default, `make release`, or `EXO_PROFILE=pure` binaries.
 - **Post-restore crypto reseed (`PHOENIX_WAKE_ENTROPY`)**: `servers/crypto_server/src/dispatch.rs` implements the `PHOENIX_WAKE_ENTROPY` handler, gated on Ring 0-minted `IPC_SEND | IPC_MANAGE` capabilities and `sender_pid == 0`. Ring 3 spoofing attempts are rejected with `CRYPTO_ERR_CAP` and audited in `ExoLedger`.
 
 ---
 
-## 6. Qualification Suite & Benchmarks (`F0`–`F10`)
+## 6. The Spare Kernel (`spare.rs`)
+
+Before its first instruction changes anything, the kernel copies its own image (`.text`, constants, `.data`: 4.9 MiB) and what the loader has told, with a checksum. When it would have stopped:
+
+1. the first processor takes over: another one asks it with an NMI, since a first processor that is stopped as the others starts the firmware;
+2. the checksum of the copy is verified;
+3. the other processors are stopped (`INIT`), the HPET is silenced, all PCI devices lose the right to read or write memory, and the local APIC is put back to rest;
+4. a few instructions, in a page of their own with tables and a stack of their own, write the copy over the kernel, clear what it expects to be empty, and jump to its first instruction.
+
+Neither the firmware nor the loader runs. The new kernel draws another place for itself, with random numbers that do not tell the former ones. Files are as after a power cut: the disk is never in the middle of a change ([ExoFS](../kernel/exofs.md)). `init` starts the servers; the programs of the user are lost.
+
+- Nobody can write in the copy: it is read-only in the image and in the map of the whole memory.
+- If the checksum is wrong, if a fault comes during the change, or after five kernels in a row that have not lasted a minute, the machine starts again as a whole (firmware included).
+- A processor that cannot even enter the kernel (triple fault) starts the firmware by itself: nothing here can prevent it.
+- The key of an encrypted root disk stays in this copy, as it stays in the kernel: without it, the new one could not read its disk.
+- Evidence: `scripts/qemu/run_replace_check.py`, on the image that is delivered.
+
+---
+
+## 7. Qualification Suite & Benchmarks (`F0`–`F10`)
 
 Empirical results from [`docs/EXOPHOENIX_BENCHMARK.md`](../../docs/EXOPHOENIX_BENCHMARK.md) (archived raw French log in `docs/archive/BENCHMARK-EXOPHOENIX-KVM.md`, 2-pass `--release` build, `opt-level=3`, `lto=true`, `codegen-units=1`, Ed25519-signed, `-smp 4`, full BLAKE3 hashing of `4,300,654` B per switch):
 

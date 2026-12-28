@@ -80,7 +80,7 @@ kernel/src/security/
 ├── exokairos.rs          # How long the tokens of the services last
 ├── exoledger.rs          # BLAKE3-chained tamper-evident audit log (immutable P0 zone)
 ├── exoargos.rs           # Fixed-point PMC anomaly snapshot hook on context switch
-└── exonmi.rs             # Progressive 3-strike APIC NMI watchdog
+└── exonmi.rs             # Watchdog driven by a timer of the board (HPET, NMI)
 ```
 
 ### Boot Initialization Order (`lifecycle.rs::security_init`)
@@ -94,9 +94,8 @@ Security initialization is orchestrated by `security_init(entropy)` in strict or
 5. `mitigations_init()` — configures the global stack canary. The kernel has had its random address since its first instructions (`arch/x86_64/boot/high_half.rs`).
 6. `exoledger::exo_ledger_init()` — initializes the BLAKE3-chained audit ledger in SSR.
 7. `exoargos::exoargos_init()` — initializes PMC monitoring and installs `exoargos_context_switch_snapshot` on context switch out.
-8. `exonmi::exonmi_init()` — initializes the progressive NMI watchdog.
-9. `exocage::enable_cet_for_thread()` — enables per-thread CET on the current TCB if global CET is active (never, today).
-10. `exoseal::exoseal_boot_complete()` — restores operational PKS domains and publishes `SECURITY_READY`.
+8. `exocage::enable_cet_for_thread()` — enables per-thread CET on the current TCB if global CET is active (never, today).
+9. `exoseal::exoseal_boot_complete()` — restores operational PKS domains and publishes `SECURITY_READY`.
 11. `warn_if_not_production_hardened()` — emits a boot warning if any of the three production hardening flags is inactive.
 
 ### Production Hardening Status (`ProductionSecurityStatus`)

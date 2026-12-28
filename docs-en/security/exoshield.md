@@ -39,7 +39,7 @@ Explicitly out of scope:
 | **ExoKairos** | `exokairos.rs` | No token lasts. A token that the kernel gives to a service ends by itself: 1 s if it allows to send or to run, 30 s to write, 60 s to connect or to receive, 5 min otherwise. Its last moment is kept with it in the kernel and is never told. |
 | **ExoLedger** | `exoledger.rs` | Append-only BLAKE3-chained audit log stored in SSR (`SSR_LOG_AUDIT_OFFSET = 0x8000`, 16 KiB). Contains an immutable P0 zone (`P0_ZONE_ENTRIES = 16`, never overwritten — saturates cleanly) for critical events (`CpViolation`, `IommuFault`, `HandoffTriggered`, `BootSealViolation`, `WatchdogExpired`) plus a circular ring buffer for operational events. ISR-safe (atomics, no allocation). |
 | **ExoArgos** | `exoargos.rs` | Minimal PMC telemetry hook installed on `context_switch` out (`IA32_FIXED_CTR0`, `IA32_FIXED_CTR1`, L3 misses, branch mispredicts, RDTSCP). Uses fixed-point integer math (zero `f64`), comparing against `DECEPTION_THRESHOLD = 3500` (0.35 fixed-point) and logging anomalies to `ExoLedger`. |
-| **ExoNmi** | `exonmi.rs` | Progressive APIC LVT NMI watchdog with 3 strikes before escalation to `ExoLedger` (`WatchdogExpired` P0) and ExoPhoenix handoff, avoiding single-jitter false positives. |
+| **ExoNmi** | `exonmi.rs` | Watchdog that depends on no processor: a timer of the board (HPET) sends an NMI to all of them twice a second. One whose clock has not moved twice in a row, while it works in the kernel, gives up this work as after a fault (see [ExoPhoenix](./exophoenix.md)). |
 | **IPC Policy** | `ipc_policy.rs` | Static compile-time **100-route** default-deny `(src_class → dst_class)` allowlist enforced at syscall boundary (`send`/`call`). |
 
 ### 3. Boot Sequence
@@ -49,16 +49,14 @@ Phase 0: exoseal_boot_phase0()
   ├─ configure_nic_iommu_policy()     (static DMA whitelist, locked)
   ├─ exoveil_init()                   (PKS domains revoked default-deny)
   ├─ exocage_global_enable()          (refused: the kernel does not support CET yet)
-  ├─ arm_watchdog(500 ms)             (boot-phase watchdog)
   └─ verify_p0_fixes()                (fail → BootSealViolation + SSR handoff)
 
 Steps 1–17: Kernel A security subsystems initialize
   └─ integrity, capability, crypto, mitigations,
-     exoledger, exoargos hook, exonmi, per-thread CET
+     exoledger, exoargos hook, per-thread CET
 
 Phase 1: exoseal_boot_complete()
   ├─ pks_restore_for_normal_ops()
-  ├─ arm_watchdog(50 ms)
   └─ SECURITY_READY.store(true, Release)
 ```
 

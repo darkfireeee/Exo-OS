@@ -48,7 +48,7 @@ Locks are ordered strictly from Layer 0 (`memory/`) down to Layer 3 (`fs/`); FS 
 
 ## 4. ExoPhoenix Recovery & ExoFS Placement
 
-- **One kernel:** the names `Kernel A` and `Kernel B` come from the design. Today a single kernel runs: it stops its other processors, checks its own code against the mirror, repairs it and goes on. A second kernel, that would take over when the first one cannot go on, does not exist yet (`PHX-05`).
+- **One kernel:** the names `Kernel A` and `Kernel B` come from the design. A single kernel runs: it stops its other processors, checks its own code against the mirror, repairs it and goes on. When it cannot go on, an untouched copy of it starts in its place (`exophoenix/spare.rs`): the files are there, the programs that were running are not.
 
 - **Shared Status Region (SSR v7, `libs/exo-phoenix-ssr/src/lib.rs`):** `64 KiB` (`0x1_0000`) physical region at `SSR_BASE_PHYS = 0x0100_0000` (`SSR_MAGIC = "EXPH"`, `v7.0`, `SSR_MAX_CORES_LAYOUT = 256`).
 - **Golden RAM Mirror (`kernel/src/exophoenix/golden_mirror.rs`):** Read-only RAM copy (`<= 8 MiB` budget, `~2.69 MiB` used) holding Kernel A `.text`, `.rodata`, and the **6 critical Stratum 1 `#![no_std]` ELFs** (`init_server`, `memory_server`, `vfs_server`, `crypto_server`, `device_server`, `fb_server`).

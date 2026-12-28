@@ -22,7 +22,7 @@
 
 **Principle: Proof before Product · Code = Only Truth.**
 
-Exo-OS (`v0.2.0 "Strata"`) is a **reproducible `x86_64` research platform** centered on **ExoPhoenix** (survival of Ring 0 faults, repair of the kernel code and bounded service restart, by **one** kernel: a second one that would take over is planned, and does not run today) and **hardware-enforced confinement**. It does **not** position itself as a general-purpose desktop replacement for Windows/Linux or a certified sovereign/government OS; a confined network appliance is deferred until external demo reproducibility (Phase 2) and first bare-metal boot qualification `F10` (Phase 3) are completed.
+Exo-OS (`v0.2.0 "Strata"`) is a **reproducible `x86_64` research platform** centered on **ExoPhoenix** (survival of Ring 0 faults, repair of the kernel code and bounded service restart; when nothing else is left, an untouched copy of the kernel takes its place) and **hardware-enforced confinement**. It does **not** position itself as a general-purpose desktop replacement for Windows/Linux or a certified sovereign/government OS; a confined network appliance is deferred until external demo reproducibility (Phase 2) and first bare-metal boot qualification `F10` (Phase 3) are completed.
 
 ---
 
