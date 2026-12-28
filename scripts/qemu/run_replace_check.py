@@ -29,6 +29,8 @@ from run_kernel_place_check import rewritable
 AGAIN = "la machine redémarre : pas de noyau de rechange intact"
 HOPELESS = "-> arrêt, ".encode()
 MOST_FAULTS = 400
+# Of the person at the console, who has no right anywhere else.
+HOME = "/home/user"
 
 
 class Bench:
@@ -82,7 +84,7 @@ class Bench:
         vm, path = self.machine("replaced", 2)
         with vm:
             vm.boot()
-            vm.run("echo written before > /root/kept; sync")
+            vm.run(f"echo written before > {HOME}/kept; sync")
             gdb = Gdb(path)
             gdb.ask("?")
             gdb.go_on()
@@ -101,7 +103,7 @@ class Bench:
                 if not is_back:
                     return
                 time.sleep(1)
-                kept = vm.run(f"cat /root/kept; echo {turn} > /root/turn; cat /root/turn")
+                kept = vm.run(f"cat {HOME}/kept; echo {turn} > {HOME}/turn; cat {HOME}/turn")
                 self.check(f"turn {turn}: the files are there, and can be written", "written before" in kept and f"\n{turn}" in kept, kept)
                 # One that waits for its start has no interrupt table.
                 tables = re.findall(r"IDT= *([0-9a-f]+)", vm.monitor("info registers -a"))

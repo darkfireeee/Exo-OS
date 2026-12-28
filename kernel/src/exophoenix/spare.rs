@@ -193,7 +193,12 @@ pub fn renew_random(next: &[u8; 64], offset: usize) {
 static IS_ASKED: AtomicBool = AtomicBool::new(false);
 /// The processor that gives the place, plus one.
 static WHO: AtomicU32 = AtomicU32::new(0);
-const PATIENCE_MS: u64 = 200;
+/// How long the first processor is waited for: to come, then to be done. In between it reads the whole copy, which alone takes
+/// longer than to come on a slow computer: started again meanwhile, the machine would lose what is about to be saved.
+#[cfg(target_os = "none")]
+const COMES_IN_MS: u64 = 1_000;
+#[cfg(target_os = "none")]
+const IS_DONE_IN_MS: u64 = 10_000;
 
 /// Called first by the handler of the interrupts that nothing holds back.
 #[inline]
@@ -223,8 +228,12 @@ pub fn take_over() {
         if !IS_ASKED.swap(true, Ordering::AcqRel) {
             ipi::send_ipi_nmi(percpu::per_cpu(0).lapic_id as u32);
             // The first processor stops this one.
-            tsc_delay_ms(PATIENCE_MS);
-            start_the_machine_again("le premier processeur ne répond pas");
+            tsc_delay_ms(COMES_IN_MS);
+            if WHO.load(Ordering::Acquire) == 0 {
+                start_the_machine_again("le premier processeur ne répond pas");
+            }
+            tsc_delay_ms(IS_DONE_IN_MS);
+            start_the_machine_again("le remplacement ne finit pas");
         }
         return;
     }
