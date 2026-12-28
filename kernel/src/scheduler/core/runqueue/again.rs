@@ -35,20 +35,24 @@ pub unsafe fn make_again(all_threads: impl Fn(&mut dyn FnMut(NonNull<ThreadContr
     });
 }
 
-/// Threads that wait, as an idle processor has seen them the last time.
+/// Threads that nobody had, as they were the last time that somebody looked.
 static SEEN: AtomicU64 = AtomicU64::new(0);
 
-/// For the processor `here`, that has nothing to do: threads that wait for one, could have this one, and are exactly as they
-/// were the last time, are in no queue any more. Whatever has lost them, they are put back. Returns whether it was so.
+/// Threads that wait for a processor, that are in no queue, and that are exactly as they were the last time: nobody will ever
+/// run them. Whatever has lost them, they are put back. Returns whether it was so.
 ///
 /// # Safety
 /// As for [`make_again`].
-pub unsafe fn find_the_lost(here: CpuId, all_threads: impl Fn(&mut dyn FnMut(NonNull<ThreadControlBlock>))) -> bool {
+pub unsafe fn find_the_lost(all_threads: impl Fn(&mut dyn FnMut(NonNull<ThreadControlBlock>))) -> bool {
+    let count = RUNQUEUE_NR_CPUS.load(Ordering::Acquire);
     let mut now = 0u64;
     all_threads(&mut |thread| {
         // SAFETY: contract of this function: all that are given are alive.
         let tcb = unsafe { thread.as_ref() };
-        if waits(tcb) && tcb.allowed_on(here) {
+        // One that waits for long in its queue is not lost: its processor may be busy, or stopped with its virtual machine.
+        // SAFETY: caller's contract.
+        let is_somewhere = || tcb.current_cpu().0 < count && unsafe { run_queue(tcb.current_cpu()) }.has(thread);
+        if waits(tcb) && !is_somewhere() {
             now = sum_of(now, thread.as_ptr() as u64, tcb.switch_count);
         }
     });

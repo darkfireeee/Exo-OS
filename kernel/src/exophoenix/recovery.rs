@@ -578,7 +578,7 @@ pub fn look_after_the_threads() {
     }
     kernel_lock::kernel_lock_enter();
     // SAFETY: alone in the kernel, without any lock.
-    if held::tracking_enabled() && unsafe { runqueue::find_the_lost(CpuId(percpu::current_cpu_id()), all_threads) } {
+    if held::tracking_enabled() && unsafe { runqueue::find_the_lost(all_threads) } {
         debug_write("\n[ExoPhoenix] des tâches n'étaient plus dans aucune file : remises\n".as_bytes());
     }
     kernel_lock::kernel_lock_leave();

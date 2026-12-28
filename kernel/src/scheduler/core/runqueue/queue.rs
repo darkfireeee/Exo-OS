@@ -134,6 +134,11 @@ impl PerCpuRunQueue {
         self.nr_running.store(0, Ordering::Relaxed);
     }
 
+    /// Whether this thread waits here.
+    pub(super) fn has(&self, tcb: NonNull<ThreadControlBlock>) -> bool {
+        self.cfs.tasks.contains(&tcb) || self.rt.count != 0 && self.rt.entries.iter().any(|entry| entry.tcb == Some(tcb))
+    }
+
     /// Removes a specific thread from queue (migration, death signal).
     pub fn remove(&mut self, tcb: NonNull<ThreadControlBlock>) -> bool {
         // SAFETY: tcb is a valid NonNull, preemption disabled (invariant).
