@@ -32,8 +32,10 @@ rejoue un seul.
 | `images` | Les trois images : normale (`pure`), conformité (`compat`), injection de fautes |
 | `qemu` | Le système en marche : voir ci-dessous |
 
-Dernière vérification complète : 25 décembre 2026, commit `354e6b85`, 77 contrôles sur 77, 2 521 tests unitaires
-([rapport](avancement/nuit_2026-12-24/README.md)). GitHub lance les mêmes bancs à chaque envoi.
+Dernière vérification complète : 28 décembre 2026, 83 contrôles, 1 893 tests unitaires. 80 ont passé du premier coup sur
+`a465f2bb`. Les trois autres (`storage-ide`, `phoenix-gi05`, `phoenix-uptr`) ont passé une fois rejoués : les deux premiers après
+les corrections PHX-32 à PHX-34 (`fda8dc03`), le troisième au calme, parce que le banc manquait de temps. GitHub lance les mêmes bancs à chaque
+envoi, sauf `link`.
 
 Si QEMU lui-même plante, le contrôle est rejoué une fois, et le rapport le dit (`second try`).
 
