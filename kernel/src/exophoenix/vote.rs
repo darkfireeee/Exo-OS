@@ -167,14 +167,27 @@ static LAST_NS: AtomicU64 = AtomicU64::new(0);
 
 fn repair_and_tell() {
     let result = repair();
+    if result.is_none() {
+        give_this_kernel_up();
+        return;
+    }
     LAST_NS.store(crate::scheduler::timer::monotonic_ns().max(1), Ordering::Relaxed);
     IS_SUSPECT.store(true, Ordering::Release);
     crate::arch::x86_64::terminal::debug_write("\n[ExoPhoenix] code noyau abîmé : ".as_bytes());
     crate::arch::x86_64::terminal::debug_write(match result {
         Some(0) => "seule une copie l'était, elle est refaite\n",
-        Some(_) => "réparé avant toute faute\n",
-        None => "irréparable\n",
+        _ => "réparé avant toute faute\n",
     }.as_bytes());
+}
+
+/// Code that nobody can repair is not left to do harm until it brings a fault: the untouched copy takes the place of this kernel.
+#[cold]
+fn give_this_kernel_up() {
+    static IS_SAID: AtomicBool = AtomicBool::new(false);
+    // There may be no copy: then the kernel goes on as long as it can.
+    if !IS_SAID.swap(true, Ordering::AcqRel) {
+        super::task_kill::report_halt("code noyau abîmé", 0, super::task_kill::HaltReason::CodeUnrepairable);
+    }
 }
 
 impl Section {

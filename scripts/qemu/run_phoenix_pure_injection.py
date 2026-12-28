@@ -543,7 +543,12 @@ def inject(case: str, guest: Guest, gdb: Gdb, sym: Symbols, target: str, server:
             say(f"reference copy corrupted at {copy:#x}")
         gdb.cont()
         if case == "mirror":
-            guest.command("uname")
+            try:
+                guest.command("uname")
+            except HarnessError:
+                # The kernel looks at its own code: it may give its place before anybody runs what is damaged, or during the typing.
+                if "code noyau irréparable".encode() not in guest.log():
+                    raise
             return True
         if case == "text":
             for _ in range(2):

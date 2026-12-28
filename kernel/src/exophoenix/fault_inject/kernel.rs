@@ -2,7 +2,7 @@
 
 use crate::arch::x86_64::apic::{self, local_apic, x2apic};
 use crate::arch::x86_64::cpu::tsc;
-use crate::exophoenix::{golden_mirror, handoff, resurrection, ssr};
+use crate::exophoenix::{golden_mirror, handoff, resurrection, ssr, vote};
 use crate::syscall::errno::{EFAULT, EINVAL, EIO};
 use crate::syscall::validation::{copy_to_user, check_user_buffer};
 use exo_phoenix_ssr::metrics::{
@@ -159,7 +159,8 @@ pub extern "C" fn phoenix_inject_kernel_a_text_corrupt() -> i64 {
     ) else {
         return EIO;
     };
-    if !record.text_healed() {
+    // The clock of any processor looks at the code as well, and may have been the first.
+    if !record.text_healed() && !vote::was_damaged_lately() {
         return EIO;
     }
 
