@@ -75,12 +75,56 @@ pub fn look_at_some_pages() {
     if round == 0 {
         return;
     }
+    #[cfg(target_os = "none")]
+    look_at_a_hot_place();
     let mut at = NEXT.fetch_add(AT_ONCE, Ordering::Relaxed) % round;
     let copy = 1 + at / (round / 2);
     at %= round / 2;
     let (section, page) = if at < pages[0] { (&SECTIONS[0], at) } else { (&SECTIONS[1], at - pages[0]) };
     let end = ((page + AT_ONCE) * PAGE).min(section.words.load(Ordering::Acquire));
     if section.first_difference(copy, page * PAGE, end).is_some() {
+        repair_and_tell();
+    }
+}
+
+/// Where all processors go thousands of times each second: damage there does the most harm, and these pages are looked at a
+/// hundred times each second instead of a few.
+#[cfg(target_os = "none")]
+fn hot_places() -> [u64; 11] {
+    use crate::arch::x86_64::exceptions::{irq::do_irq_timer, page_fault::do_page_fault};
+    use crate::arch::x86_64::{smp::kernel_lock::kernel_lock_enter, syscall::syscall_rust_handler};
+    use crate::scheduler::core::switch;
+    use crate::syscall::{dispatch::dispatch, validation::copy_to_user};
+    extern "C" {
+        fn exc_page_fault_handler();
+        fn syscall_entry_asm();
+        fn memcpy(to: *mut u8, from: *const u8, size: usize) -> *mut u8;
+    }
+    [
+        exc_page_fault_handler as *const () as u64,
+        syscall_entry_asm as *const () as u64,
+        do_irq_timer as *const () as u64,
+        do_page_fault as *const () as u64,
+        kernel_lock_enter as *const () as u64,
+        syscall_rust_handler as *const () as u64,
+        dispatch as *const () as u64,
+        switch::schedule_block as *const () as u64,
+        switch::context_switch as *const () as u64,
+        copy_to_user as *const () as u64,
+        memcpy as *const () as u64,
+    ]
+}
+
+/// Compares the page of one of them, and the one after it. For the clock of each processor.
+#[cfg(target_os = "none")]
+fn look_at_a_hot_place() {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let turn = NEXT.fetch_add(1, Ordering::Relaxed);
+    let places = hot_places();
+    let (code, copy) = (&SECTIONS[0], 1 + turn / places.len() % 2);
+    let (start, words) = (code.three[0].load(Ordering::Relaxed) as u64, code.words.load(Ordering::Acquire));
+    let page = (places[turn % places.len()].wrapping_sub(start) / 8) as usize / PAGE;
+    if code.first_difference(copy, page * PAGE, ((page + 2) * PAGE).min(words)).is_some() {
         repair_and_tell();
     }
 }
