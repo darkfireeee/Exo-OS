@@ -301,16 +301,25 @@ impl BlobEntry {
 
     /// Changes the size: what is added is zeros. `PagesAbsent` if the page that is cut has to be read first.
     pub fn resize(&mut self, len: usize) -> ExofsResult<()> {
-        let blocks = blocks_of(len);
         if len < self.len {
-            // The end of the last page must be zero if the content grows again.
-            if len % BLOCK != 0 && self.page(blocks - 1)?.is_some() {
-                self.page_to_change(blocks - 1)?[len % BLOCK..].fill(0);
-            }
-            let gone = self.pages.split_off(&blocks);
-            self.dirty_pages -= gone.values().filter(|slot| slot.is_dirty).count() as u64;
-            self.cut(blocks);
+            return self.cut_to(len);
         }
+        self.len = len;
+        self.folder = None;
+        self.has_changed();
+        Ok(())
+    }
+
+    /// Nothing stays beyond `len`, even if something has come there that `self.len` does not tell yet.
+    pub(super) fn cut_to(&mut self, len: usize) -> ExofsResult<()> {
+        let blocks = blocks_of(len);
+        // The end of the last page must be zero if the content grows again.
+        if len % BLOCK != 0 && self.page(blocks - 1)?.is_some() {
+            self.page_to_change(blocks - 1)?[len % BLOCK..].fill(0);
+        }
+        let gone = self.pages.split_off(&blocks);
+        self.dirty_pages = self.dirty_pages.saturating_sub(gone.values().filter(|slot| slot.is_dirty).count() as u64);
+        self.cut(blocks);
         self.len = len;
         self.folder = None;
         self.has_changed();
@@ -324,15 +333,15 @@ impl BlobEntry {
 
     /// Another content takes the place of this one, all of it new.
     pub(super) fn replace(&mut self, pages: Vec<Option<Page>>, len: usize) {
-        self.pages.clear();
-        self.dirty_pages = 0;
-        self.cut(blocks_of(len));
-        for (index, page) in (0..).zip(pages) {
-            self.set(index, page, true);
-        }
-        self.len = len;
+        // A fault of the kernel meanwhile leaves the former one, or this one.
+        let pages: BTreeMap<u64, Slot> = (0..).zip(pages).map(|(index, page)| (index, Slot { page, is_dirty: true, was_used: true })).collect();
         self.folder = None;
+        self.dirty_pages = pages.len() as u64;
+        let former = core::mem::replace(&mut self.pages, pages);
+        self.len = len;
+        self.cut(blocks_of(len));
         self.has_changed();
+        drop(former);
     }
 
     /// This one takes the place of a content that the disk may have.

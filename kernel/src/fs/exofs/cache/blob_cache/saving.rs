@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 
-use super::cache::{cost, stuck_pages, BlobCache};
+use super::cache::{cost, stuck_pages, BlobCache, BlobCacheInner};
 use super::entry::Frozen;
 use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult};
 use crate::fs::exofs::store::Unsaved;
@@ -13,15 +13,35 @@ impl Frozen {
     }
 }
 
+impl BlobCacheInner {
+    /// Counts again, from the contents themselves, all that is told of them together: a fault of the kernel, or damaged code, may
+    /// have left it in the middle of a change. What has to be saved is still marked in each of them.
+    fn count_again(&mut self) {
+        let mut unsaved = alloc::collections::BTreeSet::new();
+        (self.held, self.stuck, self.cost) = (0, 0, 0);
+        for (id, entry) in &mut self.map {
+            entry.count_again();
+            self.held += entry.held();
+            self.stuck += stuck_pages(id, entry);
+            self.cost += cost(id, entry);
+            if entry.dirty && !id.is_volatile() {
+                unsaved.insert(*id);
+            }
+        }
+        // The former one may be anything: it is not even taken apart.
+        core::mem::forget(core::mem::replace(&mut self.unsaved, unsaved));
+    }
+}
+
 impl BlobCache {
     /// True if at least one content still has to be saved.
     pub fn has_dirty(&self) -> bool {
-        !self.inner.lock().unsaved.is_empty()
+        !self.lock().unsaved.is_empty()
     }
 
     /// What the next save writes.
     pub fn unsaved(&self) -> Unsaved {
-        let inner = self.inner.lock();
+        let inner = self.lock();
         Unsaved { contents: inner.unsaved.len() as u64, blocks: inner.cost }
     }
 
@@ -30,7 +50,7 @@ impl BlobCache {
     /// A user operation that changes two blobs (a rename changes two directories)
     /// is therefore seen in the order it was done, never backwards. `also` belongs to the same instant.
     pub fn freeze_dirty<T>(&self, also: impl FnOnce() -> ExofsResult<T>) -> ExofsResult<(Vec<Frozen>, T)> {
-        let inner = &mut *self.inner.lock();
+        let inner = &mut *self.lock();
         let mut out = Vec::new();
         out.try_reserve_exact(inner.unsaved.len()).map_err(|_| ExofsError::NoMemory)?;
         // The list stays where it is: a fault of the kernel in the middle must not lose it.
@@ -51,25 +71,19 @@ impl BlobCache {
         });
     }
 
-    /// Counts again, from the contents themselves, all that is told of them together: a fault of the kernel, or damaged code, may
-    /// have left it in the middle of a change. What has to be saved is still marked in each of them.
-    pub fn count_again(&self) {
-        let mut guard = self.inner.lock();
-        let inner = &mut *guard;
-        let mut unsaved = alloc::collections::BTreeSet::new();
-        (inner.held, inner.stuck, inner.cost) = (0, 0, 0);
-        for (id, entry) in &mut inner.map {
-            entry.count_again();
-            inner.held += entry.held();
-            inner.stuck += stuck_pages(id, entry);
-            inner.cost += cost(id, entry);
-            if entry.dirty && !id.is_volatile() {
-                unsaved.insert(*id);
-            }
+    /// A change that was cut is taken back, and what is told of all the contents together is counted again.
+    #[cold]
+    pub(super) fn make_whole(&self, inner: &mut BlobCacheInner) {
+        let is_taken_back = inner.take_back_names().is_ok();
+        inner.count_again();
+        if is_taken_back {
+            self.inner.is_sound_again();
         }
-        // The former one may be anything: it is not even taken apart.
-        core::mem::forget(core::mem::replace(&mut inner.unsaved, unsaved));
-        self.inner.is_sound_again();
+    }
+
+    /// For who doubts what is here, after a fault of the kernel.
+    pub fn count_again(&self) {
+        self.make_whole(&mut self.inner.lock());
     }
 
     pub fn was_cut(&self) -> bool {
@@ -78,12 +92,12 @@ impl BlobCache {
 
     /// Returns true if entry is present and dirty.
     pub fn is_dirty(&self, id: &BlobId) -> bool {
-        self.inner.lock().unsaved.contains(id)
+        self.lock().unsaved.contains(id)
     }
 
     /// Returns IDs of all entries that still have to be saved.
     #[cfg(test)]
     pub fn dirty_ids(&self) -> Vec<BlobId> {
-        self.inner.lock().unsaved.iter().copied().collect()
+        self.lock().unsaved.iter().copied().collect()
     }
 }

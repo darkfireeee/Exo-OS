@@ -8,9 +8,10 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::entry::{changed_pages, BlobEntry, IN_PLACE};
 use super::pieces::BlobPieces;
+use super::undo::Undo;
 use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult};
 use crate::fs::exofs::store::{self, Page, BLOCK};
-use crate::scheduler::sync::spinlock::SpinLock;
+use crate::scheduler::sync::spinlock::{SpinLock, SpinLockGuard};
 
 /// What a content takes besides its pages.
 const ENTRY_BYTES: u64 = 256;
@@ -27,6 +28,7 @@ pub(super) struct BlobCacheInner {
     pub cost: u64,
     /// Where to look for the next pages to give up: a content, and a page of it.
     hand: (BlobId, u64),
+    pub(super) undo: Undo,
 }
 
 /// The pages of a content that cannot leave.
@@ -40,7 +42,7 @@ pub(super) fn cost(id: &BlobId, entry: &BlobEntry) -> u64 {
 
 impl BlobCacheInner {
     const fn new() -> Self {
-        Self { map: BTreeMap::new(), unsaved: BTreeSet::new(), held: 0, stuck: 0, cost: 0, hand: (BlobId::ZERO, 0) }
+        Self { map: BTreeMap::new(), unsaved: BTreeSet::new(), held: 0, stuck: 0, cost: 0, hand: (BlobId::ZERO, 0), undo: Undo::new() }
     }
 
     /// Changes a content, and counts again what it takes.
@@ -149,7 +151,7 @@ pub struct Held<'a> {
 impl Drop for Held<'_> {
     fn drop(&mut self) {
         // It may have been removed, and even made again, meanwhile.
-        if let Some(entry) = self.cache.inner.lock().map.get_mut(&self.id) {
+        if let Some(entry) = self.cache.lock().map.get_mut(&self.id) {
             entry.let_go(self.pages);
         }
     }
@@ -171,8 +173,18 @@ impl BlobCache {
         Self { inner: SpinLock::new(BlobCacheInner::new()), max_bytes: AtomicU64::new(Self::DEFAULT_BYTES) }
     }
 
+    /// All of them. If a fault of the kernel has stopped somebody in the middle of a change, they are made whole first.
+    #[inline(always)]
+    pub(super) fn lock(&self) -> SpinLockGuard<'_, BlobCacheInner> {
+        let mut inner = self.inner.lock();
+        if self.inner.was_cut() {
+            self.make_whole(&mut inner);
+        }
+        inner
+    }
+
     pub(super) fn change<T>(&self, id: &BlobId, act: impl FnOnce(&mut BlobEntry) -> ExofsResult<T>) -> ExofsResult<T> {
-        self.inner.lock().change(id, act)
+        self.lock().change(id, act)
     }
 
     // ── Read ─────────────────────────────────────────────────────────────────
@@ -192,12 +204,12 @@ impl BlobCache {
 
     /// Returns the size of a blob without cloning its content.
     pub fn len(&self, id: &BlobId) -> Option<usize> {
-        self.inner.lock().map.get(id).map(|entry| entry.len)
+        self.lock().map.get(id).map(|entry| entry.len)
     }
 
     /// Changes with the content, and never comes back. `None` if it is not here.
     pub fn version(&self, id: &BlobId) -> Option<u64> {
-        self.inner.lock().map.get(id).map(|entry| entry.version)
+        self.lock().map.get(id).map(|entry| entry.version)
     }
 
     /// Copies only the requested range of a blob.
@@ -207,7 +219,7 @@ impl BlobCache {
 
     /// `true` if blob is present in cache.
     pub fn contains(&self, id: &BlobId) -> bool {
-        self.inner.lock().map.contains_key(id)
+        self.lock().map.contains_key(id)
     }
 
     // ── From the disk ────────────────────────────────────────────────────────
@@ -215,7 +227,7 @@ impl BlobCache {
     /// Says that the disk has a content of `len` bytes, of which nothing is read yet. The one that is here is always newer.
     /// `is_right` runs under the lock of the cache, and tells whether this is still true: `false` if not.
     pub fn know(&self, id: BlobId, len: usize, is_right: impl FnOnce() -> bool) -> ExofsResult<bool> {
-        let mut inner = self.inner.lock();
+        let mut inner = self.lock();
         if !inner.map.contains_key(&id) {
             if !is_right() {
                 return Ok(false);
@@ -229,7 +241,7 @@ impl BlobCache {
     /// leave: a file can be larger than the memory. `None` if the content is not here.
     pub fn hold(&self, id: &BlobId, offset: usize, count: usize) -> ExofsResult<Option<Held<'_>>> {
         let pages = ((offset / BLOCK) as u64, offset.saturating_add(count).div_ceil(BLOCK) as u64);
-        match self.inner.lock().map.get_mut(id) {
+        match self.lock().map.get_mut(id) {
             Some(entry) => entry.hold(pages).map(|()| Some(Held { cache: self, id: *id, pages })),
             None => Ok(None),
         }
@@ -238,13 +250,13 @@ impl BlobCache {
     /// The first pages of `[offset, offset + count)` that have to be read: the first one, and how many in a row.
     pub fn absent(&self, id: &BlobId, offset: usize, count: usize) -> Option<(u64, u64)> {
         let end = offset.saturating_add(count).div_ceil(BLOCK) as u64;
-        self.inner.lock().map.get(id)?.absent((offset / BLOCK) as u64, end)
+        self.lock().map.get(id)?.absent((offset / BLOCK) as u64, end)
     }
 
 
     /// Gives pages that were read from the disk, from the page `first` on. `is_right`: see [`Self::know`].
     pub fn give_pages(&self, id: &BlobId, first: u64, pages: Vec<Option<Page>>, is_right: impl FnOnce() -> bool) -> ExofsResult<()> {
-        let mut inner = self.inner.lock();
+        let mut inner = self.lock();
         inner.make_room(pages.len() as u64, self.max_bytes())?;
         if !is_right() {
             return Ok(());
@@ -271,7 +283,7 @@ impl BlobCache {
     /// `data` is still right. Returns `false`, without any change, if it is not.
     pub fn insert_if_absent(&self, id: BlobId, data: Vec<u8>, dirty: bool, up_to_date: impl FnOnce() -> bool) -> ExofsResult<bool> {
         let entry = BlobEntry::new(&data, dirty)?;
-        let mut inner = self.inner.lock();
+        let mut inner = self.lock();
         if inner.map.contains_key(&id) {
             return Ok(true);
         }
@@ -292,7 +304,7 @@ impl BlobCache {
     fn insert_with(&self, id: BlobId, data: &[u8], dirty: bool) -> ExofsResult<()> {
         // Built first: nothing changes if the memory is missing.
         let entry = BlobEntry::new(data, dirty)?;
-        let mut inner = self.inner.lock();
+        let mut inner = self.lock();
         inner.make_room(entry.held(), self.max_bytes())?;
         inner.insert(id, entry);
         Ok(())
@@ -311,7 +323,7 @@ impl BlobCache {
         let end = offset.checked_add(bytes.len()).ok_or(ExofsError::NoSpace)?;
         let pages = (bytes.len() / BLOCK + 2) as u64;
         if bytes.len() <= IN_PLACE {
-            let mut inner = self.inner.lock();
+            let mut inner = self.lock();
             inner.make_room_to_write(&id, pages, self.max_bytes())?;
             return inner.change(&id, |entry| {
                 if !is_right(entry.len) {
@@ -324,7 +336,7 @@ impl BlobCache {
         loop {
             let (version, partial) = self.change(&id, |entry| Ok((entry.version, entry.partial_pages(offset, end)?)))?;
             let changed = changed_pages(partial, offset, bytes)?;
-            let mut inner = self.inner.lock();
+            let mut inner = self.lock();
             inner.make_room_to_write(&id, pages, self.max_bytes())?;
             if inner.map.get(&id).is_none_or(|entry| entry.version != version) {
                 continue;
@@ -345,17 +357,17 @@ impl BlobCache {
 
     /// Forgets a content, whether it was saved or not.
     pub fn invalidate(&self, id: &BlobId) {
-        self.inner.lock().remove(id);
+        self.lock().remove(id);
     }
 
     // ── How much ─────────────────────────────────────────────────────────────
 
     pub fn used_bytes(&self) -> u64 {
-        self.inner.lock().used()
+        self.lock().used()
     }
 
     pub fn n_entries(&self) -> usize {
-        self.inner.lock().map.len()
+        self.lock().map.len()
     }
 
     pub fn max_bytes(&self) -> u64 {
@@ -371,7 +383,7 @@ impl BlobCache {
     /// As if memory was missing for a long time: all that the disk has leaves.
     #[cfg(test)]
     pub fn forget_what_is_saved(&self) {
-        let mut inner = self.inner.lock();
+        let mut inner = self.lock();
         let ids: Vec<BlobId> = inner.map.iter().filter(|(id, entry)| !entry.dirty && !entry.is_held() && !id.is_volatile()).map(|(id, _)| *id).collect();
         ids.iter().for_each(|id| drop(inner.remove(id)));
     }
@@ -379,6 +391,6 @@ impl BlobCache {
     /// As after a start: nothing is here. What was not saved is lost.
     #[cfg(test)]
     pub fn forget_everything(&self) {
-        *self.inner.lock() = BlobCacheInner::new();
+        *self.lock() = BlobCacheInner::new();
     }
 }

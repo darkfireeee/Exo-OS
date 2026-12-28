@@ -182,6 +182,13 @@ pub(crate) fn name_taken(blob: BlobId) {
     });
 }
 
+/// Something has stopped who was counting them.
+pub(crate) fn nobody_knows_names(blob: BlobId) {
+    if get(&blob).is_some() {
+        change_record(blob, |attributes| attributes.more_names = NOBODY_KNOWS);
+    }
+}
+
 /// How many names a file has. `None`: nobody knows, and they have to be looked for.
 pub(crate) fn names(blob: &BlobId) -> Option<u32> {
     match get(blob).unwrap_or_default().more_names {

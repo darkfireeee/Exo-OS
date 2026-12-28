@@ -8,9 +8,9 @@ use alloc::vec::Vec;
 
 use super::cache::BlobCache;
 use super::entry::{blocks_of, contiguous_buffer, pieces, BlobEntry};
+use super::undo::{self, Counts, Undo};
 use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult, ObjectId};
 use crate::fs::exofs::store::{Page, BLOCK};
-use crate::fs::exofs::syscall::attributes;
 use crate::fs::exofs::path::path_index::{check_name, count_in, hash_of, Entry, COUNT_AT, ENTRY, HEADER, KIND_AT, NAME_MAX, OBJECT_AT, REMOVED};
 
 /// Where a name is. No name is at 0: this is a free place.
@@ -46,28 +46,7 @@ pub enum NameChange<'a> {
 
 impl NameChange<'_> {
     /// In one folder and one step.
-    const MOST: usize = 2;
-}
-
-/// How many names each content wins or loses in one step.
-#[derive(Default)]
-struct Counts([(BlobId, i32); 4 * NameChange::MOST]);
-
-impl Counts {
-    fn add(&mut self, object: ObjectId, names: i32) {
-        let blob = BlobId(object.0);
-        // Two folders, and two contents for each change: there is always a place.
-        if let Some(place) = self.0.iter_mut().find(|(known, count)| *known == blob || *count == 0) {
-            *place = (blob, if place.0 == blob { place.1 + names } else { names });
-        }
-    }
-
-    fn tell(&self) {
-        for &(blob, names) in &self.0 {
-            (0..names).for_each(|_| attributes::name_given(blob));
-            (names..0).for_each(|_| attributes::name_taken(blob));
-        }
-    }
+    pub(super) const MOST: usize = 2;
 }
 
 /// Copies what is at `at`, that must be inside the content. All its pages are here.
@@ -265,9 +244,10 @@ impl BlobEntry {
     }
 
     /// Writes in pages that belong to this entry alone.
-    fn put(&mut self, at: usize, bytes: &[u8]) -> ExofsResult<()> {
+    pub(super) fn put(&mut self, at: usize, bytes: &[u8]) -> ExofsResult<()> {
         let mut done = 0;
         for (index, from, size) in pieces(at, bytes.len()) {
+            undo::step()?;
             self.page_to_change(index)?[from..from + size].copy_from_slice(&bytes[done..done + size]);
             done += size;
         }
@@ -279,9 +259,26 @@ impl BlobEntry {
         pieces(at, size).try_for_each(|(index, ..)| self.own(index))
     }
 
-    /// All of `changes`, whose names are not the same, or none of them.
-    fn change_names(&mut self, changes: &[NameChange], counts: &mut Counts) -> ExofsResult<()> {
-        self.with_index(|folder, list| folder.change(list, changes, counts))?;
+    /// Makes ready all that `changes` need, whose names are not the same, and notes what they will write over.
+    pub(super) fn prepare_names(&mut self, id: &BlobId, changes: &[NameChange], undo: &mut Undo) -> ExofsResult<()> {
+        self.with_index(|index, list| {
+            let places = index.prepare(list, changes)?;
+            let mut is_noted = undo.note_folder(*id, list.len, index.names);
+            for place in places.into_iter().flatten() {
+                let at = index.slots[place].at as usize;
+                let former = entry_at(list, at);
+                is_noted &= undo.note_name(*id, at, former.object, former.kind);
+            }
+            if is_noted { Ok(()) } else { Err(ExofsError::InvalidArgument) }
+        })
+    }
+
+    pub(super) fn change_names(&mut self, changes: &[NameChange], counts: &mut Counts) -> ExofsResult<()> {
+        self.with_index(|folder, list| folder.change(list, changes, counts))
+    }
+
+    /// Makes the list again if most of it is of names that are gone.
+    pub(super) fn forget_the_gone(&mut self) {
         let is_mostly_gone = self.folder.as_ref().is_some_and(|folder| folder.unused > BLOCK && folder.unused > self.len / 2);
         if is_mostly_gone {
             // Without memory for that, the next change tries again.
@@ -289,7 +286,6 @@ impl BlobEntry {
                 self.replace(pages, len);
             }
         }
-        Ok(())
     }
 }
 
@@ -375,23 +371,6 @@ impl BlobCache {
     /// How many names a folder has. Errors as in [`Self::find_name`].
     pub fn count_names(&self, folder: &BlobId) -> ExofsResult<usize> {
         self.change(folder, |list| list.with_index(|index, _| Ok(index.names)))
-    }
-
-    /// Changes names in one or two folders in a single step, or nothing. Taking a name that is not there is an error.
-    /// How many names the contents have changes in this step as well: a save sees all of it, or nothing.
-    pub fn change_names(&self, changes: &[(BlobId, &[NameChange])]) -> ExofsResult<()> {
-        let mut inner = self.inner.lock();
-        inner.make_room(4 * changes.len() as u64, self.max_bytes())?;
-        for (folder, changes) in changes {
-            inner.change(folder, |list| list.with_index(|index, list| index.prepare(list, changes)))?;
-        }
-        let mut counts = Counts::default();
-        crate::syscall::progress::changing();
-        for (folder, changes) in changes {
-            inner.change(folder, |list| list.change_names(changes, &mut counts))?;
-        }
-        counts.tell();
-        Ok(())
     }
 
     /// Calls `take(next, name, object, kind)` for the names of a folder from the place `from` (0: all of them), until it

@@ -499,6 +499,66 @@ fn half_a_change_of_names_is_never_done() {
     assert_eq!((cache.count_names(&id), cache.find_name(&id, &name(1))), (Ok(2), Ok(Some((other, 1)))));
 }
 
+/// A fault of the kernel at any step of a rename, onto a name that is there: nothing of it is done, and it can be done again.
+#[test]
+fn a_change_of_names_that_is_cut_is_taken_back() {
+    use crate::fs::exofs::syscall::attributes;
+    use super::undo::STEPS_LEFT;
+    let file = |i: u8, cut: u32| ObjectId([i; 28].iter().copied().chain(cut.to_le_bytes()).collect::<Vec<_>>().try_into().unwrap());
+    let mut cut = 0;
+    loop {
+        let cache = BlobCache::new_const();
+        // The names are over the end of a page.
+        let (from, to, onto) = (folder(&cache, 58), BlobId([0x79; 32]), name(3));
+        let (moved, gone, more) = (file(0x51, cut), file(0x52, cut), file(0x53, cut));
+        cache.change_names(&[(from, &[NameChange::Give(b"moved", moved, 1), NameChange::Give(&onto, gone, 1)])]).unwrap();
+        cache.insert_dirty(to, cache.get(&from).unwrap()).unwrap();
+        cache.change_names(&[(to, &[NameChange::Take(b"moved")])]).unwrap();
+        attributes::has_names(BlobId(moved.0), 1);
+        attributes::has_names(BlobId(gone.0), 2);
+        attributes::has_names(BlobId(more.0), 1);
+        let look = || {
+            let list = |id: &BlobId| {
+                let mut all = Vec::new();
+                cache.list_names(id, 0, |_, name, object, kind| {
+                    all.push((name.to_vec(), object, kind));
+                    true
+                }).unwrap();
+                (all, cache.get(id).unwrap(), cache.count_names(id))
+            };
+            (list(&from), list(&to))
+        };
+        let before = look();
+        let rename = || cache.change_names(&[(from, &[NameChange::Take(b"moved")]), (to, &[NameChange::Give(&onto, moved, 1), NameChange::Give(&[b'n'; 200], more, 1)])]);
+        STEPS_LEFT.set(cut);
+        let result = rename();
+        STEPS_LEFT.set(u32::MAX);
+        if result.is_err() {
+            assert!(look() == before, "cut at {cut}");
+            // Somebody looks for them, if nobody knows.
+            for (file, names) in [(moved, 1), (gone, 2), (more, 1)] {
+                assert!(attributes::names(&BlobId(file.0)).is_none_or(|told| told == names), "cut at {cut}");
+                attributes::has_names(BlobId(file.0), names);
+            }
+            assert_eq!(rename(), Ok(()));
+        }
+        assert_eq!([moved, gone, more].map(|file| attributes::names(&BlobId(file.0))), [Some(1), Some(1), Some(2)]);
+        let after = look();
+        assert_eq!((after.0.2, after.1.2), (Ok(before.0.2.unwrap() - 1), Ok(before.1.2.unwrap() + 1)));
+        assert_eq!((cache.find_name(&from, b"moved"), cache.find_name(&to, &onto)), (Ok(None), Ok(Some((moved, 1)))));
+        // What a save would write is the same as well.
+        let held = cache.inner.lock().held;
+        cache.count_again();
+        assert_eq!(cache.inner.lock().held, held);
+        if result.is_ok() {
+            break;
+        }
+        cut += 1;
+    }
+    // Every write of the two folders, and of what is told of the files.
+    assert!(cut >= 9, "{cut}");
+}
+
 /// A temporary file made and removed for ever does not make its folder grow.
 #[test]
 fn a_folder_does_not_keep_the_room_of_what_is_gone() {
