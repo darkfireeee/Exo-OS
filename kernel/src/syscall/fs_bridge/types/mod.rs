@@ -12,6 +12,7 @@ mod steps;
 mod unlinked;
 
 pub use errors::{
+    START_AGAIN_ALONE, only_alone,
     FsBridgeError, bridge_result, errno_to_fs_error, exofs_to_bridge_error, ipc_to_fs_error,
 };
 pub use exec_policy::{

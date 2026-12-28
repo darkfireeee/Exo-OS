@@ -8,7 +8,10 @@
 mod files;
 mod memory;
 mod messages;
+mod names;
 mod net;
+
+pub use files::close_at_the_end;
 
 use crate::arch::x86_64::smp::kernel_lock::share;
 use crate::syscall::numbers::*;
@@ -42,9 +45,19 @@ pub fn try_together(nr: u64, args: [u64; 6]) -> Option<i64> {
             let _together = share();
             net::call(nr, args)
         }
-        SYS_WRITE if files::is_ordinary(nr, &args) => {
+        SYS_WRITE | SYS_PWRITE64 if files::is_ordinary(nr, &args) => {
             let _together = share();
-            files::write(args)
+            files::write(nr, args)
+        }
+        SYS_OPEN | SYS_OPENAT | SYS_STAT | SYS_LSTAT | SYS_FSTAT | SYS_NEWFSTATAT | SYS_ACCESS | SYS_FACCESSAT
+            if names::only_reads(nr, &args) =>
+        {
+            let _together = share();
+            names::call(nr, args)
+        }
+        SYS_CLOSE => {
+            let _together = share();
+            files::close(args[0])
         }
         _ => None,
     }

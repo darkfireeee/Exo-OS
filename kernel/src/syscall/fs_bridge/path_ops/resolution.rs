@@ -12,7 +12,8 @@ use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult, ObjectId};
 use crate::fs::exofs::path::path_index::{check_name, PathIndex};
 use crate::fs::exofs::path::symlink::{is_valid_symlink_target, SYMLINK_MAX_DEPTH};
 use crate::fs::exofs::syscall::blob_names::ROOT;
-use crate::fs::exofs::syscall::{blob_load, object_store};
+use crate::fs::exofs::store;
+use crate::fs::exofs::syscall::blob_load;
 
 const PATH_MAX: usize = 4096;
 
@@ -93,7 +94,7 @@ pub fn ensure_root_directory() -> Result<(), FsBridgeError> {
     if !blob_load::load_into_cache(&ROOT).map_err(exofs_to_bridge_error)? {
         let bytes = PathIndex::new(ObjectId::default()).serialize().map_err(exofs_to_bridge_error)?;
         // Another program may have created it meanwhile, and even saved it.
-        let still_missing = || object_store::stored_state(&ROOT).is_none();
+        let still_missing = || store::has(&ROOT) == Ok(false);
         BLOB_CACHE.insert_if_absent(ROOT, bytes, true, still_missing).map_err(exofs_to_bridge_error)?;
     }
     count_names(&ROOT).map(drop)
@@ -101,14 +102,15 @@ pub fn ensure_root_directory() -> Result<(), FsBridgeError> {
 
 /// Asks the cache for something about a folder, that is read from the disk first if need be. Only for the root and for what
 /// an entry says is a folder: the form of the content is checked against damage, and never tells what something is.
-fn in_folder<T>(folder: &BlobId, ask: impl Fn() -> ExofsResult<T>) -> Result<T, FsBridgeError> {
-    loop {
-        match ask() {
-            Err(ExofsError::BlobNotFound) if blob_load::load_into_cache(folder).map_err(exofs_to_bridge_error)? => {}
-            Err(ExofsError::BlobNotFound) => return Err(FsBridgeError::NotFound),
-            Err(ExofsError::InvalidMagic) => return Err(FsBridgeError::NotDir),
-            result => return result.map_err(exofs_to_bridge_error),
-        }
+fn in_folder<T>(folder: &BlobId, ask: impl FnMut() -> ExofsResult<T>) -> Result<T, FsBridgeError> {
+    blob_load::with_all([folder], ask).map_err(folder_error)
+}
+
+fn folder_error(error: ExofsError) -> FsBridgeError {
+    match error {
+        ExofsError::BlobNotFound => FsBridgeError::NotFound,
+        ExofsError::InvalidMagic => FsBridgeError::NotDir,
+        error => exofs_to_bridge_error(error),
     }
 }
 
@@ -133,13 +135,18 @@ pub fn count_names(folder: &BlobId) -> Result<usize, FsBridgeError> {
 
 /// Calls `take` for the names of a folder: see `BlobCache::list_names`.
 pub fn list_names(folder: &BlobId, from: u64, mut take: impl FnMut(u64, &[u8], ObjectId, u8) -> bool) -> Result<(), FsBridgeError> {
-    let take = core::cell::RefCell::new(&mut take);
-    in_folder(folder, || BLOB_CACHE.list_names(folder, from, |next, name, object, kind| (*take.borrow_mut())(next, name, object, kind)))
+    in_folder(folder, || BLOB_CACHE.list_names(folder, from, &mut take))
 }
 
 /// Changes one or two names of a folder in a single step. The names must be locked.
 pub(super) fn change_names(folder: &BlobId, changes: &[NameChange]) -> Result<(), FsBridgeError> {
-    in_folder(folder, || BLOB_CACHE.change_names(*folder, changes))
+    in_folder(folder, || BLOB_CACHE.change_names(&[(*folder, changes)]))
+}
+
+/// Takes a name from one folder and gives one in another folder, in a single step. The names must be locked.
+pub(super) fn move_name(from: &BlobId, taken: NameChange, to: &BlobId, given: NameChange) -> Result<(), FsBridgeError> {
+    let changes: [(BlobId, &[NameChange]); 2] = [(*from, &[taken]), (*to, &[given])];
+    blob_load::with_all([from, to], || BLOB_CACHE.change_names(&changes)).map_err(folder_error)
 }
 
 /// `name` leads to `blob` from now on, whatever it led to before.

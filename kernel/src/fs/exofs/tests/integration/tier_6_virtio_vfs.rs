@@ -2,6 +2,7 @@ use super::support::{
     close_fd, install_mock_disk, open_path, open_rdwr, read_at, reset_state, write_at,
 };
 use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
+use crate::fs::exofs::syscall::saving::save_changes;
 
 use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
 use std::vec::Vec;
@@ -44,7 +45,8 @@ fn virtio_backed_syscall_workflow_survives_cold_cache_appends() {
         i = i.wrapping_add(1);
     }
 
-    let _ = BLOB_CACHE.flush_all();
+    save_changes().unwrap();
+    BLOB_CACHE.forget_everything();
     OBJECT_TABLE.reset_all();
 
     let mut j = 0usize;
@@ -58,7 +60,8 @@ fn virtio_backed_syscall_workflow_survives_cold_cache_appends() {
         j = j.wrapping_add(1);
     }
 
-    let _ = BLOB_CACHE.flush_all();
+    save_changes().unwrap();
+    BLOB_CACHE.forget_everything();
     OBJECT_TABLE.reset_all();
 
     let mut k = 0usize;
@@ -86,14 +89,16 @@ fn virtio_backed_truncate_is_visible_after_reopen() {
     assert_eq!(write_at(fd, &payload, 0), payload.len());
     close_fd(fd);
 
-    let _ = BLOB_CACHE.flush_all();
+    save_changes().unwrap();
+    BLOB_CACHE.forget_everything();
     OBJECT_TABLE.reset_all();
 
     let trunc_fd = open_path(path, open_flags::O_RDWR | open_flags::O_TRUNC);
     assert_eq!(ok(OBJECT_TABLE.get(trunc_fd)).size, 0);
     close_fd(trunc_fd);
 
-    let _ = BLOB_CACHE.flush_all();
+    save_changes().unwrap();
+    BLOB_CACHE.forget_everything();
     OBJECT_TABLE.reset_all();
 
     let reopened = open_rdwr(path);

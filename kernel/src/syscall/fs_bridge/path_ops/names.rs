@@ -5,9 +5,7 @@
 //! - an identifier derived from a path may still be in use under another name;
 //! - removing a name removes the content only if it was the last one.
 
-use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
-use spin::Mutex;
 
 use super::super::*;
 use super::resolution::{allocate_fresh_file_blob, give_name, Found};
@@ -17,15 +15,12 @@ use crate::fs::elf_loader_impl::cache as elf_cache;
 use crate::fs::exofs::cache::BLOB_CACHE;
 use crate::fs::exofs::core::BlobId;
 use crate::fs::exofs::syscall::object_fd::OBJECT_TABLE;
-use crate::fs::exofs::syscall::{attributes, blob_names, object_store};
-
-/// Files that were given a second name since the boot.
-static LINKED_BLOBS: Mutex<BTreeSet<BlobId>> = Mutex::new(BTreeSet::new());
+use crate::fs::exofs::store;
+use crate::fs::exofs::syscall::{attributes, blob_names};
 
 /// What a reboot does to everything this layer only keeps in RAM.
 #[cfg(test)]
 pub fn forget_ram_state() {
-    LINKED_BLOBS.lock().clear();
     DEFERRED_UNLINK_BLOBS.lock().clear();
     NEXT_UNLINK_GEN.store(1, core::sync::atomic::Ordering::Relaxed);
     SHARED_BLOB_FRAMES.lock().clear();
@@ -37,6 +32,7 @@ pub fn forget_ram_state() {
 /// Gives its first name to a blob just created. On error the blob is forgotten: without
 /// a name it would stay on the disk forever.
 pub fn name_new_blob(folder: &BlobId, name: &[u8], blob: BlobId, kind: u8) -> Result<(), FsBridgeError> {
+    attributes::has_names(blob, 0);
     give_name(folder, name, blob, kind).inspect_err(|_| forget_content(&blob))
 }
 
@@ -59,7 +55,7 @@ pub fn blob_to_change(found: &Found, keep_content: bool, pid: u32) -> Result<Blo
         elf_cache::forget_image(&blob);
         return Ok(blob);
     }
-    if blob_names::has_several_names(&blob).map_err(exofs_to_bridge_error)? {
+    if blob_names::count(&blob).map_err(exofs_to_bridge_error)? > 1 {
         return Err(FsBridgeError::TextBusy);
     }
     let content = if keep_content { snapshot_blob(&blob)? } else { Vec::new() };
@@ -78,11 +74,6 @@ pub fn blob_to_change(found: &Found, keep_content: bool, pid: u32) -> Result<Blo
     Ok(new)
 }
 
-/// Records that `blob` now has several names.
-pub fn note_hard_link(blob: BlobId) {
-    LINKED_BLOBS.lock().insert(blob);
-}
-
 /// True if this identifier cannot be given to a new file or directory.
 pub fn blob_id_in_use(blob: &BlobId) -> Result<bool, FsBridgeError> {
     Ok(OBJECT_TABLE.open_count_for(blob) != 0
@@ -90,35 +81,21 @@ pub fn blob_id_in_use(blob: &BlobId) -> Result<bool, FsBridgeError> {
         || BLOB_CACHE.contains(blob)
         // Pages shared by `mmap` are written back into the blob they came from.
         || SHARED_BLOB_FRAMES.lock().has_any_of(blob)
-        || object_store::lookup_mapping(blob)
-            .map_err(exofs_to_bridge_error)?
-            .is_some())
-}
-
-/// True if another name may still lead to `blob`, whose name was just removed.
-fn may_have_another_name(blob: &BlobId) -> bool {
-    let saved = matches!(object_store::lookup_mapping(blob), Ok(Some(_)));
-    let linked = LINKED_BLOBS.lock().contains(blob);
-    // A link made before the last boot is only known by the directories. It matters if
-    // the cache holds changes that are not on disk; otherwise the content can be read
-    // again, and the next save checks the names before freeing anything.
-    if !linked && !(saved && BLOB_CACHE.is_dirty(blob)) {
-        return false;
-    }
-    let unnamed = blob_names::without_name(&[*blob], blob_names::current_list);
-    // Unreadable directory: a name may be hiding in it.
-    !unnamed.is_ok_and(|list| list.contains(blob))
+        || store::has(blob).map_err(exofs_to_bridge_error)?)
 }
 
 /// Called once a name of `blob` is gone and nobody has it open: forgets the content if
 /// that was the last name. The names must be locked.
 fn drop_unnamed_blob(blob: BlobId) {
-    if may_have_another_name(&blob) {
+    // A folder that cannot be read may hide a name.
+    if blob_names::count(&blob) != Ok(0) {
         return;
     }
-    LINKED_BLOBS.lock().remove(&blob);
     files::gone(&blob);
-    forget_content(&blob);
+    // A program that runs keeps its file, and the record that says that it has no name, until it ends.
+    if !blob_names::is_in_use(&blob) {
+        forget_content(&blob);
+    }
     // The blocks are given back by the next save, together with the removal of the name.
     blob_names::request_removal(blob);
 }

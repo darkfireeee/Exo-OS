@@ -2,11 +2,42 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::format::{Bytes, BLOCK};
+use crate::arch::x86_64::smp::kernel_lock;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use crate::fs::exofs::recovery::boot_recovery::BlockDevice;
-use crate::fs::exofs::syscall::object_store::maybe_yield_io;
+use crate::fs::exofs::syscall::task_lock;
+
+static MOVED: AtomicU64 = AtomicU64::new(0);
+
+/// Changes as long as the disk is being read or written: tells slow from stuck.
+pub fn progress() -> u64 {
+    MOVED.load(Ordering::Relaxed)
+}
+
+/// Called between two requests to the disk. A task that has a `TaskLock`, to save what has changed or to
+/// find a file, lets the others go on: this is what these locks are for, and those who want one sleep. The other
+/// transfers of a system call may be in the middle of something that nobody else should see: they only let the
+/// interrupts in.
+pub fn pause() {
+    use crate::scheduler::core::switch;
+    MOVED.fetch_add(1, Ordering::Relaxed);
+    // No interrupt handler uses a `TaskLock`.
+    let harmless = task_lock::held_by_current_task();
+    if harmless != 0 {
+        switch::make_room(harmless);
+    } else {
+        switch::maybe_yield_kthread();
+        switch::let_interrupts_in(harmless);
+    }
+}
+
+/// Runs one request. The others go on while this processor waits for the disk, where they may ([`pause`]).
+fn request<T>(run: impl FnOnce() -> T) -> T {
+    if task_lock::held_by_current_task() != 0 && task_lock::may_wait() { kernel_lock::with_others(run) } else { run() }
+}
 
 pub(super) struct Disk {
     device: Arc<dyn BlockDevice>,
@@ -42,8 +73,8 @@ impl Disk {
     pub fn read(&self, block: u64, out: &mut [u8]) -> ExofsResult<()> {
         self.check(block, out.len())?;
         for (i, part) in out.chunks_mut(AT_ONCE * BLOCK).enumerate() {
-            self.device.read_blocks((block + (i * AT_ONCE) as u64) * self.ratio, part)?;
-            maybe_yield_io();
+            request(|| self.device.read_blocks((block + (i * AT_ONCE) as u64) * self.ratio, part))?;
+            pause();
         }
         Ok(())
     }
@@ -58,15 +89,15 @@ impl Disk {
     pub fn write(&self, block: u64, bytes: &[u8]) -> ExofsResult<()> {
         self.check(block, bytes.len())?;
         for (i, part) in bytes.chunks(AT_ONCE * BLOCK).enumerate() {
-            self.device.write_blocks((block + (i * AT_ONCE) as u64) * self.ratio, part)?;
-            maybe_yield_io();
+            request(|| self.device.write_blocks((block + (i * AT_ONCE) as u64) * self.ratio, part))?;
+            pause();
         }
         Ok(())
     }
 
     /// Returns once all that was written is there to stay.
     pub fn flush(&self) -> ExofsResult<()> {
-        self.device.flush().map_err(|_| ExofsError::NvmeFlushFailed)
+        request(|| self.device.flush()).map_err(|_| ExofsError::NvmeFlushFailed)
     }
 }
 

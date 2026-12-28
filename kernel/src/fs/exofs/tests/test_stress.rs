@@ -68,124 +68,6 @@ fn blob_for(i: usize) -> BlobId {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// SECTION 1 — High volume: BlobCache under pressure
-// ─────────────────────────────────────────────────────────────────────────────
-
-#[test]
-fn stress_cache_1000_inserts_all_retrievable() {
-    let c = BlobCache::new_const();
-    let n = 1000usize;
-
-    // Insert 1000 distinct blobs
-    for i in 0..n {
-        let data = payload((i % 256) as u8, 64);
-        ok(c.insert(blob_for(i), data));
-    }
-
-    // Verify that the last inserted blobs (non-evicted ones) are readable
-    // We test the last 200 — they are the hottest in LRU
-    let mut found = 0usize;
-    for i in (n - 200)..n {
-        if c.get(&blob_for(i)).is_some() {
-            found += 1;
-        }
-    }
-    assert!(
-        found >= 150,
-        "au moins 150/200 blobs récents doivent être en cache, got: {found}"
-    );
-}
-
-#[test]
-fn stress_cache_dirty_tracking_under_load() {
-    let c = BlobCache::new_const();
-
-    // Insert 200 blobs, mark 100 as dirty
-    for i in 0..200usize {
-        ok(c.insert(blob_for(i), payload((i % 256) as u8, 32)));
-        if i % 2 == 0 {
-            ok(c.mark_dirty(&blob_for(i)));
-        }
-    }
-
-    let dirty = c.dirty_ids();
-    // dirty_ids returns blobs that are present AND dirty
-    // (some may have been evicted — they do not count)
-    for id in &dirty {
-        // all returned dirty ids must actually be in cache
-        assert!(c.contains(id), "dirty_id doit encore être dans le cache");
-    }
-
-    // flush_all must fail if dirty entries remain
-    if !dirty.is_empty() {
-        assert!(
-            c.flush_all().is_err(),
-            "flush_all doit échouer avec des dirty restants"
-        );
-    }
-
-    // collect_dirty -> mark_clean -> flush_all must succeed
-    let pending = c.collect_dirty();
-    for (id, _) in &pending {
-        ok(c.mark_clean(id));
-    }
-    ok(c.flush_all());
-    assert_eq!(c.n_entries(), 0);
-}
-
-#[test]
-fn stress_cache_eviction_does_not_corrupt_remaining() {
-    let c = BlobCache::new_const();
-    let mut rng = Xorshift32::new(0xDEAD_BEEF);
-
-    // Insert blobs of varying sizes to trigger evictions
-    let mut payloads: Vec<(BlobId, Vec<u8>)> = Vec::new();
-    for i in 0..500usize {
-        let size = rng.next_range(64, 2048);
-        let mut data = alloc::vec![0u8; size];
-        rng.fill(&mut data);
-        let id = blob_for(i);
-        ok(c.insert(id, data.clone()));
-        payloads.push((id, data));
-    }
-
-    // Verify that each still-present blob has its content intact
-    for (id, expected) in &payloads {
-        if let Some(got) = c.get(id) {
-            assert_eq!(
-                &*got,
-                expected.as_slice(),
-                "blob {:?} a un contenu corrompu après éviction",
-                id
-            );
-        }
-        // if evicted -> OK, no verification
-    }
-}
-
-#[test]
-fn stress_cache_overwrite_1000_same_key() {
-    let c = BlobCache::new_const();
-    let id = blob_for(0);
-
-    for i in 0..1000usize {
-        let data = payload((i % 256) as u8, 128);
-        ok(c.insert(id, data.clone()));
-        let got = match c.get(&id) {
-            Some(blob) => blob,
-            None => panic!("blob doit etre present apres insert"),
-        };
-        assert_eq!(&*got, data.as_slice(), "ecrasement {i} : contenu incorrect");
-    }
-
-    assert_eq!(
-        c.n_entries(),
-        1,
-        "une seule entrée doit exister pour la même clé"
-    );
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
 // SECTION 3 — FD table stress
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -475,7 +357,7 @@ fn stress_persistence_100_files_survive_cache_flush() {
     // Complete cache flush
     use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
     save();
-    BLOB_CACHE.flush_all_force();
+    BLOB_CACHE.forget_everything();
     OBJECT_TABLE.reset_all();
 
     // Read back from disk
@@ -586,7 +468,7 @@ fn stress_write_verify_under_cache_pressure() {
         // Trigger evictions regularly
         if i % 10 == 9 {
             use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
-            BLOB_CACHE.evict_n(5);
+            BLOB_CACHE.forget_what_is_saved();
         }
     }
 

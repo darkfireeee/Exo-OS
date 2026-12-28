@@ -16,8 +16,9 @@ use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
 use crate::fs::exofs::core::types::object_id_from_blob_id;
 use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult, ObjectId};
 use crate::fs::exofs::path::path_index::{for_each_raw_name, is_directory_list, salvage_names, PathIndex};
-use crate::fs::exofs::syscall::epoch_commit::{self, commit_and_wait};
-use crate::fs::exofs::syscall::{attributes, blob_names, object_store};
+use crate::fs::exofs::store::{self, Store};
+use crate::fs::exofs::syscall::saving::save_and_wait;
+use crate::fs::exofs::syscall::{attributes, blob_names};
 use crate::scheduler::sync::spinlock::SpinLock;
 
 const KIND_DIRECTORY: u8 = 0;
@@ -52,6 +53,8 @@ pub struct Check {
     totals: Totals,
     /// Path of each content that has a name, and its kind.
     paths: BTreeMap<BlobId, (Vec<u8>, u8)>,
+    /// How many names it has.
+    names: BTreeMap<BlobId, u32>,
     contents: Vec<(BlobId, u64)>,
     next: usize,
 }
@@ -76,7 +79,7 @@ fn content_of(object: &ObjectId) -> Option<BlobId> {
     let blob = BlobId(object.0);
     let native = BlobId(object_id_from_blob_id(&blob).0);
     [blob, native].into_iter().find(|blob| {
-        BLOB_CACHE.contains(blob) || object_store::lookup_mapping(blob).is_ok_and(|mapping| mapping.is_some())
+        BLOB_CACHE.contains(blob) || store::has(blob) == Ok(true)
     })
 }
 
@@ -115,14 +118,22 @@ impl Check {
     /// Checks every directory, and prepares the list of the contents.
     pub fn start(repair: bool, out: &mut Vec<u8>) -> ExofsResult<Self> {
         // What is only in memory would look absent.
-        commit_and_wait()?;
-        let mut check = Self { repair, totals: Totals::default(), paths: BTreeMap::new(), contents: Vec::new(), next: 0 };
+        save_and_wait()?;
+        let mut check = Self { repair, totals: Totals::default(), paths: BTreeMap::new(), names: BTreeMap::new(), contents: Vec::new(), next: 0 };
         {
             let _names = blob_names::lock_names();
+            check.names.insert(blob_names::ROOT, 1);
             check.walk(blob_names::ROOT, copy_of(b"/")?, out)?;
+            if repair {
+                check.names.iter().for_each(|(blob, &count)| attributes::has_names(*blob, count));
+            }
         }
-        check.contents = object_store::stored_contents()?;
+        check.contents = Self::store()?.contents()?;
         Ok(check)
+    }
+
+    fn store() -> ExofsResult<alloc::sync::Arc<Store>> {
+        store::mounted()?.ok_or(ExofsError::InvalidState)
     }
 
     /// Follows the names from `directory`.
@@ -135,6 +146,7 @@ impl Check {
             }
             for name in self.directory(directory, &path, out)? {
                 let Some(content) = name.content else { continue };
+                *self.names.entry(content).or_insert(0) += 1;
                 let child = join(&path, &name.name)?;
                 if name.kind == KIND_DIRECTORY {
                     todo.try_reserve(1).map_err(|_| ExofsError::NoMemory)?;
@@ -144,7 +156,7 @@ impl Check {
                 }
             }
             self.paths.insert(directory, (path, KIND_DIRECTORY));
-            object_store::maybe_yield_io();
+            store::pause();
         }
         Ok(())
     }
@@ -176,7 +188,7 @@ impl Check {
             names.clear();
             self.totals.damaged_lists += 1;
             say(out, "damaged directory: ", path);
-            let raw = object_store::load_damaged(&directory)?;
+            let raw = Self::store()?.read_damaged(&directory)?;
             for (name, object, kind) in salvage_names(&raw, |object| content_of(object).is_some()) {
                 names.push(Name { name: copy_of(name)?, content: content_of(&object), object, kind });
             }
@@ -205,13 +217,14 @@ impl Check {
     /// Goes on for a while. `Ok(true)` when everything has been seen.
     pub fn step(&mut self, out: &mut Vec<u8>) -> ExofsResult<bool> {
         let mut read = 0;
+        let store = Self::store()?;
         while let Some(&(blob, size)) = self.contents.get(self.next) {
             if read >= STEP_BYTES {
                 return Ok(false);
             }
             self.next += 1;
             read += size.max(4096);
-            match object_store::verify_blob(&blob) {
+            match store.verify(&blob) {
                 Ok(true) => {
                     self.totals.contents += 1;
                     self.totals.bytes += size;
@@ -223,7 +236,7 @@ impl Check {
                     _ if BLOB_CACHE.is_dirty(&blob) => {}
                     Some((path, _)) => {
                         // Directories have been counted by `directory`.
-                        let is_list = object_store::load_damaged(&blob).is_ok_and(|raw| is_directory_list(&raw));
+                        let is_list = store.read_damaged(&blob).is_ok_and(|raw| is_directory_list(&raw));
                         if !is_list {
                             self.totals.damaged += 1;
                             say(out, "damaged file: ", path);
@@ -238,7 +251,7 @@ impl Check {
         }
         self.lost(out)?;
         if self.repair {
-            commit_and_wait()?;
+            save_and_wait()?;
         }
         self.summary(out);
         Ok(true)
@@ -251,7 +264,7 @@ impl Check {
         for &(blob, size) in &self.contents {
             let native = BlobId(object_id_from_blob_id(&blob).0);
             let is_named = self.paths.contains_key(&blob) || self.paths.contains_key(&native);
-            let is_there = object_store::lookup_mapping(&blob)?.is_some();
+            let is_there = store::has(&blob)?;
             if is_named || !is_there || is_of_the_system(&blob) || blob_names::is_in_use(&blob) {
                 continue;
             }
@@ -266,7 +279,7 @@ impl Check {
         }
         // A new file may have been named since the names were read.
         let list: Vec<BlobId> = lost.iter().copied().collect();
-        lost = match blob_names::without_name(&list, blob_names::current_list) {
+        lost = match blob_names::without_name(&list) {
             Ok(nameless) => nameless.into_iter().collect(),
             // Without `repair`, a damaged directory hides some names.
             Err(ExofsError::NoMemory) => return Err(ExofsError::NoMemory),
@@ -279,7 +292,7 @@ impl Check {
         let mut inside: BTreeSet<BlobId> = BTreeSet::new();
         let mut folders: BTreeSet<BlobId> = BTreeSet::new();
         for blob in &lost {
-            let list = object_store::load_damaged(blob)?;
+            let list = Self::store()?.read_damaged(blob)?;
             // Nothing else tells what a content without a name was. A program's file has rights that say it is a
             // file; a folder of the image has none.
             if is_directory_list(&list) && !attributes::get(blob).is_some_and(|a| a.mode & crate::syscall::fs_bridge::S_IFMT == attributes::S_IFREG) {
@@ -299,6 +312,9 @@ impl Check {
             let path = join(LOST_AND_FOUND, &name)?;
             say(out, if self.repair { "without a name, now: " } else { "without a name: " }, if self.repair { &path } else { &name });
             index.insert(&name, ObjectId(blob.0), if folders.contains(blob) { KIND_DIRECTORY } else { 1 })?;
+            if self.repair {
+                attributes::has_names(*blob, 1);
+            }
         }
         if self.repair && self.totals.lost != 0 {
             attach_lost(index)?;
@@ -325,7 +341,7 @@ impl Check {
 
 /// Contents that the file system keeps for itself.
 fn is_of_the_system(blob: &BlobId) -> bool {
-    attributes::is_record(blob) || blob_names::is_record(blob) || on_disk::is_record(blob) || epoch_commit::is_recent_record(blob)
+    on_disk::is_record(blob)
 }
 
 /// The files of the system image have no rights of their own, and everybody reads them.
@@ -419,10 +435,8 @@ pub fn run(start: Option<bool>, out: &mut Vec<u8>) -> ExofsResult<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fs::exofs::epoch::epoch_barriers::register_nvme_flush_fn;
     use crate::fs::exofs::syscall::object_fd::open_flags;
     use crate::fs::exofs::recovery::boot_recovery::boot_recovery_sequence;
-    use crate::fs::exofs::syscall::object_store::lookup_mapping;
     use crate::fs::exofs::tests::support::{install_mock_disk, reset_state, MockBlockDevice};
     use crate::syscall::fs_bridge::path_ops::resolution::path_entry;
     use crate::syscall::fs_bridge::{fs_close, fs_mkdir, fs_open, fs_read, fs_write};
@@ -430,8 +444,6 @@ mod tests {
 
     const BLOCK: usize = 4096;
     const PID: u32 = 7;
-    /// First block of each copy of the catalog.
-    const COPIES: [usize; 2] = [64, 192];
 
     fn content(i: usize) -> Vec<u8> {
         (0..700 * i + 1).map(|at| (at * 31 + i * 7) as u8).collect()
@@ -460,9 +472,7 @@ mod tests {
     /// A disk with files in directories, saved.
     fn disk() -> Arc<MockBlockDevice> {
         let disk = install_mock_disk(BLOCK as u32, 8192);
-        register_nvme_flush_fn(crate::fs::exofs::storage::virtio_adapter::flush_global_disk);
         unsafe { crate::syscall::fs_bridge::fs_bridge_init() };
-        epoch_commit::reset_epoch_counter();
         boot_recovery_sequence().unwrap();
         for d in 0..3 {
             fs_mkdir(alloc::format!("/d{d}").as_bytes(), 0o755, PID).unwrap();
@@ -473,10 +483,10 @@ mod tests {
         for (i, path) in paths().iter().enumerate() {
             write(path, &content(i));
             if i % 8 == 7 {
-                commit_and_wait().unwrap();
+                save_and_wait().unwrap();
             }
         }
-        commit_and_wait().unwrap();
+        save_and_wait().unwrap();
         disk
     }
 
@@ -486,7 +496,6 @@ mod tests {
         reset_state();
         disk.restore_storage(&bytes);
         crate::fs::exofs::tests::support::use_disk(disk.clone());
-        epoch_commit::reset_epoch_counter();
         boot_recovery_sequence()
     }
 
@@ -499,7 +508,7 @@ mod tests {
 
     fn place(path: &str) -> usize {
         let blob = path_entry(path.as_bytes()).unwrap().0;
-        lookup_mapping(&blob).unwrap().unwrap().base_lba as usize * BLOCK
+        Check::store().unwrap().first_block(&blob).unwrap() as usize * BLOCK
     }
 
     /// Good, or refused: never something else.
@@ -525,57 +534,6 @@ mod tests {
         reset_state();
     }
 
-    /// Whatever happens to the list of the rights, nobody reads more than before.
-    #[test]
-    fn private_files_stay_private_without_the_list_of_rights() {
-        use attributes::{get, Attributes, READ, WRITE};
-        let disk = disk();
-        let blob = |path: &str| path_entry(path.as_bytes()).unwrap().0;
-        fs_mkdir(b"/bin", 0o755, PID).unwrap();
-        write("/bin/tool", b"of the image");
-        attributes::forget(&blob("/bin/tool"));
-        for (i, path) in paths().iter().enumerate() {
-            let mode = 0o100_000 | if i % 2 == 0 { 0o600 } else { 0o664 };
-            attributes::update(blob(path), |a| *a = Attributes { mode, uid: 1000 + i as u32, gid: 50, ..Attributes::default() });
-        }
-        commit_and_wait().unwrap();
-        let bytes = disk.snapshot_storage();
-        let list = lookup_mapping(&attributes::list_blob()).unwrap().unwrap();
-        let (start, size) = (list.base_lba as usize * BLOCK, list.size_bytes as usize);
-        for at in [0, 7, 8, 8 + 33, 8 + 68 * 3 + 32, 8 + 68 * 5 + 36, size - 1] {
-            let mut bytes = bytes.clone();
-            bytes[start + at] ^= 0x3F;
-            restart(&disk, &bytes).unwrap();
-            let mut kept = 0;
-            for (i, path) in paths().iter().enumerate() {
-                let rights = get(&blob(path)).unwrap();
-                for stranger in [0..1000 + i as u32, 1001 + i as u32..2000].into_iter().flatten().filter(|uid| *uid != rights.uid) {
-                    assert!(!rights.permits(stranger, 50, READ) && !rights.permits(stranger, 50, WRITE), "{at} {path}");
-                }
-                kept += usize::from(rights.uid == 1000 + i as u32 && rights.permits(rights.uid, 50, READ | WRITE));
-            }
-            assert!(kept >= 23, "{at}: {kept}");
-            assert_eq!(get(&blob("/bin/tool")), None);
-            // It is written again: the next start finds nothing wrong.
-            commit_and_wait().unwrap();
-            let after = disk.snapshot_storage();
-            restart(&disk, &after).unwrap();
-            assert_eq!(check(false).0.problems(), 0);
-        }
-        // The whole list is lost with the catalog.
-        let mut bytes = bytes.clone();
-        bytes[start + 100] ^= 1;
-        for copy in COPIES {
-            bytes[copy * BLOCK + 45] ^= 1;
-        }
-        restart(&disk, &bytes).unwrap();
-        for path in paths() {
-            let rights = get(&blob(&path)).unwrap();
-            assert!(!rights.permits(1000, 50, READ) && rights.permits(0, 0, READ | WRITE), "{path}");
-        }
-        reset_state();
-    }
-
     #[test]
     fn a_damaged_file_is_named_and_a_repair_does_not_hide_it() {
         let disk = disk();
@@ -597,7 +555,7 @@ mod tests {
         let bytes = disk.snapshot_storage();
         let list = place("/d0/e0");
         let blob = path_entry(b"/d0/e0").unwrap().0;
-        let size = lookup_mapping(&blob).unwrap().unwrap().size_bytes as usize;
+        let size = Check::store().unwrap().content(&blob).unwrap().0 as usize;
         // Everywhere in the list: its header, identifiers, lengths, names.
         for at in (0..size).step_by(3) {
             let mut bytes = bytes.clone();
@@ -634,7 +592,7 @@ mod tests {
         }).sum();
         assert_eq!(found, 8, "{text}");
         // And they stay after a restart.
-        commit_and_wait().unwrap();
+        save_and_wait().unwrap();
         let bytes = disk.snapshot_storage();
         restart(&disk, &bytes).unwrap();
         assert_eq!(check(false).0.problems(), 0);
@@ -650,7 +608,7 @@ mod tests {
         list.insert(b"door", ObjectId(target.0), 1).unwrap();
         let fake = list.serialize().unwrap();
         write("/d2/fake", &fake);
-        commit_and_wait().unwrap();
+        save_and_wait().unwrap();
         let mut bytes = disk.snapshot_storage();
         let at = place("/d2");
         bytes[at..at + BLOCK].fill(0xA5);
@@ -669,7 +627,7 @@ mod tests {
         let disk = disk();
         let blob = path_entry(b"/d1/e0/file4").unwrap().0;
         BLOB_CACHE.invalidate(&blob);
-        object_store::free_blob_mapping(&blob).unwrap();
+        Check::store().unwrap().save(&store::Save { gone: &[blob], ..Default::default() }).unwrap();
         let (totals, text) = check(false);
         assert_eq!((totals.empty_names, totals.problems()), (1, 1), "{text}");
         assert!(text.contains("name without a content: /d1/e0/file4\n"), "{text}");
@@ -681,91 +639,131 @@ mod tests {
         reset_state();
     }
 
-    /// Neither copy is good as a whole, but each content has its identifier in one of them.
+    /// The blocks of a checkpoint or of a log: where the store says what the disk has.
+    fn lists(disk: &Arc<MockBlockDevice>) -> [Vec<usize>; 2] {
+        Check::store().unwrap().tidy_now().unwrap();
+        let places = Check::store().unwrap().list_places();
+        assert!(places[0].iter().chain(&places[1]).all(|&place| place < disk.snapshot_storage().len() / BLOCK));
+        places
+    }
+
+    /// One bad copy of anything is nothing. The other one is read, and nobody sees a difference.
     #[test]
-    fn an_identifier_that_is_damaged_in_one_copy_is_taken_from_the_other() {
-        const HEADER: usize = 72;
-        const ENTRY: usize = 64;
+    fn one_damaged_copy_of_the_lists_loses_nothing() {
         let disk = disk();
+        let [first, second] = lists(&disk);
         let bytes = disk.snapshot_storage();
-        let mut tried = 0;
-        for (bad, other) in [(COPIES[0], COPIES[1]), (COPIES[1], COPIES[0])] {
-            for entry in (bad * BLOCK + HEADER..).step_by(ENTRY).take_while(|&at| bytes[at..at + ENTRY].iter().any(|&byte| byte != 0)) {
-                let mut bytes = bytes.clone();
-                bytes[entry + 4] ^= 0x10;
-                bytes[other * BLOCK + 40] ^= 0x10;
-                assert_eq!(restart(&disk, &bytes), Ok(()));
-                assert!(object_store::contents_salvaged() > 30, "entry at {entry}, tried {tried}: {}", object_store::contents_salvaged());
-                assert_eq!(good_files(), 24, "entry at {entry}");
-                let (totals, text) = check(false);
-                assert_eq!(totals.problems(), 0, "entry at {entry}: {text}");
-                tried += 1;
-            }
+        for places in [&first, &second] {
+            let mut bytes = bytes.clone();
+            places.iter().for_each(|&place| bytes[place * BLOCK + 77] ^= 0x10);
+            assert_eq!(restart(&disk, &bytes), Ok(()));
+            assert_eq!(good_files(), 24);
+            let (totals, text) = check(false);
+            assert_eq!(totals.problems(), 0, "{text}");
         }
-        assert!(tried > 60, "{tried}");
         reset_state();
     }
 
+    /// Both copies of a part of the lists are lost. What it said is lost too, and nothing else: files whose names are still
+    /// there, contents whose names are not, and nobody reads more than before.
     #[test]
-    fn both_catalogs_damaged_and_the_files_are_still_there() {
+    fn both_copies_damaged_and_private_files_stay_private() {
+        use attributes::{get, READ, WRITE};
         let disk = disk();
+        let blob = |path: &str| path_entry(path.as_bytes()).map(|entry| entry.0);
+        fs_mkdir(b"/bin", 0o755, PID).unwrap();
+        write("/bin/tool", b"of the image");
+        attributes::forget(&blob("/bin/tool").unwrap());
+        for (i, path) in paths().iter().enumerate() {
+            let mode = 0o100_000 | if i % 2 == 0 { 0o600 } else { 0o664 };
+            attributes::update(blob(path).unwrap(), |a| *a = attributes::Attributes { mode, uid: 1000 + i as u32, gid: 50, ..Default::default() });
+        }
+        save_and_wait().unwrap();
+        let [first, second] = lists(&disk);
         let bytes = disk.snapshot_storage();
-        // One byte of each copy: in the header, in an entry, in the checksum.
-        for (a, b) in [(0, 0), (4, 5), (4, 40), (8, 15), (16, 17), (24, 35), (40, 71), (72, 72), (140, 210), (300, 135)] {
+        let mut lost = 0;
+        // The first block is a copy of the root.
+        for index in 1..first.len() {
             let mut bytes = bytes.clone();
-            bytes[COPIES[0] * BLOCK + a] ^= 0x10;
-            bytes[COPIES[1] * BLOCK + b] ^= 0x10;
-            assert_eq!(restart(&disk, &bytes), Ok(()), "{a} {b}");
-            assert!(object_store::contents_salvaged() > 30);
-            check(true);
-            assert!(good_files() >= 23, "{a} {b}: {}", good_files());
-            assert_eq!(check(false).0.problems(), 0);
-            // New files do not take the place of the old ones.
+            bytes[first[index] * BLOCK + 500] ^= 0x3F;
+            bytes[second[index] * BLOCK + 900] ^= 0x3F;
+            assert_eq!(restart(&disk, &bytes), Ok(()));
+            for (i, path) in paths().iter().enumerate() {
+                let Ok(blob) = blob(path) else { continue };
+                let rights = get(&blob).unwrap();
+                let owner = 1000 + i as u32;
+                if rights.uid == owner {
+                    // Its record was not in the part that is lost.
+                    assert_eq!(rights.mode & 0o7777, if i % 2 == 0 { 0o600 } else { 0o664 }, "{index} {path}");
+                } else {
+                    lost += 1;
+                    assert!(!rights.permits(owner, 50, READ) && !rights.permits(owner + 1, 50, WRITE) && rights.permits(0, 0, READ | WRITE), "{index} {path}");
+                }
+            }
+            good_files();
+            // Repaired at the start: the next one finds nothing wrong, and new files do not take the place of the others.
+            save_and_wait().unwrap();
+            let before = good_files();
             write("/new", &content(20));
-            commit_and_wait().unwrap();
+            save_and_wait().unwrap();
             let now = disk.snapshot_storage();
             restart(&disk, &now).unwrap();
-            assert!(good_files() >= 23 && read("/new").unwrap() == content(20), "{a} {b}");
+            let (totals, text) = check(false);
+            assert_eq!(totals.problems(), 0, "{index}: {text}");
+            assert!(good_files() == before && read("/new").unwrap() == content(20), "{index}");
+        }
+        assert!(lost > 5, "{lost} records were lost");
+        reset_state();
+    }
+
+    /// A file with two names loses its record, then a name: its content is still there under the other one.
+    #[test]
+    fn a_file_whose_names_nobody_counts_any_more_is_not_lost() {
+        use crate::syscall::fs_bridge::{fs_link, fs_unlink};
+        let disk = disk();
+        fs_link(b"/d0/e0/file0", b"/d1/second", PID).unwrap();
+        save_and_wait().unwrap();
+        let blob = path_entry(b"/d1/second").unwrap().0;
+        assert_eq!(attributes::names(&blob), Some(2));
+        attributes::forget(&blob);
+        attributes::lock(blob, attributes::S_IFREG);
+        save_and_wait().unwrap();
+        let bytes = disk.snapshot_storage();
+        for is_repaired in [false, true] {
+            restart(&disk, &bytes).unwrap();
+            assert_eq!(attributes::names(&blob), None);
+            if is_repaired {
+                check(true);
+                assert_eq!(attributes::names(&blob), Some(2));
+            }
+            fs_unlink(b"/d0/e0/file0", PID).unwrap();
+            save_and_wait().unwrap();
+            assert_eq!((read("/d1/second"), attributes::names(&blob)), (Some(content(0)), Some(1)));
+            fs_unlink(b"/d1/second", PID).unwrap();
+            save_and_wait().unwrap();
+            assert_eq!(store::has(&blob), Ok(false));
         }
         reset_state();
     }
 
     /// It could be the disk of a newer system.
     #[test]
-    fn a_catalog_of_another_version_is_not_touched() {
+    fn a_disk_of_another_version_is_not_touched() {
         let disk = disk();
         let mut bytes = disk.snapshot_storage();
-        for copy in COPIES {
-            bytes[copy * BLOCK + 4] = 9;
-            bytes[copy * BLOCK + 100] ^= 9;
+        // No root that this system knows, and a mark of another version.
+        for place in 8..24 {
+            bytes[place * BLOCK..][..8].copy_from_slice(b"EXOFS4RT");
         }
-        assert_eq!(restart(&disk, &bytes), Err(ExofsError::IncompatibleVersion));
-        assert!(commit_and_wait().is_err());
+        for mark in [64, 128, 192] {
+            bytes[mark * BLOCK + 72..][..8].copy_from_slice(b"EXOFS4MK");
+        }
+        for place in lists(&disk).iter().flatten() {
+            bytes[place * BLOCK] ^= 1;
+        }
+        assert!(restart(&disk, &bytes).is_err());
+        assert!(save_and_wait().is_err());
         assert!(disk.snapshot_storage() == bytes);
-        reset_state();
-    }
-
-    #[test]
-    fn a_catalog_full_of_lies_gives_nothing_wrong() {
-        let disk = disk();
-        let bytes = disk.snapshot_storage();
-        // Entries that point elsewhere, overlap, or go past the end of the disk.
-        for seed in 1..40u64 {
-            let mut bytes = bytes.clone();
-            let mut random = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            for copy in COPIES {
-                bytes[copy * BLOCK] ^= 1;
-                for _ in 0..60 {
-                    random ^= random << 13;
-                    random ^= random >> 7;
-                    random ^= random << 17;
-                    bytes[copy * BLOCK + (random % 3000) as usize] = (random >> 32) as u8;
-                }
-            }
-            if restart(&disk, &bytes).is_ok() {
-                good_files();
-            }
-        }
         reset_state();
     }
 }

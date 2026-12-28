@@ -6,12 +6,11 @@
 
 extern crate alloc;
 
-use crate::fs::exofs::core::{DiskOffset, ExofsError, ExofsResult};
+use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use crate::fs::exofs::recovery::boot_recovery::BlockDevice;
 use crate::memory::core::{Frame, PageFlags, PhysAddr, VirtAddr, PAGE_SIZE};
 use crate::memory::physical::allocator::{alloc_pages, free_pages};
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, Ordering};
 use exo_virtio_blk::hal::{install_hal_ops, ExoHalOps};
@@ -37,13 +36,21 @@ impl VirtioBlockAdapter {
 impl BlockDevice for VirtioBlockAdapter {
     fn read_block(&self, lba: u64, buf: &mut [u8]) -> ExofsResult<()> {
         let mut dev = self.device.lock();
-        dev.read_block(lba, buf)
+        dev.read_blocks(lba, buf)
             .map_err(|_| crate::fs::exofs::core::error::ExofsError::IoError)
+    }
+
+    fn read_blocks(&self, lba: u64, out: &mut [u8]) -> ExofsResult<()> {
+        self.read_block(lba, out)
+    }
+
+    fn write_blocks(&self, lba: u64, bytes: &[u8]) -> ExofsResult<()> {
+        self.write_block(lba, bytes)
     }
 
     fn write_block(&self, lba: u64, buf: &[u8]) -> ExofsResult<()> {
         let mut dev = self.device.lock();
-        dev.write_block(lba, buf)
+        dev.write_blocks(lba, buf)
             .map_err(|_| crate::fs::exofs::core::error::ExofsError::IoError)
     }
 
@@ -71,7 +78,6 @@ pub fn register_global_disk(device: Arc<dyn BlockDevice>) -> bool {
         return false;
     }
     *disk = Some(device);
-    crate::fs::exofs::epoch::epoch_barriers::register_nvme_flush_fn(flush_global_disk);
     true
 }
 
@@ -249,86 +255,8 @@ pub fn has_global_disk() -> bool {
     GLOBAL_DISK.lock().is_some()
 }
 
-pub fn with_global_disk<T, F>(f: F) -> ExofsResult<T>
-where
-    F: FnOnce(&dyn BlockDevice) -> ExofsResult<T>,
-{
-    let device = {
-        let disk = GLOBAL_DISK.lock();
-        disk.as_ref().cloned().ok_or(ExofsError::Resource)?
-    };
-    f(device.as_ref())
-}
-
 pub fn flush_global_disk() -> ExofsResult<()> {
-    with_global_disk(|device| device.flush())
-}
-
-pub fn write_at_offset(offset: DiskOffset, data: &[u8]) -> ExofsResult<usize> {
-    if data.is_empty() {
-        return Ok(0);
-    }
-    with_global_disk(|device| {
-        let block_size = device.block_size() as usize;
-        if block_size == 0 {
-            return Err(ExofsError::InvalidSize);
-        }
-        let start_lba = offset.0 / block_size as u64;
-        let block_off = (offset.0 % block_size as u64) as usize;
-        let mut written = 0usize;
-        let mut lba = start_lba;
-        let mut block = Vec::new();
-        block
-            .try_reserve_exact(block_size)
-            .map_err(|_| ExofsError::NoMemory)?;
-        block.resize(block_size, 0);
-
-        while written < data.len() {
-            device.read_block(lba, &mut block)?;
-            let off = if written == 0 { block_off } else { 0 };
-            let chunk = core::cmp::min(block_size.saturating_sub(off), data.len() - written);
-            block[off..off + chunk].copy_from_slice(&data[written..written + chunk]);
-            device.write_block(lba, &block)?;
-            written = written.saturating_add(chunk);
-            lba = lba.saturating_add(1);
-            crate::fs::exofs::syscall::object_store::maybe_yield_io();
-        }
-        Ok(written)
-    })
-}
-
-pub fn read_at_offset(offset: DiskOffset, len: usize) -> ExofsResult<Vec<u8>> {
-    let mut out = Vec::new();
-    if len == 0 {
-        return Ok(out);
-    }
-    with_global_disk(|device| {
-        let block_size = device.block_size() as usize;
-        if block_size == 0 {
-            return Err(ExofsError::InvalidSize);
-        }
-        out.try_reserve(len).map_err(|_| ExofsError::NoMemory)?;
-        let start_lba = offset.0 / block_size as u64;
-        let block_off = (offset.0 % block_size as u64) as usize;
-        let mut read = 0usize;
-        let mut lba = start_lba;
-        let mut block = Vec::new();
-        block
-            .try_reserve_exact(block_size)
-            .map_err(|_| ExofsError::NoMemory)?;
-        block.resize(block_size, 0);
-
-        while read < len {
-            device.read_block(lba, &mut block)?;
-            let off = if read == 0 { block_off } else { 0 };
-            let chunk = core::cmp::min(block_size.saturating_sub(off), len - read);
-            out.extend_from_slice(&block[off..off + chunk]);
-            read = read.saturating_add(chunk);
-            lba = lba.saturating_add(1);
-            crate::fs::exofs::syscall::object_store::maybe_yield_io();
-        }
-        Ok(out)
-    })
+    current_global_disk().ok_or(ExofsError::Resource)?.flush()
 }
 
 /// Returns the size in bytes of the currently registered global disk.
@@ -355,12 +283,15 @@ pub fn unregister_global_disk() {
 pub fn set_global_disk_for_test(device: Arc<dyn BlockDevice>) {
     let mut disk = GLOBAL_DISK.lock();
     *disk = Some(device);
+    crate::fs::exofs::store::forget();
 }
 
 #[cfg(test)]
 pub fn clear_global_disk_for_test() {
     let mut disk = GLOBAL_DISK.lock();
     *disk = None;
+    #[cfg(test)]
+    crate::fs::exofs::store::forget();
 }
 
 #[cfg(test)]

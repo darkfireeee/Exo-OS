@@ -24,6 +24,13 @@ pub struct RamdiskBlockDevice {
 unsafe impl Send for RamdiskBlockDevice {}
 unsafe impl Sync for RamdiskBlockDevice {}
 
+impl RamdiskBlockDevice {
+    fn check(&self, lba: u64, bytes: usize) -> ExofsResult<()> {
+        let end = usize::try_from(lba).ok().and_then(|lba| lba.checked_mul(self.block_size as usize)?.checked_add(bytes));
+        if end.is_some_and(|end| end <= self.size_bytes) { Ok(()) } else { Err(ExofsError::OffsetOverflow) }
+    }
+}
+
 impl BlockDevice for RamdiskBlockDevice {
     fn read_block(&self, lba: u64, buf: &mut [u8]) -> ExofsResult<()> {
         let block_size = self.block_size as usize;
@@ -57,6 +64,17 @@ impl BlockDevice for RamdiskBlockDevice {
             core::ptr::copy_nonoverlapping(buf.as_ptr(), self.base_virt.add(offset), to_copy);
         }
         Ok(())
+    }
+
+    // The whole request must be inside: a part of it would pass for zeros.
+    fn read_blocks(&self, lba: u64, out: &mut [u8]) -> ExofsResult<()> {
+        self.check(lba, out.len())?;
+        self.read_block(lba, out)
+    }
+
+    fn write_blocks(&self, lba: u64, bytes: &[u8]) -> ExofsResult<()> {
+        self.check(lba, bytes.len())?;
+        self.write_block(lba, bytes)
     }
 
     fn block_size(&self) -> u32 {

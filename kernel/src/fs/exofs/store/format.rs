@@ -11,12 +11,12 @@ use alloc::vec::Vec;
 
 use crate::fs::exofs::core::blob_id::crc32c::crc32c_update;
 use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult};
-use crate::fs::exofs::syscall::attributes::{decode_record, encode_record, Attributes, RECORD as RIGHTS};
+use crate::fs::exofs::syscall::attributes::{decode_record, encode_record, Attributes, RECORD};
 
 pub const BLOCK: usize = 4096;
 
-/// Bytes of the rights of a file, with its number.
-pub(super) const RIGHTS_RECORD: usize = RIGHTS;
+/// Bytes of the rights of a file, with its number and that of its names.
+pub(super) const RIGHTS: usize = RECORD + 4;
 
 pub(super) type Bytes = [u8; BLOCK];
 
@@ -156,6 +156,7 @@ impl Record {
             Self::Rights(blob, rights) => {
                 out.push(RIGHTS_OF);
                 encode_record(out, blob, rights);
+                out.extend_from_slice(&rights.more_names.to_le_bytes());
             }
             Self::NoRights(blob) => {
                 out.push(NO_RIGHTS);
@@ -191,8 +192,8 @@ fn each_record(bytes: &[u8], f: &mut dyn FnMut(Record) -> ExofsResult<()>) -> Ex
             }
             GONE => Record::Gone(reader.blob()?),
             RIGHTS_OF => {
-                let (blob, rights) = decode_record(reader.bytes(RIGHTS)?);
-                Record::Rights(blob, rights)
+                let (blob, rights) = decode_record(reader.bytes(RECORD)?);
+                Record::Rights(blob, Attributes { more_names: reader.u32()? as i32, ..rights })
             }
             NO_RIGHTS => Record::NoRights(reader.blob()?),
             TAKEN => Record::Taken(reader.run()?),
@@ -308,7 +309,11 @@ pub(super) struct Root {
     /// Blocks of a copy of the checkpoint, and where they are.
     pub checkpoint_blocks: u64,
     pub checkpoint: [Vec<Run>; 2],
+    /// Of this disk: what a file has can never pass for a root.
+    pub secret: Secret,
 }
+
+pub(super) type Secret = [u64; 2];
 
 impl Root {
     pub fn write(&self) -> ExofsResult<Vec<u8>> {
@@ -320,7 +325,7 @@ impl Root {
         out.extend_from_slice(&ROOT);
         out.extend_from_slice(&[0; 8]);
         let numbers = [self.generation, self.blocks, self.log[0].start, self.log[0].count, self.log[1].start, self.log[1].count,
-            self.sequence, self.log_at, self.checkpoint_blocks];
+            self.sequence, self.log_at, self.checkpoint_blocks, self.secret[0], self.secret[1]];
         numbers.iter().for_each(|number| out.extend_from_slice(&number.to_le_bytes()));
         for pieces in &self.checkpoint {
             out.extend_from_slice(&(pieces.len() as u64).to_le_bytes());
@@ -345,13 +350,13 @@ impl Root {
         let mut number = || reader.u64().ok();
         let (generation, blocks) = (number()?, number()?);
         let log = [Run { start: number()?, count: number()? }, Run { start: number()?, count: number()? }];
-        let (sequence, log_at, checkpoint_blocks) = (number()?, number()?, number()?);
+        let (sequence, log_at, checkpoint_blocks, secret) = (number()?, number()?, number()?, [number()?, number()?]);
         let mut pieces = || {
             let count = usize::try_from(reader.u64().ok()?).ok().filter(|&count| count <= PIECES)?;
             (0..count).map(|_| reader.run().ok()).collect::<Option<Vec<Run>>>()
         };
         let checkpoint = [pieces()?, pieces()?];
-        Some(Self { generation, blocks, log, sequence, log_at, checkpoint_blocks, checkpoint })
+        Some(Self { generation, blocks, log, sequence, log_at, checkpoint_blocks, checkpoint, secret })
     }
 }
 
@@ -405,7 +410,7 @@ mod tests {
         let run = |start| Run { start, count: start * 2 };
         let root = Root {
             generation: 9, blocks: 1 << 30, log: [run(100), run(200)], sequence: 55, log_at: 3, checkpoint_blocks: 12,
-            checkpoint: [(1..=PIECES as u64).map(run).collect(), alloc::vec![run(7)]],
+            checkpoint: [(1..=PIECES as u64).map(run).collect(), alloc::vec![run(7)]], secret: [11, 12],
         };
         let bytes = root.write().unwrap();
         let bytes: &Bytes = bytes[..].try_into().unwrap();

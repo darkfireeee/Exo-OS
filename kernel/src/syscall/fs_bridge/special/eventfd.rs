@@ -30,11 +30,7 @@ pub fn store_eventfd_state(blob_id: BlobId, value: u64, flags: u32) -> Result<()
     let mut data = Vec::new();
     data.extend_from_slice(&value.to_le_bytes());
     data.push((flags & EFD_SEMAPHORE) as u8);
-    BLOB_CACHE
-        .insert(blob_id, data)
-        .map_err(exofs_to_bridge_error)?;
-    let _ = BLOB_CACHE.mark_dirty(&blob_id);
-    Ok(())
+    BLOB_CACHE.insert(blob_id, data).map_err(exofs_to_bridge_error)
 }
 
 #[inline]

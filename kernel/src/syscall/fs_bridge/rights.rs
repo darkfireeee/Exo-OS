@@ -161,7 +161,7 @@ pub fn set_up_new_file(blob: BlobId, mode: u32, pid: u32, path: &[u8]) {
         _ => 0,
     };
     let now = FileTime::now();
-    attributes::update(blob, |a| *a = Attributes { mode, uid, gid, label, accessed: now, modified: now });
+    attributes::update(blob, |a| *a = Attributes { mode, uid, gid, label, accessed: now, modified: now, more_names: 0 });
 }
 
 pub fn upsert_mode(blob: BlobId, mode: u32) {

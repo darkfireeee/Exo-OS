@@ -61,7 +61,7 @@ impl fmt::Display for ObjectId {
 ///
 /// RULE HASH-01: BlobId = Blake3(data BEFORE compression and BEFORE
 /// encryption). Never computed over compressed data.
-#[derive(Copy, Clone, Debug, Eq, PartialOrd, Ord)]
+#[derive(Copy, Clone, Debug, Eq)]
 #[repr(C)]
 pub struct BlobId(pub [u8; 32]);
 
@@ -71,6 +71,22 @@ impl PartialEq for BlobId {
     #[inline(always)]
     fn eq(&self, other: &Self) -> bool {
         self.words().zip(other.words()).all(|(mine, its)| mine == its)
+    }
+}
+
+/// The order of the bytes, one after the other.
+impl Ord for BlobId {
+    #[inline(always)]
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        let different = self.words().zip(other.words()).find(|(mine, its)| mine != its);
+        different.map_or(core::cmp::Ordering::Equal, |(mine, its)| u64::from_be(mine).cmp(&u64::from_be(its)))
+    }
+}
+
+impl PartialOrd for BlobId {
+    #[inline(always)]
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
     }
 }
 
@@ -186,5 +202,32 @@ impl DiskOffset {
 impl fmt::Display for DiskOffset {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "DiskOff({:#x})", self.0)
+    }
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::BlobId;
+
+    /// Lists on the disk are sorted: the order is that of the bytes, on every machine.
+    #[test]
+    fn numbers_are_in_the_order_of_their_bytes() {
+        let mut seed = 7u64;
+        let mut draw = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) as usize
+        };
+        for _ in 0..20_000 {
+            let mut one = [0u8; 32];
+            one.fill_with(|| draw() as u8);
+            // Often equal up to one byte.
+            let mut other = one;
+            other[draw() % 32] = draw() as u8;
+            if draw() % 4 == 0 {
+                other.fill_with(|| draw() as u8);
+            }
+            assert_eq!(BlobId(one).cmp(&BlobId(other)), one.cmp(&other));
+            assert_eq!(BlobId(one) == BlobId(other), one == other);
+        }
     }
 }

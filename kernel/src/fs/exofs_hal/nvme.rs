@@ -4,7 +4,7 @@
 //! hostile: sizes are checked, waits are bounded, and a completion that does not belong to the
 //! current command is ignored.
 
-use crate::drivers::disk_io::{block_of, wait_until, DiskHal, DmaPage, BLOCK, MS};
+use crate::drivers::disk_io::{is_one_block, parts, wait_until, Buffer, DiskHal, DmaPage, BLOCK, MS};
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use crate::fs::exofs::recovery::boot_recovery::BlockDevice;
 use alloc::vec::Vec;
@@ -37,6 +37,7 @@ const IO_WRITE: u32 = 0x01;
 const IO_READ: u32 = 0x02;
 
 const IDENTIFY_NAMESPACE: u32 = 0;
+const IDENTIFY_CONTROLLER: u32 = 1;
 const IDENTIFY_ACTIVE: u32 = 2;
 
 /// Below the 10 s after which ExoPhoenix takes the kernel for stuck, retry included.
@@ -87,7 +88,11 @@ pub struct Nvme<H: DiskHal> {
     ready_limit: u64,
     admin: Queue,
     io: Queue,
-    data: DmaPage,
+    data: Buffer,
+    /// Where the pages of a request of more than two blocks are.
+    list: DmaPage,
+    /// Blocks of the largest request that the controller takes.
+    most: usize,
     namespace: u32,
     /// log2 of the sectors in a block.
     sector_shift: u32,
@@ -115,7 +120,9 @@ impl<H: DiskHal> Nvme<H> {
             ready_limit: ((cap >> 24 & 0xFF).max(1) * 500 * MS).min(BOOT_READY_LIMIT),
             admin: Queue::new(&hal, 0, depth)?,
             io: Queue::new(&hal, 1, depth)?,
-            data: hal.dma_page().ok_or(NvmeError::NoMemory)?,
+            list: hal.dma_page().ok_or(NvmeError::NoMemory)?,
+            data: Buffer::new(&hal).ok_or(NvmeError::NoMemory)?,
+            most: 1,
             namespace: 0,
             sector_shift: 0,
             blocks: 0,
@@ -123,7 +130,7 @@ impl<H: DiskHal> Nvme<H> {
             is_stuck: false,
             hal,
         };
-        if let Err(error) = disk.reset() {
+        if let Err(error) = disk.reset().and_then(|()| disk.find_most()) {
             disk.stop();
             return Err(error);
         }
@@ -185,8 +192,16 @@ impl<H: DiskHal> Nvme<H> {
     }
 
     fn identify(&mut self, namespace: u32, what: u32) -> Result<(), NvmeError> {
-        self.data.clear();
-        self.admin(ADMIN_IDENTIFY, namespace, self.data.phys(), [what, 0])
+        self.data.first().clear();
+        self.admin(ADMIN_IDENTIFY, namespace, self.data.first().phys(), [what, 0])
+    }
+
+    /// The largest request, as a power of two pages. 0: no limit.
+    fn find_most(&mut self) -> Result<(), NvmeError> {
+        self.identify(0, IDENTIFY_CONTROLLER)?;
+        let limit = self.data.first().read32(76) >> 8 & 0xFF;
+        self.most = if limit == 0 || limit > 6 { self.data.blocks() } else { self.data.blocks().min(1 << limit) };
+        Ok(())
     }
 
     /// The first namespaces of the controller.
@@ -195,7 +210,7 @@ impl<H: DiskHal> Nvme<H> {
         const VERSION_1_1: u32 = 0x0001_0100;
         let mut found = Vec::new();
         if self.hal.read32(VS) >= VERSION_1_1 && self.identify(0, IDENTIFY_ACTIVE).is_ok() {
-            found.extend((0..MAX).map(|i| self.data.read32(i * 4)).take_while(|&id| id != 0));
+            found.extend((0..MAX).map(|i| self.data.first().read32(i * 4)).take_while(|&id| id != 0));
         }
         if found.is_empty() {
             found.push(1);
@@ -206,11 +221,11 @@ impl<H: DiskHal> Nvme<H> {
     pub fn select(&mut self, namespace: u32) -> Result<(), NvmeError> {
         self.blocks = 0;
         self.identify(namespace, IDENTIFY_NAMESPACE)?;
-        let sectors = self.data.read64(0);
+        let sectors = self.data.first().read64(0);
         // FLBAS: low 4 bits, and bits 5 and 6 as the high bits when there are more than 16 formats.
-        let (count, flbas) = (self.data.read32(24) >> 8 & 0xFF, self.data.read32(24) >> 16 & 0xFF);
+        let (count, flbas) = (self.data.first().read32(24) >> 8 & 0xFF, self.data.first().read32(24) >> 16 & 0xFF);
         let format = if count < 16 { flbas & 0xF } else { flbas & 0xF | (flbas >> 5 & 3) << 4 };
-        let format = self.data.read32(128 + format as usize * 4);
+        let format = self.data.first().read32(128 + format as usize * 4);
         let (metadata, sector_log2) = (format & 0xFFFF, format >> 16 & 0xFF);
         if metadata != 0 || !(9..=12).contains(&sector_log2) {
             return Err(NvmeError::Unsupported);
@@ -221,19 +236,30 @@ impl<H: DiskHal> Nvme<H> {
         Ok(())
     }
 
-    /// Runs an I/O command, with the bytes of a write. After an error, the controller is reset if
+    /// Runs an I/O command on `count` blocks, with the bytes of a write. After an error, the controller is reset if
     /// needed, and the command is tried once more.
-    fn io(&mut self, opcode: u32, block: u64, bytes: Option<&[u8; BLOCK]>) -> ExofsResult<()> {
-        if self.namespace == 0 || opcode != IO_FLUSH && block >= self.blocks {
+    fn io(&mut self, opcode: u32, block: u64, count: usize, bytes: Option<&[u8]>) -> ExofsResult<()> {
+        let is_inside = block < self.blocks && count as u64 <= self.blocks - block && (1..=self.most).contains(&count);
+        if self.namespace == 0 || opcode != IO_FLUSH && !is_inside {
             return Err(ExofsError::OffsetOverflow);
         }
-        let sector = block << self.sector_shift;
-        let last = (1u32 << self.sector_shift) - 1;
-        let (address, args) = match opcode {
-            IO_FLUSH => (0, [0; 3]),
-            _ => (self.data.phys(), [sector as u32, (sector >> 32) as u32, last]),
-        };
-        let command = command(opcode, self.namespace, address, args);
+        let mut command = command(opcode, self.namespace, 0, [0; 3]);
+        if opcode != IO_FLUSH {
+            let sector = block << self.sector_shift;
+            let last = ((count as u32) << self.sector_shift) - 1;
+            command[10..13].copy_from_slice(&[sector as u32, (sector >> 32) as u32, last]);
+            // The first page, then the second one, or the list of all the others.
+            let pages = self.data.pages(count);
+            pages.iter().skip(1).enumerate().for_each(|(i, page)| self.list.write64(i * 8, page.phys()));
+            let second = match pages {
+                [_] => 0,
+                [_, second] => second.phys(),
+                _ => self.list.phys(),
+            };
+            for (at, address) in [(6, pages[0].phys()), (8, second)] {
+                (command[at], command[at + 1]) = (address as u32, (address >> 32) as u32);
+            }
+        }
         for limit in [IO_LIMIT, RETRY_LIMIT] {
             // The time of the first try has been spent by the call that has found it stuck.
             if self.is_stuck && (limit == IO_LIMIT || self.reset().is_err()) {
@@ -306,16 +332,27 @@ pub struct NvmeDisk<H: DiskHal>(pub Mutex<Nvme<H>>);
 
 impl<H: DiskHal> BlockDevice for NvmeDisk<H> {
     fn read_block(&self, lba: u64, buf: &mut [u8]) -> ExofsResult<()> {
-        let buf = block_of(buf)?;
-        let mut disk = self.0.lock();
-        disk.io(IO_READ, lba, None)?;
-        disk.data.copy_to(buf);
-        Ok(())
+        is_one_block(buf)?;
+        self.read_blocks(lba, buf)
     }
 
     fn write_block(&self, lba: u64, buf: &[u8]) -> ExofsResult<()> {
-        let buf: &[u8; BLOCK] = buf.try_into().map_err(|_| ExofsError::InvalidSize)?;
-        self.0.lock().io(IO_WRITE, lba, Some(buf))
+        is_one_block(buf)?;
+        self.write_blocks(lba, buf)
+    }
+
+    fn read_blocks(&self, lba: u64, out: &mut [u8]) -> ExofsResult<()> {
+        let mut disk = self.0.lock();
+        for (lba, part) in parts(lba, out.len(), disk.most)? {
+            disk.io(IO_READ, lba, part.len() / BLOCK, None)?;
+            disk.data.copy_to(&mut out[part]);
+        }
+        Ok(())
+    }
+
+    fn write_blocks(&self, lba: u64, bytes: &[u8]) -> ExofsResult<()> {
+        let mut disk = self.0.lock();
+        parts(lba, bytes.len(), disk.most)?.try_for_each(|(lba, part)| disk.io(IO_WRITE, lba, part.len() / BLOCK, Some(&bytes[part])))
     }
 
     fn block_size(&self) -> u32 {
@@ -327,6 +364,6 @@ impl<H: DiskHal> BlockDevice for NvmeDisk<H> {
     }
 
     fn flush(&self) -> ExofsResult<()> {
-        self.0.lock().io(IO_FLUSH, 0, None)
+        self.0.lock().io(IO_FLUSH, 0, 0, None)
     }
 }

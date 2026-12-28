@@ -6,6 +6,7 @@
 extern crate alloc;
 
 use crate::arch::x86_64::{inb, inw, outb, outw};
+use crate::drivers::disk_io::{is_one_block, parts};
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use crate::fs::exofs::recovery::boot_recovery::BlockDevice;
 use alloc::sync::Arc;
@@ -182,25 +183,46 @@ pub struct AtaPioDisk {
 unsafe impl Send for AtaPioDisk {}
 unsafe impl Sync for AtaPioDisk {}
 
+const MOST_AT_ONCE: usize = 31;
+
+impl AtaPioDisk {
+    /// These commands have 28 bits for the first sector.
+    fn sector_of(&self, lba: u64, bytes: usize) -> ExofsResult<u32> {
+        let sector = lba.checked_mul(SECTORS_PER_BLOCK).filter(|sector| sector + (bytes / ATA_SECTOR) as u64 <= self.total_sectors.min(1 << 28));
+        sector.map(|sector| sector as u32).ok_or(ExofsError::OffsetOverflow)
+    }
+}
+
 impl BlockDevice for AtaPioDisk {
     fn read_block(&self, lba: u64, buf: &mut [u8]) -> ExofsResult<()> {
-        if buf.len() != EXOFS_BLOCK_SIZE {
-            return Err(ExofsError::InvalidSize);
-        }
-        let _g = self.lock.lock();
-        let ata_lba = (lba * SECTORS_PER_BLOCK) as u32;
-        unsafe { ata_read_sectors(ata_lba, SECTORS_PER_BLOCK as u8, buf) }
-            .map_err(|_| ExofsError::IoError)
+        is_one_block(buf)?;
+        self.read_blocks(lba, buf)
     }
 
     fn write_block(&self, lba: u64, buf: &[u8]) -> ExofsResult<()> {
-        if buf.len() != EXOFS_BLOCK_SIZE {
-            return Err(ExofsError::InvalidSize);
+        is_one_block(buf)?;
+        self.write_blocks(lba, buf)
+    }
+
+    // A command moves 255 sectors at most.
+    fn read_blocks(&self, lba: u64, out: &mut [u8]) -> ExofsResult<()> {
+        for (lba, part) in parts(lba, out.len(), MOST_AT_ONCE)? {
+            let sector = self.sector_of(lba, part.len())?;
+            let _g = self.lock.lock();
+            // SAFETY: the lock gives the only access to the ports of the disk.
+            unsafe { ata_read_sectors(sector, (part.len() / ATA_SECTOR) as u8, &mut out[part]) }.map_err(|_| ExofsError::IoError)?;
         }
-        let _g = self.lock.lock();
-        let ata_lba = (lba * SECTORS_PER_BLOCK) as u32;
-        unsafe { ata_write_sectors(ata_lba, SECTORS_PER_BLOCK as u8, buf) }
-            .map_err(|_| ExofsError::IoError)
+        Ok(())
+    }
+
+    fn write_blocks(&self, lba: u64, bytes: &[u8]) -> ExofsResult<()> {
+        for (lba, part) in parts(lba, bytes.len(), MOST_AT_ONCE)? {
+            let sector = self.sector_of(lba, part.len())?;
+            let _g = self.lock.lock();
+            // SAFETY: the lock gives the only access to the ports of the disk.
+            unsafe { ata_write_sectors(sector, (part.len() / ATA_SECTOR) as u8, &bytes[part]) }.map_err(|_| ExofsError::IoError)?;
+        }
+        Ok(())
     }
 
     fn block_size(&self) -> u32 {

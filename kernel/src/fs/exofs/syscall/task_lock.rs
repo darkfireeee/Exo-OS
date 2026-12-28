@@ -12,6 +12,8 @@ const SPINS: u32 = 200;
 
 pub(crate) struct TaskLock {
     busy: AtomicBool,
+    /// The task that has it, once it has started to use it.
+    owner: AtomicU64,
 }
 
 /// Tasks that have a `TaskLock`, one entry per lock taken; 0 for a free entry. There are
@@ -25,6 +27,18 @@ pub(crate) fn held_by_current_task() -> u32 {
         .iter()
         .filter(|holder| task != 0 && holder.load(Ordering::Relaxed) == task)
         .count() as u32
+}
+
+/// True if the current task has nothing that others spin for: it may sleep.
+#[cfg(not(test))]
+pub(crate) fn may_wait() -> bool {
+    // SAFETY: the current thread is alive.
+    unsafe { crate::scheduler::core::switch::current_thread_raw().as_ref() }.is_some_and(|thread| thread.held_locks() == held_by_current_task())
+}
+
+#[cfg(test)]
+pub(crate) fn may_wait() -> bool {
+    true
 }
 
 /// Identifies the current task; 0 before the first one.
@@ -65,6 +79,7 @@ impl TaskLock {
     pub(crate) const fn new() -> Self {
         Self {
             busy: AtomicBool::new(false),
+            owner: AtomicU64::new(0),
         }
     }
 
@@ -72,10 +87,13 @@ impl TaskLock {
         self.busy
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .ok()
-            .map(|_| TaskLockGuard {
-                lock: self,
-                holder: add_holder(),
-                _held: HeldLock::new(),
+            .map(|_| {
+                self.owner.store(current_task(), Ordering::Relaxed);
+                TaskLockGuard {
+                    lock: self,
+                    holder: add_holder(),
+                    _held: HeldLock::new(),
+                }
             })
     }
 
@@ -92,7 +110,11 @@ impl TaskLock {
         }
     }
 
-    #[cfg(test)]
+    /// True if the current task has it.
+    pub(crate) fn is_mine(&self) -> bool {
+        self.is_locked() && self.owner.load(Ordering::Relaxed) == current_task()
+    }
+
     pub(crate) fn is_locked(&self) -> bool {
         self.busy.load(Ordering::Relaxed)
     }
@@ -103,6 +125,7 @@ impl Drop for TaskLockGuard<'_> {
         if let Some(holder) = self.holder {
             holder.store(0, Ordering::Relaxed);
         }
+        self.lock.owner.store(0, Ordering::Relaxed);
         self.lock.busy.store(false, Ordering::Release);
     }
 }
@@ -131,10 +154,11 @@ mod tests {
     fn only_one_holder_at_a_time() {
         let lock = TaskLock::new();
         let guard = lock.try_lock();
-        assert!(guard.is_some() && lock.is_locked());
+        assert!(guard.is_some() && lock.is_locked() && lock.is_mine());
+        std::thread::scope(|scope| scope.spawn(|| assert!(lock.is_locked() && !lock.is_mine())).join().unwrap());
         assert!(lock.try_lock().is_none());
         drop(guard);
-        assert!(!lock.is_locked());
+        assert!(!lock.is_locked() && !lock.is_mine());
         drop(lock.lock());
         assert!(lock.try_lock().is_some());
     }

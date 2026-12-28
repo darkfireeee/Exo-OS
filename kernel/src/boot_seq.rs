@@ -113,7 +113,6 @@ pub unsafe fn kernel_init(cpu_count: usize) {
 
     // ── Phase 7: FS ─────────────────────────────────────────────────────────
     let mounted = crate::fs::exofs::exofs_init();
-    let exofs_ready = mounted.is_ok();
     if let Err(crate::fs::exofs::core::ExofsError::PermissionDenied) = mounted {
         crate::arch::x86_64::terminal::debug_write(
             b"[ExoFS] the root disk is encrypted, and exo-boot has not given its key: it is left alone\n",
@@ -121,9 +120,6 @@ pub unsafe fn kernel_init(cpu_count: usize) {
     }
 
     debug_e9_byte(b'R');
-    if exofs_ready {
-        let _ = crate::exophoenix::forge::seed_kernel_a_image_blob();
-    }
     debug_e9_byte(b'T');
 
     // CORRECTION P0-02: register ELF loader after exofs_init

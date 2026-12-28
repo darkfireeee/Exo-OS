@@ -5,6 +5,7 @@
 //! controller in front of them.
 
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
+use alloc::vec::Vec;
 use core::ptr::NonNull;
 
 /// Block given to ExoFS, and size of the DMA pages.
@@ -56,17 +57,64 @@ impl DmaPage {
         unsafe { self.virt.as_ptr().write_bytes(0, BLOCK) }
     }
 
-    /// Called only while no command is in flight.
-    pub fn copy_to(&self, out: &mut [u8; BLOCK]) {
-        // SAFETY: both sides are `BLOCK` bytes long and distinct.
-        unsafe { self.virt.as_ptr().copy_to_nonoverlapping(out.as_mut_ptr(), BLOCK) }
+    fn copy_to(&self, out: &mut [u8]) {
+        // SAFETY: never past the end of either side, and they are distinct.
+        unsafe { self.virt.as_ptr().copy_to_nonoverlapping(out.as_mut_ptr(), out.len().min(BLOCK)) }
+    }
+
+    fn copy_from(&self, data: &[u8]) {
+        // SAFETY: never past the end of either side, and they are distinct.
+        unsafe { self.virt.as_ptr().copy_from_nonoverlapping(data.as_ptr(), data.len().min(BLOCK)) }
+    }
+}
+
+/// The pages that the bytes of a request go through. They are there from the start: a request never waits for memory.
+pub struct Buffer(Vec<DmaPage>);
+
+impl Buffer {
+    /// Blocks of the largest request: 256 KiB.
+    pub const MOST: usize = 64;
+
+    /// As many pages as there are, one at least.
+    pub fn new<H: DiskHal>(hal: &H) -> Option<Self> {
+        let mut pages = Vec::new();
+        pages.try_reserve_exact(Self::MOST).ok()?;
+        pages.extend(core::iter::from_fn(|| hal.dma_page()).take(Self::MOST));
+        (!pages.is_empty()).then_some(Self(pages))
+    }
+
+    pub fn blocks(&self) -> usize {
+        self.0.len()
+    }
+
+    /// The first one also has the answers of a disk about itself.
+    pub fn first(&self) -> &DmaPage {
+        &self.0[0]
+    }
+
+    pub fn pages(&self, count: usize) -> &[DmaPage] {
+        &self.0[..count]
     }
 
     /// Called only while no command is in flight.
-    pub fn copy_from(&self, data: &[u8; BLOCK]) {
-        // SAFETY: both sides are `BLOCK` bytes long and distinct.
-        unsafe { self.virt.as_ptr().copy_from_nonoverlapping(data.as_ptr(), BLOCK) }
+    pub fn copy_to(&self, out: &mut [u8]) {
+        out.chunks_mut(BLOCK).zip(&self.0).for_each(|(part, page)| page.copy_to(part));
     }
+
+    /// Called only while no command is in flight.
+    pub fn copy_from(&self, data: &[u8]) {
+        data.chunks(BLOCK).zip(&self.0).for_each(|(part, page)| page.copy_from(part));
+    }
+}
+
+/// The parts of a request that a buffer can hold: the first block and the bytes of each one. An error if it is not of whole
+/// blocks.
+pub fn parts(lba: u64, bytes: usize, buffer: usize) -> ExofsResult<impl Iterator<Item = (u64, core::ops::Range<usize>)>> {
+    if bytes == 0 || !bytes.is_multiple_of(BLOCK) {
+        return Err(ExofsError::InvalidSize);
+    }
+    let size = buffer * BLOCK;
+    Ok((0..bytes).step_by(size).map(move |at| (lba.saturating_add((at / BLOCK) as u64), at..bytes.min(at + size))))
 }
 
 pub trait DiskHal: Send {
@@ -100,8 +148,9 @@ pub fn wait_until<H: DiskHal>(hal: &H, limit_ns: u64, mut done: impl FnMut() -> 
     }
 }
 
-pub fn block_of(buf: &mut [u8]) -> ExofsResult<&mut [u8; BLOCK]> {
-    buf.try_into().map_err(|_| ExofsError::InvalidSize)
+/// For who asks for one block, and only one.
+pub fn is_one_block(buf: &[u8]) -> ExofsResult<()> {
+    if buf.len() == BLOCK { Ok(()) } else { Err(ExofsError::InvalidSize) }
 }
 
 pub const MS: u64 = 1_000_000;

@@ -14,6 +14,7 @@ use super::fd::{close_object_handle_with_cleanup, fd_table_flags, install_proces
 use super::path_ops::{add_name, check_fs_mutation_access, resolve_path_with_symlinks};
 use super::special::{is_pseudo_blob, next_pseudo_blob};
 use super::types::{
+    only_alone,
     blocks_for_size, dirent_type_from_kind, errno_to_fs_error, exofs_to_bridge_error, inode_from_blob_id, statfs_snapshot,
     FsBridgeError, LinuxStat, LinuxStatFs, LinuxTimespec, DIRENT64_HEADER_SIZE, O_CLOEXEC, PATH_INDEX_KIND_DIR,
     PATH_INDEX_KIND_FILE, PSEUDO_REMOVABLE_TAG, STAT_BLOCK_SIZE, S_IFDIR, S_IFMT, S_IFREG,
@@ -157,6 +158,7 @@ const GONE: FsBridgeError = FsBridgeError::Errno(ENODEV as i16);
 
 impl Talk {
     fn with(number: u64) -> Result<Self, FsBridgeError> {
+        only_alone()?;
         let guard = WINDOW.lock().map_err(errno_to_fs_error)?;
         let volume = VOLUMES.lock().iter().flatten().find(|volume| volume.number == number).copied();
         Ok(Self { volume: volume.ok_or(GONE)?, _window: guard })

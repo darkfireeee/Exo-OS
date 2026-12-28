@@ -5,7 +5,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use super::engine::{has_tables, Change, Save, Store};
-use super::format::{Place, Run, BLOCK};
+use super::format::{Place, Run, BLOCK, PLACES_AT_ONCE};
 use super::page::Page;
 use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult};
 use crate::fs::exofs::syscall::attributes::Attributes;
@@ -54,7 +54,7 @@ struct Todo {
 
 impl Todo {
     fn save(&self, store: &Store) -> ExofsResult<()> {
-        store.save(&Save { changes: &self.changes, gone: &self.gone, rights: &self.rights, is_for_files: true })
+        store.save(&Save { changes: &self.changes, gone: &self.gone, rights: &self.rights })
     }
 }
 
@@ -71,7 +71,7 @@ fn change(number: u64, old: &[u8], new: &[u8]) -> Change {
         let bytes = block(new, i);
         (i as u64, (bytes != [0; BLOCK]).then(|| Page::with(None, 0, &bytes).unwrap()))
     });
-    Change { blob: blob(number), size: new.len() as u64, blocks: blocks.collect() }
+    Change { blob: blob(number), size: new.len() as u64, kept: u64::MAX, blocks: blocks.collect(), is_file: true }
 }
 
 fn rights(owner: u32) -> Attributes {
@@ -98,6 +98,22 @@ fn some_changes(model: &mut Model, random: &mut Random, largest: u64) -> Todo {
                 continue;
             }
             1 => new.truncate(random.below(new.len() as u64 + 1) as usize),
+            // Shorter, then longer again before it is saved: only the start is still what the disk has.
+            3 => {
+                let kept = random.below(new.len() as u64 + 1) as usize;
+                let len = random.below(largest) as usize;
+                new.truncate(kept);
+                new.resize(len, 0);
+                // Zeros after it do not have to be told, but all the rest has.
+                let mut told = change(number, &old[..kept / BLOCK * BLOCK], &new);
+                told.kept = (kept / BLOCK) as u64;
+                todo.changes.push(told);
+                let owner = random.below(100) as u32;
+                todo.rights.push((blob(number), Some(rights(owner))));
+                model.owners.insert(number, owner);
+                model.files.insert(number, new);
+                continue;
+            }
             // Zeros at the end, and maybe a hole.
             2 => new.resize(random.below(largest) as usize, 0),
             _ => {
@@ -138,7 +154,7 @@ fn is_like(store: &Store, model: &Model) -> bool {
 }
 
 /// Every block is free, or has one use.
-fn check_blocks(store: &Store) {
+pub(crate) fn check_blocks(store: &Store) {
     let (mut uses, contents, blocks) = {
         let state = store.state.lock();
         let Some(root) = &state.root else { return };
@@ -149,8 +165,8 @@ fn check_blocks(store: &Store) {
         uses.push((Run { start: 0, count: 24 }, "roots"));
         uses.extend([64, 128, 192].map(|start| (Run { start, count: 1 }, "marks")));
         uses.push((Run { start: store.disk.blocks() - 2, count: 2 }, "tail"));
-        let records: u64 = state.contents.values().map(|content| 47 * (content.places.len() as u64 / 251 + 1) + 16 * content.places.len() as u64).sum();
-        assert_eq!(state.records, records + 69 * state.rights.len() as u64);
+        let records: u64 = state.contents.values().map(|content| 47 * (content.places.len() as u64 / PLACES_AT_ONCE as u64 + 1) + 16 * content.places.len() as u64).sum();
+        assert_eq!(state.records, records + 73 * state.rights.len() as u64);
         (uses, state.contents.values().cloned().collect::<Vec<_>>(), store.disk.blocks())
     };
     let one = |place: &Place| Run { start: place.block, count: 1 };
@@ -209,8 +225,8 @@ fn contents_of_every_size_come_back() {
 
 #[test]
 fn thousands_of_changes_and_many_starts() {
-    for seed in 1..=SEEDS {
-        let mut random = Random(seed * 0x1234_5678_9ABC_DEF1);
+    for seed in 1..=6 {
+        let mut random = Random((seed + 100 * SEEDS).wrapping_mul(0x1234_5678_9ABC_DEF1));
         let disk = new_disk(3000);
         let mut store = open(&disk);
         let mut model = Model::default();
@@ -522,4 +538,107 @@ fn a_larger_disk_has_more_room() {
     let smaller = new_disk(1000);
     smaller.restore_storage(&bytes[..1000 * BLOCK]);
     assert_eq!(Store::open(smaller).err(), Some(ExofsError::InvalidSize));
+}
+
+/// The roots are at the start of the disk, where a scratch or another system does the most harm.
+#[test]
+fn a_disk_without_its_roots_is_found_again() {
+    let disk = new_disk(6000);
+    let (store, model) = many_files(&disk, 400);
+    // Something since the last checkpoint, that only the log has.
+    let mut model = model;
+    let new = alloc::vec![9; 50_000];
+    store.save(&Save { changes: &[change(7, &model.files[&7], &new)], ..Save::default() }).unwrap();
+    model.files.insert(7, new);
+    let newest = store.state.lock().root.as_ref().unwrap().generation;
+    let bytes = disk.snapshot_storage();
+    let start_with = |damage: &dyn Fn(&mut Vec<u8>)| {
+        let mut bytes = bytes.clone();
+        damage(&mut bytes);
+        disk.restore_storage(&bytes);
+        Store::open(disk.clone())
+    };
+    let fill = |bytes: &mut Vec<u8>, blocks: core::ops::Range<usize>, value: u8| bytes[blocks.start * BLOCK..blocks.end * BLOCK].fill(value);
+    let attacks: [&dyn Fn(&mut Vec<u8>); 5] = [
+        // The last root alone: the one before it is good, and too old.
+        &|bytes| super::load::root_place(newest).iter().for_each(|&place| bytes[place as usize * BLOCK + 40] ^= 1),
+        &|bytes| super::load::root_place(newest).iter().for_each(|&place| fill(bytes, place as usize..place as usize + 1, 0)),
+        &|bytes| fill(bytes, 0..24, 0),
+        &|bytes| fill(bytes, 0..24, 0xA5),
+        // And everything that says what this disk is.
+        &|bytes| {
+            fill(bytes, 0..24, 0xA5);
+            [64, 128].iter().for_each(|&mark| fill(bytes, mark..mark + 1, 0));
+        },
+    ];
+    for (i, damage) in attacks.iter().enumerate() {
+        let store = start_with(damage).unwrap_or_else(|error| panic!("attack {i}: {error:?}"));
+        assert!(is_like(&store, &model), "attack {i}");
+        check_blocks(&store);
+        // It goes on as before, and the next start has nothing to look for.
+        store.save(&Save { gone: &[blob(3)], rights: &[(blob(3), None)], ..Save::default() }).unwrap();
+        let mut next = model.clone();
+        next.files.remove(&3);
+        next.owners.remove(&3);
+        assert!(is_like(&open(&disk), &next), "attack {i}");
+    }
+}
+
+/// A disk that was never used says what it will have, and loses nothing if the power goes during its first save.
+#[test]
+fn a_new_disk_has_its_room_before_its_first_save() {
+    let disk = new_disk(2000);
+    let store = open(&disk);
+    let told = store.room();
+    assert!(told.total == 2000 && told.free > 1900, "{told:?}");
+    let model = Model { files: BTreeMap::from([(1, alloc::vec![1; 9000])]), ..Model::default() };
+    let blank = disk.snapshot_storage();
+    disk.clear_ordered_log();
+    store.save(&Save { changes: &[change(1, &[], &model.files[&1])], ..Save::default() }).unwrap();
+    assert!(store.room().free + 16 > told.free, "{told:?} {:?}", store.room());
+    let ops = disk.take_ordered_log();
+    each_cut(&disk, &blank, &ops, &mut Random(77), || {
+        let store = open(&disk);
+        assert!(is_like(&store, &Model::default()) || is_like(&store, &model));
+        store.save(&Save { changes: &[change(1, &[], &model.files[&1])], ..Save::default() }).unwrap();
+        assert!(is_like(&open(&disk), &model));
+    });
+}
+
+/// A program writes in its own file what a root would be. It is never taken for one.
+#[test]
+fn a_file_that_looks_like_a_root_is_only_a_file() {
+    let disk = new_disk(3000);
+    let (store, mut model) = many_files(&disk, 20);
+    let mine = store.state.lock().root.clone().unwrap();
+    // The worst case: it has guessed where its file goes, and all that a root says except the secret.
+    let place = store.state.lock().space.runs().next().unwrap().start;
+    let forged = |secret| {
+        let run = Run { start: place, count: 2 };
+        let root = super::format::Root { generation: 1 << 40, checkpoint: [alloc::vec![run], alloc::vec![run]], checkpoint_blocks: 2, secret, ..mine.clone() };
+        let mut content = root.write().unwrap();
+        let mut batch = super::format::new_batch();
+        super::format::seal_checkpoint(&mut batch, 1 << 40, 1).unwrap();
+        content.extend_from_slice(&batch);
+        content
+    };
+    let content = forged([5, 6]);
+    model.files.insert(100, content.clone());
+    let all = (place..place + 200).step_by(2).count() as u64;
+    for number in 100..100 + all {
+        store.save(&Save { changes: &[change(number, &[], &content)], ..Save::default() }).unwrap();
+        model.files.insert(number, content.clone());
+    }
+    let mut bytes = disk.snapshot_storage();
+    bytes[8 * BLOCK..24 * BLOCK].fill(0);
+    disk.restore_storage(&bytes);
+    assert!(is_like(&Store::open(disk.clone()).unwrap(), &model));
+    // Nothing says which secret is the good one: this disk is left as it is.
+    disk.restore_storage(&bytes);
+    for mark in [64, 128, 192] {
+        disk.change(mark, |bytes| bytes[80] ^= 1);
+    }
+    let before = disk.snapshot_storage();
+    assert!(Store::open(disk.clone()).is_err());
+    assert!(disk.snapshot_storage() == before);
 }

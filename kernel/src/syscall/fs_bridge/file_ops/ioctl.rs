@@ -8,7 +8,7 @@ use spin::Mutex;
 use crate::fs::exofs::cache::BLOB_CACHE;
 use crate::fs::exofs::core::{BlobId, ExofsError};
 use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
-use crate::fs::exofs::syscall::{blob_load, blob_names, object_store};
+use crate::fs::exofs::syscall::{blob_load, blob_names};
 use crate::syscall::validation::{copy_from_user, copy_to_user, read_user_typed, write_user_typed};
 use super::super::{
     FIONBIO, FIONREAD, F_GETFL, F_SETFL, FsBridgeError, NOT_IN_FRONT, O_NONBLOCK,

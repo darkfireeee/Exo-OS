@@ -7,9 +7,9 @@ use crate::fs::exofs::cache::BLOB_CACHE;
 use crate::fs::exofs::core::ExofsError;
 use crate::fs::exofs::core::blob_id::blake3_hash;
 use crate::fs::exofs::core::types::BlobId;
-use crate::fs::exofs::syscall::object_store;
+use crate::fs::exofs::store;
 use crate::fs::exofs::syscall::blob_names;
-use crate::fs::exofs::syscall::epoch_commit::commit_and_wait;
+use crate::fs::exofs::syscall::saving::save_and_wait;
 use crate::fs::exofs::syscall::path_resolve::blob_from_path_alone;
 use crate::memory::core::PAGE_SIZE;
 use crate::memory::virt::vma::FilePages;
@@ -38,13 +38,13 @@ static RECENT: Mutex<Recent> = Mutex::new(Recent { slots: [const { None }; 32], 
 
 /// The content of a program or of a library on the disk, `None` if it is not there or not on the signed list.
 ///
-/// Read around `BLOB_CACHE`: programs are large, and it would keep them twice.
+/// Read around the cache: programs are large, and it would keep them twice.
 pub fn load_image(blob_id: &BlobId) -> Option<Image> {
     let known = |recent: &Recent| recent.slots.iter().flatten().find(|(id, _)| id == blob_id).map(|(_, image)| image.clone());
     if let Some(image) = known(&RECENT.lock()) {
         return Some(image);
     }
-    let bytes = object_store::load_blob_data_if_available(blob_id).ok()??;
+    let bytes = store::saved_content(blob_id).ok()??;
     // Checked at every read: the disk may give something else the second time.
     let identity = blake3_hash(&bytes);
     if !system_files::is_known(&identity) {
@@ -180,7 +180,7 @@ fn start_if_known(path: &[u8], pid: u32) -> Result<Option<(Arc<StartedProgram>, 
     fs_bridge::sync_shared_frames_to_blob(&blob_id).map_err(|_| ElfLoadError::OutOfMemory)?;
     if !is_saved(&blob_id)? {
         // Its result covers every other file too: only this one matters here.
-        let result = commit_and_wait();
+        let result = save_and_wait();
         if !is_saved(&blob_id)? {
             trace_blob(b"elf: cannot save ", &blob_id);
             return Err(match result {
@@ -205,9 +205,7 @@ fn start_if_known(path: &[u8], pid: u32) -> Result<Option<(Arc<StartedProgram>, 
 
 /// True if the disk holds the current content of a program.
 fn is_saved(blob_id: &BlobId) -> Result<bool, ElfLoadError> {
-    let on_disk = object_store::lookup_mapping(blob_id)
-        .map_err(|_| ElfLoadError::NotFound)?
-        .is_some();
+    let on_disk = store::has(blob_id).map_err(|_| ElfLoadError::NotFound)?;
     Ok(on_disk && !BLOB_CACHE.is_dirty(blob_id))
 }
 
@@ -222,5 +220,5 @@ fn not_signed(blob_id: &BlobId) -> ElfLoadError {
 /// The signed list of the programs of the system, as it is on the disk.
 pub fn read_system_list() -> Option<Vec<u8>> {
     let (_, blob_id) = resolve_program(exo_verity::system_list::LIST_PATH.as_bytes()).ok()?;
-    object_store::load_blob_data_if_available(&blob_id).ok()?
+    store::saved_content(&blob_id).ok()?
 }

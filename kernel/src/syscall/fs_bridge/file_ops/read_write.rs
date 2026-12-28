@@ -8,7 +8,7 @@ use spin::Mutex;
 use crate::fs::exofs::cache::BLOB_CACHE;
 use crate::fs::exofs::core::{BlobId, ExofsError};
 use crate::fs::exofs::syscall::object_fd::{open_flags, ObjectFdEntry, OBJECT_TABLE};
-use crate::fs::exofs::syscall::{blob_load, blob_names, object_store};
+use crate::fs::exofs::syscall::{blob_load, blob_names};
 use crate::scheduler::core::switch::make_room;
 use crate::syscall::validation::{copy_from_user, copy_to_user, read_user_typed, write_user_typed};
 use super::super::{
@@ -113,7 +113,7 @@ pub fn fs_read(fd: u32, buf_ptr: u64, count: usize, pid: u32) -> Result<i64, FsB
     let len = blob_len(&entry.blob_id).map_err(exofs_to_bridge_error)? as u64;
     let end = start.saturating_add((count as u64).min(len.saturating_sub(start)));
     OBJECT_TABLE.set_cursor(obj_fd, end).map_err(exofs_to_bridge_error)?;
-    let read = match copy_blob_to_user(&entry.blob_id, start as usize, buf_ptr, count, &|| make_room(0)) {
+    let read = match copy_blob_to_user(&entry.blob_id, start as usize, buf_ptr, count, Some(&|| make_room(0))) {
         Err(FsBridgeError::NotFound) if entry.size == 0 => Ok(0),
         read => read,
     };

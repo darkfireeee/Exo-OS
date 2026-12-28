@@ -9,7 +9,7 @@ use crate::fs::exofs::core::ExofsResult;
 use crate::fs::exofs::recovery::boot_recovery::BlockDevice;
 use crate::fs::exofs::storage::partition_scan::{scan_root, PartitionOffsetDevice};
 use crate::fs::exofs::storage::superblock::{ExoSuperblockDisk, SUPERBLOCK_DISK_SIZE};
-use crate::fs::exofs::syscall::object_store;
+use crate::fs::exofs::store;
 use alloc::sync::Arc;
 use alloc::vec;
 
@@ -24,16 +24,14 @@ pub enum Content {
 /// What a disk holds. An unreadable disk is an error: it must not pass for a blank one.
 pub fn content_of(disk: &Arc<dyn BlockDevice>) -> ExofsResult<Content> {
     match scan_root(disk) {
-        Ok(None) => content_of_volume(disk.as_ref()),
-        Ok(Some(root)) => {
-            content_of_volume(&PartitionOffsetDevice::new(disk.clone(), root.base_lba, root.sectors))
-        }
+        Ok(None) => content_of_volume(disk.clone()),
+        Ok(Some(root)) => content_of_volume(Arc::new(PartitionOffsetDevice::new(disk.clone(), root.base_lba, root.sectors))),
         // An ExoFS partition that goes past the end of the disk.
         Err(_) => Ok(Content::Foreign),
     }
 }
 
-fn content_of_volume(volume: &dyn BlockDevice) -> ExofsResult<Content> {
+fn content_of_volume(volume: Arc<dyn BlockDevice>) -> ExofsResult<Content> {
     /// Where every known partition table and file system leaves a trace.
     const LOOKED_AT: u64 = 1024 * 1024;
     let size = volume.block_size() as usize;
@@ -43,7 +41,7 @@ fn content_of_volume(volume: &dyn BlockDevice) -> ExofsResult<Content> {
     let mut block = vec![0u8; size];
     volume.read_block(0, &mut block)?;
     if ExoSuperblockDisk::from_bytes(&block).is_ok_and(|sb| sb.verify().is_ok())
-        || object_store::has_catalog(volume)?
+        || store::is_on(volume.clone())?
     {
         return Ok(Content::ExoFs);
     }

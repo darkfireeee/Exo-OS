@@ -113,8 +113,8 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
     }
 
     // Until the file is registered as open, no other program changes a name: the file
-    // found here cannot be removed, nor its name be given to another one.
-    let names = blob_names::lock_names();
+    // found here cannot be removed, nor its name be given to another one. Nobody does while the kernel is shared.
+    let names = only_alone().is_ok().then(blob_names::lock_names);
     // FIX-10: Honor POSIX O_NOFOLLOW — do not dereference terminal symlink, return -ELOOP.
     let nofollow = (fd_flags & open_flags::O_NOFOLLOW) != 0;
     let found = find_path(path, follow)?;
@@ -150,9 +150,17 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
         return Err(FsBridgeError::IsDir);
     }
 
-    let wants_write = open_flags::can_write(fd_flags)
-        || (fd_flags & (open_flags::O_CREAT | open_flags::O_TRUNC)) != 0;
-    if wants_write {
+    if only_alone().is_err() {
+        // Before anybody is told that the file is open. The settings of a signed system are checked alone.
+        if wants_to_change(fd_flags) || existing_entry.is_none() || are_checked_settings(path, normalized_path)? {
+            return Err(FsBridgeError::Alone);
+        }
+        if !is_dir {
+            content_is_there(&blob_id)?;
+        }
+    }
+
+    if wants_to_change(fd_flags) {
         check_fs_mutation_access(normalized_path, pid)?;
     }
     let will_write = open_flags::can_write(fd_flags) || (fd_flags & open_flags::O_TRUNC) != 0;
@@ -340,14 +348,23 @@ pub fn fs_fstat(fd: u32, stat_ptr: u64, pid: u32) -> Result<i64, FsBridgeError> 
     give_stat_of(stat_of_fd(fd, pid)?, stat_ptr)
 }
 
-/// The name is there: without its content, this is a damaged disk and not an empty file. The others go on meanwhile.
+/// The name is there: without its content, this is a damaged disk and not an empty file.
 fn content_is_there(blob_id: &BlobId) -> Result<(), FsBridgeError> {
-    use crate::scheduler::core::switch::make_room;
-    match crate::fs::exofs::syscall::blob_load::load_with_pauses(blob_id, &|| make_room(0)) {
+    match crate::fs::exofs::syscall::blob_load::is_there(blob_id) {
         Ok(true) => Ok(()),
         Ok(false) => Err(exofs_to_bridge_error(ExofsError::IoError)),
         Err(error) => Err(exofs_to_bridge_error(error)),
     }
+}
+
+/// Whether this way to open a file may change it, or make it.
+pub fn wants_to_change(flags: u32) -> bool {
+    open_flags::can_write(flags) || flags & (open_flags::O_CREAT | open_flags::O_TRUNC) != 0
+}
+
+fn are_checked_settings(asked: &[u8], found: &[u8]) -> Result<bool, FsBridgeError> {
+    use crate::security::integrity_check::system_files::is_checked;
+    Ok(is_checked(found) || is_checked(&absolute_path(asked)?))
 }
 
 /// With a signed system, the settings that say what programs may do are only read if they are the
@@ -525,12 +542,11 @@ pub fn fs_rename(old_path: &[u8], new_path: &[u8], pid: u32) -> Result<i64, FsBr
     }
     // Whatever the instant at which a save freezes the directories, the file has a name,
     // and a replaced target is either still there or already the new file.
+    let new_name = NameChange::Give(new.name(), blob_id_to_object_id(src_blob_id), src_kind);
     if old.folder == new.folder {
-        let new_name = NameChange::Give(new.name(), blob_id_to_object_id(src_blob_id), src_kind);
         change_names(&new.folder, &[NameChange::Take(old.name()), new_name])?;
     } else {
-        give_name(&new.folder, new.name(), src_blob_id, src_kind)?;
-        take_name(&old.folder, old.name())?;
+        move_name(&old.folder, NameChange::Take(old.name()), &new.folder, new_name)?;
     }
     if src_is_dir {
         crate::syscall::fs_bridge::cwd::directory_renamed(old_normalized, new_normalized);

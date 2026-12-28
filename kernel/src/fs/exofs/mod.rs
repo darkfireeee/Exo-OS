@@ -1,11 +1,10 @@
-//! ExoFS — Native Epoch-Journaled File System (Ring 0, `no_std`, ISA-independent core).
+//! ExoFS — Native file system: whole saves, or nothing of them (Ring 0, `no_std`, ISA-independent core).
 //!
 //! Hardware adapters (VirtIO-Blk, ATA PIO, Multiboot2 ramdisk, x86 clock/RNG/trace)
 //! live outside `exofs/` in `crate::fs::exofs_hal` behind `platform::ExofsPlatform`.
 
 pub mod cache;
 pub mod core;
-pub mod epoch;
 mod lifecycle;
 pub mod path;
 pub mod platform;

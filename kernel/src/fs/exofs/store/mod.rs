@@ -6,15 +6,29 @@
 //!
 //! Blocks that the disk may still refer to are never written: they are free once the save that has left them is there to stay.
 
+mod checkpoint;
+mod content;
+mod convert;
 mod disk;
 mod engine;
 mod format;
 mod load;
+mod mounted;
 mod page;
+mod salvage;
 mod space;
 #[cfg(test)]
 mod tests;
 
+pub use content::{blocks_to_write, Room, Unsaved};
+pub use disk::{pause, progress};
 pub use engine::{Change, Save, Store};
+pub use mounted::{has, is_on, is_ready, mounted, saved_content};
+#[cfg(test)]
+pub use mounted::forget;
+#[cfg(test)]
+pub(crate) use tests::check_blocks;
 pub use format::BLOCK;
+#[cfg(any(test, feature = "phoenix-fault-injection"))]
+pub use load::a_torn_root_is_left_out;
 pub use page::Page;

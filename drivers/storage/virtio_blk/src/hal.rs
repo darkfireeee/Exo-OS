@@ -35,6 +35,54 @@ static HAL_OPS: Mutex<Option<ExoHalOps>> = Mutex::new(None);
 static BOUNCE_TABLE: Mutex<[Option<BounceRecord>; MAX_BOUNCE_RECORDS]> =
     Mutex::new([None; MAX_BOUNCE_RECORDS]);
 
+/// Memory that the device reaches, for the bytes of the blocks: it is there from the start, whatever happens to the memory of
+/// the machine later. Without memory of its own, a request would lead the device to the address 0.
+pub struct Region {
+    paddr: PhysAddr,
+    vaddr: NonNull<u8>,
+    len: usize,
+}
+
+// SAFETY: the memory belongs to its `Region` alone.
+unsafe impl Send for Region {}
+
+/// Where the regions are, for `share`: their addresses, and that of the device.
+static REGIONS: Mutex<[Option<(usize, usize, PhysAddr)>; 4]> = Mutex::new([None; 4]);
+
+impl Region {
+    /// `pages`, or as many as there are. They are never given back.
+    pub fn new(mut pages: usize) -> Option<Self> {
+        let ops = installed_ops()?;
+        while pages != 0 {
+            if let Some((paddr, vaddr)) = (ops.dma_alloc)(pages).filter(|&(paddr, _)| paddr != 0) {
+                let len = pages * PAGE_SIZE;
+                *REGIONS.lock().iter_mut().find(|place| place.is_none())? = Some((vaddr.as_ptr() as usize, len, paddr));
+                return Some(Self { paddr, vaddr, len });
+            }
+            pages /= 2;
+        }
+        None
+    }
+
+    /// Its first bytes, `len` at most.
+    pub fn bytes(&mut self, len: usize) -> &mut [u8] {
+        debug_assert!(self.paddr != 0);
+        // SAFETY: the memory is mapped for good, it is `self.len` bytes long, and only this `Region` has it.
+        unsafe { core::slice::from_raw_parts_mut(self.vaddr.as_ptr(), len.min(self.len)) }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+}
+
+/// The address for the device of a buffer that is in a region.
+fn in_a_region(buffer: *const u8, len: usize) -> Option<PhysAddr> {
+    let start = buffer as usize;
+    let is_inside = |&&(region, size, _): &&(usize, usize, PhysAddr)| start >= region && start - region <= size && len <= size - (start - region);
+    REGIONS.lock().iter().flatten().find(is_inside).map(|&(region, _, paddr)| paddr + (start - region))
+}
+
 pub struct ExoHal;
 
 pub fn install_hal_ops(ops: ExoHalOps) {
@@ -124,6 +172,10 @@ unsafe impl Hal for ExoHal {
         if len == 0 {
             return 0;
         }
+        // No copy: the driver has put the bytes there, or takes them from there.
+        if let Some(paddr) = in_a_region(buffer.as_ptr() as *const u8, len) {
+            return paddr;
+        }
         let Some(pages) = pages_for_len(len) else {
             return 0;
         };
@@ -178,4 +230,5 @@ unsafe impl Hal for ExoHal {
 pub fn clear_hal_state_for_test() {
     *HAL_OPS.lock() = None;
     *BOUNCE_TABLE.lock() = [None; MAX_BOUNCE_RECORDS];
+    *REGIONS.lock() = [None; 4];
 }

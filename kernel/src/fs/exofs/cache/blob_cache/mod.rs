@@ -1,19 +1,21 @@
-//! blob_cache — ExoFS raw blob cache (no_std).
+//! blob_cache/ — The contents that are in use, by page.
 //!
-//! `BlobCache`: LRU/ARC cache of blob data indexed by `BlobId`.
-//! `BLOB_CACHE`: static global instance.
-//! Rules: OOM-02, ARITH-02, RECUR-01.
+//! - `entry`  : one content: pages that were read or written, those that still have to be saved, those that the disk has;
+//! - `cache`  : all of them, by their number, and which pages leave when there is no room;
+//! - `pieces` : what a reader holds;
+//! - `folder` : the names of a folder;
+//! - `saving` : what a save takes.
 
 mod cache;
 mod entry;
-mod eviction;
 mod folder;
+mod pieces;
 mod saving;
-mod snapshot;
 #[cfg(test)]
 mod tests;
 
 pub use cache::{BLOB_CACHE, BlobCache};
+pub(crate) use entry::contiguous_buffer;
+pub use entry::Frozen;
 pub use folder::NameChange;
-pub(crate) use entry::{contiguous_buffer, next_content_version};
-pub use snapshot::{BlobPageWriter, BlobPieces, BlobSnapshot};
+pub use pieces::BlobPieces;

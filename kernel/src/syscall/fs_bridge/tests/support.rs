@@ -10,7 +10,7 @@ pub(super) fn init_bridge() {
         fs_bridge_init();
     }
     OBJECT_TABLE.reset_all();
-    BLOB_CACHE.flush_all_force();
+    BLOB_CACHE.forget_everything();
 }
 
 pub(super) fn parse_dirent_names(buf: &[u8]) -> Vec<Vec<u8>> {

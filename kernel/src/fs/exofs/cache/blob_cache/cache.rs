@@ -1,178 +1,208 @@
 //! The cache: contents by their number.
 
-use alloc::collections::BTreeMap;
-use alloc::sync::Arc;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
+use core::ops::Bound::{Excluded, Included, Unbounded};
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use super::super::cache_eviction::EvictionPolicy;
+use super::entry::{changed_pages, BlobEntry, IN_PLACE};
+use super::pieces::BlobPieces;
 use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult};
+use crate::fs::exofs::store::{self, Page, BLOCK};
 use crate::scheduler::sync::spinlock::SpinLock;
 
-use super::entry::{BLOB_CACHE_MAX_BYTES, BlobEntry, changed_pages};
-use super::snapshot::{BlobPageWriter, BlobPieces, BlobSnapshot};
-
-// ─────────────────────────────────────────────────────────────────────────────
-// BlobCacheInner
-// ─────────────────────────────────────────────────────────────────────────────
+/// What a content takes besides its pages.
+const ENTRY_BYTES: u64 = 256;
 
 pub(super) struct BlobCacheInner {
-    pub(super) map: BTreeMap<BlobId, BlobEntry>,
-    pub(super) eviction: EvictionPolicy,
-    pub(super) used: u64,
+    pub map: BTreeMap<BlobId, BlobEntry>,
+    /// Contents that a save has to write.
+    pub unsaved: BTreeSet<BlobId>,
+    /// Pages of all of them.
+    held: u64,
+    /// Those that cannot leave: not saved, or of pipes and sockets, that exist nowhere else.
+    pub stuck: u64,
+    /// Blocks that the contents of `unsaved` need on the disk.
+    pub cost: u64,
+    /// Where to look for the next pages to give up: a content, and a page of it.
+    hand: (BlobId, u64),
+}
+
+/// The pages of a content that cannot leave.
+fn stuck_pages(id: &BlobId, entry: &BlobEntry) -> u64 {
+    if id.is_volatile() { entry.held() } else { entry.dirty_pages() }
+}
+
+fn cost(id: &BlobId, entry: &BlobEntry) -> u64 {
+    if id.is_volatile() { 0 } else { store::blocks_to_write(entry.len as u64, entry.dirty_pages()) }
 }
 
 impl BlobCacheInner {
-    pub(super) const fn new() -> Self {
-        Self {
-            map: BTreeMap::new(),
-            eviction: EvictionPolicy::new(),
-            used: 0,
+    const fn new() -> Self {
+        Self { map: BTreeMap::new(), unsaved: BTreeSet::new(), held: 0, stuck: 0, cost: 0, hand: (BlobId::ZERO, 0) }
+    }
+
+    /// Changes a content, and counts again what it takes.
+    pub fn change<T>(&mut self, id: &BlobId, act: impl FnOnce(&mut BlobEntry) -> ExofsResult<T>) -> ExofsResult<T> {
+        let entry = self.map.get_mut(id).ok_or(ExofsError::BlobNotFound)?;
+        let (held, stuck, cost_before, was_dirty) = (entry.held(), stuck_pages(id, entry), cost(id, entry), entry.dirty);
+        entry.was_used = true;
+        let result = act(entry);
+        self.held = self.held + entry.held() - held;
+        self.stuck = self.stuck + stuck_pages(id, entry) - stuck;
+        self.cost = self.cost + cost(id, entry) - cost_before;
+        if entry.dirty && !was_dirty && !id.is_volatile() {
+            self.unsaved.insert(*id);
+        } else if !entry.dirty && was_dirty {
+            self.unsaved.remove(id);
         }
+        result
     }
 
-    fn evict_to_fit(&mut self, needed: u64, max_bytes: u64) -> ExofsResult<()> {
-        self.evict_to_fit_except(needed, max_bytes, None)
+    pub fn remove(&mut self, id: &BlobId) -> Option<BlobEntry> {
+        let entry = self.map.remove(id)?;
+        self.held -= entry.held();
+        self.stuck -= stuck_pages(id, &entry);
+        self.cost -= cost(id, &entry);
+        self.unsaved.remove(id);
+        Some(entry)
     }
 
-    pub(super) fn evict_to_fit_except(
-        &mut self,
-        needed: u64,
-        max_bytes: u64,
-        protected: Option<BlobId>,
-    ) -> ExofsResult<()> {
-        if self.used.saturating_add(needed) <= max_bytes {
+    fn insert(&mut self, id: BlobId, mut entry: BlobEntry) {
+        if let Some(mut old) = self.remove(&id) {
+            entry.takes_the_place_of(&mut old);
+        }
+        self.held += entry.held();
+        self.stuck += stuck_pages(&id, &entry);
+        self.cost += cost(&id, &entry);
+        if entry.dirty && !id.is_volatile() {
+            self.unsaved.insert(id);
+        }
+        self.map.insert(id, entry);
+    }
+
+    fn used(&self) -> u64 {
+        self.held * BLOCK as u64 + self.map.len() as u64 * ENTRY_BYTES
+    }
+
+    /// Makes room for `pages` more: those that the disk has, and that nobody has used for the longest time, leave.
+    ///
+    /// The hand goes round, and gives a second chance to what was used since its last visit.
+    pub fn make_room(&mut self, pages: u64, max: u64) -> ExofsResult<()> {
+        let needed = pages * BLOCK as u64;
+        if self.used() + needed <= max {
             return Ok(());
         }
-        // Coldest first. The search goes on past the entries that must stay, however many
-        // they are: unsaved content, and open pipes or sockets, which exist nowhere else.
-        for id in self.eviction.pick_eviction_candidates(self.map.len()) {
-            let stays = protected == Some(id)
-                || id.is_volatile()
-                || self.map.get(&id).is_some_and(|e| e.dirty);
-            if stays {
-                continue;
-            }
-            if let Some(e) = self.map.remove(&id) {
-                let sz = e.len();
-                self.eviction.remove(&id);
-                self.used = self.used.saturating_sub(sz);
-            }
-            if self.used.saturating_add(needed) <= max_bytes {
-                return Ok(());
-            }
+        if self.stuck * BLOCK as u64 + needed > max {
+            return Err(ExofsError::NoSpace);
         }
-        Err(ExofsError::NoSpace)
+        let mut rounds = 0;
+        while self.used() + needed > max {
+            let (last, from) = self.hand;
+            let start = if from == u64::MAX { Excluded(last) } else { Included(last) };
+            let Some((&id, _)) = self.map.range((start, Unbounded)).next() else {
+                rounds += 1;
+                if rounds > 2 {
+                    return Err(ExofsError::NoSpace);
+                }
+                self.hand = (BlobId::ZERO, 0);
+                continue;
+            };
+            let from = if id == last { from } else { 0 };
+            let wanted = (self.used() + needed - max).div_ceil(BLOCK as u64);
+            let mut next = None;
+            let mut is_over = false;
+            if let Some(entry) = self.map.get_mut(&id).filter(|_| !id.is_volatile()) {
+                let held = entry.held();
+                next = entry.give_up(from, wanted);
+                self.held -= held - entry.held();
+                is_over = next.is_none() && entry.is_only_a_copy() && !core::mem::replace(&mut entry.was_used, false);
+            }
+            if is_over {
+                self.remove(&id);
+            }
+            self.hand = (id, next.unwrap_or(u64::MAX));
+        }
+        Ok(())
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// BlobCache
-// ─────────────────────────────────────────────────────────────────────────────
+impl BlobCacheInner {
+    /// Same, for `pages` that will have to be saved. Whoever writes waits for the disk before nobody can read any more: at most
+    /// half of the memory waits for it.
+    fn make_room_to_write(&mut self, id: &BlobId, pages: u64, max: u64) -> ExofsResult<()> {
+        if !id.is_volatile() && self.stuck * BLOCK as u64 > max / 2 {
+            return Err(ExofsError::NoSpace);
+        }
+        self.make_room(pages, max)
+    }
+}
 
-/// Raw blob cache with eviction and statistics.
+/// See [`BlobCache::hold`].
+pub struct Held<'a> {
+    cache: &'a BlobCache,
+    id: BlobId,
+    pages: (u64, u64),
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        // It may have been removed, and even made again, meanwhile.
+        if let Some(entry) = self.cache.inner.lock().map.get_mut(&self.id) {
+            entry.let_go(self.pages);
+        }
+    }
+}
+
+/// The contents of files, folders and pipes, by page.
 pub struct BlobCache {
     pub(super) inner: SpinLock<BlobCacheInner>,
-    pub(super) hits: AtomicU64,
-    pub(super) misses: AtomicU64,
     pub(super) max_bytes: AtomicU64,
 }
 
 pub static BLOB_CACHE: BlobCache = BlobCache::new_const();
 
 impl BlobCache {
+    /// Before the kernel knows how much memory there is.
+    const DEFAULT_BYTES: u64 = 256 << 20;
+
     pub const fn new_const() -> Self {
-        Self {
-            inner: SpinLock::new(BlobCacheInner::new()),
-            hits: AtomicU64::new(0),
-            misses: AtomicU64::new(0),
-            max_bytes: AtomicU64::new(BLOB_CACHE_MAX_BYTES),
-        }
+        Self { inner: SpinLock::new(BlobCacheInner::new()), max_bytes: AtomicU64::new(Self::DEFAULT_BYTES) }
+    }
+
+    pub(super) fn change<T>(&self, id: &BlobId, act: impl FnOnce(&mut BlobEntry) -> ExofsResult<T>) -> ExofsResult<T> {
+        self.inner.lock().change(id, act)
     }
 
     // ── Read ─────────────────────────────────────────────────────────────────
+    //
+    // `BlobNotFound` if the content is not here at all, `PagesAbsent` if some of these bytes have to be read from the disk
+    // first: `blob_load` does it, and asks again.
 
-    /// Returns a shared snapshot of blob data, or `None` if absent or too large for one
-    /// allocation. [`Self::get_checked`] tells the two apart.
-    pub fn get(&self, id: &BlobId) -> Option<Arc<[u8]>> {
-        self.get_checked(id).ok().flatten()
+    /// A whole content in one piece. For small ones: `NoMemory` if it is too large for that.
+    pub fn get(&self, id: &BlobId) -> ExofsResult<Vec<u8>> {
+        self.change(id, |entry| entry.read_range(0, entry.len))
     }
 
-    /// Returns a shared snapshot of blob data, `None` if absent.
-    pub fn get_checked(&self, id: &BlobId) -> ExofsResult<Option<Arc<[u8]>>> {
-        let mut inner = self.inner.lock();
-        let now = crate::arch::time::read_ticks();
-        let snapshot = {
-            let entry = match inner.map.get_mut(id) {
-                Some(entry) => entry,
-                None => {
-                    self.misses.fetch_add(1, Ordering::Relaxed);
-                    return Ok(None);
-                }
-            };
-            entry.touch(now);
-            entry.materialize_snapshot()?
-        };
-
-        inner.eviction.touch(id);
-        self.hits.fetch_add(1, Ordering::Relaxed);
-        Ok(Some(snapshot))
-    }
-
-    /// The bytes that follow `offset`, `count` at most, or fewer than that: see [`BlobPieces::SIZE`]. `None` if the
-    /// blob is absent.
-    pub fn pieces(&self, id: &BlobId, offset: usize, count: usize) -> Option<BlobPieces> {
-        let mut inner = self.inner.lock();
-        let entry = inner.map.get_mut(id)?;
-        entry.touch(crate::arch::time::read_ticks());
-        let pieces = BlobPieces::of(entry, offset, count);
-        inner.eviction.touch(id);
-        drop(inner);
-        self.hits.fetch_add(1, Ordering::Relaxed);
-        Some(pieces)
+    /// The bytes that follow `offset`, `count` at most, or fewer than that: see [`BlobPieces::SIZE`].
+    pub fn pieces(&self, id: &BlobId, offset: usize, count: usize) -> ExofsResult<BlobPieces> {
+        self.change(id, |entry| BlobPieces::of(entry, offset, count))
     }
 
     /// Returns the size of a blob without cloning its content.
     pub fn len(&self, id: &BlobId) -> Option<usize> {
-        self.inner.lock().map.get(id).map(|e| e.len)
+        self.inner.lock().map.get(id).map(|entry| entry.len)
     }
 
-    /// True if a cached blob starts with these bytes (a few, and not all zero). Does not
-    /// count as an access: looking at every blob must not change which ones leave first.
-    #[cfg(test)]
-    pub fn starts_with(&self, id: &BlobId, prefix: &[u8]) -> bool {
-        let inner = self.inner.lock();
-        let Some(entry) = inner.map.get(id).filter(|e| e.len >= prefix.len()) else {
-            return false;
-        };
-        matches!(entry.pages.first(), Some(Some(page)) if page.starts_with(prefix))
+    /// Changes with the content, and never comes back. `None` if it is not here.
+    pub fn version(&self, id: &BlobId) -> Option<u64> {
+        self.inner.lock().map.get(id).map(|entry| entry.version)
     }
 
     /// Copies only the requested range of a blob.
     pub fn read_at(&self, id: &BlobId, offset: usize, count: usize) -> ExofsResult<Vec<u8>> {
-        if count == 0 {
-            return Ok(Vec::new());
-        }
-
-        let mut inner = self.inner.lock();
-        let now = crate::arch::time::read_ticks();
-        let out = {
-            let entry = match inner.map.get_mut(id) {
-                Some(entry) => entry,
-                None => {
-                    self.misses.fetch_add(1, Ordering::Relaxed);
-                    return Err(ExofsError::BlobNotFound);
-                }
-            };
-
-            entry.touch(now);
-            entry.read_range(offset, count)?
-        };
-
-        inner.eviction.touch(id);
-        self.hits.fetch_add(1, Ordering::Relaxed);
-        Ok(out)
+        self.change(id, |entry| entry.read_range(offset, count))
     }
 
     /// `true` if blob is present in cache.
@@ -180,25 +210,67 @@ impl BlobCache {
         self.inner.lock().map.contains_key(id)
     }
 
+    // ── From the disk ────────────────────────────────────────────────────────
+
+    /// Says that the disk has a content of `len` bytes, of which nothing is read yet. The one that is here is always newer.
+    /// `is_right` runs under the lock of the cache, and tells whether this is still true: `false` if not.
+    pub fn know(&self, id: BlobId, len: usize, is_right: impl FnOnce() -> bool) -> ExofsResult<bool> {
+        let mut inner = self.inner.lock();
+        if !inner.map.contains_key(&id) {
+            if !is_right() {
+                return Ok(false);
+            }
+            inner.insert(id, BlobEntry::of_the_disk(len));
+        }
+        Ok(true)
+    }
+
+    /// Keeps some pages of a content that is here as long as the answer is: who reads them wants to use them. The others may
+    /// leave: a file can be larger than the memory. `None` if the content is not here.
+    pub fn hold(&self, id: &BlobId, offset: usize, count: usize) -> ExofsResult<Option<Held<'_>>> {
+        let pages = ((offset / BLOCK) as u64, offset.saturating_add(count).div_ceil(BLOCK) as u64);
+        match self.inner.lock().map.get_mut(id) {
+            Some(entry) => entry.hold(pages).map(|()| Some(Held { cache: self, id: *id, pages })),
+            None => Ok(None),
+        }
+    }
+
+    /// The first pages of `[offset, offset + count)` that have to be read: the first one, and how many in a row.
+    pub fn absent(&self, id: &BlobId, offset: usize, count: usize) -> Option<(u64, u64)> {
+        let end = offset.saturating_add(count).div_ceil(BLOCK) as u64;
+        self.inner.lock().map.get(id)?.absent((offset / BLOCK) as u64, end)
+    }
+
+
+    /// Gives pages that were read from the disk, from the page `first` on. `is_right`: see [`Self::know`].
+    pub fn give_pages(&self, id: &BlobId, first: u64, pages: Vec<Option<Page>>, is_right: impl FnOnce() -> bool) -> ExofsResult<()> {
+        let mut inner = self.inner.lock();
+        inner.make_room(pages.len() as u64, self.max_bytes())?;
+        if !is_right() {
+            return Ok(());
+        }
+        match inner.change(id, |entry| {
+            (first..).zip(pages).for_each(|(index, page)| entry.give(index, page));
+            Ok(())
+        }) {
+            // It has left meanwhile: who wants it asks again.
+            Err(ExofsError::BlobNotFound) => Ok(()),
+            result => result,
+        }
+    }
+
     // ── Write ────────────────────────────────────────────────────────────────
 
-    /// Inserts or updates a blob in the cache and leaves it clean (content read
-    /// from disk). For new content, use `insert_dirty`.
-    #[track_caller]
+    /// A content that is never saved: of a pipe, a socket, an `eventfd`…
     pub fn insert(&self, id: BlobId, data: Vec<u8>) -> ExofsResult<()> {
-        self.insert_with(id, data, false)
+        self.insert_with(id, &data, false)
     }
 
     /// Inserts a blob unless the cache already has it: the content in the cache is always
     /// the most recent one. `up_to_date` runs under the cache lock and tells whether
     /// `data` is still right. Returns `false`, without any change, if it is not.
-    pub fn insert_if_absent(
-        &self,
-        id: BlobId,
-        data: Vec<u8>,
-        dirty: bool,
-        up_to_date: impl FnOnce() -> bool,
-    ) -> ExofsResult<bool> {
+    pub fn insert_if_absent(&self, id: BlobId, data: Vec<u8>, dirty: bool, up_to_date: impl FnOnce() -> bool) -> ExofsResult<bool> {
+        let entry = BlobEntry::new(&data, dirty)?;
         let mut inner = self.inner.lock();
         if inner.map.contains_key(&id) {
             return Ok(true);
@@ -206,209 +278,107 @@ impl BlobCache {
         if !up_to_date() {
             return Ok(false);
         }
-        Self::insert_locked(&mut inner, self.max_bytes(), id, data, dirty)?;
-        Ok(true)
-    }
-
-    /// Same as [`Self::insert_if_absent`] for content read from the disk page by page.
-    pub fn insert_pages_if_absent(
-        &self,
-        id: BlobId,
-        content: BlobPageWriter,
-        up_to_date: impl FnOnce() -> bool,
-    ) -> ExofsResult<bool> {
-        let entry = content.into_entry(crate::arch::time::read_ticks())?;
-        let mut inner = self.inner.lock();
-        if inner.map.contains_key(&id) {
-            return Ok(true);
-        }
-        if !up_to_date() {
-            return Ok(false);
-        }
-        Self::insert_entry_locked(&mut inner, self.max_bytes(), id, entry)?;
+        inner.make_room(entry.held(), self.max_bytes())?;
+        inner.insert(id, entry);
         Ok(true)
     }
 
     /// Inserts or updates a blob that still has to be saved, in one step: a save
     /// running at the same time never sees the new content marked as clean.
-    #[track_caller]
     pub fn insert_dirty(&self, id: BlobId, data: Vec<u8>) -> ExofsResult<()> {
-        self.insert_with(id, data, true)
+        self.insert_with(id, &data, true)
     }
 
-    fn insert_with(&self, id: BlobId, data: Vec<u8>, dirty: bool) -> ExofsResult<()> {
-        Self::insert_locked(&mut self.inner.lock(), self.max_bytes(), id, data, dirty)
-    }
-
-    fn insert_locked(
-        inner: &mut BlobCacheInner,
-        max: u64,
-        id: BlobId,
-        data: Vec<u8>,
-        dirty: bool,
-    ) -> ExofsResult<()> {
-        let now = crate::arch::time::read_ticks();
+    fn insert_with(&self, id: BlobId, data: &[u8], dirty: bool) -> ExofsResult<()> {
         // Built first: nothing changes if the memory is missing.
-        let mut entry = BlobEntry::new(data, now)?;
-        entry.dirty = dirty;
-        Self::insert_entry_locked(inner, max, id, entry)
-    }
-
-    fn insert_entry_locked(
-        inner: &mut BlobCacheInner,
-        max: u64,
-        id: BlobId,
-        entry: BlobEntry,
-    ) -> ExofsResult<()> {
-        let size = entry.len();
-        let now = entry.last_accessed;
-
-        // If already present, update.
-        if inner.map.contains_key(&id) {
-            let old_size = inner.map[&id].len();
-            inner.used = inner.used.saturating_sub(old_size);
-            inner.eviction.remove(&id);
-            let existing = inner.map.get_mut(&id).ok_or(ExofsError::InternalError)?;
-            *existing = entry;
-            existing.touch(now);
-            inner.used = inner.used.saturating_add(size);
-            inner.eviction.insert(id, size)?;
-            return Ok(());
-        }
-
-        // OOM-02: reserve before insertion.
-        inner.evict_to_fit(size, max)?;
-
-        inner.map.insert(id, entry);
-        inner.eviction.insert(id, size)?;
-        inner.used = inner.used.saturating_add(size);
+        let entry = BlobEntry::new(data, dirty)?;
+        let mut inner = self.inner.lock();
+        inner.make_room(entry.held(), self.max_bytes())?;
+        inner.insert(id, entry);
         Ok(())
     }
 
-    /// Writes a range into a blob without cloning the entire existing blob.
-    ///
-    /// `BlobNotFound` if the blob is not in the cache: it may be on the disk, and creating
-    /// it here would lose the rest of its content. See `blob_load::write_at`.
-    #[track_caller]
+    /// Writes a range into a blob, that must be here.
     pub fn write_at(&self, id: BlobId, offset: usize, bytes: &[u8]) -> ExofsResult<usize> {
         self.write_at_if(id, offset, bytes, |_| true).map(|written| written.unwrap_or(0))
     }
 
     /// [`Self::write_at`] if `is_right` accepts the length that the blob has at this instant, otherwise `None`.
-    #[track_caller]
-    pub fn write_at_if(
-        &self,
-        id: BlobId,
-        offset: usize,
-        bytes: &[u8],
-        is_right: impl FnOnce(usize) -> bool,
-    ) -> ExofsResult<Option<usize>> {
+    pub fn write_at_if(&self, id: BlobId, offset: usize, bytes: &[u8], is_right: impl FnOnce(usize) -> bool) -> ExofsResult<Option<usize>> {
         if bytes.is_empty() {
             return Ok(Some(0));
         }
-
         let end = offset.checked_add(bytes.len()).ok_or(ExofsError::NoSpace)?;
-        let now = crate::arch::time::read_ticks();
-        let max = self.max_bytes();
-        if bytes.len() <= BlobEntry::IN_PLACE {
+        let pages = (bytes.len() / BLOCK + 2) as u64;
+        if bytes.len() <= IN_PLACE {
             let mut inner = self.inner.lock();
-            let size = inner.map.get(&id).ok_or(ExofsError::BlobNotFound)?.len;
-            if !is_right(size) {
-                return Ok(None);
-            }
-            let (before, after) = (size as u64, size.max(end) as u64);
-            inner.evict_to_fit_except(after - before, max, Some(id))?;
-            let entry = inner.map.get_mut(&id).ok_or(ExofsError::InternalError)?;
-            entry.write_in_place(offset, bytes)?;
-            entry.dirty = true;
-            entry.touch(now);
-            Self::has_new_size(&mut inner, id, before, after)?;
-            return Ok(Some(bytes.len()));
+            inner.make_room_to_write(&id, pages, self.max_bytes())?;
+            return inner.change(&id, |entry| {
+                if !is_right(entry.len) {
+                    return Ok(None);
+                }
+                entry.write_in_place(offset, bytes).map(|()| Some(bytes.len()))
+            });
         }
         // The bytes are copied without the lock: other files are used meanwhile. If this one changes, start again.
-        let (mut inner, changed) = loop {
-            let (version, kept) = {
-                let inner = self.inner.lock();
-                let entry = inner.map.get(&id).ok_or(ExofsError::BlobNotFound)?;
-                (entry.version, entry.kept_pages(offset, end))
-            };
-            let changed = changed_pages(kept, offset, bytes)?;
-            let inner = self.inner.lock();
-            if inner.map.get(&id).is_some_and(|entry| entry.version == version) {
-                break (inner, changed);
+        loop {
+            let (version, partial) = self.change(&id, |entry| Ok((entry.version, entry.partial_pages(offset, end)?)))?;
+            let changed = changed_pages(partial, offset, bytes)?;
+            let mut inner = self.inner.lock();
+            inner.make_room_to_write(&id, pages, self.max_bytes())?;
+            if inner.map.get(&id).is_none_or(|entry| entry.version != version) {
+                continue;
             }
-        };
-
-        let old_size = inner
-            .map
-            .get(&id)
-            .map(|e| e.len())
-            .ok_or(ExofsError::BlobNotFound)?;
-        if !is_right(old_size as usize) {
-            return Ok(None);
+            return inner.change(&id, |entry| {
+                Ok(is_right(entry.len).then(|| {
+                    entry.install(offset, end, changed);
+                    bytes.len()
+                }))
+            });
         }
-        let new_size = (end as u64).max(old_size);
-        let growth = new_size.saturating_sub(old_size);
-        if growth > 0 {
-            inner.evict_to_fit_except(growth, max, Some(id))?;
-        }
-
-        {
-            let entry = inner.map.get_mut(&id).ok_or(ExofsError::InternalError)?;
-            entry.install(offset, end, changed)?;
-            entry.dirty = true;
-            entry.touch(now);
-        }
-        Self::has_new_size(&mut inner, id, old_size, new_size)?;
-        Ok(Some(bytes.len()))
     }
 
-    pub(super) fn has_new_size(inner: &mut BlobCacheInner, id: BlobId, before: u64, after: u64) -> ExofsResult<()> {
-        inner.used = inner.used.saturating_sub(before).saturating_add(after);
-        inner.eviction.remove(&id);
-        inner.eviction.insert(id, after)
+    /// Changes the size of a blob: what is added is zeros.
+    pub fn resize(&self, id: BlobId, len: usize) -> ExofsResult<()> {
+        self.change(&id, |entry| entry.resize(len))
     }
 
-    /// Resizes a blob without materializing its content into a contiguous block.
-    pub fn resize(&self, id: BlobId, new_len: usize) -> ExofsResult<()> {
-        let now = crate::arch::time::read_ticks();
-        let max = self.max_bytes();
-        let mut inner = self.inner.lock();
-
-        let old_size = inner
-            .map
-            .get(&id)
-            .map(|entry| entry.len())
-            .ok_or(ExofsError::BlobNotFound)?;
-        let new_size = new_len as u64;
-        let growth = new_size.saturating_sub(old_size);
-        if growth > 0 {
-            inner.evict_to_fit_except(growth, max, Some(id))?;
-        }
-
-        {
-            let entry = inner.map.get_mut(&id).ok_or(ExofsError::BlobNotFound)?;
-            entry.resize(new_len)?;
-            entry.dirty = true;
-            entry.touch(now);
-        }
-        Self::has_new_size(&mut inner, id, old_size, new_size)?;
-        Ok(())
-    }
-
-    /// Invalidates (removes) an entry from the cache.
+    /// Forgets a content, whether it was saved or not.
     pub fn invalidate(&self, id: &BlobId) {
-        let mut inner = self.inner.lock();
-        if let Some(e) = inner.map.remove(id) {
-            let sz = e.len();
-            inner.eviction.remove(id);
-            inner.used = inner.used.saturating_sub(sz);
-        }
+        self.inner.lock().remove(id);
     }
 
-    /// Freezes one blob, `None` if it is not in the cache.
-    pub fn snapshot(&self, id: &BlobId) -> ExofsResult<Option<BlobSnapshot>> {
-        let inner = self.inner.lock();
-        inner.map.get(id).map(|e| BlobSnapshot::of(*id, e)).transpose()
+    // ── How much ─────────────────────────────────────────────────────────────
+
+    pub fn used_bytes(&self) -> u64 {
+        self.inner.lock().used()
+    }
+
+    pub fn n_entries(&self) -> usize {
+        self.inner.lock().map.len()
+    }
+
+    pub fn max_bytes(&self) -> u64 {
+        self.max_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Leaves most of the memory of the machine to the programs: nothing takes pages back
+    /// from the cache when memory runs out.
+    pub fn limit_to_memory(&self, total_bytes: u64) {
+        self.max_bytes.store(total_bytes / 4, Ordering::Relaxed);
+    }
+
+    /// As if memory was missing for a long time: all that the disk has leaves.
+    #[cfg(test)]
+    pub fn forget_what_is_saved(&self) {
+        let mut inner = self.inner.lock();
+        let ids: Vec<BlobId> = inner.map.iter().filter(|(id, entry)| !entry.dirty && !entry.is_held() && !id.is_volatile()).map(|(id, _)| *id).collect();
+        ids.iter().for_each(|id| drop(inner.remove(id)));
+    }
+
+    /// As after a start: nothing is here. What was not saved is lost.
+    #[cfg(test)]
+    pub fn forget_everything(&self) {
+        *self.inner.lock() = BlobCacheInner::new();
     }
 }

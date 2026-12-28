@@ -10,8 +10,8 @@ use exo_fscrypt::{closed_key, superblock, wipe, DiskCipher};
 use crate::fs::exofs::cache::blob_cache::contiguous_buffer;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use crate::fs::exofs::recovery::boot_recovery::BlockDevice;
-use crate::fs::exofs::storage::layout::BLOCK_SIZE;
 use crate::fs::exofs::storage::superblock::{incompat_flags, ExoSuperblockDisk};
+use crate::fs::exofs::store::BLOCK;
 use crate::scheduler::sync::spinlock::SpinLock;
 
 use super::virtio_adapter;
@@ -63,6 +63,27 @@ impl BlockDevice for EncryptedDisk {
         self.disk.write_block(lba, &block)
     }
 
+    fn read_blocks(&self, lba: u64, out: &mut [u8]) -> ExofsResult<()> {
+        self.disk.read_blocks(lba, out)?;
+        for (lba, block) in (lba..).zip(out.chunks_exact_mut(self.disk.block_size() as usize)) {
+            if !self.is_clear(lba, block) {
+                self.cipher.decrypt(lba, block);
+            }
+        }
+        Ok(())
+    }
+
+    fn write_blocks(&self, lba: u64, bytes: &[u8]) -> ExofsResult<()> {
+        let mut blocks = contiguous_buffer(bytes.len())?;
+        blocks.extend_from_slice(bytes);
+        for (lba, block) in (lba..).zip(blocks.chunks_exact_mut(self.disk.block_size() as usize)) {
+            if !self.is_clear(lba, block) {
+                self.cipher.encrypt(lba, block);
+            }
+        }
+        self.disk.write_blocks(lba, &blocks)
+    }
+
     fn block_size(&self) -> u32 {
         self.disk.block_size()
     }
@@ -101,7 +122,7 @@ pub fn unlock_root() -> ExofsResult<()> {
     let Some(disk) = virtio_adapter::current_global_disk() else { return Ok(()) };
     if is_encrypted(&*disk)? {
         // The blocks are numbered as the tool that has made the disk did.
-        if u64::from(disk.block_size()) != BLOCK_SIZE {
+        if disk.block_size() as usize != BLOCK {
             return Err(ExofsError::InvalidState);
         }
         let mut key = key.ok_or(ExofsError::PermissionDenied)?;

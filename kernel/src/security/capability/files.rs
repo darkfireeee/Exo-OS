@@ -283,6 +283,9 @@ pub fn check(pid: u32, path: &[u8], file: Option<&BlobId>, wanted: Rights) -> Re
     if file.is_none() && (is_scratch(path) || is_in_own_folder(&files, path)) {
         return Ok(());
     }
+    if files.may_ask(path) {
+        fs_bridge::only_alone()?;
+    }
     if files.may_ask(path) && questions::ask(pid, &files, path, file.is_some() && is_a_folder_at(path), missing) {
         return Err(FsBridgeError::Errno(questions::ASKED as i16));
     }

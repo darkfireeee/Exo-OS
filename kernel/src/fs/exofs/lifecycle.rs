@@ -3,10 +3,10 @@
 //!
 //! Extracted from `exofs/mod.rs` so the module root stays a pure wiring facade.
 
-use crate::fs::exofs::cache::BLOB_CACHE;
 use crate::fs::exofs::core::error::ExofsError;
 use crate::fs::exofs::platform::boot_trace_pair;
 use crate::fs::exofs::recovery::boot_recovery::boot_recovery_sequence;
+use crate::fs::exofs::syscall::saving;
 use crate::process::lifecycle::create::{create_kthread, KthreadParams};
 use crate::rust_core::sync::atomic::{AtomicBool, Ordering};
 use crate::scheduler::core::task::Priority;
@@ -74,10 +74,7 @@ pub fn exofs_init() -> Result<(), ExofsError> {
     let _mount_size = prepare_mount_device()?;
     fsdbg(b'g');
 
-    register_storage_flush_barrier();
-    fsdbg(b'2');
-
-    // Phase 1: Boot recovery — loads catalog and restores epoch from disk slots
+    // Phase 1: what the disk has
     boot_recovery_sequence().map_err(|_| ExofsError::RecoveryFailed)?;
     fsdbg(b'3');
 
@@ -90,7 +87,7 @@ pub fn exofs_init() -> Result<(), ExofsError> {
         crate::syscall::fs_bridge::dup_handle_for_fork,
     );
     crate::process::core::pcb::file_table::register_close_handle_hook(
-        crate::syscall::fs_bridge::close_handle_of,
+        crate::syscall::together::close_at_the_end,
     );
 
     // Phase 4: the thread that saves what has changed
@@ -130,9 +127,9 @@ fn exofs_writeback_kthread(_arg: usize) -> ! {
 pub(crate) fn exofs_writeback_dirty() -> Result<(), ExofsError> {
     // If a mapped file cannot be read, the others are saved before it is reported.
     let mapped = collect_mapped_changes();
-    if BLOB_CACHE.has_dirty() {
-        match crate::fs::exofs::syscall::epoch_commit::commit_current_epoch() {
-            Ok(_) | Err(ExofsError::CommitInProgress) => {}
+    if saving::is_needed() {
+        match saving::save_changes_and_tidy() {
+            Ok(()) | Err(ExofsError::CommitInProgress) => {}
             Err(e) => return Err(e),
         }
     }
@@ -145,10 +142,4 @@ fn gc_backoff() {
         crate::syscall::fast_path::sys_sched_yield();
         yields += 1;
     }
-}
-
-fn register_storage_flush_barrier() {
-    crate::fs::exofs::epoch::epoch_barriers::register_nvme_flush_fn(
-        crate::fs::exofs_hal::virtio_adapter::flush_global_disk,
-    );
 }

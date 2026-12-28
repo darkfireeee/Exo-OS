@@ -21,8 +21,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use spin::Mutex;
 
 use crate::exophoenix::forge;
-use crate::fs::exofs::cache::BLOB_CACHE;
-use crate::fs::exofs::syscall::object_store;
+use crate::fs::exofs::syscall::blob_load;
 use crate::security::crypto::blake3::blake3_hash;
 
 /// Maximum memory budget for the Golden RAM Mirror (Strates 0 & 1 only): 8 MiB.
@@ -216,28 +215,12 @@ pub struct HealReport {
     pub verified_bytes: usize,
 }
 
-/// Loads a Strate 1 ELF binary from `BLOB_CACHE` or ExoFS object store without holding
+/// Loads a Strate 1 ELF binary from ExoFS without holding
 /// `GOLDEN_MIRROR`. Called ONLY during `init_golden_mirror()` with IRQs enabled (never under `cli`).
 fn fetch_strate1_elf_bytes(path: &str) -> Option<Vec<u8>> {
     let (blob_id, _) =
         crate::syscall::fs_bridge::path_ops::resolution::path_entry(path.as_bytes()).ok()?;
-    if let Some(arc_bytes) = BLOB_CACHE.get(&blob_id) {
-        let mut copy = Vec::new();
-        if copy.try_reserve_exact(arc_bytes.len()).is_ok() {
-            copy.extend_from_slice(&arc_bytes);
-            return Some(copy);
-        }
-    }
-    if let Ok(Some(disk_bytes)) = object_store::load_blob_data_if_available(&blob_id) {
-        if !disk_bytes.is_empty() {
-            let mut copy = Vec::new();
-            if copy.try_reserve_exact(disk_bytes.len()).is_ok() {
-                copy.extend_from_slice(&disk_bytes);
-                return Some(copy);
-            }
-        }
-    }
-    None
+    blob_load::content(&blob_id).ok().flatten().filter(|bytes| !bytes.is_empty())
 }
 
 /// Initializes the Golden RAM Mirror from the ENTIRE live Kernel A `.text` + `.rodata`
@@ -293,7 +276,7 @@ pub fn init_golden_mirror() {
         }
     }
 
-    // Phase 2: Populate any missing Strate 1 full ELF binaries from ExoFS / BLOB_CACHE
+    // Phase 2: Populate any missing Strate 1 full ELF binaries from ExoFS
     // WITHOUT holding GOLDEN_MIRROR lock during ExoFS I/O.
     let missing_paths: [bool; STRATE1_MIRROR_COUNT] = {
         let guard = GOLDEN_MIRROR.lock();

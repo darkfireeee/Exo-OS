@@ -46,6 +46,8 @@ pub enum ExofsError {
     ObjectNotFound,
     /// BlobId not found in registry.
     BlobNotFound,
+    /// Some pages of this blob have to be read from the disk first. Never told to a program: see `blob_load`.
+    PagesAbsent,
     /// Object already exists (duplicate).
     ObjectAlreadyExists,
     /// Incompatible object kind for the requested operation.
@@ -117,6 +119,7 @@ impl fmt::Display for ExofsError {
             Self::CorruptedStructure => write!(f, "exofs: corrupted structure"),
             Self::ObjectNotFound => write!(f, "exofs: object not found"),
             Self::BlobNotFound => write!(f, "exofs: blob not found"),
+            Self::PagesAbsent => write!(f, "exofs: pages not in memory"),
             Self::ObjectAlreadyExists => write!(f, "exofs: object already exists"),
             Self::WrongObjectKind => write!(f, "exofs: wrong object kind"),
             Self::InvalidPathComponent => write!(f, "exofs: invalid path component"),

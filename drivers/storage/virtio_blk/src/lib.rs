@@ -7,7 +7,7 @@ pub mod hal;
 pub mod legacy_pci;
 pub mod virtqueue;
 
-use hal::ExoHal;
+use hal::{ExoHal, Region};
 use legacy_pci::LegacyPciTransport;
 use virtio_drivers::device::blk::{VirtIOBlk, SECTOR_SIZE};
 use virtio_drivers::Error as VirtioError;
@@ -22,6 +22,8 @@ pub enum ExoVirtioBlkError {
     ReadOnly,
     CapacityOverflow,
     Transport(VirtioError),
+    /// No memory that the device can reach.
+    NoMemory,
 }
 
 impl From<VirtioError> for ExoVirtioBlkError {
@@ -30,8 +32,11 @@ impl From<VirtioError> for ExoVirtioBlkError {
     }
 }
 
+/// Pages of the largest request: 256 KiB.
+const REGION_PAGES: usize = 64;
+
 enum Backend {
-    LegacyPci(VirtIOBlk<ExoHal, LegacyPciTransport>),
+    LegacyPci(VirtIOBlk<ExoHal, LegacyPciTransport>, Region),
     #[cfg(test)]
     Sparse(test_backend::SparseBackend),
 }
@@ -47,9 +52,8 @@ impl ExoVirtioBlkDevice {
         if block.readonly() {
             return Err(ExoVirtioBlkError::ReadOnly);
         }
-        Ok(Self {
-            backend: Backend::LegacyPci(block),
-        })
+        let region = Region::new(REGION_PAGES).ok_or(ExoVirtioBlkError::NoMemory)?;
+        Ok(Self { backend: Backend::LegacyPci(block, region) })
     }
 
     #[cfg(test)]
@@ -68,57 +72,64 @@ impl ExoVirtioBlkDevice {
 
     pub fn total_blocks(&self) -> u64 {
         match &self.backend {
-            Backend::LegacyPci(block) => block.capacity() / SECTORS_PER_EXOFS_BLOCK,
+            Backend::LegacyPci(block, _) => block.capacity() / SECTORS_PER_EXOFS_BLOCK,
             #[cfg(test)]
             Backend::Sparse(sparse) => sparse.total_blocks(),
         }
     }
 
-    pub fn read_block(&mut self, block_id: u64, buf: &mut [u8]) -> Result<(), ExoVirtioBlkError> {
-        if buf.len() != EXOFS_BLOCK_SIZE {
+    /// The first sector of these blocks, if all of them are on the disk.
+    fn sector_of(&self, block_id: u64, bytes: usize) -> Result<usize, ExoVirtioBlkError> {
+        if bytes == 0 || bytes % EXOFS_BLOCK_SIZE != 0 {
             return Err(ExoVirtioBlkError::InvalidBuffer);
         }
-        if block_id >= self.total_blocks() {
+        let end = block_id.checked_add((bytes / EXOFS_BLOCK_SIZE) as u64);
+        if end.is_none_or(|end| end > self.total_blocks()) {
             return Err(ExoVirtioBlkError::OutOfBounds);
         }
+        let sector = block_id.checked_mul(SECTORS_PER_EXOFS_BLOCK).ok_or(ExoVirtioBlkError::CapacityOverflow)?;
+        usize::try_from(sector).map_err(|_| ExoVirtioBlkError::OutOfBounds)
+    }
+
+    /// Reads blocks that follow each other, as many as `buf` holds.
+    pub fn read_blocks(&mut self, block_id: u64, buf: &mut [u8]) -> Result<(), ExoVirtioBlkError> {
+        let mut sector = self.sector_of(block_id, buf.len())?;
         match &mut self.backend {
-            Backend::LegacyPci(block) => {
-                let sector = block_id
-                    .checked_mul(SECTORS_PER_EXOFS_BLOCK)
-                    .ok_or(ExoVirtioBlkError::CapacityOverflow)?;
-                let sector = usize::try_from(sector).map_err(|_| ExoVirtioBlkError::OutOfBounds)?;
-                block.read_blocks(sector, buf)?;
+            Backend::LegacyPci(block, region) => {
+                for part in buf.chunks_mut(region.len()) {
+                    let bytes = region.bytes(part.len());
+                    block.read_blocks(sector, bytes)?;
+                    part.copy_from_slice(bytes);
+                    sector += part.len() / SECTOR_SIZE;
+                }
                 Ok(())
             }
             #[cfg(test)]
-            Backend::Sparse(sparse) => sparse.read_block(block_id, buf),
+            Backend::Sparse(sparse) => (block_id..).zip(buf.chunks_mut(EXOFS_BLOCK_SIZE)).try_for_each(|(id, part)| sparse.read_block(id, part)),
         }
     }
 
-    pub fn write_block(&mut self, block_id: u64, buf: &[u8]) -> Result<(), ExoVirtioBlkError> {
-        if buf.len() != EXOFS_BLOCK_SIZE {
-            return Err(ExoVirtioBlkError::InvalidBuffer);
-        }
-        if block_id >= self.total_blocks() {
-            return Err(ExoVirtioBlkError::OutOfBounds);
-        }
+    /// Writes blocks that follow each other.
+    pub fn write_blocks(&mut self, block_id: u64, buf: &[u8]) -> Result<(), ExoVirtioBlkError> {
+        let mut sector = self.sector_of(block_id, buf.len())?;
         match &mut self.backend {
-            Backend::LegacyPci(block) => {
-                let sector = block_id
-                    .checked_mul(SECTORS_PER_EXOFS_BLOCK)
-                    .ok_or(ExoVirtioBlkError::CapacityOverflow)?;
-                let sector = usize::try_from(sector).map_err(|_| ExoVirtioBlkError::OutOfBounds)?;
-                block.write_blocks(sector, buf)?;
+            Backend::LegacyPci(block, region) => {
+                for part in buf.chunks(region.len()) {
+                    let bytes = region.bytes(part.len());
+                    bytes.copy_from_slice(part);
+                    block.write_blocks(sector, bytes)?;
+                    sector += part.len() / SECTOR_SIZE;
+                }
                 Ok(())
             }
             #[cfg(test)]
-            Backend::Sparse(sparse) => sparse.write_block(block_id, buf),
+            Backend::Sparse(sparse) => (block_id..).zip(buf.chunks(EXOFS_BLOCK_SIZE)).try_for_each(|(id, part)| sparse.write_block(id, part)),
         }
     }
 
     pub fn flush(&mut self) -> Result<(), ExoVirtioBlkError> {
         match &mut self.backend {
-            Backend::LegacyPci(block) => {
+            Backend::LegacyPci(block, _) => {
                 block.flush()?;
                 Ok(())
             }
@@ -216,13 +227,13 @@ mod test_backend {
 
 #[cfg(test)]
 mod tests {
-    use super::ExoVirtioBlkDevice;
+    use super::{ExoVirtioBlkDevice, ExoVirtioBlkError};
 
     #[test]
     fn sparse_backend_reads_zero_for_unwritten_blocks() {
         let mut dev = ExoVirtioBlkDevice::new_test_sparse(0x1000_0000, 16 * 4096);
         let mut buf = [0xAA; 4096];
-        dev.read_block(3, &mut buf).unwrap();
+        dev.read_blocks(3, &mut buf).unwrap();
         assert!(buf.iter().all(|&b| b == 0));
     }
 
@@ -233,10 +244,10 @@ mod tests {
         for (i, byte) in write.iter_mut().enumerate() {
             *byte = (i & 0xFF) as u8;
         }
-        dev.write_block(2, &write).unwrap();
+        dev.write_blocks(2, &write).unwrap();
 
         let mut read = [0u8; 4096];
-        dev.read_block(2, &mut read).unwrap();
+        dev.read_blocks(2, &mut read).unwrap();
         assert_eq!(read, write);
     }
 
@@ -249,14 +260,28 @@ mod tests {
         for block_id in 0..BLOCKS {
             let fill = (block_id & 0xFF) as u8;
             let write = [fill; 4096];
-            dev.write_block(block_id, &write).unwrap();
+            dev.write_blocks(block_id, &write).unwrap();
         }
 
         for block_id in 0..BLOCKS {
             let fill = (block_id & 0xFF) as u8;
             let mut read = [0u8; 4096];
-            dev.read_block(block_id, &mut read).unwrap();
+            dev.read_blocks(block_id, &mut read).unwrap();
             assert!(read.iter().all(|&b| b == fill));
         }
+    }
+
+    #[test]
+    fn many_blocks_at_once_and_never_past_the_end() {
+        let mut dev = ExoVirtioBlkDevice::new_test_sparse(0x1000_0000, 300 * 4096);
+        let content: alloc::vec::Vec<u8> = (0..200 * 4096).map(|i| (i / 4096 + i) as u8).collect();
+        dev.write_blocks(100, &content).unwrap();
+        let mut read = alloc::vec![0; content.len()];
+        dev.read_blocks(100, &mut read).unwrap();
+        assert!(read == content);
+        assert_eq!(dev.write_blocks(101, &content), Err(ExoVirtioBlkError::OutOfBounds));
+        assert_eq!(dev.read_blocks(u64::MAX, &mut read), Err(ExoVirtioBlkError::OutOfBounds));
+        assert_eq!(dev.read_blocks(0, &mut read[..100]), Err(ExoVirtioBlkError::InvalidBuffer));
+        assert_eq!(dev.write_blocks(0, &[]), Err(ExoVirtioBlkError::InvalidBuffer));
     }
 }

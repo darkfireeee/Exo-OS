@@ -10,11 +10,12 @@ use crate::fs::exofs::cache::BLOB_CACHE;
 use crate::fs::exofs::core::{BlobId, ExofsError, ObjectId};
 use crate::fs::exofs::syscall::object_fd::OBJECT_TABLE;
 use crate::ipc::core::types::IpcError;
+use crate::scheduler::sync::spinlock::SpinLock;
 use crate::syscall::validation::{IO_BUF_MAX, copy_from_user, read_user_typed};
 use super::super::{
     TtyInputBuffer, check_name_change, check_open, close_handle_of,
     close_object_handle_with_cleanup, find_path, give_name, is_fs_ready, is_tty_handle_u64,
-    may_change_rights, note_hard_link, removable,
+    may_change_rights, removable,
 };
 use super::errors::FsBridgeError;
 use super::linux::LinuxIovec;
@@ -123,8 +124,6 @@ pub fn fs_link_with_follow(
     }
     // Its new name may be in a folder that this program was given.
     files::check(pid, &old.path, Some(&src_blob_id), files::wanted(true, true))?;
-    // Recorded first: from now on, removing one name must look for the other.
-    note_hard_link(src_blob_id);
     give_name(&new.folder, new.name(), src_blob_id, src_kind)?;
     Ok(0)
 }
@@ -138,19 +137,53 @@ pub fn vec_with_zeroes(len: usize) -> Result<Vec<u8>, FsBridgeError> {
     Ok(out)
 }
 
+/// Bytes of a program, copied into the memory of the kernel.
+pub struct UserBytes(Vec<u8>);
+
+/// Buffers that wait for the next write: most writes are small, and there are many of them.
+static SPARE: SpinLock<[Option<Vec<u8>>; 8]> = SpinLock::new([const { None }; 8]);
+
+impl UserBytes {
+    /// Size of a buffer that is used again.
+    const SMALL: usize = 16 << 10;
+}
+
+impl core::ops::Deref for UserBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for UserBytes {
+    fn drop(&mut self) {
+        if self.0.capacity() == Self::SMALL {
+            let mut buffer = core::mem::take(&mut self.0);
+            buffer.clear();
+            if let Some(place) = SPARE.lock().iter_mut().find(|place| place.is_none()) {
+                *place = Some(buffer);
+            }
+        }
+    }
+}
+
 #[inline]
-pub fn read_user_bytes(ptr: u64, len: usize) -> Result<Vec<u8>, FsBridgeError> {
+pub fn read_user_bytes(ptr: u64, len: usize) -> Result<UserBytes, FsBridgeError> {
     if ptr == 0 && len != 0 {
         return Err(FsBridgeError::Fault);
     }
-    let mut input: Vec<u8> = Vec::new();
-    input.try_reserve_exact(len).map_err(|_| FsBridgeError::NoMemory)?;
+    let spare = if len <= UserBytes::SMALL { SPARE.lock().iter_mut().find_map(Option::take) } else { None };
+    let mut input = UserBytes(spare.unwrap_or_default());
+    if input.0.capacity() < len {
+        input.0.try_reserve_exact(len.max(UserBytes::SMALL)).map_err(|_| FsBridgeError::NoMemory)?;
+    }
     if len != 0 {
-        copy_from_user(input.as_mut_ptr(), ptr as *const u8, len)
+        copy_from_user(input.0.as_mut_ptr(), ptr as *const u8, len)
             .map_err(|_| FsBridgeError::Fault)?;
     }
-    // SAFETY: there is room for `len` bytes, and `copy_from_user` has written all of them, or it has failed.
-    unsafe { input.set_len(len) };
+    // SAFETY: the capacity is `len` at least, and all of these bytes were just written.
+    unsafe { input.0.set_len(len) };
     Ok(input)
 }
 

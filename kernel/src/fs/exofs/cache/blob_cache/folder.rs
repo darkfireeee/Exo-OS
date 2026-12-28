@@ -1,15 +1,16 @@
 //! The names of a folder in use: where each one is in its list, and the list changed in place.
 //!
 //! A folder with a hundred thousand names costs no more than one with ten: a name is found with one or two looks at the
-//! list, a new one is added at the end, and one that goes is only marked. When half of the list is of names that are gone,
-//! it is written again without them. What a save writes has none (`BlobSnapshot::close_up`).
+//! list, a new one is added at the end, and one that goes is only marked: a save writes the pages that have changed, not the
+//! whole list. When half of the list is of names that are gone, it is made again without them.
 
 use alloc::vec::Vec;
 
-use super::cache::{BlobCache, BlobCacheInner};
-use super::entry::{contiguous_buffer, next_content_version, BlobEntry, Page, BLOB_PAGE_SIZE};
-use super::snapshot::BlobPageWriter;
+use super::cache::BlobCache;
+use super::entry::{blocks_of, contiguous_buffer, pieces, BlobEntry};
 use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult, ObjectId};
+use crate::fs::exofs::store::{Page, BLOCK};
+use crate::fs::exofs::syscall::attributes;
 use crate::fs::exofs::path::path_index::{check_name, count_in, hash_of, Entry, COUNT_AT, ENTRY, HEADER, KIND_AT, NAME_MAX, OBJECT_AT, REMOVED};
 
 /// Where a name is. No name is at 0: this is a free place.
@@ -43,51 +44,75 @@ pub enum NameChange<'a> {
     Take(&'a [u8]),
 }
 
-/// Copies what is at `at`, that must be inside the content.
-fn read(pages: &[Option<Page>], mut at: usize, out: &mut [u8]) {
-    let mut done = 0;
-    while done < out.len() {
-        let from = at % BLOB_PAGE_SIZE;
-        let size = (out.len() - done).min(BLOB_PAGE_SIZE - from);
-        match pages.get(at / BLOB_PAGE_SIZE) {
-            Some(Some(page)) => out[done..done + size].copy_from_slice(&page[from..from + size]),
-            _ => out[done..done + size].fill(0),
+impl NameChange<'_> {
+    /// In one folder and one step.
+    const MOST: usize = 2;
+}
+
+/// How many names each content wins or loses in one step.
+#[derive(Default)]
+struct Counts([(BlobId, i32); 4 * NameChange::MOST]);
+
+impl Counts {
+    fn add(&mut self, object: ObjectId, names: i32) {
+        let blob = BlobId(object.0);
+        // Two folders, and two contents for each change: there is always a place.
+        if let Some(place) = self.0.iter_mut().find(|(known, count)| *known == blob || *count == 0) {
+            *place = (blob, if place.0 == blob { place.1 + names } else { names });
         }
-        (done, at) = (done + size, at + size);
+    }
+
+    fn tell(&self) {
+        for &(blob, names) in &self.0 {
+            (0..names).for_each(|_| attributes::name_given(blob));
+            (names..0).for_each(|_| attributes::name_taken(blob));
+        }
     }
 }
 
-fn entry_at(pages: &[Option<Page>], at: usize) -> Entry {
+/// Copies what is at `at`, that must be inside the content. All its pages are here.
+fn read(list: &BlobEntry, at: usize, out: &mut [u8]) {
+    let mut done = 0;
+    for (index, from, size) in pieces(at, out.len()) {
+        match list.page_here(index) {
+            Some(page) => out[done..done + size].copy_from_slice(&page[from..from + size]),
+            None => out[done..done + size].fill(0),
+        }
+        done += size;
+    }
+}
+
+fn entry_at(list: &BlobEntry, at: usize) -> Entry {
     let mut bytes = [0u8; ENTRY];
-    read(pages, at, &mut bytes);
+    read(list, at, &mut bytes);
     Entry::read(&bytes)
 }
 
 /// Whether the name at `at` is this one.
-fn is_named(pages: &[Option<Page>], at: usize, name: &[u8]) -> bool {
+fn is_named(list: &BlobEntry, at: usize, name: &[u8]) -> bool {
     let mut own = [0u8; NAME_MAX];
     let own = &mut own[..name.len()];
-    entry_at(pages, at).name_len == name.len() && {
-        read(pages, at + ENTRY, own);
+    entry_at(list, at).name_len == name.len() && {
+        read(list, at + ENTRY, own);
         own == name
     }
 }
 
 /// Calls `f(place, entry, name)` for each name. An error if the list is damaged.
-fn each_name(pages: &[Option<Page>], len: usize, mut f: impl FnMut(usize, &Entry, &[u8]) -> ExofsResult<()>) -> ExofsResult<()> {
-    let mut at = HEADER;
+fn each_name(list: &BlobEntry, mut f: impl FnMut(usize, &Entry, &[u8]) -> ExofsResult<()>) -> ExofsResult<()> {
+    let (mut at, len) = (HEADER, list.len);
     let mut name = [0u8; NAME_MAX];
     while at < len {
         if len - at < ENTRY {
             return Err(ExofsError::CorruptedStructure);
         }
-        let entry = entry_at(pages, at);
+        let entry = entry_at(list, at);
         if len - at < entry.size() || entry.name_len > NAME_MAX {
             return Err(ExofsError::CorruptedStructure);
         }
         if entry.kind != REMOVED {
             let name = &mut name[..entry.name_len];
-            read(pages, at + ENTRY, name);
+            read(list, at + ENTRY, name);
             f(at, &entry, name)?;
         }
         at += entry.size();
@@ -97,20 +122,20 @@ fn each_name(pages: &[Option<Page>], len: usize, mut f: impl FnMut(usize, &Entry
 
 impl FolderIndex {
     /// `InvalidMagic` if this is not a list of names.
-    fn build(pages: &[Option<Page>], len: usize) -> ExofsResult<Self> {
-        let mut header = [0u8; HEADER];
+    fn build(list: &BlobEntry) -> ExofsResult<Self> {
+        let (mut header, len) = ([0u8; HEADER], list.len);
         if len < HEADER {
             return Err(ExofsError::InvalidMagic);
         }
-        read(pages, 0, &mut header);
+        read(list, 0, &mut header);
         let count = count_in(&header).ok_or(ExofsError::InvalidMagic)? as usize;
         if len > LEFT as usize || count > (len - HEADER) / ENTRY {
             return Err(ExofsError::CorruptedStructure);
         }
         let mut index = Self { slots: Self::room_for(count)?, names: 0, taken: 0, unused: len - HEADER, order: Vec::new(), is_order_old: true };
-        each_name(pages, len, |at, entry, name| {
+        each_name(list, |at, entry, name| {
             index.unused -= entry.size();
-            if index.names == count || index.find(pages, name).is_some() {
+            if index.names == count || index.find(list, name).is_some() {
                 return Err(ExofsError::CorruptedStructure);
             }
             index.put(hash_of(name), at);
@@ -128,7 +153,7 @@ impl FolderIndex {
     }
 
     /// The place in `slots` of a name.
-    fn find(&self, pages: &[Option<Page>], name: &[u8]) -> Option<usize> {
+    fn find(&self, list: &BlobEntry, name: &[u8]) -> Option<usize> {
         let hash = hash_of(name);
         let mask = self.slots.len() - 1;
         let mut place = hash as usize & mask;
@@ -137,7 +162,7 @@ impl FolderIndex {
             match slot.at {
                 0 => return None,
                 LEFT => {}
-                at if slot.hash == hash && is_named(pages, at as usize, name) => return Some(place),
+                at if slot.hash == hash && is_named(list, at as usize, name) => return Some(place),
                 _ => {}
             }
             place = (place + 1) & mask;
@@ -170,12 +195,12 @@ impl FolderIndex {
     }
 
     /// The names by their hash. A name that cannot be told refuses the whole list: it is damaged.
-    fn sort(&mut self, pages: &[Option<Page>]) -> ExofsResult<()> {
+    fn sort(&mut self, list: &BlobEntry) -> ExofsResult<()> {
         let mut order = contiguous_buffer::<Slot>(self.names)?;
         for slot in self.slots.iter().filter(|slot| !matches!(slot.at, 0 | LEFT)) {
             let mut name = [0u8; NAME_MAX];
-            let name = &mut name[..entry_at(pages, slot.at as usize).name_len];
-            read(pages, slot.at as usize + ENTRY, name);
+            let name = &mut name[..entry_at(list, slot.at as usize).name_len];
+            read(list, slot.at as usize + ENTRY, name);
             check_name(name).map_err(|_| ExofsError::CorruptedStructure)?;
             order.push(*slot);
         }
@@ -186,68 +211,104 @@ impl FolderIndex {
     }
 }
 
-/// The same list without what the names that are gone have left.
-pub(super) fn without_the_gone(pages: &[Option<Page>], len: usize) -> ExofsResult<(Vec<Option<Page>>, usize)> {
-    let mut out = BlobPageWriter::new(len)?;
+/// The pages of the same list without what the names that are gone have left, and its size.
+fn without_the_gone(list: &BlobEntry) -> ExofsResult<(Vec<Option<Page>>, usize)> {
+    let mut out = contiguous_buffer(blocks_of(list.len) as usize)?;
+    let mut page = contiguous_buffer::<u8>(BLOCK)?;
+    let mut push = |mut bytes: &[u8], is_end: bool| -> ExofsResult<()> {
+        while !bytes.is_empty() || is_end && !page.is_empty() {
+            let (now, later) = bytes.split_at(bytes.len().min(BLOCK - page.len()));
+            page.extend_from_slice(now);
+            bytes = later;
+            if page.len() == BLOCK || is_end {
+                out.push(Some(Page::with(None, 0, &page)?));
+                page.clear();
+            }
+        }
+        Ok(())
+    };
     let mut bytes = [0u8; HEADER];
-    read(pages, 0, &mut bytes);
-    out.push(&bytes)?;
-    each_name(pages, len, |at, _, name| {
-        let mut entry = [0u8; ENTRY];
-        read(pages, at, &mut entry);
-        out.push(&entry)?;
-        out.push(name)
+    read(list, 0, &mut bytes);
+    push(&bytes, false)?;
+    let mut len = HEADER;
+    each_name(list, |at, entry, name| {
+        let mut bytes = [0u8; ENTRY];
+        read(list, at, &mut bytes);
+        push(&bytes, false)?;
+        len += entry.size();
+        push(name, false)
     })?;
-    out.into_pages()
+    push(&[], true)?;
+    Ok((out, len))
 }
 
 impl BlobEntry {
-    /// The index, made the first time.
-    fn folder(&mut self) -> ExofsResult<&mut FolderIndex> {
+    /// Makes the index, the first time. `PagesAbsent` if the list is not all here.
+    fn make_index(&mut self) -> ExofsResult<()> {
         if self.folder.is_none() {
-            let index = FolderIndex::build(&self.pages, self.len)?;
+            if self.absent(0, blocks_of(self.len)).is_some() {
+                return Err(ExofsError::PagesAbsent);
+            }
+            let index = FolderIndex::build(self)?;
             self.folder = Some(alloc::boxed::Box::try_new(index).map_err(|_| ExofsError::NoMemory)?);
         }
-        self.folder.as_deref_mut().ok_or(ExofsError::InternalError)
+        Ok(())
     }
 
-    /// Bytes of a list that a save must not write.
-    pub(super) fn has_gone_names(&self) -> bool {
-        self.folder.as_ref().is_some_and(|folder| folder.unused != 0)
+    /// Calls `act` with the index and the list. The index stays aside meanwhile.
+    fn with_index<T>(&mut self, act: impl FnOnce(&mut FolderIndex, &mut Self) -> ExofsResult<T>) -> ExofsResult<T> {
+        self.make_index()?;
+        let mut index = self.folder.take().ok_or(ExofsError::InternalError)?;
+        let result = act(&mut index, self);
+        self.folder = Some(index);
+        result
     }
 
-    /// Writes in pages that belong to this entry alone: see [`BlobEntry::own`].
-    fn put(&mut self, mut at: usize, mut bytes: &[u8]) -> ExofsResult<()> {
-        while !bytes.is_empty() {
-            let from = at % BLOB_PAGE_SIZE;
-            let (now, later) = bytes.split_at(bytes.len().min(BLOB_PAGE_SIZE - from));
-            Self::page_to_change(&mut self.pages[at / BLOB_PAGE_SIZE])?[from..from + now.len()].copy_from_slice(now);
-            (at, bytes) = (at + now.len(), later);
+    /// Writes in pages that belong to this entry alone.
+    fn put(&mut self, at: usize, bytes: &[u8]) -> ExofsResult<()> {
+        let mut done = 0;
+        for (index, from, size) in pieces(at, bytes.len()) {
+            self.page_to_change(index)?[from..from + size].copy_from_slice(&bytes[done..done + size]);
+            done += size;
         }
         Ok(())
     }
 
     /// Makes the pages of `[at, at + size)` ready to be written: after this, [`Self::put`] there does not fail.
-    fn own(&mut self, at: usize, size: usize) -> ExofsResult<()> {
-        let last = (at + size - 1) / BLOB_PAGE_SIZE;
-        self.ensure_page(last)?;
-        self.pages[at / BLOB_PAGE_SIZE..=last].iter_mut().try_for_each(|page| Self::page_to_change(page).map(drop))
+    fn own_all(&mut self, at: usize, size: usize) -> ExofsResult<()> {
+        pieces(at, size).try_for_each(|(index, ..)| self.own(index))
     }
 
     /// All of `changes`, whose names are not the same, or none of them.
-    fn change_names(&mut self, changes: &[NameChange]) -> ExofsResult<()> {
-        const MOST: usize = 2;
-        let mut places = [None; MOST];
-        let places = places.get_mut(..changes.len()).ok_or(ExofsError::InvalidArgument)?;
+    fn change_names(&mut self, changes: &[NameChange], counts: &mut Counts) -> ExofsResult<()> {
+        self.with_index(|folder, list| folder.change(list, changes, counts))?;
+        let is_mostly_gone = self.folder.as_ref().is_some_and(|folder| folder.unused > BLOCK && folder.unused > self.len / 2);
+        if is_mostly_gone {
+            // Without memory for that, the next change tries again.
+            if let Ok((pages, len)) = without_the_gone(self) {
+                self.replace(pages, len);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Where each name of a change is, if it is there.
+type Places = [Option<usize>; NameChange::MOST];
+
+impl FolderIndex {
+    /// Makes ready all that `changes` need: once done, and as long as nothing else happens to this folder, they do not fail.
+    fn prepare(&mut self, list: &mut BlobEntry, changes: &[NameChange]) -> ExofsResult<Places> {
+        let mut all = [None; NameChange::MOST];
+        let places = all.get_mut(..changes.len()).ok_or(ExofsError::InvalidArgument)?;
         let mut added = 0;
-        self.folder()?.make_room(changes.len())?;
-        self.own(0, HEADER)?;
-        let end = self.len;
+        self.make_room(changes.len())?;
+        list.own_all(0, HEADER)?;
         for (change, place) in changes.iter().zip(places.iter_mut()) {
             let (NameChange::Give(name, ..) | NameChange::Take(name)) = change;
-            *place = self.folder.as_ref().and_then(|folder| folder.find(&self.pages, name));
-            match (*place).and_then(|place| self.folder.as_ref().map(|folder| folder.slots[place].at as usize)) {
-                Some(at) => self.own(at, ENTRY)?,
+            *place = self.find(list, name);
+            match place.map(|place| self.slots[place].at as usize) {
+                Some(at) => list.own_all(at, ENTRY)?,
                 None if matches!(change, NameChange::Take(_)) => return Err(ExofsError::ObjectNotFound),
                 None => {
                     check_name(name)?;
@@ -255,50 +316,45 @@ impl BlobEntry {
                 }
             }
         }
-        if added != 0 {
-            if end + added >= LEFT as usize {
-                return Err(ExofsError::NoSpace);
-            }
-            self.own(end, added)?;
+        if list.len + added >= LEFT as usize {
+            return Err(ExofsError::NoSpace);
         }
-        // Nothing fails from here on.
-        let mut folder = self.folder.take().ok_or(ExofsError::InternalError)?;
-        let mut end = end;
+        list.own_all(list.len, added)?;
+        Ok(all)
+    }
+
+    fn change(&mut self, list: &mut BlobEntry, changes: &[NameChange], counts: &mut Counts) -> ExofsResult<()> {
+        let places = self.prepare(list, changes)?;
+        let mut end = list.len;
         for (change, place) in changes.iter().zip(places) {
-            match (change, *place) {
+            match (change, place) {
                 (NameChange::Take(_), Some(place)) => {
-                    let at = core::mem::replace(&mut folder.slots[place].at, LEFT) as usize;
-                    folder.names -= 1;
-                    folder.unused += entry_at(&self.pages, at).size();
-                    self.put(at + KIND_AT, &[REMOVED])?;
+                    let at = core::mem::replace(&mut self.slots[place].at, LEFT) as usize;
+                    let gone = entry_at(list, at);
+                    counts.add(gone.object, -1);
+                    self.names -= 1;
+                    self.unused += gone.size();
+                    list.put(at + KIND_AT, &[REMOVED])?;
                 }
                 (NameChange::Give(_, object, kind), Some(place)) => {
-                    let at = folder.slots[place].at as usize;
-                    self.put(at + OBJECT_AT, &object.0)?;
-                    self.put(at + KIND_AT, &[*kind])?;
+                    let at = self.slots[place].at as usize;
+                    counts.add(entry_at(list, at).object, -1);
+                    counts.add(*object, 1);
+                    list.put(at + OBJECT_AT, &object.0)?;
+                    list.put(at + KIND_AT, &[*kind])?;
                 }
                 (NameChange::Give(name, object, kind), None) => {
-                    self.put(end, &Entry::bytes(name, object, *kind))?;
-                    self.put(end + ENTRY, name)?;
-                    folder.put(hash_of(name), end);
+                    counts.add(*object, 1);
+                    list.put(end, &Entry::bytes(name, object, *kind))?;
+                    list.put(end + ENTRY, name)?;
+                    self.put(hash_of(name), end);
                     end += ENTRY + name.len();
                 }
                 (NameChange::Take(_), None) => {}
             }
         }
-        self.put(COUNT_AT, &(folder.names as u32).to_le_bytes())?;
-        self.len = end;
-        self.dirty = true;
-        self.snapshot = None;
-        self.version = next_content_version();
-        let is_mostly_gone = folder.unused > BLOB_PAGE_SIZE && folder.unused > self.len / 2;
-        self.folder = Some(folder);
-        if is_mostly_gone {
-            // Without memory for that, the next change tries again.
-            if let Ok((pages, len)) = without_the_gone(&self.pages, self.len) {
-                (self.pages, self.len, self.folder) = (pages, len, None);
-            }
-        }
+        list.put(COUNT_AT, &(self.names as u32).to_le_bytes())?;
+        list.names_have_changed(end);
         Ok(())
     }
 }
@@ -306,76 +362,63 @@ impl BlobEntry {
 impl BlobCache {
     /// What a name leads to in a folder. `BlobNotFound` if the list is not here, `InvalidMagic` if this is not one.
     pub fn find_name(&self, folder: &BlobId, name: &[u8]) -> ExofsResult<Option<(ObjectId, u8)>> {
-        self.with_entry(folder, |entry| {
-            entry.folder()?;
-            let index = entry.folder.as_ref().ok_or(ExofsError::InternalError)?;
-            Ok(index.find(&entry.pages, name).map(|place| {
-                let found = entry_at(&entry.pages, index.slots[place].at as usize);
-                (found.object, found.kind)
-            }))
+        self.change(folder, |list| {
+            list.with_index(|index, list| {
+                Ok(index.find(list, name).map(|place| {
+                    let found = entry_at(list, index.slots[place].at as usize);
+                    (found.object, found.kind)
+                }))
+            })
         })
     }
 
     /// How many names a folder has. Errors as in [`Self::find_name`].
     pub fn count_names(&self, folder: &BlobId) -> ExofsResult<usize> {
-        self.with_entry(folder, |entry| entry.folder().map(|index| index.names))
+        self.change(folder, |list| list.with_index(|index, _| Ok(index.names)))
     }
 
-    /// Changes one or two names of a folder in a single step, or nothing. Taking a name that is not there is an error.
-    pub fn change_names(&self, folder: BlobId, changes: &[NameChange]) -> ExofsResult<()> {
-        let most = changes.iter().map(|change| if let NameChange::Give(name, ..) = change { ENTRY + name.len() } else { 0 }).sum::<usize>();
-        let max = self.max_bytes();
+    /// Changes names in one or two folders in a single step, or nothing. Taking a name that is not there is an error.
+    /// How many names the contents have changes in this step as well: a save sees all of it, or nothing.
+    pub fn change_names(&self, changes: &[(BlobId, &[NameChange])]) -> ExofsResult<()> {
         let mut inner = self.inner.lock();
-        if !inner.map.contains_key(&folder) {
-            return Err(ExofsError::BlobNotFound);
+        inner.make_room(4 * changes.len() as u64, self.max_bytes())?;
+        for (folder, changes) in changes {
+            inner.change(folder, |list| list.with_index(|index, list| index.prepare(list, changes)))?;
         }
-        inner.evict_to_fit_except(most as u64, max, Some(folder))?;
-        let entry = inner.map.get_mut(&folder).ok_or(ExofsError::BlobNotFound)?;
-        let before = entry.len();
-        let changed = entry.change_names(changes);
-        entry.touch(crate::arch::time::read_ticks());
-        let after = entry.len();
-        Self::has_new_size(&mut inner, folder, before, after)?;
-        changed
+        let mut counts = Counts::default();
+        for (folder, changes) in changes {
+            inner.change(folder, |list| list.change_names(changes, &mut counts))?;
+        }
+        counts.tell();
+        Ok(())
     }
 
     /// Calls `take(next, name, object, kind)` for the names of a folder from the place `from` (0: all of them), until it
     /// says no. `next` is where to go on after this name, [`Self::PLACES`] at most: it stays right whatever comes and goes.
     pub fn list_names(&self, folder: &BlobId, from: u64, mut take: impl FnMut(u64, &[u8], ObjectId, u8) -> bool) -> ExofsResult<()> {
-        self.with_entry(folder, |entry| {
-            entry.folder()?;
-            let index = entry.folder.as_deref_mut().ok_or(ExofsError::InternalError)?;
+        self.change(folder, |list| list.with_index(|index, list| {
             // Who is in the middle of a list does not have to be told what has come since.
             if index.is_order_old && (from == 0 || index.order.is_empty()) {
-                index.sort(&entry.pages)?;
+                index.sort(list)?;
             }
             let place = |slot: &Slot| slot.hash / (u64::MAX / Self::PLACES + 1);
             let first = index.order.partition_point(|slot| place(slot) < from);
             for slot in &index.order[first..] {
-                let found = entry_at(&entry.pages, slot.at as usize);
+                let found = entry_at(list, slot.at as usize);
                 if found.kind == REMOVED {
                     continue;
                 }
                 let mut name = [0u8; NAME_MAX];
                 let name = &mut name[..found.name_len];
-                read(&entry.pages, slot.at as usize + ENTRY, name);
+                read(list, slot.at as usize + ENTRY, name);
                 if !take(place(slot) + 1, name, found.object, found.kind) {
                     break;
                 }
             }
             Ok(())
-        })
+        }))
     }
 
     /// How many places there are for the names of a list.
     pub const PLACES: u64 = 1 << 62;
-
-    fn with_entry<T>(&self, id: &BlobId, act: impl FnOnce(&mut BlobEntry) -> ExofsResult<T>) -> ExofsResult<T> {
-        let mut inner = self.inner.lock();
-        let BlobCacheInner { map, eviction, .. } = &mut *inner;
-        let entry = map.get_mut(id).ok_or(ExofsError::BlobNotFound)?;
-        entry.touch(crate::arch::time::read_ticks());
-        eviction.touch(id);
-        act(entry)
-    }
 }

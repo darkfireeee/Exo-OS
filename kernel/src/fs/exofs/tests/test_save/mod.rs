@@ -13,4 +13,5 @@ mod naming;
 mod removed;
 mod running;
 mod support;
+mod together;
 

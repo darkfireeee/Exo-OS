@@ -9,9 +9,19 @@ use crate::security::capability::files;
 use crate::fs::exofs::cache::BLOB_CACHE;
 use crate::fs::exofs::core::{BlobId, ExofsError, ObjectId};
 use crate::fs::exofs::syscall::object_fd::OBJECT_TABLE;
+use crate::arch::x86_64::smp::kernel_lock::shares_now;
 use crate::ipc::core::types::IpcError;
 use crate::syscall::validation::{copy_from_user, read_user_typed};
 use super::steps::TTY_ENDPOINT_CACHE;
+
+/// The answer of a call that shares the kernel, and cannot go on so: see `syscall/together/names.rs`. No program gets it.
+pub const START_AGAIN_ALONE: i64 = i64::MIN;
+
+/// To be asked before what several processors cannot do at the same time: reading the disk, waiting for a server.
+#[inline]
+pub fn only_alone() -> Result<(), FsBridgeError> {
+    if shares_now() { Err(FsBridgeError::Alone) } else { Ok(()) }
+}
 
 /// Errors returned by the fs bridge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +92,8 @@ pub enum FsBridgeError {
     TooManyRefs,
     /// Program that may be running (ETXTBSY).
     TextBusy,
+    /// Nothing has changed, and the call has to start again alone in the kernel.
+    Alone,
     /// Any other error of a service, such as the network: the program gets the same.
     Errno(i16),
 }
@@ -124,6 +136,9 @@ impl FsBridgeError {
             FsBridgeError::TooManyFds => -24, // EMFILE
             FsBridgeError::TooManyRefs => -109, // ETOOMANYREFS
             FsBridgeError::TextBusy => -26,   // ETXTBSY
+            // Alone, there is nothing to start again.
+            FsBridgeError::Alone if !shares_now() => -5, // EIO
+            FsBridgeError::Alone => START_AGAIN_ALONE,
         }
     }
 }
@@ -174,6 +189,8 @@ pub fn exofs_to_bridge_error(err: ExofsError) -> FsBridgeError {
             FsBridgeError::NotFound
         }
         ExofsError::PermissionDenied => FsBridgeError::PermDenied,
+        // Whoever is alone has them read.
+        ExofsError::PagesAbsent => FsBridgeError::Alone,
         ExofsError::InvalidArgument
         | ExofsError::InvalidPathComponent
         | ExofsError::InvalidState

@@ -10,6 +10,7 @@ use alloc::vec::Vec;
 use crate::fs::exofs::cache::blob_cache::BlobCache;
 use crate::fs::exofs::cache::BLOB_CACHE;
 use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
+use crate::fs::exofs::syscall::saving;
 use crate::syscall::validation::{copy_to_user, write_user_typed};
 
 /// `getdents64(fd, dirp, count)`.
@@ -325,8 +326,8 @@ pub fn save_now() -> Result<i64, FsBridgeError> {
     }
     // If a mapped file cannot be read, the others are saved before it is reported.
     let mapped = sync_all_shared_frames();
-    let saved = if BLOB_CACHE.has_dirty() {
-        crate::fs::exofs::syscall::epoch_commit::commit_and_wait().map(|_| ())
+    let saved = if saving::is_needed() {
+        saving::save_and_wait()
     } else {
         // Saved, but maybe still in the write cache of the disk.
         crate::fs::exofs::storage::virtio_adapter::flush_global_disk()

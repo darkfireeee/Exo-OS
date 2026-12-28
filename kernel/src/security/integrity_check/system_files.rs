@@ -106,9 +106,14 @@ pub fn is_known(digest: &[u8; 32]) -> bool {
     !are_checked() || list().is_some_and(|list| list.knows(digest))
 }
 
+/// True if [`may_read`] looks at the content of what is at `path`.
+pub fn is_checked(path: &[u8]) -> bool {
+    are_checked() && is_setting(path)
+}
+
 /// True if the setting at `path` may be read with this content. `path` is absolute and normalized.
 pub fn may_read(path: &[u8], content: impl FnOnce() -> Option<Vec<u8>>) -> bool {
-    if !are_checked() || !is_setting(path) {
+    if !is_checked(path) {
         return true;
     }
     let Some(expected) = list().and_then(|list| list.digest_of(path)) else { return false };

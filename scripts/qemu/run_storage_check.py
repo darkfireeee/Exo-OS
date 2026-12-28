@@ -17,6 +17,7 @@ Usage (after `make iso-release`; needs qemu-system-x86):
 from __future__ import annotations
 
 import argparse
+import collections
 import os
 import random
 import re
@@ -32,6 +33,8 @@ from guest import BUSES, REPO, GuestError, Machine, host_tool
 
 ENOTDIR = "errno -20"
 LARGE = 45 * 1024 * 1024 + 777  # beyond one kernel allocation (16 MiB)
+TIMES = 7  # beyond what the kernel keeps in memory, and beyond half of the memory of the machine
+BLOCK = 4096
 # (command, tree under /home/user once it is done). `sync` answers when the tree is on the disk.
 STEPS = [
     ("mkdir a", {}), ("mkdir b", {}), ("cp /bin/ls f", {"f": "ls"}), ("sync", None),
@@ -98,12 +101,33 @@ def large_files(iso: Path, rootfs: Path, work: Path, bus: str) -> list[str]:
         vm.boot().run("cd /home/user")
         if (seen := wc(vm, "moved")) != counts(big):
             bad.append(f"after a reboot: {seen} instead of {counts(big)}")
-    image, at, same = disk.read_bytes(), 0, 0
-    while (at := image.find(big[:64], at)) >= 0:
-        same += image[at:at + LARGE] == big
-        at += 1
-    if same < 2:
-        bad.append(f"{same} identical copies on the disk instead of 2")
+    # The blocks of a file do not have to follow each other.
+    image = disk.read_bytes()
+    wanted = collections.Counter(big[at:at + BLOCK].ljust(BLOCK, b"\0") for at in range(0, LARGE, BLOCK))
+    seen = collections.Counter(block for at in range(0, len(image), BLOCK) if (block := image[at:at + BLOCK]) in wanted)
+    if (missing := sum(seen[block] < 2 * count for block, count in wanted.items())) != 0:
+        bad.append(f"{missing} of the {len(wanted)} blocks of a large file are not on the disk twice")
+    disk.unlink()
+    return bad
+
+
+def larger_than_the_memory(iso: Path, rootfs: Path, work: Path, bus: str) -> list[str]:
+    """A file that the memory cannot hold is written, saved and read again, and the machine goes on meanwhile."""
+    big, disk, bad = os.urandom(LARGE), work / "huge.img", []
+    make_disk(rootfs, disk, {"big": big}, 1 << 30)
+    wanted = (TIMES * big.count(b"\n"), TIMES * LARGE)
+    with Machine(iso, disk, bus=bus, mem="1G") as vm:
+        vm.boot().run("cd /home/user")
+        for command in (f"cat {'big ' * TIMES}> huge", "echo and more > small", "sync"):
+            if "errno" in (out := vm.run(command, 400)):
+                bad.append(f"{command}: {out[-300:]!r}")
+    with Machine(iso, disk, bus=bus, mem="1G") as vm:
+        vm.boot().run("cd /home/user")
+        seen = re.search(r"(\d+) \d+ (\d+)", out := vm.run("wc huge", 400))
+        if seen is None or tuple(map(int, seen.groups())) != wanted:
+            bad.append(f"after a reboot: {out[-300:]!r} instead of {wanted}")
+        if "and more" not in (out := vm.run("cat small")):
+            bad.append(f"a small file: {out[-300:]!r}")
     disk.unlink()
     return bad
 
@@ -172,12 +196,28 @@ def broken_disk(iso: Path, rootfs: Path, work: Path, bus: str) -> list[str]:
 
 # ── Bytes that change on the disk ────────────────────────────────────────────
 
-CATALOGS = (64, 192)  # blocks of the two copies
-BLOCK = 4096
+ROOTS = range(8, 24)  # blocks that say where the lists of the disk are, in turn
+
+
+def newest_root(image: bytes) -> tuple[list[int], list[int]] | None:
+    """The blocks of the lists that the last root leads to: those of the first copy, and those of the second one."""
+    best = (0, None)
+    for block in ROOTS:
+        at = block * BLOCK
+        if image[at:at + 8] == b"EXOFS3RT":
+            number = struct.unpack_from("<120Q", image, at + 16)
+            copies, i = [], 11
+            for _ in range(2):
+                runs = [number[i + 1 + 2 * k:i + 3 + 2 * k] for k in range(number[i])]
+                copies.append([start + k for start, count in runs for k in range(count)])
+                i += 1 + 2 * len(runs)
+            best = max(best, (number[0], copies), key=lambda one: one[0])
+    return best[1]
 
 
 def damaged_disk(iso: Path, rootfs: Path, work: Path, bus: str) -> list[str]:
-    """Both catalogs are damaged, then a directory and a file. Everything else comes back, and the file is named."""
+    """The start of the disk and one copy of its lists are damaged, then a directory and a file. Everything else comes back,
+    and the file is named."""
     disk, bad = work / "damaged.img", []
     files = {f"file{i}": os.urandom(9000 + i) for i in range(12)}
     make_disk(rootfs, disk, files, 64 << 20)
@@ -197,28 +237,28 @@ def damaged_disk(iso: Path, rootfs: Path, work: Path, bus: str) -> list[str]:
         for name in ("ls", "cat", "wc"):
             vm.run(f"cp /bin/{name} box/{name}")
         vm.run("sync")
-    # No checksum proves a catalog any more, and the entry of a file is lost in each copy: another one each time.
+    # Nothing says where the lists are any more, and each block of the first copy has one wrong byte.
     image = bytearray(disk.read_bytes())
-    for copy, name in zip(CATALOGS, ("file5", "file6")):
-        entry = image.find(struct.pack("<Q", image.find(files[name][:64]) // BLOCK), copy * BLOCK)
-        if image[copy * BLOCK:copy * BLOCK + 4] != b"IOXE" or not copy * BLOCK < entry < (copy + 128) * BLOCK:
-            return [f"the entry of {name} is not where this check looks for it"]
-        image[copy * BLOCK + 41] ^= 1
-        image[entry] ^= 1
+    if (copies := newest_root(image)) is None or not all(copies):
+        return ["the root of the disk is not where this check looks for it"]
+    image[ROOTS.start * BLOCK:ROOTS.stop * BLOCK] = bytes(len(ROOTS) * BLOCK)
+    for block in copies[0]:
+        image[block * BLOCK + 41] ^= 1
     disk.write_bytes(image)
     with Machine(iso, disk, bus=bus) as vm:
-        if b"the catalog was damaged" not in vm.boot().log():
-            bad.append("nothing was said about the catalog")
-        look(vm, "damaged catalogs")
+        if b"the root of the disk is damaged" not in vm.boot().log():
+            bad.append("nothing was said about the root of the disk")
+        look(vm, "damaged lists")
         if "the disk is good" not in (out := vm.admin("disk check", 120)):
-            bad.append(f"damaged catalogs, then: {out[-600:]!r}")
+            bad.append(f"damaged lists, then: {out[-600:]!r}")
         vm.run("sync")
-    # The name of a file in the last list of its directory, and one byte in the middle of another file.
+    # The name of a file in the list of its directory, or in what is left of the former ones, and one byte in the middle of
+    # another file.
     image = bytearray(disk.read_bytes())
-    name, content = image.rfind(b"file7"), image.find(files["file4"][:64])
-    if name < 0 or content < 0:
+    content = image.find(files["file4"][:64])
+    if b"file7" not in image or content < 0:
         return ["the names or the contents are not where this check looks for them"]
-    image[name + 4] ^= ord("7") ^ ord("w")
+    image = image.replace(b"file7", b"filew")
     image[content + 5000] ^= 1
     disk.write_bytes(image)
     for turn in ("damaged directory and file", "the same, after a reboot"):
@@ -401,7 +441,8 @@ def main() -> int:
     args = ap.parse_args()
     failed = 0
     with tempfile.TemporaryDirectory(prefix="exo-storage-") as tmp:
-        checks = [("large files, names after a reboot", lambda: large_files(args.iso, args.rootfs, Path(tmp), args.bus))]
+        checks = [("large files, names after a reboot", lambda: large_files(args.iso, args.rootfs, Path(tmp), args.bus)),
+                  ("a file larger than the memory", lambda: larger_than_the_memory(args.iso, args.rootfs, Path(tmp), args.bus))]
         if args.bus in ("nvme", "sata"):
             checks += [(name, lambda check=check: check(args.iso, args.rootfs, Path(tmp), args.bus))
                        for name, check in (("the controller only reaches its own memory", in_its_cage),
@@ -409,7 +450,7 @@ def main() -> int:
                                            ("a broken disk is reported", broken_disk))]
         checks.append(("a full disk is reported at once, and loses nothing",
                        lambda: full_disk(args.iso, args.rootfs, Path(tmp), args.bus)))
-        checks.append(("damaged catalogs, directory and file are found and repaired",
+        checks.append(("damaged lists, directory and file are found and repaired",
                        lambda: damaged_disk(args.iso, args.rootfs, Path(tmp), args.bus)))
         if args.cuts:
             checks.append((f"{args.cuts} power cuts (seed {args.seed})", lambda: power_cuts(

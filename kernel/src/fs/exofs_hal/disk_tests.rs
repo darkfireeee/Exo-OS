@@ -48,7 +48,11 @@ struct Fake {
     /// What the next I/O commands do; empty: they work.
     faults: Vec<Fault>,
     /// See [`Fault::Late`]: what [`Fake::transfer`] is asked.
-    late: Option<(bool, u64, usize, u64)>,
+    late: Option<(bool, u64, usize, Vec<u64>)>,
+    /// The largest request that it takes, in blocks.
+    most: usize,
+    /// The largest one that it was asked.
+    largest: usize,
     commands: usize,
     resets: usize,
     /// The controller may reach memory.
@@ -88,12 +92,14 @@ impl Mock {
         let mut fake = Fake {
             registers: BTreeMap::new(),
             clock_ms: 0,
-            pages: 64,
+            pages: 80,
             media: vec![0; DISK_BLOCKS * BLOCK],
             sector: 512,
             sectors: (DISK_BLOCKS * 8) as u64,
             faults: Vec::new(),
             late: None,
+            most: 64,
+            largest: 0,
             commands: 0,
             resets: 0,
             has_dma: false,
@@ -174,27 +180,43 @@ impl DiskHal for Mock {
 }
 
 impl Fake {
-    /// Moves sectors between the disk and memory. False past the end.
-    fn transfer(&mut self, write: bool, sector: u64, bytes: usize, address: u64) -> bool {
+    /// Moves sectors between the disk and the pages of the adapter. False past the end.
+    fn transfer(&mut self, write: bool, sector: u64, bytes: usize, pages: &[u64]) -> bool {
         let start = sector as usize * self.sector;
         if start + bytes > self.media.len() {
             return false;
         }
-        let media = self.media[start..].as_mut_ptr();
-        // SAFETY: in bounds on the disk side; on the other, a page of the adapter.
-        unsafe {
-            if write {
-                media.copy_from(at(address), bytes);
-            } else {
-                at(address).copy_from(media, bytes);
+        self.largest = self.largest.max(bytes / BLOCK);
+        assert!(bytes <= self.most * BLOCK && pages.len() >= bytes.div_ceil(BLOCK), "{bytes} bytes in {} pages", pages.len());
+        for (media, &address) in self.media[start..start + bytes].chunks_mut(BLOCK).zip(pages) {
+            assert!(address != 0 && address as usize % BLOCK == 0);
+            // SAFETY: in bounds on the disk side; on the other, a page of the adapter.
+            unsafe {
+                if write {
+                    media.as_mut_ptr().copy_from(at(address), media.len());
+                } else {
+                    at(address).copy_from(media.as_ptr(), media.len());
+                }
             }
         }
         true
     }
 
+    /// The pages of a command: the first one, then the second one or a list of the others.
+    fn nvme_pages(command: &[u32], bytes: usize) -> Vec<u64> {
+        let address = |i: usize| u64::from(command[i]) | u64::from(command[i + 1]) << 32;
+        let (first, second, count) = (address(6), address(8), bytes.div_ceil(BLOCK));
+        let entry = |i: u64| u64::from(word(second + i * 8)) | u64::from(word(second + i * 8 + 4)) << 32;
+        match count {
+            0 | 1 => vec![first],
+            2 => vec![first, second],
+            _ => core::iter::once(first).chain((0..count as u64 - 1).map(entry)).collect(),
+        }
+    }
+
     fn late_ones(&mut self) {
-        if let Some((write, sector, bytes, address)) = self.late.take() {
-            assert!(self.transfer(write, sector, bytes, address));
+        if let Some((write, sector, bytes, pages)) = self.late.take() {
+            assert!(self.transfer(write, sector, bytes, &pages));
         }
     }
 
@@ -233,6 +255,7 @@ impl Fake {
             let fault = if self.faults.is_empty() { None } else { Some(self.faults.remove(0)) };
             let sector = u64::from(command[10]) | u64::from(command[11]) << 32;
             let bytes = (command[12] as usize + 1) * self.sector;
+            let pages = if command[0] & 0xFF == 0 { Vec::new() } else { Self::nvme_pages(&command, bytes) };
             match fault {
                 Some(Fault::Silent) => continue,
                 Some(Fault::Refused) => {
@@ -241,12 +264,12 @@ impl Fake {
                 }
                 Some(Fault::OldAnswerFirst) => self.nvme_answer(1, id.wrapping_sub(7) & 0xFFFF, 0),
                 Some(Fault::Late) => {
-                    self.late = Some((command[0] & 0xFF == 1, sector, bytes, address));
+                    self.late = Some((command[0] & 0xFF == 1, sector, bytes, pages));
                     continue;
                 }
                 Some(Fault::Short) | None => {}
             }
-            let good = command[0] & 0xFF == 0 || self.transfer(command[0] & 0xFF == 1, sector, bytes, address);
+            let good = command[0] & 0xFF == 0 || self.transfer(command[0] & 0xFF == 1, sector, bytes, &pages);
             self.late_ones();
             self.nvme_answer(1, id, if good { 0 } else { 0x80 });
         }
@@ -256,6 +279,7 @@ impl Fake {
         match (command[0] & 0xFF, command[10]) {
             (0x05, _) => self.queues[1].1 = address,
             (0x01, _) => self.queues[1].0 = address,
+            (0x06, 1) => set_word(address + 76, self.most.trailing_zeros() << 8),
             (0x06, 2) => {
                 for (i, id) in self.namespaces.iter().enumerate() {
                     set_word(address + i as u64 * 4, *id);
@@ -310,7 +334,15 @@ impl Fake {
         let command = (word(table) >> 16) as u8;
         let sector = u64::from(word(table + 4) & 0xFF_FFFF) | u64::from(word(table + 8) & 0xFF_FFFF) << 24;
         let address = u64::from(word(table + 0x80)) | u64::from(word(table + 0x84)) << 32;
-        let bytes = word(table + 0x8C) as usize + 1;
+        let descriptors = u64::from(word(list) >> 16);
+        let descriptor = |i: u64| (u64::from(word(table + 0x80 + i * 16)) | u64::from(word(table + 0x84 + i * 16)) << 32, word(table + 0x8C + i * 16) as usize + 1);
+        let bytes = (0..descriptors).map(|i| descriptor(i).1).sum::<usize>();
+        let pages: Vec<u64> = (0..descriptors).map(|i| descriptor(i).0).collect();
+        // Each of them is full, except the last one.
+        assert!((1..descriptors).all(|i| descriptor(i - 1).1 == BLOCK));
+        if matches!(command, 0x25 | 0x35) {
+            assert_eq!(word(table + 12) as usize * self.sector, bytes, "the two sizes of the command");
+        }
         self.registers.insert(0x1B8, 1);
         let mut moved = bytes;
         if command == 0xEC {
@@ -338,12 +370,12 @@ impl Fake {
                 }
                 Some(Fault::Short) => moved = 512,
                 Some(Fault::Late) => {
-                    self.late = Some((command == 0x35, sector, bytes, address));
+                    self.late = Some((command == 0x35, sector, bytes, pages));
                     return;
                 }
                 Some(Fault::OldAnswerFirst) | None => {}
             }
-            if command != 0xEA && !self.transfer(command == 0x35, sector, moved, address) {
+            if command != 0xEA && !self.transfer(command == 0x35, sector, moved, &pages) {
                 self.registers.insert(0x190, 1 << 30);
                 return;
             }
@@ -391,6 +423,65 @@ fn blocks_come_back_as_written_across_many_turns_of_the_queues() {
             assert_eq!(read(disk.as_ref(), lba).unwrap(), pattern(lba as u8), "block {lba}");
         }
         assert_eq!(mock.state(|f| f.commands), 2 * DISK_BLOCKS + 1);
+    }
+}
+
+/// Many blocks in one request, of every size, on controllers with limits and with little memory.
+#[test]
+fn large_requests_move_every_block_to_its_place() {
+    let content = |seed: u8, count: usize| -> Vec<u8> { (0..count).flat_map(|i| pattern(seed ^ (i as u8).wrapping_mul(3))).collect() };
+    for (most, pages) in [(64, 80), (8, 80), (2, 80), (64, 6), (64, 11)] {
+        for is_nvme in [true, false] {
+            // A controller of SATA has no such limit: what it takes depends on the pages alone.
+            let mock = Mock::new(is_nvme, |f| (f.most, f.pages) = (if is_nvme { most } else { 64 }, pages));
+            let disk: Arc<dyn BlockDevice> = if is_nvme { Arc::new(nvme(&mock).unwrap()) } else { Arc::new(sata(&mock).unwrap()) };
+            let mut expected = vec![0; DISK_BLOCKS * BLOCK];
+            for (seed, (lba, count)) in [(0, 1), (1, 2), (3, 3), (6, 64), (70, 65), (135, 130), (2, 128), (DISK_BLOCKS - 7, 7)].into_iter().enumerate() {
+                let new = content(seed as u8, count);
+                disk.write_blocks(lba as u64, &new).unwrap();
+                expected[lba * BLOCK..][..new.len()].copy_from_slice(&new);
+                let mut out = vec![0xEE; new.len()];
+                disk.read_blocks(lba as u64, &mut out).unwrap();
+                assert!(out == new, "{count} blocks at {lba}");
+            }
+            assert!(mock.state(|f| f.media == expected), "{most} {pages} {is_nvme}");
+            let largest = mock.state(|f| f.largest);
+            assert!(largest <= 64 && (largest == 64) == (pages == 80 && (most == 64 || !is_nvme)), "{largest}");
+            // Not a block more than there are, and nothing is written in that case.
+            for (lba, count) in [(DISK_BLOCKS - 1, 2), (DISK_BLOCKS, 1), (usize::MAX, 3)] {
+                assert!(disk.write_blocks(lba as u64, &content(9, count)).is_err() && disk.read_blocks(lba as u64, &mut vec![0; count * BLOCK]).is_err());
+            }
+            for size in [0, 1, BLOCK - 1, BLOCK + 512] {
+                assert!(disk.write_blocks(0, &vec![1; size]).is_err() && disk.read_blocks(0, &mut vec![1; size]).is_err());
+            }
+            let last = (DISK_BLOCKS - 1) * BLOCK;
+            assert!(mock.state(|f| f.media[..last] == expected[..last]));
+        }
+    }
+}
+
+/// One of the commands of a large request fails, or answers late: the others do not see its bytes.
+#[test]
+fn a_failure_inside_a_large_request_is_repaired_too() {
+    for fault in [Fault::Silent, Fault::Refused, Fault::OldAnswerFirst, Fault::Short, Fault::Late] {
+        for (mock, disk) in both() {
+            if fault == Fault::Short && mock.1 {
+                continue;
+            }
+            let new: Vec<u8> = (0..200).flat_map(|i| pattern(i as u8 ^ 0x40)).collect();
+            mock.state(|f| f.faults = vec![fault]);
+            // Of a write, the disk says nothing if it has moved less: the checksum of each block tells.
+            if fault != Fault::Short {
+                disk.write_blocks(20, &new).unwrap();
+            } else {
+                mock.state(|f| f.faults.clear());
+                disk.write_blocks(20, &new).unwrap();
+            }
+            mock.state(|f| f.faults = vec![fault]);
+            let mut out = vec![0xEE; new.len()];
+            disk.read_blocks(20, &mut out).unwrap();
+            assert!(out == new, "{fault:?}");
+        }
     }
 }
 
@@ -488,7 +579,7 @@ fn nvme_controllers_that_make_no_sense_are_refused() {
     refused(|f| f.metadata = 8, NvmeError::Unsupported);
     refused(|f| f.sector = 8, NvmeError::Unsupported);
     refused(|f| f.sector = 1 << 16, NvmeError::Unsupported);
-    refused(|f| f.pages = 3, NvmeError::NoMemory);
+    refused(|f| f.pages = 5, NvmeError::NoMemory);
 }
 
 #[test]
@@ -500,7 +591,7 @@ fn sata_devices_that_are_not_usable_disks_are_refused() {
     refused(|f| f.address_48 = false, AhciError::Unsupported);
     refused(|f| f.sector = 520, AhciError::Unsupported);
     refused(|f| f.sector = 8192, AhciError::Unsupported);
-    refused(|f| f.pages = 2, AhciError::NoMemory);
+    refused(|f| f.pages = 3, AhciError::NoMemory);
 }
 
 #[test]
