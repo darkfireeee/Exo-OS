@@ -119,7 +119,7 @@ kernel/src/
 ├── userspace_boot.rs   # Handoff to init_server (PID 1)
 ├── arch/               # x86_64 BSP/AP boot, GDT/IDT, APIC/IOAPIC, IRQ routing, TSS, SMP, time
 ├── drivers/            # GI-03 Ring 0 driver infra: IOMMU, DMA, PCI cfg/link/topology, device_claims, MSI
-├── exophoenix/         # Dual-kernel Stage0, SSR, forge
+├── exophoenix/         # Stage0, SSR, golden mirror, forge
 ├── fs/                 # ExoFS, block cache, ELF64 loader, VFS compat
 ├── ipc/                # Mailboxes, endpoint names, calls
 ├── memory/             # physical, virtual, heap (SLUB/hybrid), CoW, DMA/IOMMU tables

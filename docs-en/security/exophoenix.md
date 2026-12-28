@@ -1,6 +1,8 @@
-# ExoPhoenix — Dual-Kernel Fault Tolerance & Resurrection
+# ExoPhoenix — Fault Tolerance & Resurrection
 
-ExoPhoenix is Exo-OS's dual-kernel sentinel and recovery architecture. **Kernel B** (control core, APIC ID `0`) monitors **Kernel A** through a 64 KiB physical **Shared Status Region (SSR v7)**, freezes SMP peers on fault or anomaly, verifies and physically heals Kernel A from an IOMMU-excluded **Golden RAM Mirror**, and coordinates bounded-time resurrection across three recovery strata.
+ExoPhoenix is how Exo-OS survives faults of its own kernel. The kernel keeps its state in a 64 KiB physical **Shared Status Region (SSR v7)**, freezes its other processors when it has to, checks its code and repairs it from an IOMMU-excluded **Golden RAM Mirror**, and restarts its servers in bounded time, in three recovery strata.
+
+> **One kernel, not two.** The design has a **Kernel A** that works and a **Kernel B** that watches it and takes over, and these names are still those of the memory map and of the states below. Kernel B does not run: the code that was meant for it was never called, and was removed. What is described here is done by the kernel that runs, for itself. When it cannot go on (a fault while a lock is held, in an interrupt, in PID 1), it stops and says why. A second kernel is the next step (`PHX-05` in [`CORRECTIONS-REGISTRE.md`](../../docs/CORRECTIONS-REGISTRE.md)).
 
 > **Clarification:** ExoPhoenix is implemented in `kernel/src/exophoenix/` and `libs/exo-phoenix-ssr/`. The logical Stratum 1 (hardware DPL 3) `servers/exo_shield/` service is a separate component (see [ExoShield](./exoshield.md)).
 >
@@ -27,7 +29,6 @@ kernel/src/exophoenix/
 ├── stall_watch.rs      # NMI to a processor stuck in the kernel for 10 s
 ├── task_kill.rs        # Real Ring 0 fault: kill the faulting task, or halt with an explicit reason
 ├── resurrection.rs     # Controlled-test recovery landing pads (#UD) & hardware #NMI (IST_NMI)
-├── sentinel.rs         # Kernel B monitoring loop
 └── fault_inject/     # Gated by #[cfg(feature = "phoenix-fault-injection")] (excluded in pure builds)
 ```
 
@@ -91,7 +92,7 @@ FREEZE_REQ (1) / HANDOFF_EMERGENCY_CRASH (4)  [Release]
   │  Uncooperative AP times out after 100 ms → FREEZE_ACK_DEAD (0xDEAD_0001, DEGRADED=1) [CORR-33]
   ▼
 FREEZE_ACK_ALL (2)
-  │  Kernel B locks/flushes IOMMU domains, snapshots PMC/FPU
+  │  The switch locks/flushes IOMMU domains, snapshots PMC/FPU
   │  Golden RAM Mirror runs full uncached BLAKE3 verification (+ physical heal if diverged)
   ▼
 B_ACTIVE (3)  [Release]
@@ -105,7 +106,7 @@ NORMAL (0)  [Release]
 ### 3-Strata Recovery Contract (`PhoenixRecovery` / `PhoenixSafe`)
 
 Defined in `libs/exo-phoenix-ssr/src/lib.rs`:
-- **Stratum 0** — Kernel A & B (verified and healed from Golden RAM Mirror).
+- **Stratum 0** — the kernel (verified and healed from Golden RAM Mirror).
 - **Stratum 1 (`CriticalSync`)** — Closed list of 7 `#![no_std]` servers mirrored in RAM; blocks `PrepareIsolation` and `RESTORE_SEQUENCE` and counts toward the `≤ 1 s` SLA.
 - **Stratum 2 (`TransientAsync`)** — **Mandatory default** for all new modules/services (`CORR-54`). Consumes 0 bytes in the Golden RAM Mirror, is excluded from `PrepareIsolation`, is killed on freeze, and is restarted in parallel by `init_server` after the Stratum 1 SLA completes.
 
@@ -143,7 +144,7 @@ To avoid synchronous ExoFS disk I/O and decryption on the switch hot path (under
   - Limits: what the task owned is leaked, corruption that never faults is only found at the next switch, `SeqLock` writers and `Once` initialisers are not counted, and `#CP`, `#TS`, `#DB`, `#VE`, `#DF`, `#MC` always halt.
   - Evidence: `scripts/qemu/run_phoenix_pure_injection.py` on the unmodified `pure` image (QEMU TCG only).
 - **Controlled resurrection test (`resurrection.rs`)**: `recover_kernel_a()` and its landing pad exist only in `EXOPHOENIX_RESCUE_TEST=1` builds. The landing pad halts the CPU: it does not restart Kernel A.
-- **Deadlock with interrupts off (`stall_watch.rs`)**: one processor at a time is in the kernel (`arch/x86_64/smp/kernel_lock.rs`), and the others soon wait for it. When one of them has seen no sign of life from the owner for 10 s (no entry into the kernel, no timer tick), it sends it an NMI, which `cli` does not mask. The NMI returns into `stalled_entry()` on the stuck task's own stack, and `task_kill` applies: the task is killed, or the kernel halts if it holds a lock.
+- **Deadlock with interrupts off (`stall_watch.rs`)**: one processor at a time is alone in the kernel (`arch/x86_64/smp/kernel_lock.rs`), and the others soon wait for it. When one of them has seen no sign of life from the owner for 10 s (no entry into the kernel, no timer tick), it sends it an NMI, which `cli` does not mask. The NMI returns into `stalled_entry()` on the stuck task's own stack, and `task_kill` applies: the task is killed, or the kernel halts if it holds a lock.
   - A whole system call runs with interrupts off, so the threshold must exceed the longest one. Longest silence measured under TCG: 63 ms during 2 MB reads and copies, 214 ms during a switch.
   - Limit: no watch on a single-CPU machine (the boot log says so).
 - **Kernel loop with interrupts on (`stall_watch.rs`)**: the timer of the processor still runs. When it finds the same task in the kernel for 10 s, without a system call, a context switch or a return to user mode, the timer interrupt returns into `stalled_entry()` too. This works on a single CPU. A task that cannot be killed (kernel lock held, kernel thread) is reported once and left alone, since it may still finish; until then the system stays stuck.
@@ -172,7 +173,7 @@ Empirical results from [`docs/EXOPHOENIX_BENCHMARK.md`](../../docs/EXOPHOENIX_BE
 |---|---|---|
 | `SOFT_FORCE` `S0_FREEZE_US` | min `314 µs` / med **`438 µs`** / p95 `557 µs` | 4-core SMP freeze |
 | `SOFT_FORCE` `S0_FORGE_US` | min `7.6 ms` / med **`10.0 ms`** / p95 `12.4 ms` | Uncached 4.10 MiB BLAKE3 (bounded cost, **not** `O(1)`) |
-| `SOFT_FORCE` `S0_TOTAL_US` | min `8.2 ms` / med **`10.6 ms`** / p95 `13.3 ms` | Nominal dual-kernel switch (`~10–12 ms` KVM) |
+| `SOFT_FORCE` `S0_TOTAL_US` | min `8.2 ms` / med **`10.6 ms`** / p95 `13.3 ms` | Nominal switch, asked for by a command (`~10–12 ms` KVM) |
 | `SOFT_FORCE` `S1_TOTAL_US` | min `8.6 ms` / med **`12.2 ms`** / p95 `34.1 ms` | Full logical Stratum 1 SLA (hardware DPL 3) |
 | `COLD_RESPAWN` (`F3` / `F5` / `F9`) | **`169.0 ms`** / **`73.7 ms`** / **`86.8 ms`** | Post-fault resurrection (`74–169 ms` KVM); TCP loopback reconvergence `~354 ms` |
 | `F1c` Physical `.text` self-heal | `10.5 ms` forge / `12.0 ms` total | `HEALED=1`, `5,758,019` B hashed |

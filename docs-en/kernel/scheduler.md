@@ -45,7 +45,7 @@ Defined in `kernel/src/scheduler/core/task.rs` as `#[repr(C, align(64))]`, **exa
 | `[56]` | `cr3_phys` | Hardcoded in `asm/switch_asm.s` (KPTI switch) |
 | `[92]` | `pid` | Direct `u32` process ID field |
 | `[156]` | held kernel locks (`u32`) | `sync/held.rs`; read by ExoPhoenix before killing a faulting task |
-| `[232]` | `fpu_state_ptr` | Read by ExoPhoenix / Kernel B |
+| `[232]` | `fpu_state_ptr` | Read by ExoPhoenix |
 | `[240]` | `rq_next` | Intrusive run-queue link (under run-queue spinlock) |
 | `[248]` | `rq_prev` | Intrusive run-queue link (under run-queue spinlock) |
 
@@ -98,7 +98,7 @@ Each AP then calls `unsafe fn init_ap(cpu_id: u32)`, which enables lazy FPU (`CR
 ## Key Top-Level Re-exports (`scheduler/mod.rs`)
 
 - **Core scheduling:** `pick_next_task`, `run_queue`, `rq_init_percpu`, `context_switch`, `schedule_block`, `schedule_yield`, `block_current_thread`, `wake_enqueue`, `current_thread_raw`
-- **Guards & timers:** `PreemptGuard`, `IrqGuard`, `monotonic_ns`, `scheduler_tick`
+- **Guards & timers:** `PreemptGuard`, `IrqGuard`, `monotonic_ns`, `own_tick`, `rest_of_tick`
 - **Types:** `ThreadControlBlock`, `ThreadId`, `ProcessId`, `CpuId`, `SchedPolicy`, `TaskState`
 
 ---
@@ -109,18 +109,23 @@ Programs run on every processor. The kernel was written for a single one, and on
 
 - **Alone.** Nobody else is in the kernel. This is how all the code runs that expects nothing to change until it sleeps.
 - **Together** (`share`). Several processors are in the kernel, but never with one that wants to be alone. This is only for work that was read for it, piece by piece. Each piece only has to get on with the others of the list:
-  - a new page, the copy of a page after a `fork` (`arch/x86_64/together.rs`);
+  - a new page, of zeros or of the file of a program, and the copy of a page after a `fork` (`arch/x86_64/together.rs`);
   - `mmap`, `munmap`, `mprotect` and `brk` of a program that has no other thread running (`syscall/together/memory.rs`);
-  - `read`, `write` and `pread64` of files that are in the cache, of pipes and of local sockets (`files.rs`);
+  - `read`, `write`, `pread64` and `pwrite64` of files that are in the cache, of pipes and of local sockets, and `close` of a file that was only read (`files.rs`);
+  - `open` to read, `stat`, `access` and their family, for folders and files that are in the cache (`names.rs`);
+  - `fork` of a program that has no other thread running (`fork.rs`);
   - messages to and from servers (`messages.rs`), and the bytes of network sockets (`net.rs`).
+
+One that is alone can also let the others in for a piece of its work (`with_others`): giving back what an ordinary program had when it ends, the former memory of an `execve`, and waiting for the disk. It is alone again afterwards.
 
 What keeps this safe:
 
-- Before it sleeps, such a piece of work goes on alone (`be_alone`), then looks again at what it was about to wait for. So a change of task, a tick of the clock or a TLB shootdown never happens together: `must_be_alone` stops the machine if it does.
-- Whatever is out of the ordinary starts again alone: a page that comes from a file, a wrong address, a file that is only on the disk.
+- Before it sleeps, such a piece of work goes on alone (`be_alone`), then looks again at what it was about to wait for. So a change of task or a TLB shootdown never happens together: `must_be_alone` stops the machine if it does.
+- Whatever is out of the ordinary starts again alone: a wrong address, a file or a folder that is only on the disk, a file to be made or changed, a question to a person. Until then, nothing has changed: `fs_bridge::only_alone` is asked first.
+- **A tick of the clock** counts the time of its own thread without the lock (`scheduler/timer/tick.rs`). It only takes it if a thread has to wake, move or give its place. A processor with nothing to do does not take it either, unless somebody waits (`runqueue::waiting`).
 - Threads are woken one at a time (`scheduler/timer/sleep.rs`), and the place in an opened file is moved by one thread at a time.
 - The lock belongs to the processor: a switch between two tasks keeps it. It is fair: processors enter in the order in which they came.
-- It is taken by the entry stubs of interrupts and exceptions, from user mode or from `hlt`, and given back on the way out. Page faults take it themselves. The handlers of TLB shootdowns, of freeze requests of ExoPhoenix, of NMIs and of machine errors never take it.
+- It is taken by the entry stubs of interrupts and exceptions, from user mode or from `hlt`, and given back on the way out. Page faults, the clock and the requests to reschedule take it themselves, if they need it. The handlers of TLB shootdowns, of freeze requests of ExoPhoenix, of NMIs and of machine errors never take it.
 - A processor that waits has its interrupts off, so it answers TLB shootdowns and freeze requests of ExoPhoenix from the waiting loop.
 
 A system call takes the lock late, and gives it back early (`syscall/dispatch`). Its number and its rights are checked before: this only uses counters and locks of their own. The end of the call is noted after, unless a signal or another program waits. The calls that only look at their own program or at the clock never take it (`try_without_lock`): `getpid` and the like, `clock_gettime`, `getcpu`. They store their result at the address of the program itself (`arch/x86_64/user_store.rs`). If anything is wrong, they start again with the lock.
@@ -144,4 +149,4 @@ Each processor counts the time from its own start, so the turn of a thread is co
 
 A processor runs programs only if its `CR0.WP`, `CR4`, `EFER` and PAT are those of the first one (`smp/ready.rs`).
 
-Not done: a change of task, `fork`, `exec` and `exit`, opening a file and the disk still work one processor at a time.
+Not done: a change of task, `exec`, the last steps of the end of a program, making, renaming and removing files still work one processor at a time.

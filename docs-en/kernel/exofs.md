@@ -7,7 +7,7 @@ It contains three top-level modules:
 - `exofs/` — Native object-oriented file system (Ring 0, `no_std`, **ISA-independent core**).
 - `exofs_hal/` — Hardware and platform adapters (`VirtIO-Blk`, `ATA PIO`, `Multiboot2` ramdisk, x86 clock/RNG/trace) isolated outside `exofs/` behind `exofs::platform::ExofsPlatform`.
 
-> **Scope of this page.** It describes the code of `main` at `1b92427e` (2026-12-22), read file by file, updated for the atomic saves and the single tree of names of `979d1875` (2026-12-23). It separates what the running kernel uses from what exists in the tree but is not called. A French summary lives in [`docs/archive/kernel/fs/readme.md`](../../docs/archive/kernel/fs/readme.md).
+> **Scope of this page.** It describes the store of 2026-12-28 (`kernel/src/fs/exofs/store/`), that replaces the catalog of two copies, the epochs and the superblock counters of the first versions. A French summary lives in [`docs/archive/kernel/fs/readme.md`](../../docs/archive/kernel/fs/readme.md).
 
 ---
 
@@ -17,14 +17,15 @@ It contains three top-level modules:
 |---|---|
 | Files, directories, links, permissions, POSIX calls | **In use** |
 | Mount on raw images, GPT `ExoFS ROOT` partitions, ramdisk, disks under 512 MiB | **In use** |
-| Epoch counter restored at boot from the three slots and the superblock | **In use** |
-| Refusal to mount when the catalog is unreadable | **In use** |
-| Crash-safe zero-fill of the reserved end-of-disk zones | **In use** |
-| Catalog update protected against power loss | **In use** — two alternating copies (v2), BLAKE3 checksum, monotonic generation counter |
-| Checksums on file contents | **In use** — CRC32C of each file, in the catalog |
+| Files as large as the disk, and as many as it can hold | **In use** — read, written and kept in memory by pages of 4 KiB |
+| Only what has changed is written | **In use** — new blocks, then one group of records in a log |
+| A save is whole or absent after a power cut | **In use** |
+| Checksum of each block of contents and of lists | **In use** — CRC32C, checked at each read from the disk |
+| Refusal to mount a disk that cannot be read, or that belongs to another system | **In use** |
+| Disks of the versions before | **Converted** at the first start: contents stay where they are. Older kernels then refuse the disk |
 | Encryption of the whole disk | **In use** when the disk was made with a password (`exofs-mkroot --password-file`) and starts through `exo-boot` |
 | Snapshots, object relations, notifications (`inotify`) | **Do not exist** |
-| Repair (`exo disk check`, `admin disk repair`) | **In use** — `recovery/check.rs`, `syscall/catalog_salvage.rs` |
+| Repair (`exo disk check`, `admin disk repair`) | **In use** — `recovery/check.rs`, `store/salvage.rs` |
 
 ---
 
@@ -39,13 +40,13 @@ Everything here is reached by the running kernel: what was not has been removed.
 | `exofs_hal/` | Disks: `virtio_adapter.rs` (and the registry of the root disk), `nvme.rs`, `ahci.rs`, `ata_pio.rs`, `ramdisk.rs`, `encrypted_disk.rs`, `root_disk.rs` |
 | `exofs/lifecycle.rs` | Mount, background threads |
 | `exofs/core/` | Types, errors, flags, identifiers, constants |
-| `exofs/syscall/` | Table of open objects, **disk store** (`object_store/`), **epoch commit** (`epoch_commit/`), rights and levels of files (`attributes.rs`), names (`blob_names.rs`). A file without a name leaves the disk with the next save |
+| `exofs/syscall/` | Table of open objects, saves (`saving.rs`), contents that have to be read first (`blob_load.rs`), rights and levels of files (`attributes.rs`), names (`blob_names.rs`). A file without a name leaves the disk with the next save |
 | `exofs/posix_bridge/` | Locks of `fcntl` |
 | `exofs/recovery/` | Start (`boot_recovery.rs`) and check of the disk (`check.rs`) |
-| `exofs/cache/` | Contents in memory (`blob_cache/`) |
+| `exofs/cache/` | Contents in memory, page by page (`blob_cache/`) |
+| `exofs/store/` | **What is on the disk**: format, log, checkpoints, free blocks, conversion, salvage |
 | `exofs/path/` | Directories and links |
-| `exofs/epoch/` | Records and roots of the epochs |
-| `exofs/storage/` | Layout, superblocks, partitions |
+| `exofs/storage/` | Superblocks, partitions |
 
 ---
 
@@ -61,8 +62,7 @@ Everything here is reached by the running kernel: what was not has been removed.
 | `#I`, `#i` | No ramdisk either: ATA PIO attempted, then registered |
 | `#g` | GPT `ExoFS ROOT` partition resolved, if there is one |
 | `#2` | Flush barrier registered |
-| `#R` | **Degraded catalog recovery**: one v2 catalog copy was damaged, mounted from the other valid v2 copy (not emitted on interrupted v1/virgin conversion) |
-| `#C` | **Mount refused**: catalog unreadable (no valid copy, read error on either copy, unknown version with `"EXOI"` magic, or entry overlapping a catalog zone), or an interrupted zero-fill could not be resumed |
+| `#C` | **Mount refused**: the disk is ours and cannot be read, or belongs to a newer system. Nothing is written on it |
 | `#3` | Boot recovery finished |
 | `#4` | POSIX bridge ready |
 | `#6` | `exofs-writeback` thread step |
@@ -71,59 +71,46 @@ Device rules:
 - **Raw image, MBR disk, damaged GPT, or GPT without `ExoFS ROOT`:** the volume starts at LBA 0.
 - **GPT with `ExoFS ROOT`:** every access is shifted to the partition (`PartitionOffsetDevice`).
 - **`ExoFS ROOT` larger than the disk:** the disk is not used, so nothing can overwrite its partition table.
-- `exofs_hal/root_disk.rs` looks for the root in this order: VirtIO, NVMe, SATA (AHCI), IDE, then the image loaded in memory by the boot loader. A disk is taken only if it holds an ExoFS volume (superblock, catalog, or GPT partition); a disk with anything else is never registered, so nothing writes to it. Once chosen, no driver can claim it.
+- `exofs_hal/root_disk.rs` looks for the root in this order: VirtIO, NVMe, SATA (AHCI), IDE, then the image loaded in memory by the boot loader. A disk is taken only if it holds an ExoFS volume (superblock, marks of the store, catalog of an older version, or GPT partition); a disk with anything else is never registered, so nothing writes to it. Once chosen, no driver can claim it.
 - These adapters (`nvme.rs`, `ahci.rs`, `ata_pio.rs`) are small, polled and part of the kernel. See [Storage Drivers](../guides/storage-drivers.md).
 
 ### Boot recovery (`recovery/boot_recovery.rs`)
 
-1. **Load the catalog.** Both catalog copies (A and B) are read. If both are valid v2 copies, the higher generation wins; if one v2 copy is damaged and the other is valid, the valid copy is mounted (emitting `#R` unless Copy A is v1 or all-zero from an interrupted conversion). A legacy v1 catalog in Copy A is accepted when no v2 copy is valid and converted on the first catalog write. Two all-zero copies (or all-zero Copy A with an incomplete Copy B from an interrupted first write) mount as a virgin volume. Any read I/O error, unknown version with `"EXOI"` magic in either copy, damaged Copy A with all-zero Copy B, both copies damaged, or any mapping/free-extent overlapping a catalog zone refuses the mount with zero writes, and later catalog writes return `InvalidState`.
-2. **Resume interrupted zero-fills** recorded in the catalog (see [Reserved zones](#reserved-zones-at-the-end-of-the-disk)).
-3. **Restore the epoch counter:** the highest value among the valid slots and the superblock's `epoch_current`.
-4. **Free stale epoch blobs** in RAM. Nothing is freed if a slot could not be read.
+1. **Which root counts.** The newest one that is whole, among sixteen places. A place that is not good is written again.
+2. **Read its checkpoint**, from one copy or the other, block by block; then **the log** that follows it, up to the first save that is not whole: that one never happened.
+3. **A disk of an older version** is converted (`store/convert.rs`): its lists are read and checked entirely, then a root is written. Contents stay where they are, except those that lie where the new format needs room. Nothing is written before all has been checked.
+4. **An empty disk** gets its marks. A power cut during the very first save leaves a disk that starts as an empty one.
 
-Recovery restores a **counter**. It does not replay a journal, and it does not roll file contents back to an earlier epoch.
+If no root is good, `store/salvage.rs` looks for a checkpoint, block after block: each one begins with a copy of its root. A secret number, drawn for each disk, keeps a file from passing for one.
 
 ---
 
 ## On-Disk Format
 
-### Fixed layout (`storage/layout.rs`)
+All in blocks of 4 KiB, whatever the disk calls a block. The smallest disk has 512 of them (2 MiB).
 
-| Offset | Region | Size |
-|---|---|---|
-| `0` | Primary superblock | `4 KiB` reserved, `512 B` used |
-| `4 KiB` | Epoch slot A | `4 KiB` reserved, `104 B` used |
-| `8 KiB` | Epoch slot B | same |
-| `12 KiB` | Superblock mirror | `4 KiB` reserved, `512 B` used |
-| LBA `64` (`256 KiB`) | **Object catalog Copy A** | `128` blocks (`512 KiB`) on normal volumes; `64` blocks (`64..128`) on small volumes (`heap_end_lba <= 769`) |
-| LBA `192` (`768 KiB`) | **Object catalog Copy B** | `128` blocks (`192..320`) on normal volumes; `64` blocks (`128..192`) on small volumes (`heap_end_lba <= 769`) |
-| LBA `2048` (`8 MiB`) | First data block on ordinary disks | up to slot C |
-| `disk_size - 8 KiB` | Epoch slot C (end of the data area) | `4 KiB` reserved, `104 B` used |
-| `disk_size - 4 KiB` | Final superblock mirror | `4 KiB` reserved, `512 B` used |
+| Block | What is there |
+|---|---|
+| `0`, `3`, last | Superblock and its copies |
+| `8..16`, `16..24` | **Roots**: eight turns, each written twice |
+| `64`, `128`, `192` | **Marks**: where older kernels look for their catalog, a version that they refuse, then the secret of the disk |
+| from `24` on | Contents, tables, checkpoints and the log, wherever there is room |
 
-LBAs are in device blocks; offsets in parentheses assume 4 KiB blocks. When the disk is too small for data to start at LBA `2048`, the store falls back to LBA `769`, then `192` (small volume). Volumes with `heap_end_lba <= 192` (below `MIN_DISK_SIZE`) have no room for Copy B and return `NoSpace` on catalog writes. `HEAP_START_OFFSET` (`1 MiB`) is the start of the heap in `layout.rs`; the disk store uses the LBAs above.
+| Part | What it says |
+|---|---|
+| **Root** (`Root`, one block) | Generation, size of the disk, where the two copies of the log and of the checkpoint are, and from which save on the log counts |
+| **Checkpoint** | All that the store knows: contents, rights, free blocks. In blocks that stand alone, each with its checksum, written twice, one copy at each end of the disk |
+| **Log** | What each save has changed since then, in turn in the same room, written twice. One save is one group: it counts as a whole or not at all |
+| **Table** | Where 256 blocks of a content are, with their checksums. A content of 8 blocks or less has no table |
 
-### Object catalog (`syscall/object_store/`)
-
-The catalog maps each blob to its place on disk. It uses format **version 2** in two alternating copies (A and B) protected by a BLAKE3 checksum and a monotonic `u64` generation counter.
-
-| Part | Size | Content |
-|---|---|---|
-| Header (v2) | `72 B` | magic `0x4558_4F49` (`"EXOI"`), version `2`, reserved (`2 B`), `u64` generation (`>= 1`), `u32` entry count, `u32` free-extent count, `u64` next free LBA, `u64` payload length (header included), `32 B` BLAKE3 checksum over `[0..40) \|\| [72..payload_length)` |
-| Entry | `64 B` | `BlobId` (32), first LBA (8), allocated blocks (8), size in bytes (8), block size (4), padding (4) |
-| Free extent | `16 B` | first LBA (8), block count (8) |
-
-- Each file occupies **one contiguous extent**.
-- With 4 KiB blocks, one copy holds at most **8,190 entries** on normal volumes (`128` blocks) or **4,094 entries** on small volumes (`64` blocks), shared by files, directories, the namespace, free extents, and epoch blobs. A full catalog returns `NoSpace`.
-- **Legacy v1 compatibility:** existing version 1 disks (header `32 B`, single copy in A) still mount and are converted on the first catalog write (Copy B + flush, then Copy A + flush). Once converted, older kernels that only understand v1 will reject the disk. `tools/exofs_mkroot` writes v2 into both copies (generation 1 in B, generation 2 in A).
-
-### Epoch slot (`epoch/epoch_record.rs`)
-
-An `EpochRecord` is `104` bytes and ends with a BLAKE3 checksum. It is written to slots A, B, and C in turn. It holds the epoch number, flags, a timestamp, the offset of the epoch root blob, and the offset of the previous slot.
+- A content may be in any number of pieces, and has holes where it is only zeros.
+- A record says how things are from now on, never how they differ: read twice, it says the same.
+- Records keep the owner, mode, dates and label of each file, and how many names lead to it.
+- There is no limit to the number of contents but the size of the disk.
 
 ### Superblock (`storage/superblock.rs`)
 
-`512` bytes, ending with a BLAKE3 checksum, in three copies. `tools/exofs_mkroot` creates it. The kernel updates `epoch_current` when a valid copy exists and never creates a missing superblock. On an encrypted volume it also stores the wrapped volume key.
+`512` bytes, ending with a BLAKE3 checksum, in three copies. `tools/exofs_mkroot` creates it, and the kernel never writes it. It says that the disk is an ExoFS volume and, on an encrypted one, holds the closed key of the disk. The store does not need it.
 
 ---
 
@@ -131,44 +118,33 @@ An `EpochRecord` is `104` bytes and ends with a BLAKE3 checksum. It is written t
 
 ### Reading
 
-The whole file is loaded from disk into `BLOB_CACHE`, page by page (no single allocation can exceed `16 MiB`), then reads are served from RAM. The cache holds up to `256 MiB`, or a quarter of the RAM if that is less; a larger file cannot be opened. Eviction skips entries that are not yet written; if nothing can be evicted, the call returns `NoSpace` rather than dropping data.
+Only the pages that are asked for are read, into `BLOB_CACHE`. The cache holds up to a quarter of the RAM. Pages that the disk has leave it when room is needed, those that nobody has used for the longest time first: a file can be larger than the memory. If all of it waits for the disk, whoever reads waits for a save.
 
 ### Writing
 
-- **POSIX writes** (`syscall/fs_bridge/`) change the cached copy and mark it dirty. The `exofs-writeback` thread commits every 5 seconds, including what programs changed through shared mappings; `fsync`, `fdatasync`, `sync`, `msync(MS_SYNC)`, and a clean shutdown commit at once and return only when the data is durable. If a commit is already running, they wait for it and then run their own.
-- **Creating, renaming, or deleting an entry** rewrites the list of names of its directory.
-- In every case the **entire file** is rewritten, even for a one-byte change.
-- **Nothing is rewritten in place.** Each save goes to new blocks, published only once they are written; the catalog update flushes data before writing the inactive copy, and the old blocks enter `deferred_free` and are not reused until a catalog without them is durably flushed. A rewritten file therefore needs free space for both versions during the save.
+- **POSIX writes** (`syscall/fs_bridge/`) change the pages in memory. The `exofs-writeback` thread saves every 5 seconds, including what programs changed through shared mappings; `fsync`, `fdatasync`, `sync`, `msync(MS_SYNC)`, and a clean shutdown save at once and return only when the data is durable. If a save is already running, they wait for it and then run their own.
+- **At most half of the cache waits for the disk**: whoever writes faster than that saves first.
+- **A write is refused at once** (`ENOSPC`) if the disk cannot take it, with all that waits already.
+- **Nothing is rewritten in place.** Only the pages that have changed are written, in new blocks. The former ones are free once the save that left them is durable.
 
-### Epoch commit (`syscall/epoch_commit/`)
+### A save (`syscall/saving.rs`, `store/engine.rs`)
 
-1. **Freeze** every dirty blob, files and directories, at one instant. Later changes keep waiting for the next commit: a blob is marked clean only if its version did not change meanwhile.
-2. **Write** all of them to new blocks, then **publish** them, with the removals, under one lock, and write the inactive catalog copy once. After a power cut the disk holds either all of this commit or none of it.
-3. Write the epoch journal blob, then the epoch root blob, each followed by a flush. A root accepts `500` objects (`EPOCH_MAX_OBJECTS`); a larger commit is recorded as several epochs.
-4. Run the two flush barriers, write the `EpochRecord` to the next slot, and flush again.
-5. Update `epoch_current` in the superblock and mark the blobs of the overwritten epoch for deferred release.
+1. **Freeze** every changed page, files and folders, at one instant, with the rights that have changed. A page is clean afterwards only if nobody changed it meanwhile.
+2. **Write** these pages, and the tables that lead to them, in free blocks; then flush.
+3. **Write one group of records** at the end of the log, in its two copies; then flush. The save is real from then on, and not before.
+4. When the log is more than half full, the thread that saves now and then writes a new **checkpoint**, flushes, and only then writes the root that leads to it. The log starts again.
 
-A commit fails with `NvmeFlushFailed` if a disk is present but no flush function was registered.
+A save of 4 KiB writes the page, perhaps a table, and one block of the log twice.
 
-**Disk too full for step 2.** The lists of names and the removals are saved first, then each file that fits, alone or in smaller groups. A new file that does not fit is listed empty until its content can be saved; an existing one keeps its previous version. The commit returns `NoSpace` and what was not saved stays dirty. Files cannot take the last `32` blocks (less on small disks), which are kept for the lists of names and the epoch records.
+**Disk too full for all of it.** The lists of names and the removals are saved first, then each file that fits, alone or in smaller groups. A new file that does not fit is listed empty until its content can be saved; an existing one keeps its previous version. The save returns `NoSpace`, and what was not saved stays changed. Files cannot take the last blocks, that are kept for the lists of names, the checkpoints and the log.
 
 ### Removing a file (`syscall/blob_names.rs`)
 
-Removing the last name of a file frees its blocks at the next commit. The commit first walks every directory, as it will be on disk, and keeps the file if any name still leads to it. It is also kept while it is open or registered as a running program, and if any directory cannot be read.
+The record of each file says how many names lead to it, and changes in the same step as the folder: `st_nlink` tells it. Once there is none, the next save gives its blocks back. The file is kept while it is open or registered as a running program. If a part of the disk was lost, the folders are searched instead, and nothing is freed if one of them cannot be read.
 
-- Removals that must wait for a file to be closed, or for a program to end with the next restart, are recorded on disk (`waiting_list_blob`) and resumed at boot.
+- A file without a name that was still in use when the machine stopped is found and removed at the next start.
 - **The file of a started program never changes**, because its pages are read on demand. Opening it for writing gives its name a new blob (`fs_bridge::blob_to_change`), or fails with `ETXTBSY` if it has several names. A program not saved yet is saved before it starts.
 - `eventfd`, `memfd`, and other blobs of that kind (`BlobId::is_volatile`) exist in RAM only and are never saved. Pipes and local sockets are not blobs: their bytes are in `syscall/fs_bridge/special/byte_queue.rs`, and no file operation reaches them.
-
-### Reserved zones at the end of the disk
-
-Older volumes may hold file data where slot C and the final superblock mirror belong. New allocations stop before slot C. When such a file is moved, its old blocks must be zeroed, in three flushed phases:
-
-- **A.** Write the catalog with a "zero pending" marker for each range.
-- **B.** Zero the ranges.
-- **C.** Write the catalog without the markers.
-
-After a power cut, the next mount finds the markers, checks all of them, and finishes the work before anything else. Until then, slot C and the final mirror are treated as occupied and skipped.
 
 ---
 
@@ -176,23 +152,21 @@ After a power cut, the next mount finds the markers, checks all of them, and fin
 
 | Situation | Result |
 |---|---|
-| Cut while writing an epoch slot | Safe: the bad slot is detected by its checksum and another slot is used |
-| Cut while zeroing reserved zones | Safe: resumed at the next mount |
-| Cut after `fsync` returned | The file, the catalog, and the epoch were flushed |
+| Cut while a root is written | Safe: the one before is still there, twice |
+| Cut while a checkpoint is written | Safe: no root leads to it yet, and the log still has everything |
+| Cut while the log is written | The save is not there at all, all the others are |
+| Cut after `fsync` returned | The file, its names and its rights are there |
 | Cut less than about 5 seconds after a write without `fsync` | The write may be lost |
 | Cut while a file is rewritten | **Safe:** the new version goes to new blocks, so the file is either the complete old or the complete new one |
 | Cut while a file is moved, replaced (`mv conf.tmp conf`), or removed | **Safe:** all directories and files of a commit appear together |
-| Cut while the catalog is written | **Safe:** alternating v2 copies with BLAKE3 checksum and monotonic generation guarantee that boot recovers either the complete old or complete new catalog (verified on simulated disk for in-order, 512 B mid-block, and reordered-cache cuts) |
-| Cut during a commit that creates, moves, or deletes files | **Safe:** new data is written and flushed before the catalog points to it, and freed blocks are held in `deferred_free` until a catalog without them is durable (verified on simulated disk under all three cut models) |
-| Disk returns wrong data | Detected for superblocks, epoch slots, and the v2 catalog (BLAKE3); **not detected** for file contents |
+| Cut during a save that creates, moves, or deletes files, across folders or not | **Safe:** all of it, or nothing of it |
+| Disk returns wrong data | **Detected** for every block, by its checksum: the read fails (`EIO`). The two copies of the log and of the checkpoint stand for each other. A damaged content is reported by `exo disk check`, and nothing else is lost |
 
-The catalog double-copy, data-before-catalog, deferred-free, and concurrent-write properties are verified on a simulated disk in `tests/test_catalog_v2_crash/` across in-order, 512 B mid-block, and reordered-cache models. `tests/test_save/` checks whole commits through the POSIX calls, including random histories cut after every write. Silent corruption of file payloads remains a known limit.
-
-**Exception:** on a disk with no free block at all, removed files are freed before the lists of names are saved. A cut between these two steps leaves a name whose content is gone.
+This is checked on a simulated disk: random histories cut after every write, in order, in the middle of a block, and with the writes of the cache of the disk in any order (`store/tests.rs`, `tests/crash.rs`, `tests/test_save/`); disks of the older versions, whole, damaged and cut during their conversion (`tests/test_old_disks.rs`); and in QEMU, on every kind of disk (`scripts/qemu/run_storage_check.py`).
 
 The remaining known defects are listed in [`docs/CORRECTIONS-EXOFS.md`](../../docs/CORRECTIONS-EXOFS.md).
 
-The TLA+ model listed in [`CLAIMS.md`](../../CLAIMS.md) proves properties of a model of the epoch protocol. It does not cover the catalog or the file contents.
+The TLA+ model listed in [`CLAIMS.md`](../../CLAIMS.md) proves properties of a model of the former epoch protocol. It says nothing of this store.
 
 ---
 
@@ -239,13 +213,14 @@ The other numbers of `501..=520` are retired, return `ENOSYS`, and must not be r
 
 - **Hardware isolation:** device and ISA-specific code stays in `fs/exofs_hal/`; `fs/exofs/` goes through `platform::ExofsPlatform`.
 - **Lock ordering between layers:** Memory (1) → Scheduler (2) → Security (3) → IPC (4) → FS (5).
-- **Lock ordering in the disk store:** `OBJECT_LIFECYCLE_LOCK` → `PERSIST_LOCK` (`SpinLock<CatalogState>`) → `OBJECT_STORE.inner`. Never persist the catalog while holding `OBJECT_STORE.inner`; `PERSIST_LOCK` is not reentrant, and no disk I/O is performed while holding `OBJECT_STORE.inner`.
+- **Lock ordering:** the cache (`BLOB_CACHE`), then the state of the store. No disk I/O with either of them.
 - **`BLOB_CACHE.insert()` leaves the entry clean.** Use `insert_dirty()`, or the data never reaches the disk.
-- **Never `insert()` what was just read from the disk.** Another task may have changed the blob meanwhile. Go through `syscall/blob_load.rs`, which never replaces content already in the cache.
-- **Call `maybe_yield_io()` between two blocks of every transfer.** A system call runs with interrupts off; after 10 s without a clock tick, the ExoPhoenix stall watch halts the machine.
+- **Never `insert()` what was just read from the disk.** Another task may have changed the blob meanwhile. Go through `syscall/blob_load.rs`, which never replaces a page that is newer.
+- **`store::pause()` runs between two requests to the disk.** A system call runs with interrupts off; after 10 s without a clock tick, the ExoPhoenix stall watch halts the machine.
 - **Only the entry of the parent says that something is a folder** (the root excepted). Never decide it from the content.
-- **Changing names needs `blob_names::lock_names()`**, taken before `OBJECT_LIFECYCLE_LOCK` and held from the lookup to the change. Tasks waiting for it sleep, so never take it with a spinlock held. A commit does not need it.
-- **Never free the blocks of a file directly.** Call `blob_names::request_removal()`; the commit checks the names.
-- **Format changes** must be made in `syscall/object_store/` and `tools/exofs_mkroot/src/main.rs` together.
+- **Changing names needs `blob_names::lock_names()`**, held from the lookup to the change. Tasks waiting for it sleep, so never take it with a spinlock held. A save does not need it.
+- **Never free the blocks of a file directly.** Call `blob_names::request_removal()`; the save checks the names.
+- **Several processors read and open files at the same time** (`syscall/together/`). What they call must have its own lock, and never wait: `fs_bridge::only_alone` and `ExofsError::PagesAbsent` send them back to do it alone.
+- **Format changes** are made in `store/format.rs`, with a new version in the marks. `tools/exofs_mkroot` writes the version before, that the first start converts.
 
-Tests (WSL): `make test-exofs` runs the ExoFS suite and `make test` the kernel suite. Power-loss and mount-refusal cases live in `tests/test_catalog_safety/`, `tests/test_catalog_v2_crash/`, `test_save/`, `test_heap_bound/`, `test_epoch_restore.rs`, and `test_mount_size.rs`.
+Tests (WSL): `make test-exofs` runs the ExoFS suite and `make test` the kernel suite.

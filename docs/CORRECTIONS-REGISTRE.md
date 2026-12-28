@@ -104,7 +104,7 @@ Sorties brutes : [avant](avancement/phoenix_pure_injection_2026-12-22/), [après
   *Corrigé :* le nom d'un processus mort est libéré (`endpoints.rs`).
 - [ ] **PHX-05 · MAJOR · Lu + binaire — Kernel B ne tourne pas.**
   `stage0_init()` (`stage0/mod.rs:193`), seul point d'entrée de la boucle `sentinel::run_forever()`, n'a aucun appelant. Aucun symbole `sentinel::` ne figure dans le binaire `pure`, ce qui est cohérent avec du code éliminé à l'édition de liens. Le démarrage n'appelle que `stage0_init_all_steps(true)` (`boot_seq.rs:132`).
-  *Correction :* démarrer réellement Kernel B sur un cœur réservé, ou retirer « dual-kernel » des affirmations.
+  *Fait le 28 décembre 2026 :* le code qui ne tournait pas est retiré, et les documents (README, CLAIMS, architecture, `docs-en`) disent qu'il n'y a qu'un noyau. *Reste :* un vrai second noyau, capable de reprendre quand le premier ne peut plus continuer.
 - [x] **PHX-06 · MAJOR · Exécuté — Un `panic!` Rust arrêtait directement la machine.**
   *Corrigé :* même traitement que PHX-01. `alloc_error_handler` arrête toujours la machine.
 - [ ] **PHX-07 · MAJOR · Lu — Le test F1 ne prouve pas la survie.**
@@ -610,6 +610,34 @@ attaques sont `VAR-51` (vies des programmes), `VAR-52` (mémoire), `VAR-53` (mes
 - [x] **SEC-85 · CRITICAL · Exécuté — Un programme ordinaire figeait toute la machine avec un seul appel**, et pouvait recommencer sans fin. Un appel système tourne interruptions coupées et, le plus souvent, seul dans le noyau : pendant qu'il lisait 256 Mio de `/dev/zero`, les quatre cœurs s'arrêtaient 1,8 s. Au-delà de 10 s, ExoPhoenix le prenait pour un blocage. *Corrigé :* les appels qui peuvent durer s'arrêtent toutes les 2 ms entre deux morceaux (`make_room`, `scheduler/core/switch/room.rs`) et laissent entrer les interruptions, les autres cœurs et le programme dont c'est le tour. Attente des autres, avant et après : `/dev/zero` 1 832 et 18 ms ; `/dev/urandom` 1 493 et 25 ms ; `fsync` de 12 Mio 983 et 57 ms ; mémoire rendue, fin d'un programme ou `exec` avec 256 Mio, 175 à 348 et 17 ms ; ouverture d'un fichier de 48 Mio 1 681 et 23 ms. Un programme arrêté au milieu d'une telle lecture finit tout de suite. *Exprès en un seul morceau :* la copie d'un fichier par `mmap`, car le code vérifié doit être celui qui est copié. Attaque : VAR-55.
 - [x] **SEC-86 · MAJOR · Exécuté — Un script qui abîme des fichiers n'attendait pas ExoShield.** Le noyau voit la perte d'un fichier quand il est fermé. Avec `head > fichier`, c'est la fin de `head` qui le ferme : c'est un programme mourant qui devait attendre, et le script passait au fichier suivant. ExoShield le retenait à son tour suivant, parfois après la fin. *Corrigé :* tous les programmes de la même commande attendent. *Trouvé par* `given-for-ever`, qui échouait deux fois sur cinq.
 - [x] **SEC-87 · MINOR · Exécuté — Exo-OS demandait la permission pour rien** : pour un fichier d'une clé USB pourtant nommé dans la commande (`cat /mnt/usb/a.txt`), et pour un script qui crée un dossier dans un dossier qu'il vient de créer. On finit par répondre oui sans lire. *Corrigé :* les noms sont cherchés aussi sur les clés, et `mkdir` a ce que son script peut faire. Un fichier de la clé qui n'est pas nommé se demande toujours : essai ajouté à `usb-sticks`.
+
+### Vitesse, plusieurs cœurs, et un nouveau rangement du disque (28 décembre 2026)
+
+Le même programme tourne sur Exo-OS et sur Linux 6.8, dans le même émulateur (`scripts/qemu/compare_with_linux.py`). Chaque lenteur a été cherchée
+dans le compte exact des instructions, fonction par fonction. Plusieurs étaient des défauts.
+
+**Fichiers et disque**
+
+- [x] **FS-56 · MAJOR · Exécuté — Un disque ne pouvait contenir que 8 190 fichiers et dossiers**, quelle que soit sa taille ; un fichier ne pouvait pas dépasser la mémoire réservée aux fichiers ; changer un octet réécrivait tout le fichier, et la liste de tous les autres. *Corrigé :* nouveau rangement (`fs/exofs/store/`), par blocs de 4 Kio qui ont chacun leur somme de contrôle. Une sauvegarde n'écrit que ce qui a changé, et existe en entier ou pas du tout. **Le format du disque change :** un ancien disque est converti à son premier démarrage, et un noyau plus ancien le refuse ensuite.
+- [x] **FS-57 · MAJOR · Exécuté — `rm -r` oubliait des fichiers d'un grand dossier** (186 sur 400), et un nom pouvait être donné deux fois : la liste changeait d'ordre pendant qu'on la lisait. *Corrigé :* l'ordre ne dépend plus des autres noms.
+- [x] **FS-58 · MAJOR · Exécuté (test unitaire) — Déplacer un fichier d'un dossier à un autre se faisait en deux temps** : une coupure de courant entre les deux pouvait laisser deux noms, ou aucun. *Corrigé :* un seul temps. Le nombre de noms d'un fichier (`st_nlink`) est gardé avec lui, et il est juste.
+- [x] **FS-59 · MAJOR · Exécuté — Lire un fichier échouait (« plus de place ») quand la mémoire des fichiers était pleine de choses pas encore écrites.** *Corrigé :* celui qui écrit attend le disque dès la moitié ; celui qui lit attend aussi, au lieu d'échouer. *Trouvé par* le banc « un fichier plus grand que la mémoire ».
+- [x] **HW-29 · CRITICAL · Lu — Sans mémoire libre, le pilote VirtIO donnait l'adresse 0 au disque**, qui y lisait ou y écrivait sans que rien ne le dise. *Corrigé :* sa mémoire est réservée au démarrage.
+- [x] **HW-30 · MAJOR · Lu — Le numéro de secteur était coupé à 28 ou 32 bits par le pilote IDE** : au-delà de 128 Gio, il aurait écrit ailleurs. *Corrigé :* la demande est refusée.
+
+**Plusieurs cœurs**
+
+- [x] **CPU-25 · MAJOR · Mesuré — L'horloge de chaque cœur prenait le noyau pour elle seule, mille fois par seconde.** *Corrigé :* elle ne le prend que s'il y a quelque chose à y faire. Un cœur sans travail non plus.
+- [x] **CPU-26 · MAJOR · Mesuré — `open`, `stat`, `close`, `fork`, la fin d'un programme et `pwrite` n'avançaient qu'un cœur à la fois.** *Corrigé :* ils partagent le noyau (`syscall/together/`), avec les mêmes contrôles ; s'il faut lire le disque ou poser une question, l'appel recommence seul, sans avoir rien changé. Pendant qu'un cœur attend le disque, les autres travaillent.
+- [x] **CPU-27 · MINOR · Mesuré — Un `fork` parcourait des tables presque vides entrée par entrée**, et préparait 128 Kio de pile page par page. *Corrigé :* huit entrées à la fois, et 16 piles gardées prêtes (remises à zéro avant de servir).
+
+**ExoShield et réseau**
+
+- [x] **SEC-88 · MAJOR · Exécuté — ExoShield analysait le même fichier à chaque fin d'un programme fils** qui l'avait ouvert, même si rien n'y avait été écrit : plus de 60 % du processeur pendant une boucle de `fork`. *Corrigé :* un contenu déjà lu n'est relu que s'il a changé, ou quand le dernier qui pouvait y écrire s'en va.
+- [x] **NET-29 · MINOR · Mesuré — `network_server` regardait toutes ses places à chaque paquet, même vides, et envoyait deux fois de suite pour rien.** *Corrigé,* et les paquets internes passent de 16 à 64 Kio.
+
+**Encore ouvert :** `tools/exofs_mkroot` écrit l'ancien format, converti au premier démarrage (à chaque démarrage pour une image chargée en mémoire). Un flux TCP
+dans la machine est deux fois plus lent que sous Linux. Les vitesses d'un vrai disque ne sont pas mesurées.
 
 ---
 

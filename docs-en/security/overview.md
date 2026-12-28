@@ -8,12 +8,12 @@ Exo-OS implements a defense-in-depth security model combining verified boot, har
 > |---|---|---|---|
 > | **ExoShield v1.0 (kernel)** | `kernel/src/security/exo*.rs` | Ring 0 (boot & runtime) | Hardware invariants (IOMMU, PKS), temporal capabilities, chained P0 ledger, NMI watchdog |
 > | **`exo_shield` server** | `servers/exo_shield/` | Logical Stratum 1 (DPL 3), IPC endpoint `10` | Remembers who is refused things, confines the programs that look for a hole, and tells people |
-> | **ExoPhoenix** | `kernel/src/exophoenix/`, `libs/exo-phoenix-ssr/` | Ring 0 dual-kernel (A/B) | Fault tolerance, SSR v7 handoff, Golden RAM Mirror, physical self-healing, resurrection |
+> | **ExoPhoenix** | `kernel/src/exophoenix/`, `libs/exo-phoenix-ssr/` | Ring 0, one kernel | Fault tolerance, SSR v7 handoff, Golden RAM Mirror, physical self-healing, resurrection |
 
 See also:
 - [File Tokens — A Program Has What It Was Given](./file-tokens.md)
 - [ExoShield — Kernel v1.0 & Server v1](./exoshield.md)
-- [ExoPhoenix — Dual-Kernel Fault Tolerance & Resurrection](./exophoenix.md)
+- [ExoPhoenix — Fault Tolerance & Resurrection](./exophoenix.md)
 
 ---
 
