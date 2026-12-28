@@ -89,6 +89,8 @@ pub fn run_security_helper(args: &[String]) -> ! {
                 "VAR-55" => crate::long_calls::run(),
                 "VAR-56" => crate::at_once::run(),
                 "VAR-57" => crate::backwards::run(),
+                // An hour long: `scripts/qemu/run_versions_check.py`.
+                "VAR-58" => crate::spoiler::run(),
                 "VAR-21" => test_var21_mprotect_keeps_the_rights_of_the_mapping(),
                 other => Err(format!("unknown sec-tier: {other}")),
             };
