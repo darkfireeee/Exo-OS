@@ -33,6 +33,7 @@ pub fn close_all_files(pid: u32, files: &SpinLock<OpenFileTable>) {
         if let Some(close) = CLOSE_HANDLE_HOOK.get() {
             close(pid, taken.handle);
         }
+        crate::scheduler::core::switch::make_room(0);
     }
 }
 

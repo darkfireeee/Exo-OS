@@ -1,8 +1,9 @@
 //! # fs/exofs/syscall/object_fd/table_inner.rs — Open files of all the programs
 //!
 //! The table grows by pages when it needs to. Each place is in one list: the free ones, or those of its file. Opening,
-//! closing and asking who else has a file open never go through the whole table.
+//! closing and asking who else has a file open never go through the whole table, nor through all those who have this file.
 
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -31,6 +32,20 @@ struct Place {
     previous: u32,
 }
 
+/// How many descriptors lead to a file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Users {
+    pub all: u32,
+    pub readers: u32,
+    pub writers: u32,
+}
+
+impl Users {
+    fn of(entry: &ObjectFdEntry) -> Self {
+        Self { all: 1, readers: entry.can_read().into(), writers: entry.can_write().into() }
+    }
+}
+
 const _: () = assert!(size_of::<Place>() * PER_PAGE <= 4096, "a page of the heap");
 const _: () = assert!(MAX_FDS == Kind::OpenFiles.size());
 
@@ -40,6 +55,8 @@ pub struct ObjectFdTableInner {
     /// The first place of each list.
     first: [u32; LISTS + 1],
     open_count: u32,
+    /// Each file that is open. One that thousands of descriptors lead to is asked about each time that one of them closes.
+    users: BTreeMap<BlobId, Users>,
 }
 
 fn list_of(blob: &BlobId) -> usize {
@@ -52,7 +69,7 @@ fn index_of(fd: u32) -> Option<usize> {
 
 impl ObjectFdTableInner {
     pub const fn new() -> Self {
-        Self { pages: [const { Vec::new() }; PAGES], page_count: 0, first: [NONE; LISTS + 1], open_count: 0 }
+        Self { pages: [const { Vec::new() }; PAGES], page_count: 0, first: [NONE; LISTS + 1], open_count: 0, users: BTreeMap::new() }
     }
 
     fn place(&self, index: usize) -> &Place {
@@ -113,10 +130,20 @@ impl ObjectFdTableInner {
         (self.place_mut(index).entry, self.place_mut(index).charge) = (entry, Some(charge));
         self.put_in(list_of(&entry.blob_id), index);
         self.open_count += 1;
+        let (users, more) = (self.users.entry(entry.blob_id).or_default(), Users::of(&entry));
+        *users = Users { all: users.all + more.all, readers: users.readers + more.readers, writers: users.writers + more.writers };
     }
 
     fn empty(&mut self, index: usize) {
-        self.take_from(list_of(&self.place(index).entry.blob_id), index);
+        let gone = self.place(index).entry;
+        self.take_from(list_of(&gone.blob_id), index);
+        let less = Users::of(&gone);
+        if let Some(users) = self.users.get_mut(&gone.blob_id) {
+            *users = Users { all: users.all.saturating_sub(less.all), readers: users.readers.saturating_sub(less.readers), writers: users.writers.saturating_sub(less.writers) };
+            if users.all == 0 {
+                self.users.remove(&gone.blob_id);
+            }
+        }
         (self.place_mut(index).entry, self.place_mut(index).charge) = (ObjectFdEntry::empty(), None);
         self.put_in(FREE, index);
         self.open_count -= 1;
@@ -128,7 +155,12 @@ impl ObjectFdTableInner {
         core::iter::successors(some(self.first[list_of(blob)]), move |&index| some(self.place(index).next)).filter(move |&index| self.place(index).entry.blob_id == *blob)
     }
 
+    pub fn users_of(&self, blob: &BlobId) -> Users {
+        self.users.get(blob).copied().unwrap_or_default()
+    }
+
     /// The descriptors that lead to a file.
+    #[cfg(test)]
     pub fn of<'a>(&'a self, blob: &'a BlobId) -> impl Iterator<Item = &'a ObjectFdEntry> + 'a {
         self.places_of(blob).map(|index| &self.place(index).entry)
     }
@@ -230,7 +262,8 @@ impl ObjectFdTableInner {
             return false;
         }
         if let Ok(gone) = entry {
-            if gone.is_flocked && !self.of(&gone.blob_id).any(|other| other.description == gone.description) {
+            // It was the only descriptor of its open file.
+            if gone.is_flocked && gone.ref_count <= 1 {
                 FLOCK_TABLE.release_holder(lock_object(&gone.blob_id), gone.description);
             }
         }
@@ -284,6 +317,16 @@ impl ObjectFdTableInner {
                 seen[index as usize] += 1;
                 (previous, index) = (index, place.next);
             }
+        }
+        let mut users: BTreeMap<BlobId, Users> = BTreeMap::new();
+        for entry in self.all() {
+            let of_this = users.entry(entry.blob_id).or_default();
+            of_this.all += 1;
+            of_this.readers += u32::from(entry.can_read());
+            of_this.writers += u32::from(entry.can_write());
+        }
+        if users != self.users {
+            return false;
         }
         let shares = |entry: &ObjectFdEntry| self.all().filter(|other| other.shared_fd == entry.fd).count() as u32;
         seen.iter().all(|&times| times == 1) && self.all().count() == self.open_count as usize && self.all().all(|entry| !entry.is_canonical() || entry.ref_count == shares(entry))

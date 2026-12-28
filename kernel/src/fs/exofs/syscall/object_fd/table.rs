@@ -8,7 +8,7 @@ use core::sync::atomic::AtomicU64;
 
 use super::entry::{current_owner_pid, owner_matches, ObjectFdEntry};
 use super::flags as open_flags;
-use super::table_inner::ObjectFdTableInner;
+use super::table_inner::{ObjectFdTableInner, Users};
 use crate::fs::exofs::core::types::BlobId;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use crate::security::shares::Asker;
@@ -307,23 +307,23 @@ impl ObjectFdTable {
     }
 
     pub fn open_count_for(&self, id: &BlobId) -> usize {
-        self.count(id, |_| true)
+        self.users_of(id).all as usize
     }
 
     pub fn is_open_to_write(&self, id: &BlobId) -> bool {
-        self.count(id, ObjectFdEntry::can_write) != 0
+        self.users_of(id).writers != 0
     }
 
     pub fn readable_count_for(&self, id: &BlobId) -> usize {
-        self.count(id, ObjectFdEntry::can_read)
+        self.users_of(id).readers as usize
     }
 
-    fn count(&self, id: &BlobId, is_counted: impl Fn(&ObjectFdEntry) -> bool) -> usize {
+    fn users_of(&self, id: &BlobId) -> Users {
         self.acquire();
         // SAFETY: nothing else uses the table until `release`.
-        let count = unsafe { &*self.inner.get() }.of(id).filter(|entry| is_counted(entry)).count();
+        let users = unsafe { &*self.inner.get() }.users_of(id);
         self.release();
-        count
+        users
     }
 
     #[cfg(test)]
