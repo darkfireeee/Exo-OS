@@ -58,6 +58,24 @@ pub fn is_waiting_for_a_device(cpu: u32) -> bool {
     WAITS_FOR_A_DEVICE[cpu as usize].load(Ordering::Relaxed)
 }
 
+/// Signs that each processor has given by [`still_working`].
+static SIGNS: [AtomicU64; percpu::MAX_CPUS] = [const { AtomicU64::new(0) }; percpu::MAX_CPUS];
+
+/// To be said now and then by work that takes long with its interrupts off, and that has an end. Without it, how long is too long
+/// would depend on the speed of the machine.
+pub fn still_working() {
+    let me = percpu::current_cpu_id();
+    SIGNS[me as usize].fetch_add(1, Ordering::Relaxed);
+    if kernel_lock::owner() == Some(me) {
+        kernel_lock::sign_of_life();
+    }
+}
+
+/// Changes at each sign of this processor.
+pub fn signs(cpu: usize) -> u64 {
+    SIGNS[cpu].load(Ordering::Relaxed)
+}
+
 /// What was given up may have been waiting.
 pub fn no_longer_waiting() {
     WAITS_FOR_A_DEVICE[percpu::current_cpu_id() as usize].store(false, Ordering::Relaxed);

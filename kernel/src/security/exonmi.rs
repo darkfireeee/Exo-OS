@@ -64,7 +64,7 @@ fn strikes(seen: &Seen, ticks: u64) -> u64 {
 pub fn handle_nmi(frame: &mut ExceptionFrame) -> bool {
     let Some(me) = percpu::try_current_cpu_id().filter(|_| IS_ON.load(Ordering::Acquire)) else { return false };
     let seen = &SEEN[me as usize];
-    let strikes = strikes(seen, per_cpu::ticks(me as usize));
+    let strikes = strikes(seen, per_cpu::ticks(me as usize).wrapping_add(stall_watch::signs(me as usize)));
     if strikes <= 1 {
         seen.stay.store(kernel_lock::stay(), Ordering::Relaxed);
     }

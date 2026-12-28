@@ -20,7 +20,7 @@ mod tests;
 pub use freeze::{FREEZE_TIMEOUT_MS, count_acked_peer_cores};
 #[cfg(feature = "phoenix-fault-injection")]
 pub(crate) use keys::{WakeError, find_crypto_server_runtime_pid, renew_keys};
-pub use switch::{force_phoenix_switch_cycle, force_phoenix_switch_cycle_with_mode};
+pub use switch::{end_what_was_cut, force_phoenix_switch_cycle, force_phoenix_switch_cycle_with_mode};
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 

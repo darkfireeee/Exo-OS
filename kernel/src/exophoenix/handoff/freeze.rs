@@ -18,9 +18,6 @@ pub const FREEZE_TIMEOUT_MS: u64 = 100;
 #[cfg(not(test))]
 const TLB_SHOOTDOWN_TIMEOUT_MS: u64 = 10;
 
-const ICR_DM_INIT_X2APIC: u64 = 0b101 << 8;
-const ICR_TRIGGER_LEVEL: u64 = 1 << 15;
-const ICR_LEVEL_ASSERT: u64 = 1 << 14;
 
 pub(super) fn reset_freeze_acks_for_targets(self_slot: Option<usize>) {
     let mut seen_slots = [0u64; 4];
@@ -78,6 +75,7 @@ pub(super) fn send_freeze_ipi_broadcast_except_self() {
 pub(super) fn wait_freeze_ack_and_drain_timeout_corr33(self_slot: Option<usize>) -> bool {
     let start_tsc = tsc::read_tsc();
     let timeout_cycles = tsc::tsc_ms_to_cycles(FREEZE_TIMEOUT_MS).max(1);
+    let mut is_asked_again = false;
 
     loop {
         let acks_ok = all_freeze_acks_observed(self_slot);
@@ -87,7 +85,12 @@ pub(super) fn wait_freeze_ack_and_drain_timeout_corr33(self_slot: Option<usize>)
             return true;
         }
 
-        if tsc::read_tsc().wrapping_sub(start_tsc) >= timeout_cycles {
+        let waited = tsc::read_tsc().wrapping_sub(start_tsc);
+        if waited >= timeout_cycles / 2 && !is_asked_again {
+            is_asked_again = true;
+            ask_those_who_do_not_hear(self_slot);
+        }
+        if waited >= timeout_cycles {
             // Mark every non-responding AP slot `FREEZE_ACK_DEAD` (`CORR-33`).
             let mut seen = [0u64; 4];
             for_each_mapped_apic_slot(|_, slot| {
@@ -135,26 +138,14 @@ pub fn count_acked_peer_cores() -> u32 {
     count
 }
 
-fn send_init_ipi_to_apic(apic_id: u8) {
-    if apic::is_x2apic() {
-        let icr =
-            ((apic_id as u64) << 32) | ICR_LEVEL_ASSERT | ICR_TRIGGER_LEVEL | ICR_DM_INIT_X2APIC;
-        x2apic::x2apic_write_icr(icr);
-    } else {
-        ipi::send_init_ipi(apic_id);
-    }
-}
-
-pub(super) fn send_init_ipi_to_resistant_cores(self_slot: Option<usize>) {
+/// Asks again those that have not answered, with the interrupt that nothing holds back. One that is only slow, or that has its
+/// interrupts off for some time, must not be started again: nobody would tell it what to do, and it would be lost for ever.
+fn ask_those_who_do_not_hear(self_slot: Option<usize>) {
     for_each_mapped_apic_slot(|apic_id, slot| {
-        if Some(slot) == self_slot {
-            return;
-        }
-        // SAFETY: offset bounded by stage0 slot map.
-        let ack =
-            unsafe { ssr::ssr_atomic_u32(ssr::freeze_ack_offset(slot)).load(Ordering::Acquire) };
-        if ack != ssr::FREEZE_ACK_DONE && ack != ssr::TLB_ACK_DONE {
-            send_init_ipi_to_apic(apic_id);
+        // SAFETY: a word of the SSR window.
+        let has_answered = || unsafe { ssr::ssr_atomic_u32(ssr::freeze_ack_offset(slot)).load(Ordering::Acquire) } != 0;
+        if Some(slot) != self_slot && !has_answered() {
+            ipi::send_ipi_nmi(u32::from(apic_id));
         }
     });
 }

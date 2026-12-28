@@ -22,7 +22,8 @@ use spin::Mutex;
 
 use crate::exophoenix::{forge, vote};
 use crate::fs::exofs::syscall::blob_load;
-use crate::security::crypto::blake3::blake3_hash;
+use crate::exophoenix::stall_watch;
+use crate::security::crypto::blake3::{blake3_hash, Blake3Hasher};
 
 /// Maximum memory budget for the Golden RAM Mirror (Strates 0 & 1 only): 8 MiB.
 pub const GOLDEN_MIRROR_MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -248,7 +249,7 @@ pub fn init_golden_mirror() {
                 let mut copy = Vec::new();
                 if copy.try_reserve_exact(text_len).is_ok() {
                     copy.extend_from_slice(live_text);
-                    guard.kernel_a_text_hash = blake3_hash(&copy);
+                    guard.kernel_a_text_hash = long_hash(&copy);
                     total = total.saturating_add(copy.len());
                     guard.kernel_a_text_mirror = copy;
                 }
@@ -262,7 +263,7 @@ pub fn init_golden_mirror() {
                 let mut copy = Vec::new();
                 if copy.try_reserve_exact(rodata_len).is_ok() {
                     copy.extend_from_slice(live_rodata);
-                    guard.kernel_a_rodata_hash = blake3_hash(&copy);
+                    guard.kernel_a_rodata_hash = long_hash(&copy);
                     total = total.saturating_add(copy.len());
                     guard.kernel_a_rodata_mirror = copy;
                 }
@@ -306,7 +307,7 @@ pub fn init_golden_mirror() {
         let Some(elf_bytes) = fetch_strate1_elf_bytes(path) else {
             continue;
         };
-        let digest = blake3_hash(&elf_bytes);
+        let digest = long_hash(&elf_bytes);
         let mut guard = GOLDEN_MIRROR.lock();
         if guard.strate1_entries.iter().any(|e| e.path == path) {
             continue;
@@ -364,6 +365,20 @@ pub fn verify_strate0_and_strate1_mirror() -> Result<MirrorVerifyReport, &'stati
     verify_mirror_locked(&guard)
 }
 
+/// The hash of a whole section or program: some megabytes, with the interrupts off during a switch.
+fn long_hash(bytes: &[u8]) -> [u8; 32] {
+    /// A few milliseconds, even in an emulator.
+    const PIECE: usize = 64 << 10;
+    let mut hasher = Blake3Hasher::new();
+    for piece in bytes.chunks(PIECE) {
+        hasher.update(piece);
+        stall_watch::still_working();
+    }
+    let mut hash = [0; 32];
+    hasher.finalize(&mut hash);
+    hash
+}
+
 fn verify_mirror_locked(guard: &GoldenMirrorState) -> Result<MirrorVerifyReport, &'static str> {
     let mut verified_bytes = 0usize;
     let mut strate1_verified = 0u32;
@@ -373,7 +388,7 @@ fn verify_mirror_locked(guard: &GoldenMirrorState) -> Result<MirrorVerifyReport,
     if guard.kernel_a_text_mirror.is_empty() {
         return Err("golden_mirror_text_empty");
     }
-    if blake3_hash(&guard.kernel_a_text_mirror) == guard.kernel_a_text_hash {
+    if long_hash(&guard.kernel_a_text_mirror) == guard.kernel_a_text_hash {
         verified_bytes = verified_bytes.saturating_add(guard.kernel_a_text_mirror.len());
     } else if forge::kernel_a_image_provisioned() && forge::verify_seeded_kernel_a_image().is_ok() {
         cold_fallback = true;
@@ -384,7 +399,7 @@ fn verify_mirror_locked(guard: &GoldenMirrorState) -> Result<MirrorVerifyReport,
 
     // 2. Verify full RO Kernel A `.rodata` mirror in RAM.
     if !guard.kernel_a_rodata_mirror.is_empty() {
-        if blake3_hash(&guard.kernel_a_rodata_mirror) == guard.kernel_a_rodata_hash {
+        if long_hash(&guard.kernel_a_rodata_mirror) == guard.kernel_a_rodata_hash {
             verified_bytes = verified_bytes.saturating_add(guard.kernel_a_rodata_mirror.len());
         } else {
             return Err("golden_mirror_kernel_a_rodata_ro_corrupted");
@@ -393,7 +408,7 @@ fn verify_mirror_locked(guard: &GoldenMirrorState) -> Result<MirrorVerifyReport,
 
     // 3. Verify all mirrored Strate 1 `#![no_std]` full ELF binaries in RAM (zero disk I/O).
     for entry in &guard.strate1_entries {
-        if blake3_hash(&entry.bytes) == entry.expected_blake3 {
+        if long_hash(&entry.bytes) == entry.expected_blake3 {
             verified_bytes = verified_bytes.saturating_add(entry.bytes.len());
             strate1_verified = strate1_verified.saturating_add(1);
         } else {
@@ -432,6 +447,9 @@ unsafe fn heal_section_bytes(dst: *mut u8, mirror: &[u8]) -> (usize, u32) {
 
     with_cr0_wp_disabled(|| {
         for (i, &clean_byte) in mirror.iter().enumerate() {
+            if i % (64 << 10) == 0 {
+                stall_watch::still_working();
+            }
             let live_byte = core::ptr::read_volatile(dst.add(i));
             if live_byte != clean_byte {
                 core::ptr::write_volatile(dst.add(i), clean_byte);
@@ -464,12 +482,12 @@ unsafe fn heal_section(
         return Err("kernel_section_len_mismatch");
     }
     // SAFETY: guaranteed by the caller; the borrow ends before the section is rewritten.
-    let live_hash = || blake3_hash(unsafe { core::slice::from_raw_parts(ptr as *const u8, len) });
+    let live_hash = || long_hash(unsafe { core::slice::from_raw_parts(ptr as *const u8, len) });
     if live_hash() == *expected {
         return Ok(None);
     }
     // A damaged reference would overwrite sound code: refuse before writing anything.
-    if blake3_hash(mirror) != *expected {
+    if long_hash(mirror) != *expected {
         return Err("golden_mirror_section_corrupted");
     }
     // SAFETY: CPL0 restoration from the read-only mirror under CR0.WP=0 + cli.

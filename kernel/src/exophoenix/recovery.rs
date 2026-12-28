@@ -27,7 +27,7 @@
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use super::{stall_watch, vote};
+use super::{handoff, stall_watch, vote};
 use super::task_kill::{self, HaltReason};
 use crate::arch::x86_64::exceptions::cpu_faults::df_debug_field;
 use crate::arch::x86_64::exceptions::{exception_return_to_user, ExceptionFrame};
@@ -135,6 +135,8 @@ enum Step {
     Change,
     Interrupts,
     Door,
+    /// Processors that a switch of ExoPhoenix has stopped.
+    Switch,
     Addresses,
     Sleep,
     Queues,
@@ -337,6 +339,8 @@ impl Fault {
 pub unsafe fn give_up(fault: Fault, landing: Option<&'static mut Landing>) -> HaltReason {
     // Before anything else, that may need them. This function never returns to one that has the former guard.
     crate::security::stack_protector::mend();
+    // Another watch may be about to find this processor stuck as well, in what comes next.
+    stall_watch::still_working();
     if is_hopeless(&fault, tsc::read_tsc()) {
         return HaltReason::Hopeless;
     }
@@ -418,6 +422,7 @@ pub unsafe fn give_up(fault: Fault, landing: Option<&'static mut Landing>) -> Ha
     if !goes_on_inside {
         kernel_lock::be_alone();
         kernel_lock::kernel_lock_enter();
+        at_work.run(Step::Switch, || handoff::end_what_was_cut(core::ptr::from_ref(&*thread) as u64));
         // Pages that were being taken away may still be known by some processors: whoever comes next at these addresses would find
         // what was there before.
         // SAFETY: alone in the kernel. Forgetting addresses is always allowed.

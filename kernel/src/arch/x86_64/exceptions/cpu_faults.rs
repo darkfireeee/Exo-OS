@@ -46,9 +46,11 @@ pub unsafe extern "C" fn do_nmi(frame: *mut ExceptionFrame) {
     crate::exophoenix::spare::handle_nmi();
     let _scope = crate::arch::x86_64::smp::percpu::InterruptScope::enter();
 
+    let has_stopped = crate::exophoenix::interrupts::answer_by_nmi();
     if crate::exophoenix::resurrection::handle_nmi(frame)
         || crate::exophoenix::stall_watch::handle_nmi(frame)
         || crate::security::exonmi::handle_nmi(frame)
+        || has_stopped
     {
         return;
     }

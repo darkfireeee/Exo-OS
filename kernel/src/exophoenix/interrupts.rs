@@ -86,6 +86,49 @@ pub fn answer_pending_freeze() {
     }
 }
 
+/// Until the switch is over, or this processor was given up for dead, or for as long as a switch may last.
+fn wait_for_the_end(slot_opt: Option<usize>) {
+    let deadline = tsc::read_tsc().wrapping_add(tsc::tsc_ms_to_cycles(AP_WAKE_SAFETY_TIMEOUT_MS));
+    loop {
+        let handoff = unsafe { ssr::ssr_atomic(ssr::SSR_HANDOFF_FLAG).load(Ordering::Acquire) };
+        if handoff == ssr::HANDOFF_B_ACTIVE || handoff == ssr::HANDOFF_NORMAL {
+            break;
+        }
+        if let Some(slot) = slot_opt {
+            let slot_state = unsafe {
+                ssr::ssr_atomic_u32(ssr::freeze_ack_offset(slot)).load(Ordering::Acquire)
+            };
+            if slot_state == ssr::FREEZE_ACK_DEAD {
+                break;
+            }
+        }
+        if tsc::read_tsc().wrapping_sub(deadline) < (u64::MAX / 2) {
+            break;
+        }
+
+        crate::arch::x86_64::cpu_pause();
+    }
+}
+
+/// For an NMI: a switch asks everybody to stop, and this processor did not hear it, with its interrupts off. It stops here, in the
+/// middle of whatever it does, and goes on afterwards as if nothing had happened. False if this is not what the NMI is about.
+pub fn answer_by_nmi() -> bool {
+    // SAFETY: a word of the SSR window, only read.
+    let is_asked = unsafe { ssr::ssr_atomic(ssr::SSR_HANDOFF_FLAG).load(Ordering::Acquire) } == ssr::HANDOFF_FREEZE_REQ;
+    let Some(slot) = current_slot().filter(|_| is_asked) else { return false };
+    #[cfg(feature = "phoenix-fault-injection")]
+    if super::fault_inject::is_a_processor_stalled() {
+        return false;
+    }
+    // SAFETY: the answer of this processor.
+    let answer = unsafe { ssr::ssr_atomic_u32(ssr::freeze_ack_offset(slot)) };
+    if answer.compare_exchange(0, ssr::FREEZE_ACK_DONE, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return false;
+    }
+    wait_for_the_end(Some(slot));
+    true
+}
+
 /// ExoPhoenix Freeze IPI (`VEC_EXOPHOENIX_FREEZE = 0xF0`).
 ///
 /// - CLI (maskable IRQs off; NMI remains possible by x86 design)
@@ -130,27 +173,7 @@ pub unsafe fn handle_freeze_ipi() {
         }
     }
 
-    let deadline = tsc::read_tsc().wrapping_add(tsc::tsc_ms_to_cycles(AP_WAKE_SAFETY_TIMEOUT_MS));
-    loop {
-        let handoff = unsafe { ssr::ssr_atomic(ssr::SSR_HANDOFF_FLAG).load(Ordering::Acquire) };
-        if handoff == ssr::HANDOFF_B_ACTIVE || handoff == ssr::HANDOFF_NORMAL {
-            break;
-        }
-        if let Some(slot) = slot_opt {
-            let slot_state = unsafe {
-                ssr::ssr_atomic_u32(ssr::freeze_ack_offset(slot)).load(Ordering::Acquire)
-            };
-            if slot_state == ssr::FREEZE_ACK_DEAD {
-                break;
-            }
-        }
-        if tsc::read_tsc().wrapping_sub(deadline) < (u64::MAX / 2) {
-            break;
-        }
-
-        crate::arch::x86_64::cpu_pause();
-    }
-
+    wait_for_the_end(slot_opt);
     apic_ack();
 }
 
