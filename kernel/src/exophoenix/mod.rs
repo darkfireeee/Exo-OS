@@ -14,6 +14,7 @@ pub mod handoff;
 pub mod interrupts;
 pub mod recovery;
 pub mod resurrection;
+pub mod spare;
 pub mod ssr;
 pub mod stage0;
 pub mod stall_watch;

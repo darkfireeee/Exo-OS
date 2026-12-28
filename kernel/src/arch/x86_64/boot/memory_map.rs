@@ -471,6 +471,9 @@ struct ExoBootInfo {
     disk_key: [u8; 32],        // offset 6472
 }
 
+/// Bytes of what exo-boot tells.
+pub const EXOBOOT_INFO_SIZE: usize = core::mem::size_of::<ExoBootInfo>();
+
 /// The random numbers that exo-boot has collected, for the place of the kernel.
 ///
 /// # Safety
@@ -489,6 +492,9 @@ pub unsafe fn take_exoboot_random(boot_info_phys: u64) {
     // SAFETY: caller's contract.
     let entropy = unsafe { &mut (*(boot_info_phys as *mut ExoBootInfo)).entropy };
     crate::security::crypto::rng_mix(entropy);
+    let mut next = [0; 64];
+    crate::security::crypto::rng_fill(&mut next);
+    crate::exophoenix::spare::renew_random(&next, core::mem::offset_of!(ExoBootInfo, entropy));
     // SAFETY: a valid reference.
     unsafe { core::ptr::write_volatile(entropy, [0; 64]) };
 }

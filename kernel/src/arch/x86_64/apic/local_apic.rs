@@ -449,6 +449,22 @@ fn write_icr(dest_apic_id: u8, low: u32) {
     lapic_write(LAPIC_ICR_LOW, low);
 }
 
+/// Puts the controller of this processor back to what a kernel that starts expects: nothing is in service, and nothing comes.
+pub fn reset() {
+    super::end_all_in_service();
+    if !super::is_x2apic() {
+        // Not more than that: on some processors, only a reset turns on one that was off.
+        lapic_write(LAPIC_SIVR, lapic_read(LAPIC_SIVR) & !(1 << 8));
+        return;
+    }
+    // SAFETY: Ring 0. The way from this mode to the first one goes through off, and every processor that has it can do so.
+    unsafe {
+        let base = msr::read_msr(MSR_IA32_APICBASE) & !APICBASE_EXTD & !APICBASE_ENABLE;
+        msr::write_msr(MSR_IA32_APICBASE, base);
+        msr::write_msr(MSR_IA32_APICBASE, base | APICBASE_ENABLE);
+    }
+}
+
 /// Sends an IPI to a specific APIC ID
 pub fn send_ipi(dest_apic_id: u8, vector: u8, delivery_mode: u32) {
     write_icr(dest_apic_id, ICR_LEVEL_ASSERT | delivery_mode | (vector as u32));

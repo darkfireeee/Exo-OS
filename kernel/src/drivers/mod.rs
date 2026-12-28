@@ -29,7 +29,7 @@ pub use dma::{
 };
 pub use pci_cfg::{
     is_pci_network_bdf, open_registers, reserve_for_kernel, set_interrupt_line_for_pid, set_kernel_device_active,
-    silence_all_cards, PciBarInfo, PciDeviceInfo,
+    silence_all_cards, stop_all_cards, PciBarInfo, PciDeviceInfo,
 };
 pub use pci_topology::PciError as TopoError;
 

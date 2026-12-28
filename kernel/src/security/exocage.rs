@@ -507,6 +507,14 @@ pub unsafe fn exocage_global_enable() -> Result<(), ExoCageError> {
 // Public accessors
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Ends the control of returns and jumps in the kernel, on this processor: another kernel is about to take its place.
+pub fn turn_off_here() {
+    if is_cet_global_enabled() {
+        // SAFETY: the register exists, since it was written at the start.
+        unsafe { msr::write_msr(MSR_IA32_S_CET, 0) };
+    }
+}
+
 /// Returns true if CET Shadow Stack is globally enabled.
 #[inline(always)]
 pub fn is_cet_global_enabled() -> bool {

@@ -31,12 +31,14 @@ impl HaltReason {
     }
 }
 
-/// Says why the machine stops, after a fault that nothing could make up for.
+/// Says why this kernel stops, after a fault that nothing could make up for. Its copy takes its place; this only returns if there
+/// is none.
 pub fn report_halt(cause: &str, rip: u64, reason: HaltReason) {
     report(cause, rip);
     debug_write("arrêt, ".as_bytes());
     debug_write(reason.describe().as_bytes());
     debug_write(b"\n");
+    super::spare::take_over();
 }
 
 /// Task running on this CPU, `None` before the scheduler publishes one.

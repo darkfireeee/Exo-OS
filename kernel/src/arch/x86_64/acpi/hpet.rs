@@ -97,6 +97,13 @@ pub fn send_regularly(period_ms: u64, is_free: impl Fn(u32) -> bool) -> Option<u
     Some(line)
 }
 
+/// Ends what [`send_regularly`] has started.
+pub fn stop_interrupts() {
+    if hpet_available() {
+        hpet_write(TIMER, hpet_read(TIMER) & !INTERRUPTS);
+    }
+}
+
 // ── Initialization ───────────────────────────────────────────────────────────
 
 /// Initializes the HPET from the ACPI table

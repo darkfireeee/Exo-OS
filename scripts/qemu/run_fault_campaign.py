@@ -45,6 +45,8 @@ KERNEL = 0xFFFF_8000_0000_0000
 SEEN = re.compile(r"Faute Ring 0|KERNEL PANIC|\[ExoPhoenix\]|triple|BUG:|Oops|general protection|Kernel panic|WARNING:|invalid opcode|soft lockup|rcu_|Bad page|"
                   r"unable to handle|double fault|scheduling while atomic|segfault at|EXT4-fs error")
 DEAD = re.compile(r"Faute Ring 0[^\n]*arrêt|Kernel panic - not syncing|système arrêté|System halted")
+# What Exo-OS says before its spare kernel starts.
+REPLACED = "noyau remplacé par sa copie intacte"
 
 
 class Gdb:
@@ -249,12 +251,21 @@ def numbers(text: str) -> list[int]:
 def judge(system: System) -> dict:
     """Waits for what the programs say, and sums it up."""
     args = system.args
-    end, asked = time.time() + args.wait, False
+    end, asked, is_replaced = time.time() + args.wait, False, False
     while time.time() < end:
         text = system.text()
-        looks = system.looks()
-        if len(looks) >= 3 or DEAD.search(text):
+        # Another kernel has taken the place of this one: what counts is what comes after it.
+        if not is_replaced and (after := text.rfind(REPLACED)) >= 0:
+            is_replaced, asked, end = True, False, time.time() + args.wait
+        text = text[after:] if is_replaced else text
+        looks = list(LINE.finditer(text))
+        if len(looks) >= (1 if is_replaced else 3):
             break
+        if DEAD.search(text):
+            # The line that says what comes next may not be there yet.
+            time.sleep(1)
+            if is_replaced or REPLACED not in system.text():
+                break
         status = system.monitor("info status")
         if "running" not in status:
             break
@@ -265,8 +276,16 @@ def judge(system: System) -> dict:
                 system.type("/bin/witness look /root\n")
                 time.sleep(1)
         time.sleep(0.05)
-    text, looks = system.text(), system.looks()
+    text = system.text()
     result = {"seen": bool(SEEN.search(text)), "log": text[-3000:]}
+    if is_replaced:
+        text = text[text.rfind(REPLACED):]
+    looks = list(LINE.finditer(text))
+    if is_replaced and looks and not DEAD.search(text):
+        # The programs are gone. The files are there, and new programs run.
+        back = re.search(r"en marche (\d+) ms", text)
+        result |= {"line": looks[-1][0], "back": int(back[1]) if back else None}
+        return result | {"end": "kernel replaced" if looks[-1][7] == looks[-1][8] == looks[-1][9] == "0" else "machine damaged"}
     # The first one may have been in the middle of its work.
     if len(looks) < 2 or DEAD.search(text):
         return result | {"end": "machine lost"}
@@ -318,7 +337,7 @@ def campaign(args, number: int, count: int, work: Path, program: Path, disk: Pat
         system.close()
 
 
-ENDS = ("no effect", "nobody lost", "one program lost", "machine damaged", "something wrong", "machine lost")
+ENDS = ("no effect", "nobody lost", "one program lost", "kernel replaced", "machine damaged", "something wrong", "machine lost")
 
 
 def report(results: list[dict]) -> str:

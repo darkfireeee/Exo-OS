@@ -397,6 +397,7 @@ pub fn kernel_panic_exception(msg: &str, frame: &mut ExceptionFrame) {
     );
     crate::arch::x86_64::terminal::debug_write(b"\n");
 
+    crate::exophoenix::spare::take_over();
     // Broadcast panic IPI to all APs to stop them.
     // SAFETY: unrecoverable situation; broadcast_ipi_panic() does not allocate.
     crate::arch::x86_64::apic::ipi::broadcast_ipi_panic();
