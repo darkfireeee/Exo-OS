@@ -294,7 +294,7 @@ mod tests {
         let _guard = started();
         let file = blob(7000);
         written(b"/home/a", &file, 70);
-        let second = OBJECT_TABLE.open(file, O_RDWR, 0, 0, 0).expect("open");
+        let second = OBJECT_TABLE.open(file, O_RDWR, 0, 0).expect("open");
         assert_eq!(may_start(b"/home/a", &file, 70), Known::BeingWritten);
         closed(&file);
         let early = next().expect("the first one has left");
@@ -307,7 +307,7 @@ mod tests {
         assert_eq!(may_start(b"/home/a", &file, 70), Known::Clean);
         // What is found is found, whoever still writes.
         written(b"/home/a", &file, 70);
-        let third = OBJECT_TABLE.open(file, O_RDWR, 0, 0, 0).expect("open");
+        let third = OBJECT_TABLE.open(file, O_RDWR, 0, 0).expect("open");
         closed(&file);
         let bad = next().expect("again");
         assert!(judged(bad.number, true) && rights::is_in_quarantine(&file) && !is_clean(&file));
@@ -323,9 +323,9 @@ mod tests {
         let file = blob(7002);
         BLOB_CACHE.insert_dirty(file, b"first".to_vec()).expect("insert");
         written(b"/home/a", &file, 70);
-        let parent = OBJECT_TABLE.open(file, O_RDWR, 0, 0, 0).expect("open");
+        let parent = OBJECT_TABLE.open(file, O_RDWR, 0, 0).expect("open");
         let child_ends = || {
-            let child = OBJECT_TABLE.open(file, O_RDWR, 0, 0, 0).expect("open");
+            let child = OBJECT_TABLE.open(file, O_RDWR, 0, 0).expect("open");
             assert!(OBJECT_TABLE.close(child));
             closed(&file);
             next()

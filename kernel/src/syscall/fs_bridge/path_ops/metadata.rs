@@ -536,7 +536,7 @@ pub fn fs_memfd_create(_name: &[u8], flags: u32, pid: u32) -> Result<i64, FsBrid
         return Err(err);
     }
     let handle = OBJECT_TABLE
-        .open(blob_id, open_flags::O_RDWR, 0, 0, 0)
+        .open(blob_id, open_flags::O_RDWR, 0, 0)
         .map_err(exofs_to_bridge_error)?;
 
     let fd_flags = open_flags::O_RDWR

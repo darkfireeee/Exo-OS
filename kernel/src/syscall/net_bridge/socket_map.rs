@@ -124,7 +124,7 @@ pub(super) fn install_net_socket_fd(
         return Err(ENOMEM);
     }
     let obj_flags = open_flags::O_RDWR | (open_flags_raw & fs_bridge::O_NONBLOCK);
-    let obj_fd = match OBJECT_TABLE.open(blob_id, obj_flags, 0, 0, owner_pid as u64) {
+    let obj_fd = match OBJECT_TABLE.open(blob_id, obj_flags, 0, owner_pid as u64) {
         Ok(fd) => fd,
         Err(_) => {
             let _ = dispatch_for(owner_pid, NET_OP_CLOSE, net_handle, 0, 0, 0, 0);

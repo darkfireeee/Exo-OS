@@ -248,7 +248,7 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
 
     let size = blob_len(&blob_id).map_err(exofs_to_bridge_error)? as u64;
     let fd = OBJECT_TABLE
-        .open(blob_id, fd_flags, size, 0, pid as u64)
+        .open(blob_id, fd_flags, size, pid as u64)
         .map_err(exofs_to_bridge_error)?;
     if is_dir {
         OBJECT_TABLE.set_folder(fd).map_err(exofs_to_bridge_error)?;

@@ -164,9 +164,9 @@ pub fn fs_socketpair(
 fn open_socketpair(a_blob: BlobId, b_blob: BlobId, ty: i32, sv_ptr: u64, pid: u32) -> Result<i64, FsBridgeError> {
     let obj_flags = open_flags::O_RDWR | ((ty as u32) & O_NONBLOCK);
     let a_fd = OBJECT_TABLE
-        .open(a_blob, obj_flags, 0, 0, pid as u64)
+        .open(a_blob, obj_flags, 0, pid as u64)
         .map_err(exofs_to_bridge_error)?;
-    let b_fd = match OBJECT_TABLE.open(b_blob, obj_flags, 0, 0, pid as u64) {
+    let b_fd = match OBJECT_TABLE.open(b_blob, obj_flags, 0, pid as u64) {
         Ok(fd) => fd,
         Err(err) => {
             let _ = OBJECT_TABLE.close(a_fd);
@@ -220,7 +220,7 @@ pub fn fs_unix_socket(domain: i32, ty: i32, protocol: i32, pid: u32) -> Result<i
 fn open_unix_socket(blob_id: BlobId, ty: i32, pid: u32) -> Result<i64, FsBridgeError> {
     let obj_flags = open_flags::O_RDWR | ((ty as u32) & O_NONBLOCK);
     let obj_fd = OBJECT_TABLE
-        .open(blob_id, obj_flags, 0, 0, pid as u64)
+        .open(blob_id, obj_flags, 0, pid as u64)
         .map_err(exofs_to_bridge_error)?;
     if process_has_fd_table(pid) {
         let fd_flags = fd_table_flags(ty as u32, open_flags::O_RDWR);
@@ -556,7 +556,7 @@ fn let_in(server_blob: BlobId, addr_ptr: u64, addr_len_ptr: u64, pid: u32) -> Re
         write_sockaddr_un(addr_ptr, addr_len_ptr, &peer_path)?;
     }
     let s_fd = OBJECT_TABLE
-        .open(server_blob, open_flags::O_RDWR, 0, 0, pid as u64)
+        .open(server_blob, open_flags::O_RDWR, 0, pid as u64)
         .map_err(exofs_to_bridge_error)?;
     if process_has_fd_table(pid) {
         let fd_flags = fd_table_flags(0, open_flags::O_RDWR);

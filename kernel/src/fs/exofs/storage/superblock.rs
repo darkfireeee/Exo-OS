@@ -112,9 +112,9 @@ pub struct ExoSuperblockDisk {
     pub blob_count: u64,
     /// Approximate free bytes
     pub free_bytes: u64,
-    /// Current epoch (incremented on each commit)
+    /// Of the first versions, that counted their saves here. Only read by them.
     pub epoch_current: u64,
-    /// Epoch of the last fsck
+    /// The same, of their last check.
     pub last_fsck_epoch: u64,
     /// Timestamp of the last commit
     pub last_commit_time: u64,

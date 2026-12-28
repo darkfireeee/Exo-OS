@@ -1,7 +1,7 @@
 /// test_standard.rs — Complete standard ExoFS tests
 ///
 /// Covers: BlobCache, Superblock, object lifecycle, paths, FDs,
-/// readdir, append, truncate, errors, persistence, epoch.
+/// readdir, append, truncate, errors, persistence.
 ///
 /// Each test is self-contained: reset_state() at start + end.
 extern crate alloc;
@@ -47,7 +47,7 @@ fn payload(seed: u8, len: usize) -> Vec<u8> {
 #[test]
 fn fd_open_close_lifecycle() {
     let b = blob(0x01);
-    let fd = ok(OBJECT_TABLE.open(b, open_flags::O_RDWR, 0, 0, 0));
+    let fd = ok(OBJECT_TABLE.open(b, open_flags::O_RDWR, 0, 0));
     assert!(OBJECT_TABLE.get(fd).is_ok());
     assert!(OBJECT_TABLE.close(fd));
     assert!(
@@ -60,7 +60,7 @@ fn fd_open_close_lifecycle() {
 #[test]
 fn fd_double_close_returns_false() {
     let b = blob(0x02);
-    let fd = ok(OBJECT_TABLE.open(b, open_flags::O_RDONLY, 0, 0, 0));
+    let fd = ok(OBJECT_TABLE.open(b, open_flags::O_RDONLY, 0, 0));
     assert!(OBJECT_TABLE.close(fd));
     assert!(!OBJECT_TABLE.close(fd), "double close doit retourner false");
     OBJECT_TABLE.reset_all();
@@ -69,7 +69,7 @@ fn fd_double_close_returns_false() {
 #[test]
 fn fd_dup_shares_blob_id() {
     let b = blob(0x03);
-    let fd = ok(OBJECT_TABLE.open(b, open_flags::O_RDWR, 1024, 0, 42));
+    let fd = ok(OBJECT_TABLE.open(b, open_flags::O_RDWR, 1024, 42));
     let dup = ok(OBJECT_TABLE.dup(fd));
     assert_ne!(fd, dup, "dup doit retourner un fd différent");
     let orig = ok(OBJECT_TABLE.get(fd));
@@ -83,7 +83,7 @@ fn fd_dup_shares_blob_id() {
 #[test]
 fn fd_dup_shares_cursor() {
     let b = blob(0x04);
-    let fd = ok(OBJECT_TABLE.open(b, open_flags::O_RDWR, 4096, 0, 0));
+    let fd = ok(OBJECT_TABLE.open(b, open_flags::O_RDWR, 4096, 0));
     let dup = ok(OBJECT_TABLE.dup(fd));
     ok(OBJECT_TABLE.set_cursor(fd, 512));
     let e1 = ok(OBJECT_TABLE.get(fd));
@@ -98,7 +98,7 @@ fn fd_dup_shares_cursor() {
 #[test]
 fn fd_rdonly_rejects_write_flag() {
     let b = blob(0x05);
-    let fd = ok(OBJECT_TABLE.open(b, open_flags::O_RDONLY, 0, 0, 0));
+    let fd = ok(OBJECT_TABLE.open(b, open_flags::O_RDONLY, 0, 0));
     let entry = ok(OBJECT_TABLE.get(fd));
     assert!(
         !entry.can_write(),

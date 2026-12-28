@@ -113,12 +113,11 @@ pub fn fs_pipe2(fds_ptr: u64, flags: u32, pid: u32) -> Result<i64, FsBridgeError
 /// Opens both ends of a new pipe. If it fails, no end is left open.
 fn open_pipe(blob_id: BlobId, fds_ptr: u64, flags: u32, pid: u32) -> Result<i64, FsBridgeError> {
     let read_fd = OBJECT_TABLE
-        .open(blob_id, open_flags::O_RDONLY, 0, 0, pid as u64)
+        .open(blob_id, open_flags::O_RDONLY, 0, pid as u64)
         .map_err(exofs_to_bridge_error)?;
     let write_fd = match OBJECT_TABLE.open(
         blob_id,
         open_flags::O_WRONLY | open_flags::O_APPEND,
-        0,
         0,
         pid as u64,
     ) {

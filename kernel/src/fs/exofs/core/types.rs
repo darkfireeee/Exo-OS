@@ -1,8 +1,7 @@
 // kernel/src/fs/exofs/core/types.rs
 //
 // ═══════════════════════════════════════════════════════════════════════════════
-// Fundamental ExoFS types — ObjectId, BlobId, EpochId, Extent, DiskOffset,
-//   SnapshotId, TimeSpec, ByteRange, InlineData, PhysAddr
+// Fundamental ExoFS types — ObjectId, BlobId
 // Ring 0 · no_std · Exo-OS
 // ═══════════════════════════════════════════════════════════════════════════════
 //
@@ -150,59 +149,6 @@ pub fn object_id_from_blob_id(blob_id: &BlobId) -> ObjectId {
         i = i.wrapping_add(1);
     }
     ObjectId(obj_bytes)
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// EpochId — monotonic commit epoch counter
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Identifier of a commit Epoch.
-///
-/// Monotonically increasing. Value 0 is invalid (never committed).
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(transparent)]
-pub struct EpochId(pub u64);
-
-impl Default for EpochId {
-    fn default() -> Self {
-        Self(0)
-    }
-}
-
-impl EpochId {
-
-    /// Returns the next epoch, saturating/failing at u64::MAX (explicit wrap-check).
-    #[inline]
-    pub fn next(self) -> Option<Self> {
-        self.0.checked_add(1).map(Self)
-    }
-}
-
-impl fmt::Display for EpochId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Epoch({})", self.0)
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// DiskOffset — 64-bit absolute disk address
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Absolute byte offset on the block device.
-///
-/// RULE ARITH-01: use checked_add() for ALL offset calculations.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(transparent)]
-pub struct DiskOffset(pub u64);
-
-impl DiskOffset {
-    pub const ZERO: Self = Self(0);
-}
-
-impl fmt::Display for DiskOffset {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "DiskOff({:#x})", self.0)
-    }
 }
 
 #[cfg(test)]

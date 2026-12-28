@@ -18,7 +18,6 @@ pub const EPROTO: i64 = -71;
 pub const EBADMSG: i64 = -74;
 pub const EOVERFLOW: i64 = -75;
 pub const EQUOTA: i64 = -132;
-pub const EEPOCHFULL: i64 = -133;
 pub const ECOMMIT: i64 = -134;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -40,12 +39,10 @@ pub fn exofs_err_to_errno(e: ExofsError) -> i64 {
         ExofsError::ObjectNotFound => ENOENT,
         ExofsError::BlobNotFound => ENOENT,
         ExofsError::ObjectAlreadyExists => EEXIST,
-        ExofsError::WrongObjectKind => EINVAL,
         ExofsError::InvalidPathComponent => EINVAL,
         ExofsError::PathTooLong => ERANGE,
         ExofsError::PermissionDenied => EACCES,
         ExofsError::QuotaExceeded => EQUOTA,
-        ExofsError::EpochFull => EEPOCHFULL,
         ExofsError::CommitInProgress => ECOMMIT,
         ExofsError::InvalidArgument => EINVAL,
         ExofsError::InternalError => EIO,

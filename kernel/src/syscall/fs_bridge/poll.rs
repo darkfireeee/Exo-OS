@@ -76,7 +76,7 @@ pub fn fs_epoll_create1(flags: u32, pid: u32) -> Result<i64, FsBridgeError> {
     let blob_id = next_pseudo_blob(PSEUDO_EPOLL_TAG);
     ensure_blob_exists(blob_id)?;
     let fd = OBJECT_TABLE
-        .open(blob_id, open_flags::O_RDWR, 0, 0, pid as u64)
+        .open(blob_id, open_flags::O_RDWR, 0, pid as u64)
         .map_err(exofs_to_bridge_error)?;
     if process_has_fd_table(pid) {
         if let Some(logical_fd) =

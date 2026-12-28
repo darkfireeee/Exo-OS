@@ -41,10 +41,8 @@ fn removed_files_give_their_space_back() {
         fs_unlink(format!("/d/g{i}").as_bytes(), PID).expect("unlink");
     }
     fs_rmdir(b"/d/sub", PID).expect("rmdir");
-    // Two saves: the epoch blobs of older commits come and go as well.
     commit();
-    commit();
-    assert!(mapped_blobs() <= blobs + 6, "{} blobs left, {blobs} before", mapped_blobs());
+    assert_eq!(mapped_blobs(), blobs);
     assert!(free_blocks() + 12 >= free, "{} free, {free} before", free_blocks());
     assert_store_accounting();
     simulate_reboot();
@@ -154,8 +152,8 @@ fn a_file_removed_while_in_use_is_freed_after_a_restart() {
             assert!(!store::has(blob).expect("disk"), "freed");
         }
         commit();
-        // The root, two files, and at most three epochs: the record itself is gone too.
-        assert!(mapped_blobs() <= 1 + 2 + 6, "{} blobs", mapped_blobs());
+        // The root and two files: the record itself is gone too.
+        assert_eq!(mapped_blobs(), 1 + 2);
         simulate_reboot();
         assert_eq!(names("/"), BTreeSet::from(["kept".to_string(), "x".to_string()]));
         teardown();

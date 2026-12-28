@@ -42,7 +42,6 @@ impl ObjectFdTable {
         blob_id: BlobId,
         flags: u32,
         size: u64,
-        epoch_id: u64,
         owner_uid: u64,
     ) -> ExofsResult<u32> {
         if !open_flags::validate(flags) {
@@ -56,7 +55,7 @@ impl ObjectFdTable {
         let asker = Asker::of(effective_owner as u32);
         self.acquire();
         // SAFETY: nothing else uses the table until `release`.
-        let opened = unsafe { &mut *self.inner.get() }.open_slot(blob_id, flags, size, epoch_id, effective_owner, asker);
+        let opened = unsafe { &mut *self.inner.get() }.open_slot(blob_id, flags, size, effective_owner, asker);
         self.release();
         opened
     }

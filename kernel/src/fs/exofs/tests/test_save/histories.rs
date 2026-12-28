@@ -183,10 +183,11 @@ fn random_history(seed: u64, rounds: usize) {
         check_blocks_after_boot();
         saved = target;
     }
-    // Nothing is lost: what is on disk is what the tree needs, plus the epoch blobs.
+    // Nothing is lost: what is on disk is what the tree needs.
     let files: BTreeSet<BlobId> = model.names.keys().map(|p| blob_of(p)).collect();
     let extra = mapped_blobs() - files.iter().filter(|b| store::has(b).expect("disk")).count();
-    assert!(extra <= 1 + 6, "seed {seed}: {extra} blobs on disk that nothing names");
+    // The root has no name.
+    assert_eq!(extra, 1, "seed {seed}: contents on the disk that nothing names");
     teardown();
 }
 

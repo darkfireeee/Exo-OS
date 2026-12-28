@@ -278,7 +278,7 @@ mod tests {
 
     /// How many of four processors had to be alone to close one descriptor each of the same opened file.
     fn alone_among_four(blob: BlobId) -> usize {
-        let first = OBJECT_TABLE.open(blob, open_flags::O_RDWR, 0, 0, 0).expect("open");
+        let first = OBJECT_TABLE.open(blob, open_flags::O_RDWR, 0, 0).expect("open");
         let all = [first, OBJECT_TABLE.dup(first).expect("dup"), OBJECT_TABLE.dup(first).expect("dup"), OBJECT_TABLE.dup(first).expect("dup")];
         let ready = std::sync::Barrier::new(all.len());
         let alone = std::thread::scope(|scope| {

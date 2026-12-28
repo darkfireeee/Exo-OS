@@ -295,7 +295,7 @@ pub(super) fn open(place: Place, flags: u32, pid: u32) -> Result<i64, FsBridgeEr
         open.try_reserve(1).map_err(|_| FsBridgeError::NoMemory)?;
         open.push((blob, place, is_directory));
     }
-    let handle = match OBJECT_TABLE.open(blob, kept, 0, 0, pid as u64) {
+    let handle = match OBJECT_TABLE.open(blob, kept, 0, pid as u64) {
         Ok(handle) => handle,
         Err(error) => {
             closed(&blob);

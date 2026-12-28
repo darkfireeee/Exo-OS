@@ -51,7 +51,7 @@ fn open(tag: u8, words: &[u64], flags: u32, pid: u32) -> Result<i64, FsBridgeErr
     let blob = next_pseudo_blob(tag);
     store(blob, words)?;
     let handle = OBJECT_TABLE
-        .open(blob, open_flags::O_RDWR, 0, 0, pid.into())
+        .open(blob, open_flags::O_RDWR, 0, pid.into())
         .map_err(|e| {
             BLOB_CACHE.invalidate(&blob);
             exofs_to_bridge_error(e)

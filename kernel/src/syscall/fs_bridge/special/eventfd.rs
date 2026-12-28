@@ -85,7 +85,6 @@ pub fn fs_eventfd2(initval: u32, flags: u32, pid: u32) -> Result<i64, FsBridgeEr
             blob_id,
             open_flags::O_RDWR,
             size_of::<u64>() as u64,
-            0,
             pid as u64,
         )
         .map_err(exofs_to_bridge_error)?;

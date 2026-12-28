@@ -78,7 +78,7 @@ fn stress_fd_table_many_open_close_cycles() {
 
     // Open 64 FDs
     for i in 0..64usize {
-        let fd = ok(OBJECT_TABLE.open(blob_for(i), open_flags::O_RDWR, 0, 0, 0));
+        let fd = ok(OBJECT_TABLE.open(blob_for(i), open_flags::O_RDWR, 0, 0));
         open_fds.push(fd);
     }
 
@@ -103,7 +103,7 @@ fn stress_fd_dup_chain_all_share_cursor() {
     OBJECT_TABLE.reset_all();
 
     let b = blob_for(999);
-    let fd0 = ok(OBJECT_TABLE.open(b, open_flags::O_RDWR, 8192, 0, 0));
+    let fd0 = ok(OBJECT_TABLE.open(b, open_flags::O_RDWR, 8192, 0));
     let fd1 = ok(OBJECT_TABLE.dup(fd0));
     let fd2 = ok(OBJECT_TABLE.dup(fd1));
     let fd3 = ok(OBJECT_TABLE.dup(fd2));
@@ -132,7 +132,7 @@ fn stress_fd_interleaved_open_close() {
         let opens = rng.next_range(1, 4);
         for _ in 0..opens {
             let b = blob_for(rng.next_range(0, 50));
-            if let Ok(fd) = OBJECT_TABLE.open(b, open_flags::O_RDONLY, 0, 0, 0) {
+            if let Ok(fd) = OBJECT_TABLE.open(b, open_flags::O_RDONLY, 0, 0) {
                 active.push(fd);
             }
         }

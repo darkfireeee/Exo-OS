@@ -155,7 +155,7 @@ impl ObjectFdTableInner {
     }
 
     /// Opens a new fd->BlobId mapping.
-    pub fn open_slot(&mut self, blob_id: BlobId, flags: u32, size: u64, epoch_id: u64, owner_uid: u64, asker: Asker) -> ExofsResult<u32> {
+    pub fn open_slot(&mut self, blob_id: BlobId, flags: u32, size: u64, owner_uid: u64, asker: Asker) -> ExofsResult<u32> {
         let charge = self.charge(asker)?;
         let index = self.free_place()?;
         let fd = FD_RESERVED + index as u32;
@@ -167,7 +167,6 @@ impl ObjectFdTableInner {
             cursor: 0,
             size,
             ref_count: 1,
-            epoch_id,
             owner_uid,
             was: None,
             is_folder: false,

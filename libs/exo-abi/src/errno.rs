@@ -72,9 +72,7 @@ pub const EDQUOT: i64 = -122;
 
 // Native Exo-OS / ExoFS extended error codes
 pub const EKEYREV: i64 = -126;
-pub const ENOEPOCH: i64 = -130;
 pub const EGCFULL: i64 = -131;
-pub const EEPOCHFULL: i64 = -133;
 pub const ECOMMIT: i64 = -134;
 
 /// Positive `i32` POSIX errno constants for C/libc/`std` consumers.
