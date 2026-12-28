@@ -2,59 +2,96 @@
 use core::concat;
 
 // ── ASM Macros for Interrupt Stubs ───────────────────────────────────────────
+//
+// `.text.entry` is the only code of the kernel that a program has in its own tables: what must run before the change of tables
+// at the entry, and after the one at the exit. It is the same for all handlers, and there once. The rest is in `.text`.
 
+core::arch::global_asm!(
+    ".section .text.entry, \"ax\"",
+    // Called first by each handler: the data (GS) and the tables (CR3) of the kernel from here on. No register changes.
+    // [rsp+ 0] = where to go back
+    // [rsp+ 8] = error_code
+    // [rsp+16] = RIP
+    // [rsp+24] = CS  ← RPL bits [1:0] = ring level
+    // [rsp+32] = RFLAGS
+    // [rsp+40] = RSP
+    // [rsp+48] = SS
+    ".global door_in",
+    ".type door_in, @function",
+    "door_in:",
+    "test qword ptr [rsp + 24], 3", // CS & 3 != 0 ⇒ Ring 3
+    "jz   6f",                      // ZF=1 ⇒ Ring 0 (kernel)
+    "swapgs",
+    "mov  gs:[0x50], rax", // preserve rax during CR3 switch
+    "mov  rax, gs:[0x40]", // kpti_kernel_cr3
+    "test rax, rax",
+    "jz   3f",
+    "mov  cr3, rax",
+    "3:",
+    "mov  rax, gs:[0x50]",
+    "ret",
+    // From the kernel: it may have been about to come in, or to go back, with the data (GS) or the addresses (CR3)
+    // that are not its own.
+    "6:",
+    "push rax",
+    "push rcx",
+    "push rdx",
+    "mov  ecx, 0xC0000101", // GS base: that of the kernel is in the upper half, that of a program never
+    "rdmsr",
+    "test edx, edx",
+    "js   7f",
+    "swapgs",
+    "7:",
+    "mov  rax, cr3",
+    "cmp  rax, gs:[0x48]", // kpti_user_cr3
+    "jne  8f",
+    "mov  rax, gs:[0x40]", // kpti_kernel_cr3
+    "test rax, rax",
+    "jz   8f",
+    "mov  cr3, rax",
+    "8:",
+    "pop  rdx",
+    "pop  rcx",
+    "pop  rax",
+    "ret",
+    ".section .text",
+);
+
+/// Generates the entry of an exception for which the processor pushes an error code. `$work` is the name of its hidden part,
+/// that ends in `exception_go_back` (`landing.rs`).
 macro_rules! define_exception_handler_errcode {
     ($name:ident, $rust_handler:ident) => {
         define_exception_handler_errcode!($name, $rust_handler, enter_with_kernel_lock);
     };
     ($name:ident, $rust_handler:ident, $enter:ident) => {
+        define_exception_handler!($name, $rust_handler, $enter, "");
+    };
+}
+
+/// Generates the entry of an exception WITHOUT error code: a synthetic 0 gives the same layout.
+macro_rules! define_exception_handler_no_errcode {
+    ($name:ident, $rust_handler:ident) => {
+        define_exception_handler_no_errcode!($name, $rust_handler, enter_with_kernel_lock);
+    };
+    ($name:ident, $rust_handler:ident, $enter:ident) => {
+        define_exception_handler!($name, $rust_handler, $enter, "push 0");
+    };
+}
+
+macro_rules! define_exception_handler {
+    ($name:ident, $rust_handler:ident, $enter:ident, $error_code:literal) => {
         core::arch::global_asm!(
             ".section .text.entry, \"ax\"",
             concat!(".global ", stringify!($name)),
             concat!(".type ", stringify!($name), ", @function"),
             concat!(stringify!($name), ":"),
-            // On handler entry, the CPU pushed (from low to high):
-            // [rsp+ 0] = error_code
-            // [rsp+ 8] = RIP
-            // [rsp+16] = CS  ← RPL bits [1:0] = ring level
-            // [rsp+24] = RFLAGS
-            // [rsp+32] = RSP  (if Ring 3 → Ring 0 switch)
-            // [rsp+40] = SS   (if Ring 3 → Ring 0 switch)
-            "test qword ptr [rsp + 16], 3", // CS & 3 != 0 ⇒ Ring 3
-            "jz   6f",                      // ZF=1 ⇒ Ring 0 (kernel)
-            "swapgs",
-            "mov  gs:[0x50], rax", // preserve rax during CR3 switch
-            "mov  rax, gs:[0x40]", // kpti_kernel_cr3
-            "test rax, rax",
-            "jz   3f",
-            "mov  cr3, rax",
-            "3:",
-            "mov  rax, gs:[0x50]",
-            "jmp  1f",
-            // From the kernel: it may have been about to come in, or to go back, with the data (GS) or the addresses (CR3)
-            // that are not its own.
-            "6:",
-            "push rax",
-            "push rcx",
-            "push rdx",
-            "mov  ecx, 0xC0000101", // GS base: that of the kernel is in the upper half, that of a program never
-            "rdmsr",
-            "test edx, edx",
-            "js   7f",
-            "swapgs",
-            "7:",
-            "mov  rax, cr3",
-            "cmp  rax, gs:[0x48]", // kpti_user_cr3
-            "jne  8f",
-            "mov  rax, gs:[0x40]", // kpti_kernel_cr3
-            "test rax, rax",
-            "jz   8f",
-            "mov  cr3, rax",
-            "8:",
-            "pop  rdx",
-            "pop  rcx",
-            "pop  rax",
-            "1:",
+            $error_code,
+            "call door_in",
+            concat!("jmp  work_of_", stringify!($name)),
+            ".section .text",
+            concat!(".global work_of_", stringify!($name)),
+            concat!(".type work_of_", stringify!($name), ", @function"),
+            concat!("work_of_", stringify!($name), ":"),
             // Save callee-saved + scratch registers
             "push rax",
             "push rbx",
@@ -96,167 +133,8 @@ macro_rules! define_exception_handler_errcode {
             "jz   5f",
             "call kernel_lock_leave",
             "5:",
-            "mov  rsp, r12",
-            "pop  qword ptr gs:[0x60]",
-            "add  rsp, 32",
-            // Restore registers
-            "pop  r15",
-            "pop  r14",
-            "pop  r13",
-            "pop  r12",
-            "pop  r11",
-            "pop  r10",
-            "pop  r9",
-            "pop  r8",
-            "pop  rbp",
-            "pop  rdi",
-            "pop  rsi",
-            "pop  rdx",
-            "pop  rcx",
-            "pop  rbx",
-            "pop  rax",
-            // Pop error_code
-            "add  rsp, 8",
-            // After add rsp,8: [rsp+0]=RIP, [rsp+8]=CS, [rsp+16]=RFLAGS
-            // Check CS RPL for exit SWAPGS
-            "test qword ptr [rsp + 8], 3", // CS & 3 != 0 ⇒ return Ring 3
-            "jz   2f",
-            "mov  gs:[0x50], rax",
-            "mov  rax, gs:[0x48]", // kpti_user_cr3
-            "test rax, rax",
-            "jz   4f",
-            "mov  cr3, rax",
-            "4:",
-            "mov  rax, gs:[0x50]",
-            "swapgs",
-            "2:",
-            "iretq",
-            ".section .text",
-        );
-    };
-}
-
-/// Generates an exception entry stub WITHOUT error code (pushes synthetic 0)
-///
-/// After "push 0" (synthetic error_code), the stack layout is identical to the errcode case:
-/// [rsp+ 0] = 0  (synthetic error)
-/// [rsp+ 8] = RIP
-/// [rsp+16] = CS  ← same offsets as errcode case
-macro_rules! define_exception_handler_no_errcode {
-    ($name:ident, $rust_handler:ident) => {
-        define_exception_handler_no_errcode!($name, $rust_handler, enter_with_kernel_lock);
-    };
-    ($name:ident, $rust_handler:ident, $enter:ident) => {
-        core::arch::global_asm!(
-            ".section .text.entry, \"ax\"",
-            concat!(".global ", stringify!($name)),
-            concat!(".type ", stringify!($name), ", @function"),
-            concat!(stringify!($name), ":"),
-            // Push 0 as synthetic error_code
-            "push 0",
-            // [rsp+ 0]=0, [rsp+ 8]=RIP, [rsp+16]=CS, [rsp+24]=RFLAGS ...
-            "test qword ptr [rsp + 16], 3", // CS & 3 != 0 ⇒ Ring 3
-            "jz   6f",
-            "swapgs",
-            "mov  gs:[0x50], rax", // preserve rax during CR3 switch
-            "mov  rax, gs:[0x40]", // kpti_kernel_cr3
-            "test rax, rax",
-            "jz   3f",
-            "mov  cr3, rax",
-            "3:",
-            "mov  rax, gs:[0x50]",
-            "jmp  1f",
-            // As above.
-            "6:",
-            "push rax",
-            "push rcx",
-            "push rdx",
-            "mov  ecx, 0xC0000101", // GS base: that of the kernel is in the upper half, that of a program never
-            "rdmsr",
-            "test edx, edx",
-            "js   7f",
-            "swapgs",
-            "7:",
-            "mov  rax, cr3",
-            "cmp  rax, gs:[0x48]", // kpti_user_cr3
-            "jne  8f",
-            "mov  rax, gs:[0x40]", // kpti_kernel_cr3
-            "test rax, rax",
-            "jz   8f",
-            "mov  cr3, rax",
-            "8:",
-            "pop  rdx",
-            "pop  rcx",
-            "pop  rax",
-            "1:",
-            "push rax",
-            "push rbx",
-            "push rcx",
-            "push rdx",
-            "push rsi",
-            "push rdi",
-            "push rbp",
-            "push r8",
-            "push r9",
-            "push r10",
-            "push r11",
-            "push r12",
-            "push r13",
-            "push r14",
-            "push r15",
-            "cld", // as above
-            // Before the frame, where to go back if this work is given up: a `Landing`.
-            "push 0",
-            "push qword ptr gs:[0x38]",
-            "push qword ptr gs:[0x30]",
-            "push qword ptr gs:[0x58]",
-            "push qword ptr gs:[0x60]",
-            "mov  gs:[0x60], rsp",
-            "mov  rdi, rsp",
-            "mov  r12, rsp",
-            "and  rsp, -16",
-            // r13 is kept by the handler, and by any switch of task that it makes.
-            concat!("call ", stringify!($enter)),
-            "mov  r13d, eax",
-            "lea  rdi, [r12 + 40]",
-            concat!("call ", stringify!($rust_handler)),
-            "test r13b, r13b",
-            "jz   5f",
-            "call kernel_lock_leave",
-            "5:",
-            "mov  rsp, r12",
-            "pop  qword ptr gs:[0x60]",
-            "add  rsp, 32",
-            "pop  r15",
-            "pop  r14",
-            "pop  r13",
-            "pop  r12",
-            "pop  r11",
-            "pop  r10",
-            "pop  r9",
-            "pop  r8",
-            "pop  rbp",
-            "pop  rdi",
-            "pop  rsi",
-            "pop  rdx",
-            "pop  rcx",
-            "pop  rbx",
-            "pop  rax",
-            "add  rsp, 8",
-            // After add rsp,8: [rsp+0]=RIP, [rsp+8]=CS
-            "test qword ptr [rsp + 8], 3", // CS RPL bits
-            "jz   2f",
-            "mov  gs:[0x50], rax",
-            "mov  rax, gs:[0x48]", // kpti_user_cr3
-            "test rax, rax",
-            "jz   4f",
-            "mov  cr3, rax",
-            "4:",
-            "mov  rax, gs:[0x50]",
-            "swapgs",
-            "2:",
-            "iretq",
-            ".section .text",
+            "mov  rdi, r12",
+            "jmp  exception_go_back",
         );
     };
 }

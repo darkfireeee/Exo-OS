@@ -28,7 +28,7 @@ from guest import GuestError, Machine, slide_of, symbols
 UPPER_HALF, PHYSMAP_END = 0xFFFF_8000_0000_0000, 0xFFFF_C000_0000_0000
 REGION, STEP = 0xFFFF_FF80_0000_0000, 2 << 20
 # Entry code, interrupt table, data and interrupt stacks of two processors, the stack of the thread.
-MAX_VISIBLE, MAX_CODE = 40, 3
+MAX_VISIBLE, MAX_CODE = 40, 1
 # Functions with a guard, at least: about a thousand.
 MIN_GUARDED = 500
 LINE = re.compile(r"^([0-9a-f]{16}): ([0-9a-f]{16}) (\S+)\s*$", re.M)

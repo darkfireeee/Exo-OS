@@ -111,7 +111,7 @@ extern "C" fn enter_without_kernel_lock(landing: &mut Landing) -> bool {
 
 core::arch::global_asm!(
     ".section .text.entry, \"ax\"",
-    // The end of `stubs.rs`, for the `Landing` in rdi.
+    // The end of all handlers (`stubs.rs`), for the `Landing` in rdi.
     ".global exception_go_back",
     "exception_go_back:",
     "mov  rsp, rdi",
@@ -132,11 +132,12 @@ core::arch::global_asm!(
     "pop  rcx",
     "pop  rbx",
     "pop  rax",
+    // Pop error_code. Then: [rsp+0]=RIP, [rsp+8]=CS, [rsp+16]=RFLAGS
     "add  rsp, 8",
-    "test qword ptr [rsp + 8], 3",
+    "test qword ptr [rsp + 8], 3", // CS & 3 != 0 ⇒ return Ring 3
     "jz   2f",
     "mov  gs:[0x50], rax",
-    "mov  rax, gs:[0x48]",
+    "mov  rax, gs:[0x48]", // kpti_user_cr3
     "test rax, rax",
     "jz   4f",
     "mov  cr3, rax",
