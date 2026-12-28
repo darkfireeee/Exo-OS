@@ -13,6 +13,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+use crate::arch::x86_64::boot::change_over::{self, copy};
 use crate::arch::x86_64::boot::high_half;
 use crate::arch::x86_64::terminal::debug_write;
 
@@ -122,7 +123,7 @@ pub unsafe fn keep(magic: u32, info: u64, start: u64, end: u64) {
         let size = (end - start) as usize;
         let Some(told) = size_of_info(magic, info).filter(|_| size <= IMAGE) else { return };
         copy(start as *const u8, &raw mut (*spare).image as *mut u8, size);
-        core::arch::asm!("rep stosb", inout("rcx") INFO => _, inout("rdi") &raw mut (*spare).info => _, in("al") 0u8, options(nostack));
+        change_over::clear(&raw mut (*spare).info as *mut u8, INFO);
         copy(info as *const u8, &raw mut (*spare).info as *mut u8, told);
         note.magic.store(u64::from(magic), Ordering::Relaxed);
         note.size.store(size as u64, Ordering::Relaxed);
@@ -137,15 +138,6 @@ fn sums_now(size: usize) -> [u64; 2] {
     let spare = spare();
     // SAFETY: only addresses inside of it.
     unsafe { [sum((&raw const (*spare).image).cast(), size / 8), sum((&raw const (*spare).info).cast(), INFO / 8)] }
-}
-
-/// # Safety
-/// As for `copy_nonoverlapping`.
-unsafe fn copy(from: *const u8, to: *mut u8, size: usize) {
-    // SAFETY: caller's contract. Not a function of the library: no pointer of the kernel is right yet.
-    unsafe {
-        core::arch::asm!("rep movsb", inout("rcx") size => _, inout("rsi") from => _, inout("rdi") to => _, options(nostack, preserves_flags));
-    }
 }
 
 /// How many times the kernel was replaced since the machine has started.
@@ -287,10 +279,8 @@ pub fn take_over() {
                 tables[2 + gib as usize][i as usize] = gib << 30 | i << 21 | HERE | LARGE | cache;
             }
         }
-        let (code, end) = (&raw const spare_last_steps as *const u8, &raw const spare_last_steps_end as *const u8);
-        copy(code, &raw mut (*spare).code as *mut u8, end.offset_from(code) as usize);
         copy(&raw const (*spare).info as *const u8, &raw mut (*spare).given as *mut u8, INFO);
-        let last = Last {
+        let last = change_over::Last {
             root: places[0],
             stack: physical(&raw const (*spare).stack as u64) + PAGE as u64,
             image: physical(&raw const (*spare).image as u64),
@@ -302,17 +292,8 @@ pub fn take_over() {
             info: physical(&raw const (*spare).given as u64),
             entry: physical(uefi_entry()),
         };
-        // In the page of the code, that has the same place in both tables' views.
-        let place = (&raw mut (*spare).code as *mut u8).add(PAGE / 2);
-        place.cast::<Last>().write(last);
-        core::arch::asm!(
-            "mov cr3, {root}",
-            "jmp {go}",
-            root = in(reg) places[0],
-            go = in(reg) physical(&raw const (*spare).code as u64),
-            in("rdi") physical(place as u64),
-            options(noreturn),
-        );
+        let code = &raw mut (*spare).code as *mut u8;
+        change_over::begin(code, physical(code as u64), last)
     }
 }
 
@@ -323,105 +304,6 @@ fn start_the_machine_again(why: &str) -> ! {
     debug_write(b"\n");
     crate::arch::x86_64::power::arch_reboot()
 }
-
-/// What the last steps need, in the order in which they read it.
-#[cfg(target_os = "none")]
-#[repr(C)]
-struct Last {
-    root: u64,
-    stack: u64,
-    image: u64,
-    to: u64,
-    size: u64,
-    empty: u64,
-    empty_size: u64,
-    magic: u64,
-    info: u64,
-    entry: u64,
-}
-
-#[cfg(target_os = "none")]
-extern "C" {
-    static spare_last_steps: u8;
-    static spare_last_steps_end: u8;
-}
-
-// Runs in the spare page, at its physical address, with rdi = `Last`. Only relative addresses.
-#[cfg(target_os = "none")]
-core::arch::global_asm!(
-    ".section .text",
-    ".balign 16",
-    ".global spare_last_steps",
-    "spare_last_steps:",
-    "cli",
-    "cld",
-    "mov  r15, rdi",
-    "mov  rsp, [r15 + 8]",
-    // As a loader leaves it: no protection that the kernel has turned on.
-    "mov  rax, cr4",
-    "and  eax, 0x620", // PAE, and the registers of SSE
-    "mov  cr4, rax",
-    "mov  rax, [r15]",
-    "mov  cr3, rax", // nothing global is left
-    "mov  rax, 0x80010033", // PG, WP, NE, ET, MP, PE
-    "mov  cr0, rax",
-    // Its own segments, as those of the first start.
-    "lea  rax, [rip + 5f]",
-    "mov  [rip + 4f + 2], rax",
-    "lgdt [rip + 4f]",
-    "lidt [rip + 6f]",
-    "mov  eax, 0x10",
-    "mov  ds, eax",
-    "mov  es, eax",
-    "mov  ss, eax",
-    "xor  eax, eax",
-    "mov  fs, eax",
-    "mov  gs, eax",
-    // This way of going on also ends an interrupt that nothing holds back, if this runs in one.
-    "mov  rcx, rsp",
-    "push 0x10",
-    "push rcx",
-    "push 0x02",
-    "push 0x08",
-    "lea  rax, [rip + 2f]",
-    "push rax",
-    "iretq",
-    "2:",
-    // The kernel, over the one that was there, then nothing where it expects nothing.
-    "mov  rsi, [r15 + 16]",
-    "mov  rdi, [r15 + 24]",
-    "mov  rcx, [r15 + 32]",
-    "rep movsb",
-    "mov  rdi, [r15 + 40]",
-    "mov  rcx, [r15 + 48]",
-    "xor  eax, eax",
-    "rep stosb",
-    "mov  ecx, 0xC0000100", // the base of FS, of GS, and the other one
-    "xor  edx, edx",
-    "wrmsr",
-    "inc  ecx",
-    "wrmsr",
-    "inc  ecx",
-    "wrmsr",
-    "mov  rax, [r15 + 56]",
-    "mov  rbx, [r15 + 64]",
-    "mov  rcx, [r15 + 72]",
-    "jmp  rcx",
-    ".balign 8",
-    "4:",
-    ".short 23",
-    ".quad 0",
-    ".balign 8",
-    "5:",
-    ".quad 0",
-    ".quad 0x00af9a000000ffff",
-    ".quad 0x00cf92000000ffff",
-    "6:",
-    ".short 0",
-    ".quad 0",
-    ".global spare_last_steps_end",
-    "spare_last_steps_end:",
-);
 
 #[cfg(not(target_os = "none"))]
 pub fn take_over() {}

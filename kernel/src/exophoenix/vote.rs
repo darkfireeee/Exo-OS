@@ -7,6 +7,8 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
+use crate::arch::x86_64::image_words::{first_difference, write_protected};
+
 /// A section of the kernel, and its copies. They never move, and nobody writes them but [`Section::repair`].
 struct Section {
     /// What runs, then the copies.
@@ -181,14 +183,8 @@ impl Section {
             return None;
         }
         let (live, other) = (self.three[0].load(Ordering::Relaxed), self.three[copy].load(Ordering::Relaxed));
-        let left: usize;
-        let is_same: u8;
-        // SAFETY: both have at least `end` words. Only reads them.
-        unsafe {
-            core::arch::asm!("repe cmpsq", "sete {is_same}", is_same = out(reg_byte) is_same, inout("rcx") count => left,
-                inout("rsi") live.add(from) => _, inout("rdi") other.add(from) => _, options(nostack, readonly));
-        }
-        (is_same == 0).then(|| end - left - 1)
+        // SAFETY: both have at least `end` words.
+        unsafe { first_difference(live.add(from), other.add(from), count) }.map(|at| from + at)
     }
 
     /// Makes the three the same again.
@@ -220,36 +216,6 @@ impl Section {
             copy += 1;
         }
         Some(repaired)
-    }
-}
-
-/// Writes a word of a section that nobody may write.
-///
-/// # Safety
-/// `at` is a word of the code of the kernel, and `word` what it should be.
-#[inline(always)]
-unsafe fn write_protected(at: *mut u64, word: u64) {
-    // SAFETY: caller's contract. Ring 0. The protection of read-only pages (`CR0.WP`) is off for one instruction, during which
-    // nothing can interrupt it but an NMI, that writes no code either. The one of return addresses (`CR4.CET`) does not go
-    // without it, and nothing returns meanwhile. `cpuid` makes the processor forget what it has read of the code.
-    #[cfg(target_os = "none")]
-    unsafe {
-        core::arch::asm!(
-            "pushfq", "cli",
-            "mov {cr4}, cr4", "mov {off}, {cr4}", "btr {off}, 23", "mov cr4, {off}",
-            "mov {cr0}, cr0", "mov {off}, {cr0}", "btr {off}, 16", "mov cr0, {off}",
-            "mov [{at}], {word}",
-            "mov cr0, {cr0}", "mov cr4, {cr4}",
-            "mov {off}, rbx", "xor eax, eax", "cpuid", "mov rbx, {off}",
-            "popfq",
-            cr0 = out(reg) _, cr4 = out(reg) _, off = out(reg) _, at = in(reg) at, word = in(reg) word,
-            out("rax") _, out("rcx") _, out("rdx") _,
-        );
-    }
-    // SAFETY: caller's contract. No protection in the tests.
-    #[cfg(not(target_os = "none"))]
-    unsafe {
-        at.write_volatile(word);
     }
 }
 

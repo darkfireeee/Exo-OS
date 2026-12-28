@@ -13,6 +13,7 @@ pub mod exceptions;
 pub mod framebuffer_early;
 pub mod gdt;
 pub mod idt;
+pub mod image_words;
 pub mod irq;
 mod irqs_off;
 pub mod memory_iface;
@@ -82,6 +83,17 @@ pub unsafe fn restart_idle() -> ! {
 
 extern "C" fn run_scheduler_idle_from_asm() -> ! {
     run_scheduler_idle()
+}
+
+/// Goes on at `entry`, with this stack and this argument, and with interrupts.
+///
+/// # Safety
+/// Nothing that is on the current stack is needed any more, nor on the new one. `entry` never returns.
+pub unsafe fn leave_for(stack_top: u64, entry: u64, argument: u64) -> ! {
+    // SAFETY: caller's contract.
+    unsafe {
+        core::arch::asm!("mov rsp, {}", "sti", "jmp {}", in(reg) stack_top, in(reg) entry, in("rdi") argument, options(noreturn));
+    }
 }
 
 /// End-of-boot idle loop with active scheduler and IRQs.

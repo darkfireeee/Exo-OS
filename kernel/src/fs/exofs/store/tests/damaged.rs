@@ -1,7 +1,16 @@
 //! Attacks on what the disk or the memory says: blocks that are damaged, in one copy or in both, and what the kernel knows of the
 //! disk. What can be read is right, and the rest is told to be lost.
 
-use super::*;
+use alloc::vec::Vec;
+
+use super::super::engine::{Change, Save, Store, nth};
+use super::super::format::{Run, BLOCK, PLACES_AT_ONCE, TABLE};
+use super::super::page::Page;
+use super::super::load::root_place;
+use super::{blob, change, check_blocks, content, is_like, many_files, new_disk, open, open_unchecked, some_changes, Random};
+use crate::fs::exofs::core::ExofsError;
+use crate::fs::exofs::tests::support::FailMode;
+
 
 #[test]
 fn one_damaged_copy_changes_nothing() {
@@ -15,7 +24,7 @@ fn one_damaged_copy_changes_nothing() {
     }
     let root = store.state.lock().root.clone().unwrap();
     let image = disk.snapshot_storage();
-    let places = super::super::load::root_place(root.generation);
+    let places = root_place(root.generation);
     let first: Vec<u64> = [places[0]].into_iter().chain(root.log[0].start..root.log[0].end())
         .chain(root.checkpoint[0].iter().flat_map(|run| run.start..run.end())).collect();
     let second: Vec<u64> = [places[1]].into_iter().chain(root.log[1].start..root.log[1].end())
@@ -43,7 +52,7 @@ fn what_is_lost_with_both_copies_is_the_only_loss() {
     let disk = new_disk(2048);
     let (store, model) = many_files(&disk, 500);
     let root = store.state.lock().root.clone().unwrap();
-    let place = |copy: &[Run]| super::super::engine::nth(copy, 1).unwrap();
+    let place = |copy: &[Run]| nth(copy, 1).unwrap();
     root.checkpoint.iter().for_each(|copy| disk.change(place(copy), |bytes| bytes.fill(0)));
     let store = Store::open(disk.clone()).unwrap();
     check_blocks(&store);
@@ -92,7 +101,7 @@ fn a_lost_part_of_a_large_content_is_not_zeros() {
         })
     };
     assert_eq!(look(&open_unchecked(&disk)), [PARTS; 2]);
-    let spoil = |index: u64| root.checkpoint.iter().for_each(|copy| disk.change(super::super::engine::nth(copy, index).unwrap(), |bytes| bytes[1000] ^= 1));
+    let spoil = |index: u64| root.checkpoint.iter().for_each(|copy| disk.change(nth(copy, index).unwrap(), |bytes| bytes[1000] ^= 1));
     let mut lost = [0; 2];
     for index in 1..root.checkpoint_blocks {
         spoil(index);
@@ -134,7 +143,7 @@ fn what_the_points_keep_is_not_free_once_records_are_lost() {
     let (mut found, mut all) = (0, 0);
     for index in 1..root.checkpoint_blocks {
         for copy in &root.checkpoint {
-            disk.change(super::super::engine::nth(copy, index).unwrap(), |bytes| bytes[1000] ^= 1);
+            disk.change(nth(copy, index).unwrap(), |bytes| bytes[1000] ^= 1);
         }
         let store = open_unchecked(&disk);
         check_blocks(&store);

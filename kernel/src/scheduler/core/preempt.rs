@@ -15,6 +15,9 @@
 
 use core::marker::PhantomData;
 
+#[cfg(not(test))]
+use crate::arch::x86_64::smp::percpu;
+
 /// Maximum number of supported CPUs.
 /// CORR-27: must be >= SSR_MAX_CORES_LAYOUT (256) — mandatory Phase 0.
 pub const MAX_CPUS: usize = 256;
@@ -36,10 +39,7 @@ fn preempt_disable_raw() {
     #[cfg(test)]
     DEPTH.set(DEPTH.get() + 1);
     #[cfg(not(test))]
-    // SAFETY: GS points to the area of this processor. The compiler moves nothing across it.
-    unsafe {
-        core::arch::asm!("add dword ptr gs:[0x30], 1", options(nostack));
-    }
+    percpu::raise_preempt_depth();
 }
 
 /// Re-enables preemption for the current CPU (decrements counter).
@@ -49,10 +49,7 @@ fn preempt_enable_raw() {
     #[cfg(test)]
     DEPTH.set(DEPTH.get() - 1);
     #[cfg(not(test))]
-    // SAFETY: as above.
-    unsafe {
-        core::arch::asm!("sub dword ptr gs:[0x30], 1", options(nostack));
-    }
+    percpu::lower_preempt_depth();
     debug_assert!(depth() >= 0, "preempt_enable: déséquilibre disable/enable");
 }
 
@@ -64,10 +61,7 @@ fn depth() -> i32 {
     }
     #[cfg(not(test))]
     {
-        let depth: i32;
-        // SAFETY: GS points to the area of this processor.
-        unsafe { core::arch::asm!("mov {:e}, gs:[0x30]", out(reg) depth, options(nostack, preserves_flags, readonly)) };
-        depth
+        percpu::preempt_depth()
     }
 }
 
@@ -79,10 +73,8 @@ pub unsafe fn set_depth(depth: i32) {
     #[cfg(test)]
     DEPTH.set(depth);
     #[cfg(not(test))]
-    // SAFETY: GS points to the area of this processor.
-    unsafe {
-        core::arch::asm!("mov dword ptr gs:[0x30], {:e}", in(reg) depth, options(nostack, preserves_flags));
-    }
+    // SAFETY: caller's contract.
+    unsafe { percpu::set_preempt_depth(depth) };
 }
 
 /// Returns `true` if preemption is disabled on the current CPU.

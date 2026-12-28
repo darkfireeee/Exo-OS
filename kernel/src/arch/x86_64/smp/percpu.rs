@@ -390,6 +390,46 @@ fn add_irq_depth(delta: i64) {
     }
 }
 
+/// One more guard keeps the current thread here (`scheduler/core/preempt.rs`).
+#[cfg(not(test))]
+#[inline(always)]
+pub fn raise_preempt_depth() {
+    // SAFETY: GS points to the area of this processor. The compiler moves nothing across it.
+    unsafe {
+        core::arch::asm!("add dword ptr gs:[0x30], 1", options(nostack));
+    }
+}
+
+/// One less.
+#[cfg(not(test))]
+#[inline(always)]
+pub fn lower_preempt_depth() {
+    // SAFETY: as above.
+    unsafe {
+        core::arch::asm!("sub dword ptr gs:[0x30], 1", options(nostack));
+    }
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+pub fn preempt_depth() -> i32 {
+    let depth: i32;
+    // SAFETY: GS points to the area of this processor.
+    unsafe { core::arch::asm!("mov {:e}, gs:[0x30]", out(reg) depth, options(nostack, preserves_flags, readonly)) };
+    depth
+}
+
+/// # Safety
+/// No guard that is alive will be dropped.
+#[cfg(not(test))]
+#[inline(always)]
+pub unsafe fn set_preempt_depth(depth: i32) {
+    // SAFETY: GS points to the area of this processor.
+    unsafe {
+        core::arch::asm!("mov dword ptr gs:[0x30], {:e}", in(reg) depth, options(nostack, preserves_flags));
+    }
+}
+
 /// Puts back what it was when the work that is given up began: its `InterruptScope` will never be dropped.
 ///
 /// # Safety

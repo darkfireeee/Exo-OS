@@ -341,9 +341,7 @@ pub unsafe fn stay(thread: &mut ThreadControlBlock) {
 /// It is the current thread, and nothing that is on this stack is needed any more. `entry` never returns.
 pub unsafe fn start_again(stack_top: u64, entry: u64, argument: u64) -> ! {
     // SAFETY: caller's contract. As `kthread_trampoline`.
-    unsafe {
-        core::arch::asm!("mov rsp, {}", "sti", "jmp {}", in(reg) stack_top, in(reg) entry, in("rdi") argument, options(noreturn));
-    }
+    unsafe { crate::arch::x86_64::leave_for(stack_top, entry, argument) }
 }
 
 /// Tells this processor that `next` is the one that runs here: its stack, its registers, its program.
