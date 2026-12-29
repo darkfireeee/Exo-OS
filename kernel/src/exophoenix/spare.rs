@@ -79,8 +79,10 @@ const READY: u64 = 0x5350_4152_454B_4552;
 #[link_section = ".bss.spare"]
 static mut SPARE: core::mem::MaybeUninit<Spare> = core::mem::MaybeUninit::uninit();
 
+/// What is there may come from the kernel before this one. The compiler only sees memory that nobody has written, for which it may
+/// answer anything: it is not told where this address comes from.
 fn spare() -> *mut Spare {
-    (&raw mut SPARE).cast()
+    core::hint::black_box((&raw mut SPARE).cast())
 }
 
 fn note() -> &'static Note {
