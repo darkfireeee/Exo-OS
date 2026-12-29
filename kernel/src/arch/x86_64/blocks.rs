@@ -4,6 +4,7 @@
 //! that is damaged (`exophoenix/vote.rs`) may give any number of bytes to `rep`: it then writes over all the memory of the machine, and
 //! nothing is left that could repair anything. Here, each number is compared with the one that was asked for, that was kept
 //! elsewhere. If it is more, the kernel stops there, as for any other fault, and the code is repaired before the work is made again.
+//! At the end, as many bytes have to be done as were asked for: with less, somebody would get what was there before.
 //! Nobody asks for 4 GiB: such a size is the result of a wrong subtraction, and is refused as well.
 
 macro_rules! blocks {
@@ -41,6 +42,9 @@ macro_rules! blocks {
             "cmp  rcx, r10",
             "ja   9f",
             "rep movsb",
+            "lea  r9, [rax + r10]",
+            "cmp  rdi, r9",
+            "jne  9f",
             "ret",
             "9:",
             "cld",
@@ -77,6 +81,9 @@ macro_rules! blocks {
             "ja   9b",
             "rep movsq",
             "cld",
+            "lea  r9, [rdi + 8]", // before the first word
+            "cmp  r9, rax",
+            "jne  9b",
             "ret",
             concat!(".size ", $move, ", . - ", $move),
             ".balign 16",
@@ -111,6 +118,9 @@ macro_rules! blocks {
             "cmp  rcx, r10",
             "ja   9b",
             "rep stosb",
+            "lea  r9, [r8 + r10]",
+            "cmp  rdi, r9",
+            "jne  9b",
             "mov  rax, r8",
             "ret",
             concat!(".size ", $set, ", . - ", $set),
