@@ -29,7 +29,13 @@ pub unsafe extern "C" fn do_debug(frame: *mut ExceptionFrame) {
         queue_signal_for_current(crate::process::signal::Signal::SIGTRAP, frame.rip);
         exception_return_to_user(frame);
     } else {
-        kernel_panic_exception("#DB kernel", frame);
+        // The kernel never asks for it: a register of the processor was damaged. What it was doing is done, and it goes on without.
+        const STEP_BY_STEP: u64 = 1 << 8;
+        frame.rflags &= !STEP_BY_STEP;
+        // SAFETY: Ring 0. No breakpoint is used by this kernel, nor given to a program.
+        unsafe { core::arch::asm!("mov dr7, {none}", "mov dr6, {none}", none = in(reg) 0u64, options(nomem, nostack, preserves_flags)) };
+        crate::exophoenix::vote::something_has_failed();
+        crate::arch::x86_64::terminal::debug_write("\n[ExoPhoenix] pas à pas dans le noyau : arrêté, rien n'est perdu\n".as_bytes());
     }
 }
 

@@ -236,6 +236,16 @@ fn can_start_again(call: Call) -> bool {
         | SYS_SYNC | SYS_MMAP | SYS_MUNMAP | SYS_MPROTECT | SYS_MADVISE | SYS_BRK | SYS_RT_SIGACTION | SYS_SCHED_YIELD | SYS_NANOSLEEP
         | SYS_CLOCK_NANOSLEEP | SYS_CLOCK_GETTIME | SYS_GETTIMEOFDAY | SYS_GETPID | SYS_GETPPID | SYS_GETTID | SYS_GETUID | SYS_GETGID
         | SYS_GETCWD | SYS_UNAME | SYS_READLINK => true,
+        SYS_GETEUID | SYS_GETEGID | SYS_GETPGRP | SYS_GETPGID | SYS_GETSID | SYS_GETGROUPS | SYS_GETRESUID | SYS_GETRESGID | SYS_GETRLIMIT
+        | SYS_GETRUSAGE | SYS_SYSINFO | SYS_TIMES | SYS_TIME | SYS_GETPRIORITY | SYS_GETITIMER | SYS_GETCPU | SYS_GETRANDOM | SYS_CLOCK_GETRES
+        | SYS_SCHED_GETPARAM | SYS_SCHED_GETSCHEDULER | SYS_SCHED_GETAFFINITY | SYS_SCHED_GET_PRIORITY_MAX | SYS_SCHED_GET_PRIORITY_MIN
+        | SYS_SCHED_RR_GET_INTERVAL | SYS_TIMER_GETTIME | SYS_TIMERFD_GETTIME | SYS_GETSOCKNAME | SYS_GETPEERNAME | SYS_MINCORE | SYS_STATFS
+        | SYS_FSTATFS | SYS_STATX | SYS_FACCESSAT | SYS_READLINKAT | SYS_RT_SIGPENDING | SYS_PREADV => true,
+        // Not those that say how it was before (`umask`, `rt_sigprocmask`): the second time, they would say how it is since the first.
+        // Nor `chdir`, that may start from where it has already gone.
+        SYS_SETRLIMIT | SYS_SETPRIORITY | SYS_SCHED_SETPARAM | SYS_SCHED_SETSCHEDULER | SYS_SCHED_SETAFFINITY | SYS_FCHDIR | SYS_CHMOD
+        | SYS_FCHMOD | SYS_FCHMODAT | SYS_CHOWN | SYS_FCHOWN | SYS_LCHOWN | SYS_FCHOWNAT | SYS_TRUNCATE | SYS_FTRUNCATE | SYS_UTIMENSAT
+        | SYS_MSYNC | SYS_FADVISE64 | SYS_SYNC_FILE_RANGE | SYS_SET_TID_ADDRESS | SYS_ARCH_PRCTL | SYS_PWRITEV => true,
         // What they were waiting for has not come yet.
         SYS_READ | SYS_READV | SYS_FUTEX | SYS_WAIT4 | SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT | SYS_ACCEPT | SYS_RECVFROM | SYS_RECVMSG
         | SYS_SELECT | SYS_PSELECT6 | SYS_PAUSE => call.has_waited,
@@ -728,11 +738,15 @@ mod tests {
 
     #[test]
     fn a_call_is_only_made_again_if_that_changes_nothing() {
-        for call in [SYS_STAT, SYS_FSYNC, SYS_MUNMAP, SYS_NANOSLEEP] {
+        for call in [SYS_STAT, SYS_FSYNC, SYS_MUNMAP, SYS_NANOSLEEP, SYS_GETSID, SYS_GETRLIMIT, SYS_CHMOD, SYS_FTRUNCATE] {
             assert_eq!(choose(stopped(call), 1), Next::Again);
         }
         // Bytes may be gone, or written, or a child made.
         for call in [SYS_READ, SYS_WRITE, SYS_FORK, SYS_WAIT4, SYS_RENAME, SYS_CLOSE, SYS_OPEN] {
+            assert_eq!(choose(stopped(call), 1), Next::Fail, "{call}");
+        }
+        // They say how it was before, move something from where it is, or tell somebody.
+        for call in [SYS_UMASK, SYS_RT_SIGPROCMASK, SYS_SIGALTSTACK, SYS_LSEEK, SYS_CHDIR, SYS_KILL, SYS_DUP, SYS_GETSOCKOPT, SYS_PREADV2, SYS_ALARM] {
             assert_eq!(choose(stopped(call), 1), Next::Fail, "{call}");
         }
         // It was about to sleep: nothing has come yet. A pipe may have taken a part of what is written.
