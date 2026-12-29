@@ -132,13 +132,25 @@ pub unsafe fn mend(start: u64, is_idle: bool) {
     }
 }
 
+/// Whether what this processor remembers of the end of the list that starts at `start` is damaged. No lock can be taken then, not
+/// even to find out what has happened.
+pub fn has_lost_its_end(start: u64, is_idle: bool) -> bool {
+    tracking_enabled() && !is_an_end(start, if is_idle { IDLE_ROOM } else { ROOM }, percpu::held_end())
+}
+
+/// Whether a list of `room` entries that starts there may end at `end`.
+fn is_an_end(start: u64, room: usize, end: u64) -> bool {
+    let from_first = end.wrapping_sub(start.wrapping_add(ENTRY));
+    from_first < room as u64 * ENTRY && from_first.is_multiple_of(ENTRY)
+}
+
 /// The new end of a list of `room` entries, if `end` is not in it.
 ///
 /// # Safety
 /// The list starts at `start`, and nobody else uses it.
 unsafe fn mend_list(start: u64, room: usize, end: u64) -> Option<u64> {
     let first = start + ENTRY;
-    if (first..=start + room as u64 * ENTRY).contains(&end) && (end - start).is_multiple_of(ENTRY) {
+    if is_an_end(start, room, end) {
         return None;
     }
     const WORDS: [GiveBack; 5] = [give_back_word, super::spinlock::give_back, spin::GIVE_BACKS[0], spin::GIVE_BACKS[1], spin::GIVE_BACKS[2]];
@@ -155,7 +167,6 @@ unsafe fn mend_list(start: u64, room: usize, end: u64) -> Option<u64> {
     }
     Some(first)
 }
-
 
 /// Writes down a lock that this thread is about to take. Returns what the lock has to hold once it is taken, never 0.
 #[inline(always)]
@@ -394,6 +405,16 @@ mod tests {
             // SAFETY: as above.
             unsafe { each_since(self.end, mark, |lock, _, _| out.push(lock as usize)) };
             out
+        }
+    }
+
+    #[test]
+    fn only_an_entry_of_the_list_is_its_end() {
+        let start = 0xFFFF_C000_0010_0040;
+        let right: Vec<u64> = (start - 200..start + 200).filter(|&end| is_an_end(start, 4, end)).collect();
+        assert_eq!(right, [start + 16, start + 32, start + 48, start + 64]);
+        for bit in 0..64 {
+            assert!(!is_an_end(start, 4, (start + 16) ^ 1 << bit) || matches!(bit, 4..=6), "{bit}");
         }
     }
 

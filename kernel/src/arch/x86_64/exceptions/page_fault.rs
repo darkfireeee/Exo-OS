@@ -220,6 +220,12 @@ pub unsafe extern "C" fn do_page_fault(frame: *mut ExceptionFrame) {
         return;
     }
     crate::arch::x86_64::smp::percpu::check_current();
+    if frame.from_kernel() && has_lost_its_locks() {
+        // Before anything else: each lock that is taken from here on would be written down where nothing is, and this would begin
+        // again, inside of itself, until there is no stack left.
+        let _has_entered = kernel_lock_enter();
+        return kernel_fault_exception("#PF kernel : liste des verrous abîmée", frame);
+    }
 
     // CR2 contains the virtual address that caused the fault.
     let address = crate::arch::x86_64::read_cr2();
@@ -237,6 +243,12 @@ pub unsafe extern "C" fn do_page_fault(frame: *mut ExceptionFrame) {
     if has_entered {
         kernel_lock_leave();
     }
+}
+
+fn has_lost_its_locks() -> bool {
+    let thread = current_tcb_raw_checked() as *const crate::scheduler::core::task::ThreadControlBlock;
+    // SAFETY: the current thread is alive.
+    unsafe { thread.as_ref() }.is_some_and(|thread| crate::scheduler::sync::held::has_lost_its_end(thread.held_list, thread.is_idle()))
 }
 
 fn has_signal() -> bool {
