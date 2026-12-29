@@ -6,6 +6,7 @@ use crate::process::core::pcb::ProcessControlBlock;
 use crate::process::core::tcb::ProcessThread;
 use crate::process::lifecycle::{exec, fork, next_program};
 use crate::process::signal;
+use crate::syscall::fs_bridge::special::byte_queue;
 use crate::syscall::numbers::*;
 use crate::syscall::progress::{self, Far};
 
@@ -166,6 +167,11 @@ pub(super) fn far_of(call: &SyscallFrame, own: &ProcessThread) -> Far {
         Far::InItsStep => match was_undone_for(own.tid.0.into()) {
             Some(true) => Far::Nowhere,
             Some(false) => Far::Done,
+            None => Far::Unsure,
+        },
+        Far::Moving => match byte_queue::moved_for(own.tid.0.into()) {
+            Some(0) => Far::Nowhere,
+            Some(count) => Far::Moved(count),
             None => Far::Unsure,
         },
         far => far,

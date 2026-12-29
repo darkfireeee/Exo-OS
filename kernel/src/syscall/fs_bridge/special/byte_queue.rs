@@ -3,8 +3,9 @@
 //! They only live here, in memory. They used to be files of ExoFS: each message copied all that was waiting, twice,
 //! and whatever writes in a file could also write in them.
 
-use alloc::collections::VecDeque;
+use crate::memory::utils::map::Map;
 use alloc::vec::Vec;
+use core::sync::atomic::{compiler_fence, Ordering};
 use spin::Mutex;
 
 use crate::fs::exofs::core::BlobId;
@@ -12,6 +13,7 @@ use crate::syscall::fs_bridge::FsBridgeError;
 use crate::syscall::progress;
 
 use super::pseudo_blob::KernelFdKind;
+use super::ring::Ring;
 use crate::security::shares::{Account, Kind};
 
 /// Up to this size, a message goes whole or not at all (`PIPE_BUF`).
@@ -21,11 +23,9 @@ pub const ATOMIC: usize = 4096;
 const KEPT: usize = 16 * 1024;
 
 struct Queue {
-    /// Number of the pipe or socket: unique, and it only grows.
-    number: u64,
     /// The socket at the other end, zero if there is none.
     peer: BlobId,
-    bytes: VecDeque<u8>,
+    bytes: Ring,
     /// Who the waiting bytes are counted for: the user that writes them.
     account: Account,
     /// What this queue may hold, if a program has asked for less than usual.
@@ -38,10 +38,25 @@ impl Drop for Queue {
     }
 }
 
-/// In the order of their numbers.
-struct Queues(Vec<Queue>);
+/// By the number of the pipe or socket: unique, and it only grows.
+struct Queues {
+    all: Map<u64, Queue>,
+    under_way: Option<UnderWay>,
+}
 
-static QUEUES: Mutex<Queues> = Mutex::new(Queues(Vec::new()));
+/// Bytes that are about to change side, for a call that tells how far it is: whether they have is only known here, if a fault of the
+/// kernel comes before the call has told it.
+#[derive(Clone, Copy)]
+struct UnderWay {
+    thread: u64,
+    number: u64,
+    come: u64,
+    out: u64,
+    /// What this call had moved before.
+    so_far: u64,
+}
+
+static QUEUES: Mutex<Queues> = Mutex::new(Queues::new());
 
 fn number_of(id: &BlobId) -> Option<u64> {
     match KernelFdKind::classify(*id) {
@@ -51,27 +66,42 @@ fn number_of(id: &BlobId) -> Option<u64> {
 }
 
 impl Queues {
-    fn place(&self, id: &BlobId) -> Option<usize> {
-        let number = number_of(id)?;
-        self.0.binary_search_by_key(&number, |queue| queue.number).ok()
+    const fn new() -> Self {
+        Self { all: Map::new(), under_way: None }
     }
 
     fn get(&mut self, id: &BlobId) -> Result<&mut Queue, FsBridgeError> {
-        let place = self.place(id).ok_or(FsBridgeError::NotFound)?;
-        Ok(&mut self.0[place])
+        self.all.get_mut(&number_of(id).ok_or(FsBridgeError::NotFound)?).ok_or(FsBridgeError::NotFound)
     }
 
     fn connect(&mut self, id: &BlobId, peer: BlobId, account: Account) -> Result<(), FsBridgeError> {
         let number = number_of(id).ok_or(FsBridgeError::Invalid)?;
-        match self.0.binary_search_by_key(&number, |queue| queue.number) {
-            // What waited goes with the former queue.
-            Ok(place) => self.0[place] = Queue { number, peer, bytes: VecDeque::new(), account, room: usize::MAX },
-            Err(place) => {
-                self.0.try_reserve(1).map_err(|_| FsBridgeError::NoMemory)?;
-                self.0.insert(place, Queue { number, peer, bytes: VecDeque::new(), account, room: usize::MAX });
-            }
-        }
+        // What waited goes with the former queue.
+        self.all.insert(number, Queue { peer, bytes: Ring::default(), account, room: usize::MAX });
         Ok(())
+    }
+
+    /// Lets `count` bytes change side in `step`, that does it in one write.
+    fn move_bytes(&mut self, id: &BlobId, count: usize, step: impl FnOnce(&mut Ring)) -> Result<(), FsBridgeError> {
+        let (so_far, number) = (progress::so_far(), number_of(id).ok_or(FsBridgeError::NotFound)?);
+        let queue = self.all.get_mut(&number).ok_or(FsBridgeError::NotFound)?;
+        let Some(so_far) = so_far else {
+            step(&mut queue.bytes);
+            return Ok(());
+        };
+        self.under_way = Some(UnderWay { thread: current_number(), number, come: queue.bytes.come(), out: queue.bytes.out(), so_far });
+        compiler_fence(Ordering::SeqCst);
+        progress::moves();
+        step(&mut queue.bytes);
+        progress::has_moved(so_far + count as u64);
+        Ok(())
+    }
+
+    /// How many bytes the call of this thread has moved in all, that was stopped while it was moving some.
+    fn moved_for(&self, thread: u64) -> Option<u64> {
+        let step = self.under_way.filter(|step| step.thread == thread)?;
+        let bytes = &self.all.get(&step.number)?.bytes;
+        Some(step.so_far + (bytes.come() - step.come) + (bytes.out() - step.out))
     }
 
     fn append(&mut self, id: &BlobId, bytes: &[u8], capacity: usize) -> Result<usize, FsBridgeError> {
@@ -86,18 +116,17 @@ impl Queues {
         let mut size = bytes.len().min(room);
         if !account.take(Kind::WaitingBytes, size) {
             // The user has used up its share: an empty channel still passes one small piece.
-            if !queue.is_empty() {
+            if queue.len() != 0 {
                 return Err(FsBridgeError::WouldBlock);
             }
             size = size.min(ATOMIC);
             account.take_anyway(Kind::WaitingBytes, size);
         }
-        if queue.try_reserve(size).is_err() {
+        if !queue.make_room(size) {
             account.give_back(Kind::WaitingBytes, size);
             return Err(FsBridgeError::NoMemory);
         }
-        queue.extend(&bytes[..size]);
-        progress::moved(size);
+        self.move_bytes(id, size, |queue| queue.push(&bytes[..size]))?;
         Ok(size)
     }
 
@@ -108,21 +137,27 @@ impl Queues {
         consume: bool,
         take: impl FnOnce(&[u8], &[u8]) -> Result<T, FsBridgeError>,
     ) -> Result<T, FsBridgeError> {
-        let Queue { bytes: queue, account, .. } = self.get(id)?;
-        let size = most.min(queue.len());
-        let (first, second) = queue.as_slices();
-        let in_first = size.min(first.len());
-        let taken = take(&first[..in_first], &second[..size - in_first])?;
+        let [first, second] = self.get(id)?.bytes.next(most);
+        let size = first.len() + second.len();
+        let taken = take(first, second)?;
         if consume {
-            queue.drain(..size);
-            progress::moved(size);
-            account.give_back(Kind::WaitingBytes, size);
-            if queue.is_empty() && queue.capacity() > KEPT {
-                *queue = VecDeque::new();
-            }
+            self.move_bytes(id, size, |queue| queue.take(size, KEPT))?;
+            self.get(id)?.account.give_back(Kind::WaitingBytes, size);
         }
         Ok(taken)
     }
+}
+
+/// The current thread, as `exophoenix/calls.rs` asks for it.
+fn current_number() -> u64 {
+    // SAFETY: the current thread is alive.
+    unsafe { crate::scheduler::core::switch::current_thread_raw().as_ref() }.map_or(0, |thread| thread.tid)
+}
+
+/// How many bytes the call of this thread has moved in all. Asked for one that a fault of the kernel has stopped for good while it was
+/// moving some ([`progress::moves`]). `None`: nobody knows.
+pub fn moved_for(thread: u64) -> Option<u64> {
+    QUEUES.lock().moved_for(thread)
 }
 
 /// Gives this pipe or socket an empty queue, and `peer` as its other end. `account`: who writes into it.
@@ -137,7 +172,7 @@ pub fn peer(id: &BlobId) -> Result<BlobId, FsBridgeError> {
 
 /// Whether this pipe or socket is still there.
 pub fn exists(id: &BlobId) -> bool {
-    QUEUES.lock().place(id).is_some()
+    QUEUES.lock().get(id).is_ok()
 }
 
 /// Bytes that wait to be read.
@@ -154,7 +189,7 @@ pub fn has_room(id: &BlobId, capacity: usize) -> bool {
 pub fn to_be_kept(id: &BlobId) -> Option<(BlobId, usize, Vec<u8>)> {
     let mut queues = QUEUES.lock();
     let queue = queues.get(id).ok()?;
-    Some((queue.peer, queue.room, queue.bytes.iter().copied().collect()))
+    Some((queue.peer, queue.room, queue.bytes.next(usize::MAX).concat()))
 }
 
 /// A queue that the kernel before this one had. `account`: who had written into it.
@@ -163,8 +198,10 @@ pub fn take_back(id: &BlobId, (peer, room, bytes): (BlobId, usize, &[u8]), accou
     let mut queues = QUEUES.lock();
     let queue = queues.get(id)?;
     queue.room = room;
-    queue.bytes.try_reserve_exact(bytes.len()).map_err(|_| FsBridgeError::NoMemory)?;
-    queue.bytes.extend(bytes);
+    if !queue.bytes.make_room(bytes.len()) {
+        return Err(FsBridgeError::NoMemory);
+    }
+    queue.bytes.push(bytes);
     // They were counted before: whoever has more than its share now only waits.
     queue.account.take_anyway(Kind::WaitingBytes, bytes.len());
     Ok(())
@@ -219,9 +256,8 @@ pub fn read_to_vec(id: &BlobId, most: usize, consume: bool) -> Result<Vec<u8>, F
 
 /// Forgets the queue of a pipe or socket that nobody has any more.
 pub fn remove(id: &BlobId) {
-    let mut queues = QUEUES.lock();
-    if let Some(place) = queues.place(id) {
-        queues.0.remove(place);
+    if let Some(number) = number_of(id) {
+        QUEUES.lock().all.remove(&number);
     }
 }
 
@@ -241,7 +277,7 @@ mod tests {
     #[test]
     fn bytes_come_out_as_they_went_in() {
         const CAPACITY: usize = 10_000;
-        let (mut queues, id) = (Queues(Vec::new()), pseudo_blob_id(PSEUDO_PIPE_TAG, 7));
+        let (mut queues, id) = (Queues::new(), pseudo_blob_id(PSEUDO_PIPE_TAG, 7));
         queues.connect(&id, NOBODY, Account::default()).unwrap();
         let (mut model, mut next, mut random): (Vec<u8>, u32, u64) = (Vec::new(), 0, 0x9E37_79B9_7F4A_7C15);
         let mut refused = 0;
@@ -300,7 +336,7 @@ mod tests {
     /// The program gave a bad address: nothing is lost.
     #[test]
     fn bytes_stay_if_nobody_could_take_them() {
-        let (mut queues, id) = (Queues(Vec::new()), pseudo_blob_id(PSEUDO_SOCKET_TAG, 8));
+        let (mut queues, id) = (Queues::new(), pseudo_blob_id(PSEUDO_SOCKET_TAG, 8));
         queues.connect(&id, NOBODY, Account::default()).unwrap();
         queues.append(&id, b"hello", 100).unwrap();
         let failed: Result<(), _> = queues.read(&id, 5, true, |_, _| Err(FsBridgeError::Fault));
@@ -310,15 +346,13 @@ mod tests {
 
     #[test]
     fn each_one_has_its_own_bytes_and_peer() {
-        let mut queues = Queues(Vec::new());
+        let mut queues = Queues::new();
         let ids: Vec<BlobId> = [9, 3, 200, 1, 57].map(|number| pseudo_blob_id(PSEUDO_SOCKET_TAG, number)).to_vec();
         for (i, id) in ids.iter().enumerate() {
             queues.connect(id, ids[(i + 1) % 5], Account::default()).unwrap();
             queues.append(id, &[i as u8; 3], 100).unwrap();
         }
-        assert!(queues.0.is_sorted_by_key(|queue| queue.number));
-        let gone = queues.place(&ids[1]).unwrap();
-        queues.0.remove(gone);
+        queues.all.remove(&number_of(&ids[1]).unwrap()).unwrap();
         for (i, id) in ids.iter().enumerate().filter(|(i, _)| *i != 1) {
             assert_eq!(queues.get(id).ok().map(|queue| queue.peer), Some(ids[(i + 1) % 5]));
             assert_eq!(read_all(&mut queues, id, 100), [i as u8; 3]);
@@ -326,13 +360,35 @@ mod tests {
         assert!(matches!(queues.append(&ids[1], b"x", 100), Err(FsBridgeError::NotFound)));
         // Neither a file nor another kind of object has a queue.
         for other in [NOBODY, BlobId([7; 32]), pseudo_blob_id(PSEUDO_EVENTFD_TAG, 9)] {
-            assert!(queues.connect(&other, NOBODY, Account::default()).is_err() && queues.place(&other).is_none());
+            assert!(queues.connect(&other, NOBODY, Account::default()).is_err() && queues.get(&other).is_err());
+        }
+    }
+
+    /// A fault comes while bytes change side: whether they have is told by where they are, before the write and after it.
+    #[test]
+    fn a_step_that_was_cut_is_known() {
+        let (mut queues, id) = (Queues::new(), pseudo_blob_id(PSEUDO_PIPE_TAG, 5));
+        queues.connect(&id, NOBODY, Account::default()).unwrap();
+        queues.append(&id, &[1; 100], 1000).unwrap();
+        for so_far in [0, 4096] {
+            let begin = |queues: &mut Queues| {
+                let (number, bytes) = (number_of(&id).unwrap(), &queues.get(&id).unwrap().bytes);
+                let step = UnderWay { thread: 7, number, come: bytes.come(), out: bytes.out(), so_far };
+                queues.under_way = Some(step);
+            };
+            begin(&mut queues);
+            assert_eq!((queues.moved_for(7), queues.moved_for(8)), (Some(so_far), None));
+            queues.append(&id, &[2; 64], 1000).unwrap();
+            assert_eq!(queues.moved_for(7), Some(so_far + 64));
+            begin(&mut queues);
+            read_all(&mut queues, &id, 30);
+            assert_eq!(queues.moved_for(7), Some(so_far + 30));
         }
     }
 
     #[test]
     fn a_queue_gives_its_memory_back() {
-        let (mut queues, id) = (Queues(Vec::new()), pseudo_blob_id(PSEUDO_PIPE_TAG, 1));
+        let (mut queues, id) = (Queues::new(), pseudo_blob_id(PSEUDO_PIPE_TAG, 1));
         queues.connect(&id, NOBODY, Account::default()).unwrap();
         queues.append(&id, &[1; 60_000], 65_536).unwrap();
         assert_eq!(read_all(&mut queues, &id, 59_999).len(), 59_999);

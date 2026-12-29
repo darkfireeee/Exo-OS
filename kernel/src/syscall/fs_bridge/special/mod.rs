@@ -9,6 +9,7 @@ pub mod event_fds;
 pub mod eventfd;
 pub mod pipe;
 pub mod pseudo_blob;
+mod ring;
 pub mod splice;
 pub mod tty_bridge;
 pub mod unix_socket;

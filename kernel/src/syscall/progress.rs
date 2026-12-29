@@ -15,6 +15,8 @@ const DONE: u64 = u64::MAX - 1;
 const UNSURE: u64 = u64::MAX - 2;
 /// In the step that makes the change real: whoever made the step knows whether it was undone.
 const CHANGING: u64 = u64::MAX - 3;
+/// Bytes are about to change side, or have just done it: what they come from knows (`fs_bridge/special/byte_queue.rs`).
+const MOVING: u64 = u64::MAX - 4;
 /// Nobody tells how far it is.
 const UNKNOWN: u64 = 0;
 
@@ -28,6 +30,8 @@ pub enum Far {
     Unsure,
     /// It was in its one step, that is either undone or whole ([`changing`]).
     InItsStep,
+    /// Bytes were about to change side, or have just done it.
+    Moving,
     /// It has changed nothing yet.
     Nowhere,
     /// So many bytes have changed side.
@@ -117,8 +121,30 @@ pub fn ends_with(result: u64) {
 /// `count` more bytes have changed side.
 #[inline]
 pub fn moved(count: usize) {
-    if let Some(place) = place().filter(|place| !matches!(**place, UNKNOWN | UNSURE | CHANGING | DONE | NOT_BEGUN)) {
+    if let Some(place) = place().filter(|place| !matches!(**place, UNKNOWN | UNSURE | CHANGING | MOVING | DONE | NOT_BEGUN)) {
         *place += count as u64;
+    }
+}
+
+/// How many bytes have changed side so far, for a call that tells it.
+#[inline]
+pub fn so_far() -> Option<u64> {
+    place().filter(|place| (1..MOVING).contains(&**place)).map(|place| *place - 1)
+}
+
+/// Bytes are about to change side in one write, and [`has_moved`] tells how many have done so in all, right after it. Only for a call
+/// that [`so_far`] knows, once what it says is noted somewhere: a fault in between asks for it.
+#[inline]
+pub fn moves() {
+    if let Some(place) = place() {
+        *place = MOVING;
+    }
+}
+
+#[inline]
+pub fn has_moved(in_all: u64) {
+    if let Some(place) = place().filter(|place| **place == MOVING) {
+        *place = in_all + 1;
     }
 }
 
@@ -139,6 +165,7 @@ pub fn of(frame: &SyscallFrame) -> Far {
         UNKNOWN => Far::Unknown,
         UNSURE => Far::Unsure,
         CHANGING => Far::InItsStep,
+        MOVING => Far::Moving,
         NOT_BEGUN | 1 => Far::Nowhere,
         DONE => Far::Done,
         moved => Far::Moved(moved - 1),
