@@ -8,7 +8,8 @@
 pub unsafe fn copy(from: *const u8, to: *mut u8, size: usize) {
     // SAFETY: caller's contract.
     unsafe {
-        core::arch::asm!("rep movsb", inout("rcx") size => _, inout("rsi") from => _, inout("rdi") to => _, options(nostack, preserves_flags));
+        // Eight bytes at a time, then what is left.
+        core::arch::asm!("rep movsq", "mov ecx, {rest:e}", "rep movsb", rest = in(reg) size % 8, inout("rcx") size / 8 => _, inout("rsi") from => _, inout("rdi") to => _, options(nostack, preserves_flags));
     }
 }
 
@@ -19,7 +20,7 @@ pub unsafe fn copy(from: *const u8, to: *mut u8, size: usize) {
 pub unsafe fn clear(at: *mut u8, size: usize) {
     // SAFETY: caller's contract.
     unsafe {
-        core::arch::asm!("rep stosb", inout("rcx") size => _, inout("rdi") at => _, in("al") 0u8, options(nostack, preserves_flags));
+        core::arch::asm!("rep stosq", "mov ecx, {rest:e}", "rep stosb", rest = in(reg) size % 8, inout("rcx") size / 8 => _, inout("rdi") at => _, in("rax") 0u64, options(nostack, preserves_flags));
     }
 }
 
@@ -142,14 +143,24 @@ core::arch::global_asm!(
     "push rax",
     "iretq",
     "2:",
-    // The kernel, over the one that was there, then nothing where it expects nothing.
+    // The kernel, over the one that was there, then nothing where it expects nothing. Eight bytes at a time, then what is left.
     "mov  rsi, [r15 + 16]",
     "mov  rdi, [r15 + 24]",
-    "mov  rcx, [r15 + 32]",
+    "mov  rdx, [r15 + 32]",
+    "mov  rcx, rdx",
+    "shr  rcx, 3",
+    "rep movsq",
+    "mov  ecx, edx",
+    "and  ecx, 7",
     "rep movsb",
     "mov  rdi, [r15 + 40]",
-    "mov  rcx, [r15 + 48]",
+    "mov  rdx, [r15 + 48]",
+    "mov  rcx, rdx",
+    "shr  rcx, 3",
     "xor  eax, eax",
+    "rep stosq",
+    "mov  ecx, edx",
+    "and  ecx, 7",
     "rep stosb",
     "mov  ecx, 0xC0000100", // the base of FS, of GS, and the other one
     "xor  edx, edx",
@@ -185,3 +196,23 @@ core::arch::global_asm!(
     ".global spare_last_steps_end",
     "spare_last_steps_end:",
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copies_of_any_size_are_whole_and_go_no_further() {
+        let from: [u8; 64] = core::array::from_fn(|i| i as u8 + 1);
+        for (start, size) in (0..9).flat_map(|start| (0..40).map(move |size| (start, size))) {
+            let mut to = [0xEEu8; 64];
+            // SAFETY: inside of both.
+            unsafe { copy(from.as_ptr().add(start), to.as_mut_ptr().add(8), size) };
+            assert_eq!(to[8..8 + size], from[start..start + size]);
+            assert!(to[..8].iter().chain(&to[8 + size..]).all(|&byte| byte == 0xEE), "{start} {size}");
+            // SAFETY: as above.
+            unsafe { clear(to.as_mut_ptr().add(8), size) };
+            assert!(to[8..8 + size].iter().all(|&byte| byte == 0) && to[8 + size..].iter().all(|&byte| byte == 0xEE), "{start} {size}");
+        }
+    }
+}
