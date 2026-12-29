@@ -13,6 +13,7 @@ pub mod exceptions;
 pub mod framebuffer_early;
 pub mod gdt;
 pub mod idt;
+mod blocks;
 pub mod image_words;
 pub mod irq;
 mod irqs_off;
