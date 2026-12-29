@@ -93,6 +93,7 @@ fn goes_on() {
 /// # Safety
 /// The other processors are stopped for good, interrupts are off, and nothing that this one has interrupted will run again.
 pub unsafe fn write() {
+    crate::memory::heap::allocator::last::begin();
     let mut step = STEP.load(Ordering::Relaxed);
     if step == PROGRAMS && programs::is_to_be_made_again() {
         step -= 1;

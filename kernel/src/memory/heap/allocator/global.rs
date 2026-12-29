@@ -4,7 +4,7 @@
 // Delegates to the hybrid allocator (SLUB + large).
 // Layer 0 — no external dependencies except `spin`.
 
-use super::hybrid;
+use super::{hybrid, last};
 use crate::memory::core::AllocFlags;
 use core::alloc::{GlobalAlloc, Layout};
 
@@ -26,6 +26,11 @@ pub struct KernelAllocator;
 //         which are themselves thread-safe (SLUB uses internal spinlocks).
 unsafe impl GlobalAlloc for KernelAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if last::is_last() {
+            if let Some(place) = last::take(layout) {
+                return place;
+            }
+        }
         match hybrid::alloc(layout.size(), layout.align(), AllocFlags::NONE) {
             Ok(ptr) => ptr.as_ptr(),
             Err(_) => core::ptr::null_mut(),
@@ -33,7 +38,7 @@ unsafe impl GlobalAlloc for KernelAllocator {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        if ptr.is_null() {
+        if ptr.is_null() || last::is_last() {
             return;
         }
         if let Some(nn) = core::ptr::NonNull::new(ptr) {
@@ -42,6 +47,11 @@ unsafe impl GlobalAlloc for KernelAllocator {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        if last::is_last() {
+            if let Some(place) = last::take(layout) {
+                return place;
+            }
+        }
         let flags = AllocFlags::ZEROED;
         match hybrid::alloc(layout.size(), layout.align(), flags) {
             Ok(ptr) => ptr.as_ptr(),

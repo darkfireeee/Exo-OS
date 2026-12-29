@@ -5,6 +5,7 @@
 
 pub mod global;
 pub mod hybrid;
+pub mod last;
 pub mod size_classes;
 
 pub use hybrid::is_heap_ready;
