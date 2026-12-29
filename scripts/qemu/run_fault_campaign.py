@@ -45,6 +45,8 @@ KERNEL = 0xFFFF_8000_0000_0000
 SEEN = re.compile(r"Faute Ring 0|KERNEL PANIC|\[ExoPhoenix\]|triple|BUG:|Oops|general protection|Kernel panic|WARNING:|invalid opcode|soft lockup|rcu_|Bad page|"
                   r"unable to handle|double fault|scheduling while atomic|segfault at|EXT4-fs error")
 DEAD = re.compile(r"Faute Ring 0[^\n]*arrêt|Kernel panic - not syncing|système arrêté|System halted")
+# What `witness.c` says when it looks in the place of another one.
+NOBODY = "witness: nobody looked"
 # What Exo-OS says before its spare kernel starts.
 REPLACED = "noyau remplacé par sa copie intacte"
 
@@ -305,8 +307,8 @@ def judge(system: System) -> dict:
         return result | {"end": "kernel replaced", "lost": lost}
     if any(int(last[i]) for i in (7, 8, 9)) or len(lost) > 1:
         return result | {"end": "machine damaged", "lost": lost}
-    # The one that looks was lost: the shell had to start another one.
-    if lost or not args.linux and asked and not is_replaced:
+    # The one that looks was lost: the shell had to start another one, or the one that waits for that has taken its place.
+    if lost or not is_replaced and (NOBODY in text or not args.linux and asked):
         return result | {"end": "one program lost", "lost": lost}
     return result | {"end": "nobody lost" if result["seen"] else "no effect"}
 

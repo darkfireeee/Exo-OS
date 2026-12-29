@@ -15,6 +15,8 @@ struct witness {
     u64 unused[2];
 };
 static struct witness *all, *own;
+/* How many times somebody has looked: at the end of the page that they share. */
+static volatile u64 *looks(void) { return (volatile u64 *)all + 511; }
 static u8 buf[1 << 18] __attribute__((aligned(4096)));
 static char next_[128], kept_[128], state_[128], folder_[128], other_[128], fresh_[128];
 
@@ -220,13 +222,9 @@ static void look(void) {
     put(" end");
     out();
     all[CLOCK_1MS].gap = 0;
+    ++*looks();
 }
-static void run(const char *dir) {
-    for (int i = 0; i < WITNESSES; i++) {
-        i64 child = S0(FORK);
-        if (child) continue;
-        for (own = &all[i];;) works[i]();
-    }
+static void go_on_looking(const char *dir) {
     for (;;) {
         nap(200000000);
         i64 child = S0(FORK);
@@ -243,6 +241,23 @@ static void run(const char *dir) {
         }
         S4(WAIT4, child, 0, 0, 0);
     }
+}
+static void run(const char *dir) {
+    for (int i = 0; i < WITNESSES; i++) {
+        i64 child = S0(FORK);
+        if (child) continue;
+        for (own = &all[i];;) works[i]();
+    }
+    if (!S0(FORK)) {
+        /* Another one, for when nobody has looked for 4 s: the one below, or what it has started, was lost. */
+        for (u64 last = 0, silent = 0; silent < 4; nap(1000000000)) {
+            silent = *looks() == last ? silent + 1 : 0;
+            last = *looks();
+        }
+        put("witness: nobody looked");
+        out();
+    }
+    go_on_looking(dir);
 }
 /* The first program of the Linux machine. When what it has started is gone, it only looks. */
 static void first(void) {
