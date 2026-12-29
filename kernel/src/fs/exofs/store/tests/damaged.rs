@@ -206,6 +206,33 @@ fn a_save_does_without_what_was_damaged_in_memory() {
     }
 }
 
+/// A program reads what the disk has, and what the kernel knows of the disk is damaged in memory: it gets its bytes. Not each time if it
+/// is the disk that is damaged: that would read all of it for each block.
+#[test]
+fn a_read_does_without_what_was_damaged_in_memory() {
+    let disk = new_disk(4096);
+    let store = open(&disk);
+    let bytes: Vec<u8> = (0..600 * BLOCK).map(|i| (i / 5) as u8).collect();
+    store.save(&Save { changes: &[change(1, &[], &bytes), change(2, &[], b"other")], ..Save::default() }).unwrap();
+    for _ in 0..3 {
+        store.state.lock().tables.damage();
+        assert_eq!(content(&store, &blob(1)).unwrap(), bytes);
+    }
+    // And a save does not write what a damaged table says.
+    store.state.lock().tables.damage();
+    let mut after = bytes.clone();
+    after[5 * BLOCK] ^= 1;
+    store.save(&Save { changes: &[change(1, &bytes, &after)], ..Save::default() }).unwrap();
+    assert_eq!(content(&open(&disk), &blob(1)).unwrap(), after);
+    let damage = |number, bit: u32| store.state.lock().contents.get_mut(&blob(number)).unwrap().places[0].block ^= 1 << bit;
+    damage(2, 1);
+    assert_eq!(content(&store, &blob(2)).unwrap(), b"other");
+    // Again within a minute: this time, nobody reads all of it.
+    damage(2, 1);
+    assert_eq!(content(&store, &blob(2)), Err(ExofsError::ChecksumMismatch));
+    assert_eq!(content(&store, &blob(1)).unwrap(), after);
+}
+
 /// The table of a large content is damaged: the content can be removed, or made again, and nobody else has to wait for it.
 #[test]
 fn a_damaged_table_does_not_stop_the_saves() {

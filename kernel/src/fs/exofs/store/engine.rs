@@ -49,7 +49,7 @@ pub(super) type Table = Arc<[Place; TABLE]>;
 
 /// The last tables that were read or written.
 #[derive(Default)]
-struct Tables {
+pub(super) struct Tables {
     known: Map<u64, Table>,
     /// The next one to leave is after this one.
     hand: u64,
@@ -57,6 +57,12 @@ struct Tables {
 
 impl Tables {
     const MOST: usize = 1024;
+
+    /// As if something had changed one bit of each.
+    #[cfg(test)]
+    pub fn damage(&mut self) {
+        self.known.values_mut().for_each(|table| Arc::make_mut(table)[3].block ^= 1 << 9);
+    }
 
     fn keep(&mut self, block: u64, table: Table) {
         while self.known.len() >= Self::MOST {
@@ -102,14 +108,16 @@ pub(super) struct State {
     pub version: u64,
     /// Blocks of the checkpoint, or ends of the log, of which neither copy was good.
     pub damaged: u64,
-    tables: Tables,
+    /// When a wrong block has made it read all again, for the last time.
+    doubted: Option<u64>,
+    pub(super) tables: Tables,
 }
 
 impl State {
     pub fn new() -> Self {
         Self {
             root: None, contents: Map::new(), rights: Map::new(), past: Past::default(), versions: Map::new(), space: Space::new(), leaving: Vec::new(), sequence: 1, log_at: 0,
-            is_in_doubt: false, is_saving: false, turn: 0, records: 0, clock: (0, machine_ns()), until: None, must_look: false, version: 0, damaged: 0, tables: Tables::default(),
+            is_in_doubt: false, is_saving: false, turn: 0, records: 0, clock: (0, machine_ns()), until: None, must_look: false, version: 0, damaged: 0, doubted: None, tables: Tables::default(),
         }
     }
 
@@ -290,8 +298,10 @@ impl Store {
         if place == Place::NOWHERE {
             return Arc::try_new([Place::NOWHERE; TABLE]).map_err(|_| ExofsError::NoMemory);
         }
-        if let Some(table) = self.state.lock().tables.known.get(&place.block) {
-            return Ok(table.clone());
+        let known = self.state.lock().tables.known.get(&place.block).cloned();
+        // One that was damaged in memory is read again: a save would write what it says, with a new checksum.
+        if let Some(table) = known.filter(|table| sum(&write_table(table)) == place.sum) {
+            return Ok(table);
         }
         if place.block == 0 {
             return Err(ExofsError::ChecksumMismatch);
@@ -334,6 +344,11 @@ impl Store {
         for _ in 0..TURNS {
             let Some((_, version)) = self.content(blob) else { return Ok(false) };
             let result = self.try_read(blob, first, out);
+            if result == Err(ExofsError::ChecksumMismatch) && self.may_doubt() {
+                // What is known of the disk here may be what is damaged.
+                self.read_again()?;
+                continue;
+            }
             // Saved meanwhile: its blocks may already be those of somebody else.
             if self.content(blob).is_some_and(|(_, now)| now == version) {
                 return result.map(|()| true);
@@ -398,6 +413,18 @@ impl Store {
         if self.state.was_cut() { self.read_again() } else { Ok(()) }
     }
 
+    /// Whether a block that is wrong is worth to read again all that the disk has: once a minute, as it may be the disk.
+    fn may_doubt(&self) -> bool {
+        const PAUSE_NS: u64 = 60_000_000_000;
+        let now = machine_ns();
+        let mut state = self.state.lock();
+        let is_long_ago = state.doubted.is_none_or(|last| now.saturating_sub(last) > PAUSE_NS);
+        if is_long_ago {
+            state.doubted = Some(now);
+        }
+        is_long_ago
+    }
+
     /// To be called before a save, or a checkpoint: the one before may have been given up anywhere.
     pub(super) fn is_whole(&self) -> ExofsResult<()> {
         let was_given_up = self.state.lock().is_saving;
@@ -422,6 +449,7 @@ impl Store {
         new.turn = state.turn + 1;
         // Files of former versions that are open stay so.
         new.versions = state.versions.clone();
+        new.doubted = state.doubted;
         // Half of the former one may be anything: it is not even taken apart.
         core::mem::forget(core::mem::replace(&mut *state, new));
         self.state.is_sound_again();
