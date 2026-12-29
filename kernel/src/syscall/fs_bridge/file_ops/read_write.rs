@@ -1,6 +1,5 @@
 //! `read`, `write` and those that go with them.
 
-use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::mem::size_of;
 use spin::Mutex;

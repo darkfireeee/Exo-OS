@@ -15,7 +15,7 @@
 //!
 //! [`Place::born`]: super::format::Place
 
-use alloc::collections::BTreeMap;
+use crate::memory::utils::map::Map;
 use alloc::vec::Vec;
 
 use super::engine::{record_size, Content, RIGHTS_SIZE};
@@ -35,15 +35,15 @@ pub struct Point {
 /// All that is only there for the points.
 #[derive(Default)]
 pub(super) struct Past {
-    points: BTreeMap<u32, Point>,
+    points: Map<u32, Point>,
     /// Number of the last point that was made, whether it is still there or not.
     pub last: u32,
     /// What was replaced or removed while `last` was the number that comes with it.
-    contents: BTreeMap<(BlobId, u32), Content>,
+    contents: Map<(BlobId, u32), Content>,
     /// The same for the rights, with their `since`.
-    rights: BTreeMap<(BlobId, u32), (u32, Attributes)>,
+    rights: Map<(BlobId, u32), (u32, Attributes)>,
     /// Blocks that nothing uses any more but the points, by `born` and `died`.
-    blocks: BTreeMap<(u32, u32), Vec<Run>>,
+    blocks: Map<(u32, u32), Vec<Run>>,
     /// How many of them there are.
     pub count: u64,
     /// Whether something was saved since the last point.
@@ -112,7 +112,7 @@ impl Past {
                 continue;
             }
             self.count += 1;
-            let runs = self.blocks.entry((born, died)).or_default();
+            let runs = self.blocks.get_or_default((born, died));
             match runs.last_mut() {
                 Some(last) if last.end() == block => last.count += 1,
                 _ => runs.push(Run { start: block, count: 1 }),
@@ -163,7 +163,7 @@ impl Past {
 
     pub fn put_blocks(&mut self, born: u32, died: u32, run: Run) {
         self.count += run.count;
-        self.blocks.entry((born, died)).or_default().push(run);
+        self.blocks.get_or_default((born, died)).push(run);
     }
 
     /// The content of the point `number`, if it was no longer there afterwards.
@@ -237,7 +237,7 @@ pub(super) struct Left {
     /// Free once the save is there to stay.
     pub free: Vec<Run>,
     /// For the points, by `born`.
-    pub kept: BTreeMap<u32, Vec<Run>>,
+    pub kept: Map<u32, Vec<Run>>,
 }
 
 impl Left {
@@ -252,7 +252,7 @@ impl Left {
             return Ok(());
         }
         let is_seen = self.view.points.last().is_some_and(|&newest| newest > place.born);
-        let runs = if is_seen { self.kept.entry(place.born).or_default() } else { &mut self.free };
+        let runs = if is_seen { self.kept.get_or_default(place.born) } else { &mut self.free };
         match runs.last_mut() {
             Some(last) if last.end() == place.block => last.count += 1,
             _ => {
@@ -283,7 +283,7 @@ mod tests {
     fn a_point_always_sees_what_was_there() {
         // Three things to do, eight times: a point, another content, the end of the oldest point.
         for case in 0..3u32.pow(8) {
-            let (mut past, mut now, mut seen) = (Past::default(), None::<Content>, BTreeMap::new());
+            let (mut past, mut now, mut seen) = (Past::default(), None::<Content>, Map::new());
             let (mut replaced, mut freed) = (0, 0);
             for step in 0..8 {
                 match case / 3u32.pow(step) % 3 {

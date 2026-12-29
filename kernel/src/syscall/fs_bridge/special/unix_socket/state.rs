@@ -1,7 +1,8 @@
 //! # syscall/fs_bridge/special/unix_socket/state.rs — `AF_UNIX` tables, readiness & abstract namespace
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, VecDeque};
+use crate::memory::utils::map::Map;
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use spin::Mutex;
 
@@ -81,7 +82,7 @@ impl UnixSocketMeta {
 }
 
 /// Local sockets, by their number: each byte that programs give each other looks for two of them.
-pub struct Sockets(BTreeMap<u64, Box<UnixSocketMeta>>);
+pub struct Sockets(Map<u64, Box<UnixSocketMeta>>);
 
 /// Pipes, sockets and the like all have another one (`pseudo_blob_id`).
 fn number_of(blob: &BlobId) -> u64 {
@@ -113,7 +114,7 @@ impl Sockets {
     }
 }
 
-pub static UNIX_SOCKET_META: Mutex<Sockets> = Mutex::new(Sockets(BTreeMap::new()));
+pub static UNIX_SOCKET_META: Mutex<Sockets> = Mutex::new(Sockets(Map::new()));
 
 pub(in crate::syscall::fs_bridge) fn process_uid_gid(pid: u32) -> (u32, u32) {
     crate::process::core::registry::PROCESS_REGISTRY

@@ -1,6 +1,5 @@
 //! The size of a file, its room, its save, and copies between files.
 
-use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::mem::size_of;
 use spin::Mutex;

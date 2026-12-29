@@ -1,6 +1,5 @@
 //! The content behind a file: its size, its bytes, and how it grows.
 
-use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::mem::size_of;
 use spin::Mutex;

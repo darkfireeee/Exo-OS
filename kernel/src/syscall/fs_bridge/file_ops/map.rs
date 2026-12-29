@@ -1,6 +1,5 @@
 //! `mmap` of a file, and which files may be run.
 
-use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::mem::size_of;
 use spin::Mutex;

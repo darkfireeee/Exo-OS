@@ -1,6 +1,6 @@
 //! The list of a program, for the kernel that comes after this one (`exophoenix/heritage/`), in plain words.
 
-use alloc::collections::BTreeSet;
+use crate::memory::utils::map::Set;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -32,7 +32,7 @@ fn write(files: &Files) -> Vec<u64> {
         out.push(if state.is_sealed { SEALED } else { 0 } | if state.is_silent { SILENT } else { 0 });
         out.extend(words_of(&state.code).chain(words_of(&state.last)).chain(words_of(&state.name)));
     }
-    let (mut tokens, mut refused, mut made) = (Vec::new(), Vec::new(), BTreeSet::new());
+    let (mut tokens, mut refused, mut made) = (Vec::new(), Vec::new(), Set::new());
     for source in files.sources() {
         let state = source.state.lock();
         for token in state.tokens.iter().filter(|token| !tokens.contains(*token)).cloned().collect::<Vec<_>>() {
@@ -134,7 +134,7 @@ mod tests {
         for (path, rights) in [(&b"/home/u/d/x"[..], CHANGE), (b"/home/u/f", READ), (b"/home/u/f", CHANGE), (b"/home/u/other", CHANGE), (b"/home/u/z", READ), (b"/x", MAKE)] {
             assert_eq!(files.missing(path, None, rights), second.missing(path, None, rights), "{path:?}");
         }
-        assert_eq!(files.state.lock().made, [0, 7, u64::MAX].into());
+        assert_eq!(files.state.lock().made, [0, 7, u64::MAX].into_iter().collect());
         // Written once more, it is the same.
         let words = write(&files);
         assert_eq!(parts(&read(&words).unwrap()), parts(&files.state.lock()));

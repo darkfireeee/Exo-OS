@@ -1,6 +1,5 @@
 //! `ioctl`.
 
-use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::mem::size_of;
 use spin::Mutex;

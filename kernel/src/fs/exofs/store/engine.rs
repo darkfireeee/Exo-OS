@@ -1,6 +1,6 @@
 //! What the store knows, and what a save does to it.
 
-use alloc::collections::BTreeMap;
+use crate::memory::utils::map::Map;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -50,7 +50,7 @@ pub(super) type Table = Arc<[Place; TABLE]>;
 /// The last tables that were read or written.
 #[derive(Default)]
 struct Tables {
-    known: BTreeMap<u64, Table>,
+    known: Map<u64, Table>,
     /// The next one to leave is after this one.
     hand: u64,
 }
@@ -72,13 +72,13 @@ impl Tables {
 pub(super) struct State {
     /// `None`: nothing was ever saved on this disk.
     pub root: Option<Root>,
-    pub contents: BTreeMap<BlobId, Content>,
+    pub contents: Map<BlobId, Content>,
     /// With their `since`.
-    pub rights: BTreeMap<BlobId, (u32, Attributes)>,
+    pub rights: Map<BlobId, (u32, Attributes)>,
     /// Former versions, for the points.
     pub past: Past,
     /// The contents that have another number as former versions (`versions.rs`), and this number first.
-    pub versions: BTreeMap<BlobId, BlobId>,
+    pub versions: Map<BlobId, BlobId>,
     pub space: Space,
     /// Free once the next save is there to stay: the disk may still refer to them, since a save has failed.
     pub leaving: Vec<Run>,
@@ -108,7 +108,7 @@ pub(super) struct State {
 impl State {
     pub fn new() -> Self {
         Self {
-            root: None, contents: BTreeMap::new(), rights: BTreeMap::new(), past: Past::default(), versions: BTreeMap::new(), space: Space::new(), leaving: Vec::new(), sequence: 1, log_at: 0,
+            root: None, contents: Map::new(), rights: Map::new(), past: Past::default(), versions: Map::new(), space: Space::new(), leaving: Vec::new(), sequence: 1, log_at: 0,
             is_in_doubt: false, is_saving: false, turn: 0, records: 0, clock: (0, machine_ns()), until: None, must_look: false, version: 0, damaged: 0, tables: Tables::default(),
         }
     }

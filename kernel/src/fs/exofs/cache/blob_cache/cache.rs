@@ -1,6 +1,6 @@
 //! The cache: contents by their number.
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use crate::memory::utils::map::{Map, Set};
 use alloc::vec::Vec;
 
 use core::ops::Bound::{Excluded, Included, Unbounded};
@@ -17,9 +17,9 @@ use crate::scheduler::sync::spinlock::{SpinLock, SpinLockGuard};
 const ENTRY_BYTES: u64 = 256;
 
 pub(super) struct BlobCacheInner {
-    pub map: BTreeMap<BlobId, BlobEntry>,
+    pub map: Map<BlobId, BlobEntry>,
     /// Contents that a save has to write.
-    pub unsaved: BTreeSet<BlobId>,
+    pub unsaved: Set<BlobId>,
     /// Pages of all of them.
     pub(super) held: u64,
     /// Those that cannot leave: not saved, or of pipes and sockets, that exist nowhere else.
@@ -42,7 +42,7 @@ pub(super) fn cost(id: &BlobId, entry: &BlobEntry) -> u64 {
 
 impl BlobCacheInner {
     const fn new() -> Self {
-        Self { map: BTreeMap::new(), unsaved: BTreeSet::new(), held: 0, stuck: 0, cost: 0, hand: (BlobId::ZERO, 0), undo: Undo::new() }
+        Self { map: Map::new(), unsaved: Set::new(), held: 0, stuck: 0, cost: 0, hand: (BlobId::ZERO, 0), undo: Undo::new() }
     }
 
     /// Changes a content, and counts again what it takes.
@@ -71,17 +71,25 @@ impl BlobCacheInner {
         Some(entry)
     }
 
-    fn insert(&mut self, id: BlobId, mut entry: BlobEntry) {
-        if let Some(mut old) = self.remove(&id) {
-            entry.takes_the_place_of(&mut old);
-        }
+    /// A fault of the kernel may stop this anywhere: the former content is there until the new one is.
+    fn insert(&mut self, id: BlobId, entry: BlobEntry) {
+        let must_be_saved = entry.dirty && !id.is_volatile();
         self.held += entry.held();
         self.stuck += stuck_pages(&id, &entry);
         self.cost += cost(&id, &entry);
-        if entry.dirty && !id.is_volatile() {
+        if must_be_saved {
             self.unsaved.insert(id);
         }
-        self.map.insert(id, entry);
+        let Some(mut old) = self.map.insert(id, entry) else { return };
+        self.held -= old.held();
+        self.stuck -= stuck_pages(&id, &old);
+        self.cost -= cost(&id, &old);
+        if !must_be_saved {
+            self.unsaved.remove(&id);
+        }
+        if let Some(entry) = self.map.get_mut(&id) {
+            entry.takes_the_place_of(&mut old);
+        }
     }
 
     fn used(&self) -> u64 {

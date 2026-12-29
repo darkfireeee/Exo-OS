@@ -1,6 +1,6 @@
 //! cache.rs — The content of the programs, from the disk to the areas of memory that show it
 
-use alloc::collections::BTreeMap;
+use crate::memory::utils::map::Map;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use crate::fs::exofs::cache::BLOB_CACHE;
@@ -77,7 +77,7 @@ pub struct StartedProgram {
 }
 
 /// The programs that run.
-static RUNNING: Mutex<BTreeMap<BlobId, Weak<StartedProgram>>> = Mutex::new(BTreeMap::new());
+static RUNNING: Mutex<Map<BlobId, Weak<StartedProgram>>> = Mutex::new(Map::new());
 
 /// True if a process runs this program. A new version of the file then gets another blob: see
 /// `fs_bridge::blob_to_change`.

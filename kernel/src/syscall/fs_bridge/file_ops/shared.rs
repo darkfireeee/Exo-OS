@@ -1,6 +1,6 @@
 //! Pages of files that several programs have in their memory.
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use crate::memory::utils::map::{Map, Set};
 use alloc::vec::Vec;
 use core::mem::size_of;
 use spin::Mutex;
@@ -34,21 +34,21 @@ pub(super) struct PagesInUse {
     /// Pages from `first` on, taken when the file was mapped.
     pub(super) count: u64,
     /// Those that were touched since.
-    pub(super) later: Mutex<BTreeSet<u64>>,
+    pub(super) later: Mutex<Set<u64>>,
     pub(super) mapper: u32,
     /// Whether what is written there goes to the file.
     pub(super) _writer: Option<Writer>,
 }
 
 /// Files that somebody may change through their memory, without any call, and by how many areas.
-static WRITTEN_IN_MEMORY: Mutex<BTreeMap<BlobId, u32>> = Mutex::new(BTreeMap::new());
+static WRITTEN_IN_MEMORY: Mutex<Map<BlobId, u32>> = Mutex::new(Map::new());
 
 /// One area of memory that may change a file.
 pub(super) struct Writer(BlobId);
 
 impl Writer {
     pub(super) fn new(blob: BlobId) -> Self {
-        *WRITTEN_IN_MEMORY.lock().entry(blob).or_insert(0) += 1;
+        *WRITTEN_IN_MEMORY.lock().get_or_default(blob) += 1;
         Self(blob)
     }
 }
@@ -202,9 +202,9 @@ pub(super) fn let_go_of_unused_pages() {
 
 /// Pages of files that programs show in their memory, by file and by place. There may be as many as the machine has: nothing
 /// goes through all of them for one file.
-pub struct SharedFrames(pub(super) BTreeMap<(BlobId, u64), SharedBlobPage>);
+pub struct SharedFrames(pub(super) Map<(BlobId, u64), SharedBlobPage>);
 
-pub static SHARED_BLOB_FRAMES: Mutex<SharedFrames> = Mutex::new(SharedFrames(BTreeMap::new()));
+pub static SHARED_BLOB_FRAMES: Mutex<SharedFrames> = Mutex::new(SharedFrames(Map::new()));
 
 impl SharedFrames {
     /// Those of one file, the first one first.

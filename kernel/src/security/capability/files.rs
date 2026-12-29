@@ -11,7 +11,7 @@
 //!
 //! This comes after the rights of the owner and the levels (`fs_bridge/rights.rs`), and takes nothing from them.
 
-use alloc::collections::BTreeSet;
+use crate::memory::utils::map::Set;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -66,7 +66,7 @@ const MADE: usize = 1 << 16;
 #[derive(Default)]
 struct State {
     tokens: Vec<Token>,
-    made: BTreeSet<u64>,
+    made: Set<u64>,
     /// What a person has said no to.
     refused: Vec<Vec<u8>>,
     /// The program has started: nothing is added but by a person.

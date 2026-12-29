@@ -3,7 +3,7 @@
 //! Each area that shows some of them keeps the whole object, and the last one gives the pages back. The entries of
 //! the tables that lead to them are pinned: they never free anything by themselves.
 
-use alloc::collections::btree_map::{BTreeMap, Entry};
+use crate::memory::utils::map::Map;
 use alloc::sync::Arc;
 use spin::Mutex;
 
@@ -11,7 +11,7 @@ use crate::memory::core::Frame;
 use crate::memory::physical::allocator::buddy;
 
 #[derive(Default)]
-pub struct SharedPages(Mutex<BTreeMap<u64, Frame>>);
+pub struct SharedPages(Mutex<Map<u64, Frame>>);
 
 impl SharedPages {
     /// The page number `index`. If nobody has used it yet, `give` provides it, full of zeros: it says no when
@@ -22,13 +22,13 @@ impl SharedPages {
         }
         // Not under the lock: to find a page, the kernel may count what each program holds, this one too.
         let new = give()?;
-        match self.0.lock().entry(index) {
-            Entry::Vacant(place) => Some(*place.insert(new)),
-            Entry::Occupied(there) => {
-                let _is_back = buddy::free_pages(new, 0).is_ok();
-                Some(*there.get())
-            }
+        let mut pages = self.0.lock();
+        if let Some(there) = pages.get(&index) {
+            let _is_back = buddy::free_pages(new, 0).is_ok();
+            return Some(*there);
         }
+        pages.insert(index, new);
+        Some(new)
     }
 
     /// An area leaves these pages. The last one gives them back, and calls `pause` now and then.
@@ -36,7 +36,7 @@ impl SharedPages {
         const PIECE: usize = 512;
         let Some(last) = Arc::into_inner(this) else { return };
         let pages = core::mem::take(&mut *last.0.lock());
-        for (i, frame) in pages.into_values().enumerate() {
+        for (i, (_, frame)) in pages.into_iter().enumerate() {
             // As in `drop`.
             let _ = buddy::free_pages(frame, 0);
             if i % PIECE == PIECE - 1 {

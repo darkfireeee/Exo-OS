@@ -1,6 +1,6 @@
 //! Which blocks are free, and which ones will be.
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use crate::memory::utils::map::{Map, Set};
 use alloc::vec::Vec;
 
 use super::format::Run;
@@ -13,15 +13,15 @@ use crate::fs::exofs::core::{ExofsError, ExofsResult};
 #[derive(Clone, Default)]
 pub(super) struct Space {
     /// First block, and how many.
-    runs: BTreeMap<u64, u64>,
+    runs: Map<u64, u64>,
     /// How many, and first block: to find a run of a size.
-    sizes: BTreeSet<(u64, u64)>,
+    sizes: Set<(u64, u64)>,
     free: u64,
 }
 
 impl Space {
     pub const fn new() -> Self {
-        Self { runs: BTreeMap::new(), sizes: BTreeSet::new(), free: 0 }
+        Self { runs: Map::new(), sizes: Set::new(), free: 0 }
     }
 
     pub fn free(&self) -> u64 {

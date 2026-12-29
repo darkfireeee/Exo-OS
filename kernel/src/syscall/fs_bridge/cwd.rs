@@ -14,11 +14,11 @@ use crate::fs::exofs::core::BlobId;
 use crate::fs::exofs::syscall::object_fd::OBJECT_TABLE;
 use crate::syscall::validation::{copy_to_user, read_user_typed, write_user_typed};
 
-static DIR_PATHS: SpinMutex<Option<alloc::collections::BTreeMap<BlobId, Vec<u8>>>> = SpinMutex::new(None);
+static DIR_PATHS: SpinMutex<Option<crate::memory::utils::map::Map<BlobId, Vec<u8>>>> = SpinMutex::new(None);
 
 pub fn register_dir_path(blob_id: BlobId, path: &[u8]) {
     let mut lock = DIR_PATHS.lock();
-    let map = lock.get_or_insert_with(alloc::collections::BTreeMap::new);
+    let map = lock.get_or_insert_with(crate::memory::utils::map::Map::new);
     if map.len() >= 1024 && map.len() % 1024 == 0 {
         // Only an open descriptor asks for the path of its directory.
         let mut all = core::mem::take(map);

@@ -1,6 +1,6 @@
 //! Which contents may be run: those of the system, and those that nobody has written since.
 
-use alloc::collections::BTreeMap;
+use crate::memory::utils::map::Map;
 use spin::Mutex;
 
 use crate::fs::exofs::core::BlobId;
@@ -10,7 +10,7 @@ pub const BLOB_EXEC_TRUSTED_SYSTEM: u8 = 1 << 0;
 pub const BLOB_EXEC_NOEXEC_MOUNT: u8 = 1 << 1;
 pub const BLOB_EXEC_WRITTEN_RUNTIME: u8 = 1 << 2;
 
-pub static BLOB_EXEC_POLICY: Mutex<BTreeMap<BlobId, u8>> = Mutex::new(BTreeMap::new());
+pub static BLOB_EXEC_POLICY: Mutex<Map<BlobId, u8>> = Mutex::new(Map::new());
 
 pub fn is_noexec_mount_path(path: &[u8]) -> bool {
     path == b"/tmp"
@@ -43,7 +43,7 @@ pub fn is_trusted_system_exec_path(path: &[u8]) -> bool {
 
 pub fn update_blob_exec_policy(blob_id: BlobId, set_bits: u8, clear_bits: u8) {
     let mut table = BLOB_EXEC_POLICY.lock();
-    let flags = table.entry(blob_id).or_insert(0);
+    let flags = table.get_or_default(blob_id);
     *flags = (*flags | set_bits) & !clear_bits;
 }
 

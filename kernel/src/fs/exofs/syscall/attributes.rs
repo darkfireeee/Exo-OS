@@ -7,7 +7,7 @@
 //! A file without a record has the default rights, one name, and belongs to `root`: this is the case of the files of the
 //! system image.
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use crate::memory::utils::map::{Map, Set};
 use alloc::vec::Vec;
 
 use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult};
@@ -75,18 +75,18 @@ impl Attributes {
 }
 
 struct Table {
-    all: BTreeMap<BlobId, Attributes>,
+    all: Map<BlobId, Attributes>,
     /// Those that are not on the disk yet as they are here.
-    changed: BTreeSet<BlobId>,
+    changed: Set<BlobId>,
     /// Those of a save that is not over. They stay here if it fails, or if a fault of the kernel cuts it short.
-    saving: BTreeSet<BlobId>,
+    saving: Set<BlobId>,
     /// One that is in `changed`: whoever writes a file writes it again and again.
     last_changed: BlobId,
 }
 
 impl Table {
     const fn new() -> Self {
-        Self { all: BTreeMap::new(), changed: BTreeSet::new(), saving: BTreeSet::new(), last_changed: BlobId::ZERO }
+        Self { all: Map::new(), changed: Set::new(), saving: Set::new(), last_changed: BlobId::ZERO }
     }
 }
 
@@ -122,22 +122,15 @@ pub(crate) fn take_back(former: &BlobId) {
 }
 
 fn change_record(blob: BlobId, change: impl FnOnce(&mut Attributes)) {
-    use alloc::collections::btree_map::Entry;
     if crate::fs::exofs::store::point_of(&blob).is_some() {
         return;
     }
     let mut table = TABLE.lock();
-    let is_changed = match table.all.entry(blob) {
-        Entry::Occupied(mut entry) => {
-            let before = *entry.get();
-            change(entry.get_mut());
-            *entry.get() != before
-        }
-        Entry::Vacant(entry) => {
-            change(entry.insert(Attributes::default()));
-            true
-        }
-    };
+    let is_new = !table.all.contains_key(&blob);
+    let attributes = table.all.get_or_default(blob);
+    let before = *attributes;
+    change(attributes);
+    let is_changed = is_new || *attributes != before;
     // What pipes and sockets are is never saved.
     if is_changed && table.last_changed != blob && !blob.is_volatile() {
         table.changed.insert(blob);
@@ -251,7 +244,9 @@ pub(crate) fn take_changed() -> ExofsResult<Changed> {
     let mut out = Vec::new();
     out.try_reserve_exact(table.changed.len() + table.saving.len()).map_err(|_| ExofsError::NoMemory)?;
     table.last_changed = BlobId::ZERO;
-    table.saving.append(&mut table.changed);
+    // In this order: what is in both is saved once more, and what is in none never is.
+    table.saving.extend(table.changed.iter().copied());
+    table.changed.clear();
     out.extend(table.saving.iter().map(|blob| (*blob, table.all.get(blob).copied())));
     Ok(out)
 }
@@ -297,11 +292,11 @@ pub(crate) fn decode_old_list(content: &[u8]) -> Option<Vec<(BlobId, Attributes)
 
 /// The records of a damaged list, without any right for others: nothing proves that they had some.
 pub(crate) fn decode_damaged_list(content: &[u8]) -> ExofsResult<Vec<(BlobId, Attributes)>> {
-    let mut table: BTreeMap<BlobId, Attributes> = BTreeMap::new();
+    let mut table: Map<BlobId, Attributes> = Map::new();
     for record in content.get(MAGIC.len()..).unwrap_or_default().chunks_exact(RECORD) {
         let (blob, mut attributes) = decode_record(record);
         attributes.mode &= !0o7_077;
-        table.entry(blob).or_insert(attributes);
+        table.get_or_insert_with(blob, || attributes);
     }
     Ok(table.into_iter().collect())
 }

@@ -176,7 +176,7 @@ fn a_wrong_block_is_never_given_for_a_good_one() {
     let store = open(&disk);
     let bytes: Vec<u8> = (0..600 * BLOCK).map(|i| (i / 5) as u8).collect();
     store.save(&Save { changes: &[change(1, &[], &bytes)], ..Save::default() }).unwrap();
-    let place = store.state.lock().contents[&blob(1)].places[1];
+    let place = store.state.lock().contents.get(&blob(1)).unwrap().places[1];
     let block = store.table(place).unwrap()[10].block;
     disk.change(block, |bytes| bytes[4000] ^= 1);
     let store = open(&disk);
@@ -213,7 +213,7 @@ fn a_damaged_table_does_not_stop_the_saves() {
     let store = open(&disk);
     let bytes: Vec<u8> = (0..600 * BLOCK).map(|i| (i / 5) as u8).collect();
     store.save(&Save { changes: &[change(1, &[], &bytes), change(2, &[], b"other")], ..Save::default() }).unwrap();
-    let place = store.state.lock().contents[&blob(1)].places[1];
+    let place = store.state.lock().contents.get(&blob(1)).unwrap().places[1];
     disk.change(place.block, |bytes| bytes[0] ^= 1);
     let image = disk.snapshot_storage();
     let whole = Change { kept: 0, ..change(1, &[], &bytes) };

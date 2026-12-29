@@ -3,7 +3,7 @@
 //! The table grows by pages when it needs to. Each place is in one list: the free ones, or those of its file. Opening,
 //! closing and asking who else has a file open never go through the whole table, nor through all those who have this file.
 
-use alloc::collections::BTreeMap;
+use crate::memory::utils::map::Map;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -56,7 +56,7 @@ pub struct ObjectFdTableInner {
     first: [u32; LISTS + 1],
     open_count: u32,
     /// Each file that is open. One that thousands of descriptors lead to is asked about each time that one of them closes.
-    users: BTreeMap<BlobId, Users>,
+    users: Map<BlobId, Users>,
 }
 
 fn list_of(blob: &BlobId) -> usize {
@@ -69,7 +69,7 @@ fn index_of(fd: u32) -> Option<usize> {
 
 impl ObjectFdTableInner {
     pub const fn new() -> Self {
-        Self { pages: [const { Vec::new() }; PAGES], page_count: 0, first: [NONE; LISTS + 1], open_count: 0, users: BTreeMap::new() }
+        Self { pages: [const { Vec::new() }; PAGES], page_count: 0, first: [NONE; LISTS + 1], open_count: 0, users: Map::new() }
     }
 
     fn place(&self, index: usize) -> &Place {
@@ -134,7 +134,7 @@ impl ObjectFdTableInner {
 
     fn count(&mut self, entry: &ObjectFdEntry) {
         self.open_count += 1;
-        let (users, more) = (self.users.entry(entry.blob_id).or_default(), Users::of(entry));
+        let (users, more) = (self.users.get_or_default(entry.blob_id), Users::of(entry));
         *users = Users { all: users.all + more.all, readers: users.readers + more.readers, writers: users.writers + more.writers };
     }
 
@@ -366,9 +366,9 @@ impl ObjectFdTableInner {
                 (previous, index) = (index, place.next);
             }
         }
-        let mut users: BTreeMap<BlobId, Users> = BTreeMap::new();
+        let mut users: Map<BlobId, Users> = Map::new();
         for entry in self.all() {
-            let of_this = users.entry(entry.blob_id).or_default();
+            let of_this = users.get_or_default(entry.blob_id);
             of_this.all += 1;
             of_this.readers += u32::from(entry.can_read());
             of_this.writers += u32::from(entry.can_write());

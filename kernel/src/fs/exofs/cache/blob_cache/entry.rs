@@ -1,7 +1,7 @@
 //! One content in memory: the pages that somebody has used, and those that are not on the disk yet.
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use crate::memory::utils::map::Map;
 use alloc::vec::Vec;
 
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -59,7 +59,7 @@ pub(super) struct Slot {
 }
 
 pub(super) struct BlobEntry {
-    pages: BTreeMap<u64, Slot>,
+    pages: Map<u64, Slot>,
     /// How many of them are dirty.
     dirty_pages: u64,
     pub len: usize,
@@ -109,7 +109,7 @@ impl BlobEntry {
     pub fn of_the_disk(len: usize) -> Self {
         let blocks = blocks_of(len);
         Self {
-            pages: BTreeMap::new(), dirty_pages: 0, len, dirty: false, version: next_content_version(), kept: blocks, low: blocks,
+            pages: Map::new(), dirty_pages: 0, len, dirty: false, version: next_content_version(), kept: blocks, low: blocks,
             folder: None, was_used: true, held: Vec::new(),
         }
     }
@@ -334,7 +334,7 @@ impl BlobEntry {
     /// Another content takes the place of this one, all of it new.
     pub(super) fn replace(&mut self, pages: Vec<Option<Page>>, len: usize) {
         // A fault of the kernel meanwhile leaves the former one, or this one.
-        let pages: BTreeMap<u64, Slot> = (0..).zip(pages).map(|(index, page)| (index, Slot { page, is_dirty: true, was_used: true })).collect();
+        let pages: Map<u64, Slot> = (0..).zip(pages).map(|(index, page)| (index, Slot { page, is_dirty: true, was_used: true })).collect();
         self.folder = None;
         self.dirty_pages = pages.len() as u64;
         let former = core::mem::replace(&mut self.pages, pages);

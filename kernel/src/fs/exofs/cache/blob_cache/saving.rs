@@ -17,7 +17,7 @@ impl BlobCacheInner {
     /// Counts again, from the contents themselves, all that is told of them together: a fault of the kernel, or damaged code, may
     /// have left it in the middle of a change. What has to be saved is still marked in each of them.
     fn count_again(&mut self) {
-        let mut unsaved = alloc::collections::BTreeSet::new();
+        let mut unsaved = crate::memory::utils::map::Set::new();
         (self.held, self.stuck, self.cost) = (0, 0, 0);
         for (id, entry) in &mut self.map {
             entry.count_again();
@@ -54,7 +54,7 @@ impl BlobCache {
         let mut out = Vec::new();
         out.try_reserve_exact(inner.unsaved.len()).map_err(|_| ExofsError::NoMemory)?;
         // The list stays where it is: a fault of the kernel in the middle must not lose it.
-        for id in &inner.unsaved {
+        for id in inner.unsaved.iter() {
             if let Some(entry) = inner.map.get_mut(id) {
                 out.push(entry.freeze(*id)?);
             }

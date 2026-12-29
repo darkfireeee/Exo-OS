@@ -618,7 +618,7 @@ fn the_counts_are_made_again() {
     {
         let mut inner = cache.inner.lock();
         (inner.held, inner.stuck, inner.cost) = (u64::MAX, 0, 7);
-        inner.unsaved = [blob(3)].into();
+        inner.unsaved = [blob(3)].into_iter().collect();
     }
     cache.count_again();
     assert_eq!(counts(), good);
