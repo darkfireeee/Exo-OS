@@ -75,14 +75,13 @@ impl ExceptionFrame {
 
 #[inline(always)]
 pub fn current_tcb_raw_checked() -> u64 {
-    // SAFETY: read first verifies MSR_GS_BASE points to kernel per-CPU
-    // area before touching `gs:[0x20]`.
-    unsafe { crate::arch::x86_64::smp::percpu::try_read_current_tcb().unwrap_or(0) }
+    // SAFETY: the entry of the interrupt has used the area of this processor already.
+    if crate::arch::x86_64::smp::percpu::has_areas() { unsafe { crate::arch::x86_64::smp::percpu::read_current_tcb() } } else { 0 }
 }
 
 #[inline(always)]
 pub fn current_cpu_id_checked() -> u32 {
-    crate::arch::x86_64::smp::percpu::try_current_cpu_id().unwrap_or(0)
+    if crate::arch::x86_64::smp::percpu::has_areas() { crate::arch::x86_64::smp::percpu::current_cpu_id() } else { 0 }
 }
 
 /// Return to userspace after exception from Ring 3

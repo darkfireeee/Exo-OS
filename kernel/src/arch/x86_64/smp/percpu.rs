@@ -25,7 +25,7 @@
 
 use crate::arch::x86_64::cpu::msr;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 pub const MAX_CPUS: usize = 256;
 
@@ -203,6 +203,18 @@ pub fn is_kernel_percpu_gs_base(gs_base: u64) -> bool {
     let (base, end) = percpu_table_bounds();
     gs_base >= base && gs_base < end
 }
+
+/// The first processor has its area. The others get theirs before their interrupts.
+///
+/// Asked at each interrupt, instead of the register itself: one wrong bit in the instruction that reads it makes the one that writes
+/// it, and nothing can be found any more.
+#[inline(always)]
+pub fn has_areas() -> bool {
+    HAS_AREAS.load(Ordering::Relaxed)
+}
+
+#[link_section = ".data.settled"]
+static HAS_AREAS: AtomicBool = AtomicBool::new(false);
 
 #[inline(always)]
 pub fn try_current_cpu_id() -> Option<u32> {
@@ -429,8 +441,7 @@ pub struct InterruptScope {
 impl InterruptScope {
     #[inline(always)]
     pub fn enter() -> Self {
-        // An NMI may land while GS still holds the user value.
-        let counted = try_current_cpu_id().is_some();
+        let counted = has_areas();
         if counted {
             add_irq_depth(1);
         }
@@ -643,6 +654,7 @@ pub fn init_percpu_for_bsp(kernel_stack_top: u64, lapic_id: u32) {
     unsafe {
         msr::write_msr(msr::MSR_KERNEL_GS_BASE, 0);
     }
+    HAS_AREAS.store(true, Ordering::Release);
     ONLINE_CPU_COUNT.fetch_add(1, Ordering::Release);
 }
 
