@@ -38,7 +38,7 @@ static DOOR: Door = Door::new();
 /// The processor that is alone in the kernel.
 static OWNER: AtomicU32 = AtomicU32::new(NOBODY);
 /// The processors that share it.
-static SHARES: [Share; percpu::MAX_CPUS] = [const { Share(Flag(AtomicU64::new(0)), Step(AtomicU64::new(0))) }; percpu::MAX_CPUS];
+static SHARES: [Share; percpu::MAX_CPUS] = [const { Share(Flag(AtomicU64::new(0)), Step(AtomicU64::new(0), AtomicU64::new(!0))) }; percpu::MAX_CPUS];
 
 /// Who may enter, in the order in which they came.
 struct Door {
@@ -67,12 +67,13 @@ impl Door {
     }
 
     /// Takes a ticket, and comes back when it is its turn: when `counter` has its value. `wait` waits for that, and is not believed:
-    /// one damaged instruction in it would let two processors in together, and nobody would know.
+    /// one damaged instruction in it would let two processors in together, and nobody would know. It says which ticket it has waited
+    /// for: what is here may have changed since.
     #[inline(always)]
-    fn come(&self, counter: &AtomicU32, note: impl Fn(u32), wait: impl Fn(&AtomicU32, u32)) -> u32 {
+    fn come(&self, counter: &AtomicU32, note: impl Fn(u32), wait: impl Fn(&AtomicU32, u32) -> u32) -> u32 {
         let mut ticket = self.take_ticket(&note);
         loop {
-            wait(counter, ticket);
+            ticket = wait(counter, ticket);
             match counter.load(Ordering::Acquire).wrapping_sub(ticket) as i32 {
                 0 => return ticket,
                 // Its turn has gone by, without a word: another one was let in too early.
@@ -82,7 +83,7 @@ impl Door {
         }
     }
 
-    fn enter_alone(&self, note: impl Fn(u32), wait: impl Fn(&AtomicU32, u32)) {
+    fn enter_alone(&self, note: impl Fn(u32), wait: impl Fn(&AtomicU32, u32) -> u32) {
         self.come(&self.served, note, wait);
     }
 
@@ -94,7 +95,7 @@ impl Door {
     }
 
     /// `inside` runs before the next one may enter.
-    fn enter_shared(&self, note: impl Fn(u32), wait: impl Fn(&AtomicU32, u32), inside: impl FnOnce()) {
+    fn enter_shared(&self, note: impl Fn(u32), wait: impl Fn(&AtomicU32, u32) -> u32, inside: impl FnOnce()) {
         let ticket = self.come(&self.sharing, note, wait);
         inside();
         self.sharing.store(ticket.wrapping_add(1), Ordering::Release);
@@ -163,8 +164,9 @@ impl Flag {
     }
 }
 
-/// What a processor is about to do at the door, and with which number: a fault may come in the middle ([`settle`]).
-struct Step(AtomicU64);
+/// What a processor is about to do at the door, and with which number: a fault may come in the middle ([`settle`]). Then the same
+/// with all its bits the other way round: one that waits for a wrong number would wait for ever.
+struct Step(AtomicU64, AtomicU64);
 
 /// It takes this ticket, to be alone.
 const COMES_ALONE: u64 = 1 << 32;
@@ -179,12 +181,31 @@ const LETS_OTHERS_IN: u64 = 5 << 32;
 impl Step {
     #[inline(always)]
     fn begin(&self, step: u64, ticket: u32) {
-        self.0.store(step | u64::from(ticket), Ordering::Release);
+        self.note(step | u64::from(ticket));
     }
 
     #[inline(always)]
     fn end(&self) {
-        self.0.store(0, Ordering::Release);
+        self.note(0);
+    }
+
+    #[inline(always)]
+    fn note(&self, now: u64) {
+        self.0.store(now, Ordering::Release);
+        self.1.store(!now, Ordering::Release);
+    }
+
+    /// The number of `step`, that is `ticket` for the one that waits: one of the three may be damaged. Both others are then put right.
+    #[inline(always)]
+    fn ticket(&self, step: u64, ticket: u32) -> u32 {
+        let (own, noted, again) = (step | u64::from(ticket), self.0.load(Ordering::Relaxed), !self.1.load(Ordering::Relaxed));
+        if own == noted && own == again {
+            return ticket;
+        }
+        // Both may also say that somebody has ended this step.
+        let right = if noted == again && noted >> 32 == step >> 32 { noted } else { own };
+        self.note(right);
+        right as u32
     }
 }
 
@@ -200,7 +221,7 @@ static LAST_SIGN: AtomicU64 = AtomicU64::new(0);
 /// # Safety
 /// Once, by the only processor that runs tasks, with its interrupts off.
 pub unsafe fn start() {
-    DOOR.enter_alone(|_| (), |_, _| {});
+    DOOR.enter_alone(|_| (), |_, ticket| ticket);
     OWNER.store(percpu::current_cpu_id(), Ordering::Relaxed);
     sign_of_life();
     IS_USED.store(true, Ordering::Release);
@@ -296,19 +317,20 @@ pub fn silence(since: u64) -> u64 {
 }
 
 /// Waits until `counter` has come to `ticket`, or is past it.
-fn wait_for(counter: &AtomicU32, ticket: u32, me: u32) {
-    let is_to_come = || (counter.load(Ordering::Acquire).wrapping_sub(ticket) as i32) < 0;
-    if is_to_come() {
+fn wait_for(counter: &AtomicU32, mut ticket: u32, me: u32) -> u32 {
+    let is_to_come = |ticket: u32| (counter.load(Ordering::Acquire).wrapping_sub(ticket) as i32) < 0;
+    if is_to_come(ticket) {
         assert!(OWNER.load(Ordering::Acquire) != me && !is_sharing(me), "a processor waits for itself");
         let since = tsc::read_tsc();
         let step = if core::ptr::eq(counter, &DOOR.served) { COMES_ALONE } else { COMES_SHARED };
-        while is_to_come() {
+        while is_to_come(ticket) {
             // The others only know what is noted: it must be what this one waits for.
-            step_of(me).begin(step, ticket);
+            ticket = step_of(me).ticket(step, ticket);
             answer_others(me, since);
             core::hint::spin_loop();
         }
     }
+    ticket
 }
 
 /// The kernel, shared with other processors, until it is dropped.
@@ -563,10 +585,42 @@ mod tests {
         assert!(!flag.load(Ordering::Relaxed));
     }
 
-    fn wait(counter: &AtomicU32, ticket: u32) {
+    fn wait(counter: &AtomicU32, ticket: u32) -> u32 {
         while counter.load(Ordering::Acquire) != ticket {
             std::thread::yield_now();
         }
+        ticket
+    }
+
+    fn is_there(counter: &AtomicU32, ticket: u32) -> u32 {
+        assert_eq!(counter.load(Ordering::Relaxed), ticket, "it would wait");
+        ticket
+    }
+
+    /// Any bit of any of the three: the number is the same, and all three are right again.
+    #[test]
+    fn a_damaged_ticket_is_found_again() {
+        let step = Step(AtomicU64::new(0), AtomicU64::new(!0));
+        let is_right = |expected: u32| step.0.load(Ordering::Relaxed) == COMES_SHARED | u64::from(expected) && step.0.load(Ordering::Relaxed) == !step.1.load(Ordering::Relaxed);
+        for ticket in [0, 7, u32::MAX, 0x8000_0000] {
+            for bit in 0..64 {
+                step.begin(COMES_SHARED, ticket);
+                let own = if bit < 32 { ticket ^ 1 << bit } else { ticket };
+                assert_eq!(step.ticket(COMES_SHARED, own), ticket);
+                for damaged in [&step.0, &step.1] {
+                    damaged.fetch_xor(1 << bit, Ordering::Relaxed);
+                    assert!(step.ticket(COMES_SHARED, ticket) == ticket && is_right(ticket));
+                }
+            }
+            // The recovery has ended it, or somebody else has had this place.
+            step.end();
+            assert!(step.ticket(COMES_SHARED, ticket) == ticket && is_right(ticket));
+        }
+        // One whose own number is damaged still comes in, with the right one.
+        let door = Door { next: AtomicU32::new(9), served: AtomicU32::new(9), sharing: AtomicU32::new(9) };
+        door.enter_alone(|ticket| step.begin(COMES_ALONE, ticket), |counter, ticket| is_there(counter, step.ticket(COMES_ALONE, ticket ^ 1 << 30)));
+        door.leave_alone();
+        assert_eq!((door.served.load(Ordering::Relaxed), door.sharing.load(Ordering::Relaxed)), (10, 10));
     }
 
     /// One that is alone changes two numbers that must stay equal, without any other protection. Those that share add
@@ -645,6 +699,7 @@ mod tests {
                         door.leave_alone();
                         door.leave_alone();
                     }
+                    ticket
                 };
                 if shares { door.enter_shared(|_| (), lies, || ()) } else { door.enter_alone(|_| (), lies) }
                 let at = |i| first.wrapping_add(i);
@@ -707,7 +762,6 @@ mod tests {
     #[test]
     fn one_alone_goes_on_with_the_others() {
         let door = Door::new();
-        let is_there = |counter: &AtomicU32, ticket| assert_eq!(counter.load(Ordering::Relaxed), ticket, "it would wait");
         let must_wait = |counter: &AtomicU32, ticket| assert_ne!(counter.load(Ordering::Relaxed), ticket, "it would come in");
         door.enter_alone(|_| (), is_there);
         door.go_on_shared();
@@ -727,7 +781,6 @@ mod tests {
     #[test]
     fn those_that_share_do_not_wait_for_each_other() {
         let door = Door::new();
-        let is_there = |counter: &AtomicU32, ticket| assert_eq!(counter.load(Ordering::Relaxed), ticket, "it would wait");
         for _ in 0..3 {
             door.enter_shared(|_| (), is_there, || {});
         }
