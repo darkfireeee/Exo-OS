@@ -14,6 +14,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 // ── Global KPTI State ─────────────────────────────────────────────────────────
 
+#[link_section = ".data.settled"]
 static KPTI_ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// Returns `true` if KPTI is enabled on this system

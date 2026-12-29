@@ -52,6 +52,12 @@ impl Default for GlobalBuddyAllocator {
 }
 
 impl GlobalBuddyAllocator {
+    /// Where each zone keeps its start and its end.
+    pub fn places_of_zones(&self) -> [*const [u64; 2]; 4] {
+        const _: () = assert!(core::mem::offset_of!(BuddyZone, phys_start) == 0 && core::mem::offset_of!(BuddyZone, phys_end) == 8);
+        self.zones.each_ref().map(|zone| core::ptr::from_ref(zone).cast())
+    }
+
     pub const fn new() -> Self {
         GlobalBuddyAllocator {
             zones: [const { BuddyZone::new_uninit() }; 4],

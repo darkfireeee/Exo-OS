@@ -17,6 +17,7 @@ pub const MAX_CPUS: usize = 256;
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Number of logical CPUs detected.
+#[link_section = ".data.settled"]
 static NR_CPUS: AtomicU32 = AtomicU32::new(1);
 
 // ─────────────────────────────────────────────────────────────────────────────

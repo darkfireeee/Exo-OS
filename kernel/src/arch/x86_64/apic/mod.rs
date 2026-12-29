@@ -18,6 +18,7 @@ pub use local_apic::ApicMode;
 use core::sync::atomic::{AtomicU8, Ordering};
 
 /// Current APIC mode of the system
+#[link_section = ".data.settled"]
 static APIC_MODE: AtomicU8 = AtomicU8::new(local_apic::ApicMode::XApic as u8);
 
 #[inline(always)]

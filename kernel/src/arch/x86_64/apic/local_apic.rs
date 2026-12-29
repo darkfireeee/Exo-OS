@@ -22,8 +22,10 @@ static LAPIC_PHYS_BASE: AtomicUsize = AtomicUsize::new(LAPIC_DEFAULT_BASE as usi
 /// Before full memory init, it remains the low physical address inherited
 /// from boot mappings. After `init_lapic_fixmap_post_memory()`, it points into
 /// the high kernel fixmap, shared across userspace CR3s.
+#[link_section = ".data.settled"]
 static LAPIC_MMIO_BASE: AtomicUsize = AtomicUsize::new(LAPIC_DEFAULT_BASE as usize);
 static LAPIC_TIMER_OWNER: AtomicU8 = AtomicU8::new(LapicTimerOwner::None as u8);
+#[link_section = ".data.settled"]
 static SCHEDULER_TIMER_USES_TSC_DEADLINE: AtomicU8 = AtomicU8::new(0);
 pub const SCHEDULER_TICK_US: u64 = 1_000;
 

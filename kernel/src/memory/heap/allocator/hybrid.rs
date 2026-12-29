@@ -45,6 +45,7 @@ const fn backend_for(size: usize, align: usize) -> AllocBackend {
     }
 }
 
+#[link_section = ".data.settled"]
 static HYBRID_ENABLED: AtomicBool = AtomicBool::new(false);
 
 pub fn init() {

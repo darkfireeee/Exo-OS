@@ -30,6 +30,7 @@ extern "C" {
 }
 
 /// Static cache of XSAVE availability (read once at boot).
+#[link_section = ".data.settled"]
 static HAS_XSAVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Initializes save_restore module (detects XSAVE, calls detect_xsave_size).

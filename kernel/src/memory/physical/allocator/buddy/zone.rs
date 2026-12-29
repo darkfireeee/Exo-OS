@@ -128,10 +128,12 @@ impl BuddyZoneInner {
 }
 
 /// Buddy allocator for a given memory zone.
+#[repr(C)]
 pub struct BuddyZone {
-    pub zone_type: ZoneType,
+    /// Both are watched together, once they are known (`exophoenix/vote.rs`): one wrong bit there, and no page comes back any more.
     pub phys_start: PhysAddr,
     pub phys_end: PhysAddr,
+    pub zone_type: ZoneType,
     /// Pages that belong to it, without the holes.
     pub total_frames: AtomicUsize,
     pub inner: Mutex<BuddyZoneInner>,
@@ -142,9 +144,9 @@ pub struct BuddyZone {
 impl BuddyZone {
     pub const fn new_uninit() -> Self {
         BuddyZone {
-            zone_type: ZoneType::Normal,
             phys_start: PhysAddr::new(0),
             phys_end: PhysAddr::new(0),
+            zone_type: ZoneType::Normal,
             total_frames: AtomicUsize::new(0),
             inner: Mutex::new(BuddyZoneInner::new()),
             free_frames: AtomicUsize::new(0),

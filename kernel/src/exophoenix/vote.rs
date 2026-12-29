@@ -1,4 +1,5 @@
-//! The code of the kernel and two copies of it: what two of the three say is right.
+//! The code of the kernel and two copies of it: what two of the three say is right. The same for what the start of the kernel has
+//! decided once and that never changes after (`.data.settled`): where memory and devices are, who is called for what.
 //!
 //! Everything that comes after a fault runs this code, so it is the first thing to be repaired. This uses nothing of the rest
 //! of the kernel: no lock, no memory to look for, and no function, not even `memcpy`, that may be what is damaged. What can
@@ -16,11 +17,37 @@ struct Section {
     words: AtomicUsize,
 }
 
-/// `.text`, then `.rodata`.
-static SECTIONS: [Section; 2] = [const { Section { three: [const { AtomicPtr::new(core::ptr::null_mut()) }; 3], words: AtomicUsize::new(0) } }; 2];
+/// `.text`, then `.rodata`, and what is settled: `.data.settled`, and where each zone of the memory is.
+static SECTIONS: [Section; COUNT] = [const { Section { three: [const { AtomicPtr::new(core::ptr::null_mut()) }; 3], words: AtomicUsize::new(0) } }; COUNT];
+const COUNT: usize = SETTLED + 1 + ZONES;
+const SETTLED: usize = 2;
+const ZONES: usize = 4;
 
 /// Words that are compared at once by the clock.
 const PAGE: usize = 512;
+
+/// Starts to watch what is settled. Called by the first processor once all that starts the kernel is over.
+#[cfg(target_os = "none")]
+pub fn watch_what_is_settled() {
+    extern "C" {
+        static __settled_start: u8;
+        static __settled_end: u8;
+    }
+    let (start, end) = (&raw const __settled_start, &raw const __settled_end);
+    let zones = crate::memory::physical::allocator::buddy::BUDDY.places_of_zones();
+    let parts = core::iter::once((start, end as usize - start as usize)).chain(zones.map(|zone| (zone.cast(), size_of::<[u64; 2]>())));
+    for (number, (live, size)) in (SETTLED..COUNT).zip(parts) {
+        let mut copy: Vec<u64> = Vec::new();
+        if copy.try_reserve_exact(size / 8).is_err() {
+            return;
+        }
+        // SAFETY: words that nobody writes any more.
+        copy.extend((0..size / 8).map(|i| unsafe { live.cast::<u64>().add(i).read_volatile() }));
+        let copy = copy.leak();
+        // SAFETY: as above, for bytes of it. Neither of the two ever moves.
+        unsafe { watch(number, live.cast_mut(), core::slice::from_raw_parts(copy.as_ptr().cast(), size)) };
+    }
+}
 
 /// Starts to watch a section: `.text` is number 0 and `.rodata` number 1. `copy` is one of it, that stays where it is for good.
 /// Without memory for the other copy, it is not watched.
@@ -59,7 +86,7 @@ static FOUND: AtomicUsize = AtomicUsize::new(0);
 pub fn repair() -> Option<usize> {
     let mut repaired = 0;
     let mut i = 0;
-    while i < 2 {
+    while i < COUNT {
         repaired += SECTIONS[i].repair()?;
         i += 1;
     }
@@ -71,7 +98,7 @@ pub fn repair() -> Option<usize> {
 pub fn look_at_some_pages() {
     const AT_ONCE: usize = 2;
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let pages = SECTIONS.each_ref().map(|section| section.words.load(Ordering::Acquire).div_ceil(PAGE));
+    let pages = [&SECTIONS[0], &SECTIONS[1]].map(|section| section.words.load(Ordering::Acquire).div_ceil(PAGE));
     // Both copies in turn.
     let round = 2 * (pages[0] + pages[1]);
     if round == 0 {
@@ -81,6 +108,10 @@ pub fn look_at_some_pages() {
     look_at_a_hot_place();
     let mut at = NEXT.fetch_add(AT_ONCE, Ordering::Relaxed) % round;
     let copy = 1 + at / (round / 2);
+    // A few words, that everybody uses.
+    if SECTIONS[SETTLED..].iter().any(|section| section.first_difference(copy, 0, section.words.load(Ordering::Acquire)).is_some()) {
+        repair_and_tell();
+    }
     at %= round / 2;
     let (section, page) = if at < pages[0] { (&SECTIONS[0], at) } else { (&SECTIONS[1], at - pages[0]) };
     let end = ((page + AT_ONCE) * PAGE).min(section.words.load(Ordering::Acquire));

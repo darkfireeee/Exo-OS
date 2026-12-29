@@ -124,6 +124,7 @@ pub unsafe extern "C" fn kernel_main(
     {
         kernel::exophoenix::stall_watch::start();
         kernel::boot_seq::start_other_cpus();
+        kernel::exophoenix::vote::watch_what_is_settled();
         kernel::arch::x86_64::run_scheduler_idle()
     }
 }

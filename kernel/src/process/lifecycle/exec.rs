@@ -128,6 +128,7 @@ pub trait ElfLoader: Send + Sync {
 // Global ELF loader registry
 // ─────────────────────────────────────────────────────────────────────────────
 
+#[link_section = ".data.settled"]
 static ELF_LOADER: Once<&'static dyn ElfLoader> = Once::new();
 
 /// Registers ELF loader (called once from fs/ at boot).

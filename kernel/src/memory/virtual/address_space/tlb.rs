@@ -229,6 +229,7 @@ impl TlbShootdownQueue {
     }
 }
 
+#[link_section = ".data.settled"]
 static TLB_IPI_SENDER: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 // ─────────────────────────────────────────────────────────────────────────────

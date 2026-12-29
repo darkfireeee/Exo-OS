@@ -25,6 +25,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 /// Current XSAVE area size — detected at boot via CPUID.
 /// Initialized to 512 (incompressible FXSAVE), updated by detect_xsave_size().
+#[link_section = ".data.settled"]
 pub static XSAVE_AREA_SIZE: AtomicUsize = AtomicUsize::new(512);
 
 /// Minimum size (FXSAVE, always available on x86_64).

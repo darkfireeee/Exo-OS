@@ -41,6 +41,7 @@ pub use rights::*;
 
 /// Indicates whether the fs/ subsystem is initialized and ready.
 /// Set to `true` by `fs_bridge_init()` during boot.
+#[link_section = ".data.settled"]
 static FS_READY: AtomicBool = AtomicBool::new(false);
 
 /// Initializes the fs bridge.

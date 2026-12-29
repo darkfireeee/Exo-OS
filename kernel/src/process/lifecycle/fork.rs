@@ -72,6 +72,7 @@ impl ForkFlags {
 // Dependency injection towards memory/cow/
 // ─────────────────────────────────────────────────────────────────────────────
 
+#[link_section = ".data.settled"]
 static ADDR_SPACE_CLONER: Once<&'static dyn AddressSpaceCloner> = Once::new();
 static VFORK_WAIT_QUEUE: WaitQueue = WaitQueue::new();
 

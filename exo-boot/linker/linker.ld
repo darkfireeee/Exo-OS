@@ -82,6 +82,12 @@ SECTIONS
     _data_start = .;
     .data :
     {
+        /* What the start of the kernel decides once, and that nothing changes after: watched as the code is (vote.rs). */
+        . = ALIGN(8);
+        __settled_start = .;
+        *(.data.settled)
+        . = ALIGN(8);
+        __settled_end = .;
         *(.data .data.*)
     }
     __data_end = .;

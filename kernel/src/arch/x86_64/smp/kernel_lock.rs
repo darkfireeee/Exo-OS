@@ -32,6 +32,7 @@ use crate::memory::virt::address_space::tlb;
 const NOBODY: u32 = u32::MAX;
 
 /// False while a single processor runs tasks: there is then nothing to protect.
+#[link_section = ".data.settled"]
 static IS_USED: AtomicBool = AtomicBool::new(false);
 static DOOR: Door = Door::new();
 /// The processor that is alone in the kernel.

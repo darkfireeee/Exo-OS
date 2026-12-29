@@ -26,6 +26,7 @@ extern "C" {
 /// The kernel image, and so the entry area, is all in this entry of the first level.
 const IMAGE: usize = 511;
 /// The table of the entry area under that entry.
+#[link_section = ".data.settled"]
 static ENTRY_AREA: AtomicU64 = AtomicU64::new(0);
 
 /// Puts what `cpu_id` needs in the entry area. To be done again if its interrupt stacks change.

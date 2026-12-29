@@ -44,8 +44,11 @@ impl FutexError {
 pub type FutexSleepHook = fn(waiter: *mut FutexWaiter, timeout_ns: u64) -> i32;
 pub type FutexTidHook = fn() -> u64;
 
+#[link_section = ".data.settled"]
 static FUTEX_SLEEP_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+#[link_section = ".data.settled"]
 static FUTEX_WAKE_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+#[link_section = ".data.settled"]
 static FUTEX_TID_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 
 pub fn register_sleep_hook(hook: FutexSleepHook) {

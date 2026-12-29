@@ -21,6 +21,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 /// CR4 bit 21 — SMAP.
 pub const CR4_SMAP_BIT: u64 = 1 << 21;
 
+#[link_section = ".data.settled"]
 static SMAP_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 // ─────────────────────────────────────────────────────────────────────────────

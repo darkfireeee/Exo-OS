@@ -24,6 +24,7 @@ pub const PHYS_MAP_SIZE: usize = 64 * 1024 * 1024 * 1024 * 1024; // 64 TiB
 /// Initial coverage guaranteed by boot tables prior to extension.
 pub const PHYSMAP_INITIAL_COVERAGE: usize = GIGA_PAGE_SIZE; // 1 GiB
 
+#[link_section = ".data.settled"]
 static PHYSMAP_LIMIT: AtomicU64 = AtomicU64::new(PHYSMAP_INITIAL_COVERAGE as u64);
 
 /// End of physmap (exclusive).
@@ -119,6 +120,7 @@ pub const KERNEL_LOAD_PHYS_ADDR: u64 = 0x0010_0000; // 1 MiB
 
 /// What the image has moved by: a physical address in the image, plus the slide, is where it is seen.
 /// 0 before the move, and in unit tests.
+#[link_section = ".data.settled"]
 static KERNEL_SLIDE: AtomicU64 = AtomicU64::new(0);
 
 /// See [`KERNEL_SLIDE`]. Not for anything that a program can read: it is a secret.

@@ -14,7 +14,9 @@ use crate::scheduler::sync::spinlock::SpinLock;
 pub type ForkDupHandleHook = fn(handle: u64) -> Option<u64>;
 pub type CloseHandleHook = fn(pid: u32, handle: u64);
 
+#[link_section = ".data.settled"]
 static FORK_DUP_HANDLE_HOOK: Once<ForkDupHandleHook> = Once::new();
+#[link_section = ".data.settled"]
 static CLOSE_HANDLE_HOOK: Once<CloseHandleHook> = Once::new();
 
 pub fn register_fork_dup_handle_hook(hook: ForkDupHandleHook) {

@@ -68,6 +68,7 @@ unsafe impl Sync for List {}
 unsafe impl Send for List {}
 
 /// Off during early boot: some processors have no list yet.
+#[link_section = ".data.settled"]
 static TRACKING: AtomicBool = AtomicBool::new(false);
 
 /// The lists are complete from now on. To be called once every processor has its area and a current thread.

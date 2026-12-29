@@ -32,7 +32,9 @@ pub(super) struct RqSpinLock(pub(super) AtomicU64);
 static RQ_LOCKS: [RqSpinLock; MAX_CPUS] =
     [const { RqSpinLock(AtomicU64::new(0)) }; MAX_CPUS];
 
+#[link_section = ".data.settled"]
 static RUNQUEUE_INITIALIZED: AtomicBool = AtomicBool::new(false);
+#[link_section = ".data.settled"]
 pub(super) static RUNQUEUE_NR_CPUS: AtomicU32 = AtomicU32::new(0);
 
 #[inline(always)]

@@ -65,6 +65,7 @@ pub fn time_used_ns(thread: &ThreadControlBlock) -> u64 {
 /// function pointer to avoid a direct dependency on security/.
 pub type ContextSwitchOutHook = fn(&ThreadControlBlock);
 
+#[link_section = ".data.settled"]
 pub(super) static CONTEXT_SWITCH_OUT_HOOK: AtomicUsize = AtomicUsize::new(0);
 
 #[inline]
