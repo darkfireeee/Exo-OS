@@ -39,13 +39,22 @@ impl VirtioBlockAdapter {
         }
         Ok(device)
     }
+
+    /// Makes a request, and once more if it fails, with a device that starts again: what was damaged may have been the request, or
+    /// the answer, and not the disk.
+    fn ask<E>(&self, mut request: impl FnMut(&mut ExoVirtioBlkDevice) -> Result<(), E>) -> ExofsResult<()> {
+        let mut device = self.lock()?;
+        if request(&mut device).is_ok() {
+            return Ok(());
+        }
+        device.start_again().map_err(|_| ExofsError::IoError)?;
+        request(&mut device).map_err(|_| ExofsError::IoError)
+    }
 }
 
 impl BlockDevice for VirtioBlockAdapter {
     fn read_block(&self, lba: u64, buf: &mut [u8]) -> ExofsResult<()> {
-        let mut dev = self.lock()?;
-        dev.read_blocks(lba, buf)
-            .map_err(|_| crate::fs::exofs::core::error::ExofsError::IoError)
+        self.ask(|device| device.read_blocks(lba, buf))
     }
 
     fn read_blocks(&self, lba: u64, out: &mut [u8]) -> ExofsResult<()> {
@@ -57,9 +66,7 @@ impl BlockDevice for VirtioBlockAdapter {
     }
 
     fn write_block(&self, lba: u64, buf: &[u8]) -> ExofsResult<()> {
-        let mut dev = self.lock()?;
-        dev.write_blocks(lba, buf)
-            .map_err(|_| crate::fs::exofs::core::error::ExofsError::IoError)
+        self.ask(|device| device.write_blocks(lba, buf))
     }
 
     fn block_size(&self) -> u32 {
@@ -71,9 +78,7 @@ impl BlockDevice for VirtioBlockAdapter {
     }
 
     fn flush(&self) -> ExofsResult<()> {
-        self.lock()?
-            .flush()
-            .map_err(|_| crate::fs::exofs::core::error::ExofsError::IoError)
+        self.ask(ExoVirtioBlkDevice::flush)
     }
 }
 
