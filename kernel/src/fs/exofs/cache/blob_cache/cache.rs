@@ -92,8 +92,22 @@ impl BlobCacheInner {
         }
     }
 
+    /// These numbers may be damaged: nothing here may stop the kernel because of them ([`Self::check_counts`]).
     fn used(&self) -> u64 {
-        self.held * BLOCK as u64 + self.map.len() as u64 * ENTRY_BYTES
+        self.held.saturating_mul(BLOCK as u64).saturating_add(self.map.len() as u64 * ENTRY_BYTES)
+    }
+
+    fn stuck_bytes(&self) -> u64 {
+        self.stuck.saturating_mul(BLOCK as u64)
+    }
+
+    /// One of these numbers may be damaged. If it is too large to be true, all are counted again: the memory would be full for
+    /// ever, without anything in it.
+    fn check_counts(&mut self, max: u64) {
+        let is_possible = self.stuck <= self.held && self.held <= 2 * (max / BLOCK as u64) && self.cost / 2 <= self.stuck;
+        if !is_possible {
+            self.count_again();
+        }
     }
 
     /// Makes room for `pages` more: those that the disk has, and that nobody has used for the longest time, leave.
@@ -101,10 +115,11 @@ impl BlobCacheInner {
     /// The hand goes round, and gives a second chance to what was used since its last visit.
     pub fn make_room(&mut self, pages: u64, max: u64) -> ExofsResult<()> {
         let needed = pages * BLOCK as u64;
-        if self.used() + needed <= max {
+        if self.used().saturating_add(needed) <= max {
             return Ok(());
         }
-        if self.stuck * BLOCK as u64 + needed > max {
+        self.check_counts(max);
+        if self.stuck_bytes().saturating_add(needed) > max {
             return Err(ExofsError::NoSpace);
         }
         let mut rounds = 0;
@@ -142,8 +157,11 @@ impl BlobCacheInner {
     /// Same, for `pages` that will have to be saved. Whoever writes waits for the disk before nobody can read any more: at most
     /// half of the memory waits for it.
     fn make_room_to_write(&mut self, id: &BlobId, pages: u64, max: u64) -> ExofsResult<()> {
-        if !id.is_volatile() && self.stuck * BLOCK as u64 > max / 2 {
-            return Err(ExofsError::NoSpace);
+        if !id.is_volatile() && self.stuck_bytes() > max / 2 {
+            self.check_counts(max);
+            if self.stuck_bytes() > max / 2 {
+                return Err(ExofsError::NoSpace);
+            }
         }
         self.make_room(pages, max)
     }

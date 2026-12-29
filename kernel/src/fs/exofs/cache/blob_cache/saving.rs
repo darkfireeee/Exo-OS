@@ -16,7 +16,7 @@ impl Frozen {
 impl BlobCacheInner {
     /// Counts again, from the contents themselves, all that is told of them together: a fault of the kernel, or damaged code, may
     /// have left it in the middle of a change. What has to be saved is still marked in each of them.
-    fn count_again(&mut self) {
+    pub(super) fn count_again(&mut self) {
         let mut unsaved = crate::memory::utils::map::Set::new();
         (self.held, self.stuck, self.cost) = (0, 0, 0);
         for (id, entry) in &mut self.map {

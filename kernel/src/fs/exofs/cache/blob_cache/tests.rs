@@ -622,4 +622,21 @@ fn the_counts_are_made_again() {
     }
     cache.count_again();
     assert_eq!(counts(), good);
+    // Any high bit of one of them: the memory is not full for all that.
+    for bit in [30, 48, 63] {
+        for which in 0..3 {
+            {
+                let inner = &mut *cache.inner.lock();
+                *[&mut inner.held, &mut inner.stuck, &mut inner.cost][which] ^= 1 << bit;
+            }
+            cache.write_at(blob(1), BLOCK, &[8; 10]).unwrap();
+            cache.insert(blob(3), alloc::vec![3; BLOCK]).unwrap();
+            cache.inner.lock().make_room(1, 32 * BLOCK as u64).unwrap();
+            assert!((1..4).all(|i| cache.contains(&blob(i))), "bit {bit} of {which}: something had to leave");
+            if which == 2 {
+                cache.count_again();
+            }
+            assert_eq!(counts(), good, "bit {bit} of {which}");
+        }
+    }
 }
