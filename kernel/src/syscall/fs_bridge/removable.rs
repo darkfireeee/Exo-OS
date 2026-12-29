@@ -165,6 +165,8 @@ impl Talk {
     }
 
     fn ask(&self, mut request: FilesRequest, path: &[u8], other: &[u8]) -> Result<FilesReply, FsBridgeError> {
+        // What the server does with it is not known here.
+        crate::syscall::progress::untold();
         if path.len() + other.len() > FILES_PATH_ROOM {
             return Err(FsBridgeError::BadPath);
         }

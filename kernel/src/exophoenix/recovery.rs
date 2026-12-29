@@ -27,6 +27,7 @@
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+use super::calls::{choose, far_of, one_more, undo, Call, Next, TOO_MANY};
 use super::{handoff, stall_watch, vote};
 use super::task_kill::{self, HaltReason};
 use crate::arch::x86_64::exceptions::cpu_faults::df_debug_field;
@@ -39,27 +40,22 @@ use crate::arch::x86_64::cpu::tsc;
 use crate::arch::x86_64::apic;
 use crate::fs::exofs::cache::BLOB_CACHE;
 use crate::memory::virt::address_space::{tlb, UserAddressSpace};
+use crate::memory::virt::mmap::end_of_munmap;
 use crate::process::core::pcb::ProcessControlBlock;
 use crate::process::core::pid::{Pid, Tid};
 use crate::process::core::registry::PROCESS_REGISTRY;
 use crate::process::core::tcb::{ProcessThread, KSTACK_SIZE};
-use crate::process::lifecycle::{create, exec, fork};
-use crate::process::signal;
+use crate::process::lifecycle::{create, next_program};
 use crate::scheduler::core::task::{CpuId, ThreadControlBlock};
 use crate::scheduler::core::{preempt, runqueue, switch};
 use crate::scheduler::sync::held;
 use crate::scheduler::timer;
 use crate::syscall::numbers::*;
-use crate::syscall::progress::{self, Far};
+use crate::syscall::progress::Far;
 
 /// "GIVE" in the ledger; data = pid.
 const LEDGER_TAG_GIVEN_UP: u64 = 0x4749_5645;
 
-/// Faults of the same thread, each one less than [`IN_A_ROW_NS`] after the one before. A processor that is stuck is only found
-/// after a second.
-const IN_A_ROW_NS: u64 = 3_000_000_000;
-/// From this one on, the program is ended.
-const TOO_MANY: u64 = 4;
 /// And from this one on, nothing has helped.
 const HOPELESS: u64 = 12;
 
@@ -140,6 +136,7 @@ enum Step {
     Addresses,
     Sleep,
     Queues,
+    Sleepers,
     Wake,
     /// To look at the program, and at its call. Without it, the program is ended.
     Look,
@@ -178,173 +175,6 @@ static GIVEN_UP: AtomicU32 = AtomicU32::new(0);
 /// How many pieces of work were given up since the start.
 pub fn count() -> u32 {
     GIVEN_UP.load(Ordering::Relaxed)
-}
-
-/// What becomes of the thread that was at work.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Next {
-    /// The interrupt, or the exception, is over: what it has interrupted goes on.
-    GoBack,
-    /// The system call has failed (`EIO`).
-    Fail,
-    /// The program makes the same system call again.
-    Again,
-    /// The call was over: the program gets its result.
-    Result,
-    /// The call has done what it had to, or a part of it: the program gets this result.
-    Give(u64),
-    /// A thread of the kernel starts again from its beginning.
-    Restart,
-    /// The program is ended.
-    End,
-    /// It was ending: it goes away without giving anything back.
-    Bury,
-}
-
-impl Next {
-    fn describe(self) -> &'static str {
-        match self {
-            Self::GoBack => "interruption abandonnée",
-            Self::Fail => "appel abandonné, programme prévenu",
-            Self::Again => "appel recommencé",
-            Self::Result | Self::Give(_) => "appel déjà fini",
-            Self::Restart => "tâche du noyau relancée",
-            Self::End => "tâche tuée",
-            Self::Bury => "fin de tâche abrégée",
-        }
-    }
-}
-
-/// How far a system call was when it was given up.
-#[derive(Clone, Copy, Default, Debug)]
-struct Call {
-    number: u64,
-    /// Its result is there.
-    is_over: bool,
-    /// It was about to wait, so it has done nothing yet.
-    has_waited: bool,
-    /// What it had done was undone.
-    is_undone: bool,
-    far: Far,
-}
-
-/// Whether a system call that has stopped anywhere can simply be made again.
-fn can_start_again(call: Call) -> bool {
-    match call.number {
-        // They only look, or say how things have to be: twice is the same as once.
-        SYS_STAT | SYS_FSTAT | SYS_LSTAT | SYS_NEWFSTATAT | SYS_ACCESS | SYS_POLL | SYS_PPOLL | SYS_PREAD64 | SYS_PWRITE64 | SYS_FSYNC | SYS_FDATASYNC
-        | SYS_SYNC | SYS_MMAP | SYS_MUNMAP | SYS_MPROTECT | SYS_MADVISE | SYS_BRK | SYS_RT_SIGACTION | SYS_SCHED_YIELD | SYS_NANOSLEEP
-        | SYS_CLOCK_NANOSLEEP | SYS_CLOCK_GETTIME | SYS_GETTIMEOFDAY | SYS_GETPID | SYS_GETPPID | SYS_GETTID | SYS_GETUID | SYS_GETGID
-        | SYS_GETCWD | SYS_UNAME | SYS_READLINK => true,
-        SYS_GETEUID | SYS_GETEGID | SYS_GETPGRP | SYS_GETPGID | SYS_GETSID | SYS_GETGROUPS | SYS_GETRESUID | SYS_GETRESGID | SYS_GETRLIMIT
-        | SYS_GETRUSAGE | SYS_SYSINFO | SYS_TIMES | SYS_TIME | SYS_GETPRIORITY | SYS_GETITIMER | SYS_GETCPU | SYS_GETRANDOM | SYS_CLOCK_GETRES
-        | SYS_SCHED_GETPARAM | SYS_SCHED_GETSCHEDULER | SYS_SCHED_GETAFFINITY | SYS_SCHED_GET_PRIORITY_MAX | SYS_SCHED_GET_PRIORITY_MIN
-        | SYS_SCHED_RR_GET_INTERVAL | SYS_TIMER_GETTIME | SYS_TIMERFD_GETTIME | SYS_GETSOCKNAME | SYS_GETPEERNAME | SYS_MINCORE | SYS_STATFS
-        | SYS_FSTATFS | SYS_STATX | SYS_FACCESSAT | SYS_READLINKAT | SYS_RT_SIGPENDING | SYS_PREADV => true,
-        // Not those that say how it was before (`umask`, `rt_sigprocmask`): the second time, they would say how it is since the first.
-        // Nor `chdir`, that may start from where it has already gone.
-        SYS_SETRLIMIT | SYS_SETPRIORITY | SYS_SCHED_SETPARAM | SYS_SCHED_SETSCHEDULER | SYS_SCHED_SETAFFINITY | SYS_FCHDIR | SYS_CHMOD
-        | SYS_FCHMOD | SYS_FCHMODAT | SYS_CHOWN | SYS_FCHOWN | SYS_LCHOWN | SYS_FCHOWNAT | SYS_TRUNCATE | SYS_FTRUNCATE | SYS_UTIMENSAT
-        | SYS_MSYNC | SYS_FADVISE64 | SYS_SYNC_FILE_RANGE | SYS_SET_TID_ADDRESS | SYS_ARCH_PRCTL | SYS_PWRITEV => true,
-        // What they were waiting for has not come yet.
-        SYS_READ | SYS_READV | SYS_FUTEX | SYS_WAIT4 | SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT | SYS_ACCEPT | SYS_RECVFROM | SYS_RECVMSG
-        | SYS_SELECT | SYS_PSELECT6 | SYS_PAUSE => call.has_waited,
-        SYS_FORK | SYS_VFORK | SYS_CLONE | SYS_EXECVE | SYS_OPEN | SYS_OPENAT | SYS_CLOSE => call.is_undone,
-        _ => false,
-    }
-}
-
-/// Counts one more fault of this thread. Returns how many in a row.
-fn one_more(faults: &mut u64, now_ns: u64) -> u64 {
-    // The number is in the last byte, and the time in the others.
-    const NUMBER: u64 = 0xFF;
-    let (count, last) = (*faults & NUMBER, *faults & !NUMBER);
-    let count = if count != 0 && now_ns.saturating_sub(last) < IN_A_ROW_NS { (count + 1).min(NUMBER) } else { 1 };
-    *faults = now_ns & !NUMBER | count;
-    count
-}
-
-fn choose(call: Option<Call>, in_a_row: u64) -> Next {
-    match call {
-        _ if in_a_row >= TOO_MANY => Next::End,
-        None => Next::GoBack,
-        Some(call) if call.is_over => Next::Result,
-        Some(Call { far: Far::Moved(count), .. }) => Next::Give(count),
-        Some(Call { far: Far::Done, .. }) => Next::Give(0),
-        Some(call) if call.far == Far::Nowhere || call.far == Far::Unknown && can_start_again(call) => Next::Again,
-        // Nothing says what the program has: neither the former one, nor the new one.
-        Some(Call { number: SYS_EXECVE, .. }) => Next::End,
-        Some(_) => Next::Fail,
-    }
-}
-
-/// How a program goes on that will never come back to this kernel.
-pub(super) enum GoesOn {
-    MakesItAgain,
-    /// The call is over for it, with this result.
-    With(u64),
-    Never,
-}
-
-/// For a program whose system call was stopped for good. `has_waited`: it was asleep.
-///
-/// # Safety
-/// `call` has the registers of `own`, that is in a system call. The processor is alone in the kernel.
-pub(super) unsafe fn how_it_goes_on(call: *mut SyscallFrame, own: &ProcessThread, pcb: &ProcessControlBlock, has_waited: bool) -> GoesOn {
-    // SAFETY: caller's contract.
-    let stopped = unsafe {
-        let (number, was_over) = ((*call).rax, (*call).is_over());
-        let is_undone = !was_over && undo(call, own, pcb);
-        Call { number, is_over: (*call).is_over(), has_waited, is_undone, far: progress::of(&*call) }
-    };
-    match choose(Some(stopped), 1) {
-        Next::Again => GoesOn::MakesItAgain,
-        // SAFETY: as above.
-        Next::Result => GoesOn::With(unsafe { (*call).rax }),
-        Next::Give(result) => GoesOn::With(result),
-        Next::Fail => GoesOn::With(crate::syscall::errno::EIO as u64),
-        _ => GoesOn::Never,
-    }
-}
-
-/// Undoes what others would see of a system call that has stopped anywhere.
-///
-/// # Safety
-/// `frame` has the registers of this call, that `own` has made. The processor is alone in the kernel.
-unsafe fn undo(frame: *mut SyscallFrame, own: &ProcessThread, pcb: &ProcessControlBlock) -> bool {
-    const CLONE_THREAD: u64 = 0x10000;
-    const O_EXCL: u64 = 0o200;
-    signal::wait::undo_temporary_mask(own);
-    // SAFETY: caller's contract.
-    let frame = unsafe { &mut *frame };
-    match frame.rax {
-        SYS_EXECVE => exec::undo(own, pcb),
-        // Two threads would have the same stack.
-        SYS_CLONE if frame.rdi & CLONE_THREAD != 0 => false,
-        // The file is made, or empty, twice: that is the same as once. At worst, a descriptor stays open that nobody knows.
-        SYS_OPEN => frame.rsi & O_EXCL == 0,
-        SYS_OPENAT => frame.rdx & O_EXCL == 0,
-        SYS_CLOSE => {
-            let is_still_open = i32::try_from(frame.rdi).is_ok_and(|fd| pcb.files.lock().get(fd).is_some());
-            if !is_still_open {
-                frame.rax = 0;
-                frame.set_over();
-            }
-            is_still_open
-        }
-        SYS_FORK | SYS_CLONE | SYS_VFORK => match fork::undo(own) {
-            fork::Half::Nothing => true,
-            fork::Half::Child(child) => {
-                // It has the memory of its parent, that must not go on before it.
-                if frame.rax != SYS_VFORK {
-                    frame.rax = u64::from(child.0);
-                    frame.set_over();
-                }
-                false
-            }
-        },
-        _ => false,
-    }
 }
 
 /// What has gone wrong, and where.
@@ -477,6 +307,7 @@ pub unsafe fn give_up(fault: Fault, landing: Option<&'static mut Landing>) -> Ha
         unsafe {
             switch::stay(thread);
             at_work.run(Step::Queues, || runqueue::make_again(all_threads));
+            at_work.run(Step::Sleepers, || timer::sleep::all_look_again(smp_cpu_count() as usize, all_threads));
         }
         // What was given up may have been about to wake somebody: they all look again at what they wait for.
         at_work.run(Step::Wake, || crate::syscall::fs_bridge::notify_io_event(None));
@@ -500,13 +331,20 @@ pub unsafe fn give_up(fault: Fault, landing: Option<&'static mut Landing>) -> Ha
                 // SAFETY: alone in the kernel: this is no interrupt.
                 let is_undone = !was_over && own.as_ref().is_some_and(|(own, pcb)| unsafe { undo(call, own, pcb) });
                 // SAFETY: as above.
-                let (is_over, far) = unsafe { ((*call).is_over(), progress::of(&*call)) };
-                Call { number, is_over, has_waited: undone.is_some(), is_undone, far }
+                let (is_over, far) = unsafe { ((*call).is_over(), own.as_ref().map_or(Far::Unknown, |(own, _)| far_of(&*call, own))) };
+                let becomes = own.as_ref().is_some_and(|(_, pcb)| next_program::is_under_way(pcb));
+                Call { number, is_over, has_waited: undone.is_some(), is_undone, far, becomes }
             });
             let is_lost = own.as_ref().is_some_and(|(_, pcb)| {
                 let memory = pcb.address_space_ptr() as *const UserAddressSpace;
                 // SAFETY: that of the current process, that is alive.
-                unsafe { memory.as_ref() }.is_some_and(UserAddressSpace::is_half_changed)
+                unsafe { memory.as_ref() }.is_some_and(|memory| {
+                    let is_lost = memory.is_half_changed();
+                    if !is_lost {
+                        end_of_munmap(memory);
+                    }
+                    is_lost
+                })
             });
             Some(match if is_lost { Next::End } else { choose(stopped, in_a_row) } {
                 // Its registers were being stored, or it has none yet: nothing says how it could go on.
@@ -538,6 +376,7 @@ pub unsafe fn give_up(fault: Fault, landing: Option<&'static mut Landing>) -> Ha
         match (next, landing) {
             (Next::End, _) => landing::run_below(call, end),
             (Next::Bury, _) => landing::run_below(call, bury),
+            (Next::Become, _) => landing::run_below(call, become_the_next),
             (_, Some(landing)) => landing::run_below(landing, end_of_interrupt),
             (Next::Restart, None) => restart(thread, in_a_row),
             (_, None) => {
@@ -586,6 +425,18 @@ unsafe extern "C" fn end_of_call(frame: *mut SyscallFrame) -> ! {
         crate::syscall::dispatch::post_dispatch(&mut *frame);
         crate::arch::x86_64::syscall::prepare_return(&mut *frame);
         landing::go_back_to_program(frame)
+    }
+}
+
+/// The rest of an `execve` that has no former program to go back to.
+///
+/// # Safety
+/// As for [`end_of_call`].
+unsafe extern "C" fn become_the_next(call: *mut SyscallFrame) -> ! {
+    // SAFETY: caller's contract.
+    unsafe {
+        crate::syscall::dispatch::finish_execve(&mut *call);
+        end_of_call(call)
     }
 }
 
@@ -750,10 +601,6 @@ fn report(Fault { cause, rip, .. }: Fault, pid: u32, given: Given, next: Next) {
 mod tests {
     use super::*;
 
-    fn stopped(number: u64) -> Option<Call> {
-        Some(Call { number, ..Call::default() })
-    }
-
     /// Faults that come one after the other for ever are found, and many of them in a long time are not.
     #[test]
     fn a_storm_of_faults_is_seen() {
@@ -764,79 +611,4 @@ mod tests {
         assert!(!(0..10_000).any(|i| rain.is_there(5_000 + i * PERIOD / 40, PERIOD, STORM_FAULTS)));
         // It ends with the period.
         assert!(!storm.is_there(5_000 + 2 * PERIOD, PERIOD, STORM_FAULTS));
-    }
-
-    #[test]
-    fn a_call_is_only_made_again_if_that_changes_nothing() {
-        for call in [SYS_STAT, SYS_FSYNC, SYS_MUNMAP, SYS_NANOSLEEP, SYS_GETSID, SYS_GETRLIMIT, SYS_CHMOD, SYS_FTRUNCATE] {
-            assert_eq!(choose(stopped(call), 1), Next::Again);
-        }
-        // Bytes may be gone, or written, or a child made.
-        for call in [SYS_READ, SYS_WRITE, SYS_FORK, SYS_WAIT4, SYS_RENAME, SYS_CLOSE, SYS_OPEN] {
-            assert_eq!(choose(stopped(call), 1), Next::Fail, "{call}");
-        }
-        // They say how it was before, move something from where it is, or tell somebody.
-        for call in [SYS_UMASK, SYS_RT_SIGPROCMASK, SYS_SIGALTSTACK, SYS_LSEEK, SYS_CHDIR, SYS_KILL, SYS_DUP, SYS_GETSOCKOPT, SYS_PREADV2, SYS_ALARM] {
-            assert_eq!(choose(stopped(call), 1), Next::Fail, "{call}");
-        }
-        // It was about to sleep: nothing has come yet. A pipe may have taken a part of what is written.
-        let asleep = |number| Some(Call { number, has_waited: true, ..Call::default() });
-        assert_eq!(choose(asleep(SYS_READ), 1), Next::Again);
-        assert_eq!(choose(asleep(SYS_WRITE), 1), Next::Fail);
-        for call in [SYS_FORK, SYS_EXECVE] {
-            assert_eq!(choose(Some(Call { number: call, is_undone: true, ..Call::default() }), 1), Next::Again);
-        }
-    }
-
-    /// A pipe has given its bytes: they are not lost, and not asked for twice.
-    #[test]
-    fn bytes_that_have_moved_are_told() {
-        let knows = |number, far| Some(Call { number, far, ..Call::default() });
-        for call in [SYS_READ, SYS_WRITE] {
-            assert_eq!(choose(knows(call, Far::Nowhere), 1), Next::Again);
-            assert_eq!(choose(knows(call, Far::Moved(300)), 1), Next::Give(300));
-        }
-    }
-
-    /// A read has moved its place in the file, then has waited for the disk: made again, it would skip what it has not given.
-    #[test]
-    fn a_call_that_is_half_done_fails() {
-        for number in [SYS_READ, SYS_STAT] {
-            let call = Call { number, has_waited: true, ..Call::default() };
-            assert_eq!(choose(Some(call), 1), Next::Again);
-            assert_eq!(choose(Some(Call { far: Far::Unsure, ..call }), 1), Next::Fail);
-        }
-    }
-
-    /// The name is gone: to remove it again would say that it was never there.
-    #[test]
-    fn a_change_that_is_made_is_a_success() {
-        for number in [SYS_UNLINK, SYS_RENAME, SYS_MKDIR, SYS_RMDIR] {
-            let stopped = |far| choose(Some(Call { number, far, ..Call::default() }), 1);
-            assert_eq!([Far::Nowhere, Far::Done, Far::Unknown].map(stopped), [Next::Again, Next::Give(0), Next::Fail]);
-        }
-    }
-
-    #[test]
-    fn the_result_that_is_there_is_not_lost() {
-        assert_eq!(choose(Some(Call { number: SYS_READ, is_over: true, ..Call::default() }), 1), Next::Result);
-        assert_eq!(choose(None, 1), Next::GoBack);
-    }
-
-    #[test]
-    fn half_of_a_new_program_never_runs() {
-        assert_eq!(choose(stopped(SYS_EXECVE), 1), Next::End);
-    }
-
-    #[test]
-    fn a_program_that_never_stops_is_ended() {
-        let mut faults = 0;
-        let step = IN_A_ROW_NS / 2;
-        let counts: alloc::vec::Vec<u64> = (1..=TOO_MANY).map(|i| one_more(&mut faults, i * step)).collect();
-        assert_eq!(counts, (1..=TOO_MANY).collect::<alloc::vec::Vec<_>>());
-        assert_eq!(choose(stopped(SYS_STAT), TOO_MANY), Next::End);
-        assert_eq!(choose(None, TOO_MANY), Next::End);
-        // One that has worked meanwhile starts from the beginning.
-        assert_eq!(one_more(&mut faults, TOO_MANY * step + IN_A_ROW_NS), 1);
-    }
-}
+    }}

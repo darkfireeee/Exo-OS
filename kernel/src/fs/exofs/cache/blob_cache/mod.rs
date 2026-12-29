@@ -21,3 +21,4 @@ pub(crate) use entry::contiguous_buffer;
 pub use entry::Frozen;
 pub use folder::NameChange;
 pub use pieces::BlobPieces;
+pub use undo::was_undone_for;

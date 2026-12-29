@@ -13,7 +13,7 @@ use crate::arch::x86_64::syscall::SyscallFrame;
 const NOT_BEGUN: u64 = u64::MAX;
 const DONE: u64 = u64::MAX - 1;
 const UNSURE: u64 = u64::MAX - 2;
-/// In the middle of the one step that makes the change real.
+/// In the step that makes the change real: whoever made the step knows whether it was undone.
 const CHANGING: u64 = u64::MAX - 3;
 /// Nobody tells how far it is.
 const UNKNOWN: u64 = 0;
@@ -26,6 +26,8 @@ pub enum Far {
     Unknown,
     /// It has said that nobody could tell.
     Unsure,
+    /// It was in its one step, that is either undone or whole ([`changing`]).
+    InItsStep,
     /// It has changed nothing yet.
     Nowhere,
     /// So many bytes have changed side.
@@ -71,8 +73,8 @@ pub fn unsure() {
     }
 }
 
-/// The step that makes the change real begins here, and ends with [`done`]. In between, the call can neither be made again nor be
-/// said done.
+/// The step that makes the change real has begun, and what undoes it is ready. It is over before [`done`] says so: a call that is
+/// given up in between has done all, unless its step was undone.
 #[inline]
 pub fn changing() {
     if let Some(place) = place().filter(|place| **place == 1) {
@@ -83,8 +85,24 @@ pub fn changing() {
 /// The call begins, or goes another way, that may not tell.
 #[inline]
 pub fn forget(frame: &mut SyscallFrame) {
+    use exo_abi::numbers::*;
     if frame.keeps_all == 0 {
-        frame.kept_r11 = UNKNOWN;
+        // From the door on, they change nothing before they say so.
+        let tells = matches!(
+            frame.rax,
+            SYS_RENAME | SYS_MKDIR | SYS_RMDIR | SYS_LINK | SYS_UNLINK | SYS_SYMLINK | SYS_MKDIRAT | SYS_UNLINKAT | SYS_RENAMEAT | SYS_LINKAT
+                | SYS_SYMLINKAT | SYS_RENAMEAT2 | SYS_WAIT4 | SYS_UMASK | SYS_CHDIR | SYS_LSEEK | SYS_RT_SIGPROCMASK | SYS_KILL | SYS_TKILL
+                | SYS_TGKILL | SYS_DUP | SYS_FCNTL
+        );
+        frame.kept_r11 = if tells { 1 } else { UNKNOWN };
+    }
+}
+
+/// The change is made, or nothing can stop it: the program will get `result`, whatever happens now.
+#[inline]
+pub fn gives(result: u64) {
+    if let Some(place) = place().filter(|place| **place == 1) {
+        *place = result + 1;
     }
 }
 
@@ -111,7 +129,8 @@ pub fn of(frame: &SyscallFrame) -> Far {
     }
     match frame.kept_r11 {
         UNKNOWN => Far::Unknown,
-        UNSURE | CHANGING => Far::Unsure,
+        UNSURE => Far::Unsure,
+        CHANGING => Far::InItsStep,
         NOT_BEGUN | 1 => Far::Nowhere,
         DONE => Far::Done,
         moved => Far::Moved(moved - 1),

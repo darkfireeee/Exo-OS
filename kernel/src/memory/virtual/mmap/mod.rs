@@ -34,4 +34,4 @@ use helpers::{
 
 pub use mprotect::{do_mprotect, do_mprotect_in_as, do_mprotect_verified_file_exec};
 pub use mremap_brk::{do_brk, do_mremap_zero_copy};
-pub use munmap_shootdown::{do_munmap, do_munmap_in_pieces, do_munmap_range_in_as};
+pub use munmap_shootdown::{end_of_munmap, do_munmap, do_munmap_in_pieces, do_munmap_range_in_as};

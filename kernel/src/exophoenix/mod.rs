@@ -6,6 +6,7 @@
 
 use core::sync::atomic::{AtomicU8, Ordering};
 
+mod calls;
 #[cfg(feature = "phoenix-fault-injection")]
 pub mod fault_inject;
 pub mod forge;

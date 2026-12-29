@@ -4,7 +4,7 @@
 //! a fault: half of the change would stay, a name in no folder at all, or a list that nobody can read any more. What is about to
 //! be written over is noted here first. Whoever takes the lock next puts it back ([`BlobCache::lock`]).
 
-use core::sync::atomic::{compiler_fence, Ordering};
+use core::sync::atomic::{compiler_fence, AtomicU64, Ordering};
 
 use super::cache::{BlobCache, BlobCacheInner};
 use super::folder::NameChange;
@@ -39,6 +39,24 @@ impl Counts {
     }
 }
 
+/// The thread whose last change of names was taken back, 0 for none.
+static UNDONE_FOR: AtomicU64 = AtomicU64::new(0);
+
+fn this_thread() -> u64 {
+    // SAFETY: the current thread is alive.
+    unsafe { crate::scheduler::core::switch::current_thread_raw().as_ref() }.map_or(0, |thread| thread.tid)
+}
+
+/// Whether the change of names that this thread was making is taken back. `Some(false)`: it is there, all of it. `None`: it could
+/// not be taken back yet.
+///
+/// Asked for one that has begun it (`progress::changing`), and that a fault of the kernel has stopped for good.
+pub fn was_undone_for(thread: u64) -> Option<bool> {
+    let cache = &super::cache::BLOB_CACHE;
+    cache.count_again();
+    (!cache.was_cut()).then(|| UNDONE_FOR.load(Ordering::Relaxed) == thread)
+}
+
 #[derive(Clone, Copy, Default, PartialEq)]
 enum Stage {
     #[default]
@@ -60,6 +78,8 @@ struct Former {
 #[derive(Default)]
 pub(super) struct Undo {
     stage: Stage,
+    /// The thread that makes the change.
+    who: u64,
     /// Each folder, the size of its list and how many names it has.
     folders: [Option<(BlobId, usize, u32)>; FOLDERS],
     names: [Option<Former>; FOLDERS * NameChange::MOST],
@@ -68,7 +88,7 @@ pub(super) struct Undo {
 
 impl Undo {
     pub const fn new() -> Self {
-        Self { stage: Stage::Nothing, folders: [None; FOLDERS], names: [None; FOLDERS * NameChange::MOST], counts: Counts([(BlobId::ZERO, 0); 4 * NameChange::MOST]) }
+        Self { stage: Stage::Nothing, who: 0, folders: [None; FOLDERS], names: [None; FOLDERS * NameChange::MOST], counts: Counts([(BlobId::ZERO, 0); 4 * NameChange::MOST]) }
     }
 
     /// False if there is no place left.
@@ -93,6 +113,8 @@ impl Undo {
 
     /// The folders change from here on.
     pub fn begin(&mut self) {
+        self.who = this_thread();
+        UNDONE_FOR.store(0, Ordering::Relaxed);
         self.enter(Stage::Folders);
     }
 
@@ -128,6 +150,7 @@ impl BlobCacheInner {
             // Some of them were told. They will be looked for.
             self.undo.counts.0.iter().filter(|(_, names)| *names != 0).for_each(|(blob, _)| attributes::nobody_knows_names(*blob));
         }
+        UNDONE_FOR.store(self.undo.who, Ordering::Relaxed);
         self.undo.end();
         Ok(())
     }
@@ -144,7 +167,6 @@ impl BlobCache {
             inner.change(folder, |list| list.prepare_names(folder, changes, &mut undo))?;
         }
         inner.undo = undo;
-        crate::syscall::progress::changing();
         let changed = inner.make_changes(changes);
         if changed.is_err() {
             self.make_whole(&mut inner);
@@ -164,12 +186,14 @@ impl BlobCacheInner {
     fn make_changes(&mut self, changes: &[(BlobId, &[NameChange])]) -> ExofsResult<()> {
         let mut counts = Counts::default();
         self.undo.begin();
+        crate::syscall::progress::changing();
         for (folder, changes) in changes {
             self.change(folder, |list| list.change_names(changes, &mut counts))?;
         }
         self.undo.count(counts);
         counts.tell()?;
         self.undo.end();
+        crate::syscall::progress::done();
         Ok(())
     }
 }

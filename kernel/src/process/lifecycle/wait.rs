@@ -37,6 +37,8 @@ impl WaitOptions {
     pub const WCONTINUED: u32 = 1 << 3;
     /// Only to look: the child can still be waited for.
     pub const WNOWAIT: u32 = 1 << 24;
+    /// Not from a program: whoever asks calls [`collect`] itself, for a child that has ended, once the status is where it belongs.
+    pub const COLLECTS_LATER: u32 = 1 << 4;
 
     pub fn has(self, flag: u32) -> bool {
         self.0 & flag != 0
@@ -123,7 +125,7 @@ pub fn do_waitpid(
     opts: WaitOptions,
     caller_tcb: &crate::scheduler::core::task::ThreadControlBlock,
 ) -> Result<WaitResult, WaitError> {
-    let ended = || opts.has(WaitOptions::WEXITED).then(|| ended_child(caller_pid, wait_pid, opts.has(WaitOptions::WNOWAIT))).flatten();
+    let ended = || opts.has(WaitOptions::WEXITED).then(|| ended_child(caller_pid, wait_pid, opts.has(WaitOptions::WNOWAIT | WaitOptions::COLLECTS_LATER))).flatten();
     let news = || ended().or_else(|| stopped_child(caller_pid, wait_pid, opts));
     if let Some(r) = news() {
         return Ok(r);
@@ -199,7 +201,7 @@ fn ended_child(parent_pid: Pid, wait_pid: i32, stays: bool) -> Option<WaitResult
 }
 
 /// Takes a dead child of `parent` away, with all that was left of it. Its number may serve again.
-pub(super) fn collect(pid: Pid, parent: Pid) -> bool {
+pub fn collect(pid: Pid, parent: Pid) -> bool {
     let Ok(pcb) = PROCESS_REGISTRY.remove(pid) else { return false };
     if pcb.ppid() != parent || pcb.state() != ProcessState::Zombie {
         let _ = PROCESS_REGISTRY.insert(pcb);

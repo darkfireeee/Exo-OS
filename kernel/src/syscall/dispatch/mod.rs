@@ -29,6 +29,7 @@ pub mod stats;
 
 pub use finish::{post_dispatch, post_dispatch_defer_resched};
 pub use process_ops::{
+    finish_execve,
     handle_clone_inplace, handle_execve_inplace, handle_fork_like_inplace,
 };
 pub use signals::handle_sigreturn_inplace;

@@ -82,7 +82,7 @@ fn disown_children(ending: &ProcessControlBlock) {
 
 /// Tells the parent how its child has ended. A parent that has asked not to know (`SIGCHLD` ignored, or `SA_NOCLDWAIT`)
 /// has nobody to wait for: the child goes at once.
-fn tell_parent_of_the_end(child: &ProcessControlBlock) {
+pub(crate) fn tell_parent_of_the_end(child: &ProcessControlBlock) {
     use crate::process::signal::{default::{SigAction, SigActionKind}, delivery::send_to_process, queue::SigInfo};
     const CLD_EXITED: i32 = 1;
     const CLD_KILLED: i32 = 2;

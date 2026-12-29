@@ -21,12 +21,11 @@
 use crate::memory::virt::UserAddressSpace;
 use crate::memory::virt::VmaFlags;
 use crate::memory::VirtAddr;
-use crate::process::core::pcb::{process_flags, ProcessControlBlock, ProcessState};
-use crate::process::core::tcb::{ProcessThread, ThreadAddress};
-use crate::process::lifecycle::fork::notify_vfork_completion;
-use crate::process::lifecycle::fork::AddressSpaceCloner;
+use crate::process::core::pcb::{process_flags, ProcessControlBlock};
+use crate::process::core::tcb::ProcessThread;
+use crate::process::lifecycle::next_program::{self, NextProgram};
 use crate::process::signal::mask::block_all_except_kill;
-use crate::process::signal::mask::reset_signals_on_exec;
+use alloc::boxed::Box;
 use core::sync::atomic::Ordering;
 use spin::Once;
 
@@ -180,7 +179,7 @@ impl Drop for ExecFlagGuard<'_> {
     fn drop(&mut self) {
         self.0
             .flags
-            .fetch_and(!(process_flags::EXECING | process_flags::REPLACED | process_flags::HALF_NEW), Ordering::Release);
+            .fetch_and(!(process_flags::EXECING | process_flags::REPLACED), Ordering::Release);
     }
 }
 
@@ -188,7 +187,7 @@ impl Drop for ExecFlagGuard<'_> {
 /// lost. The former one may have no other thread any more, nor all its files: `REPLACED` stays, and it does not go on if the new
 /// one cannot start this time.
 pub fn undo(thread: &ProcessThread, pcb: &ProcessControlBlock) -> bool {
-    if pcb.flags.load(Ordering::Acquire) & process_flags::HALF_NEW != 0 {
+    if next_program::is_under_way(pcb) {
         return false;
     }
     pcb.flags.fetch_and(!process_flags::EXECING, Ordering::Release);
@@ -341,132 +340,15 @@ pub fn do_execve(
         );
     }
 
+    // From here on, nothing asks for memory: the former program is about to go.
+    let next = Box::new(NextProgram::new(elf_result, path, argv, saved_signal_mask, old_as_ptr));
+
     // Terminate sibling threads before mutating shared FD/signal state (POSIX execve).
     pcb.flags.fetch_or(process_flags::REPLACED, Ordering::AcqRel);
     terminate_other_threads_for_exec(pcb, thread);
 
     crate::process::core::pcb::file_table::close_files_for_exec(pcb.pid.0, &pcb.files);
 
-    pcb.flags.fetch_or(process_flags::HALF_NEW, Ordering::AcqRel);
-    crate::process::alarms::forget(pcb.pid.0, false);
-    if crate::syscall::net_bridge::has_the_network_as_a_terminal(pcb.pid.0) {
-        // Nothing of the system starts a program like that: it is the usual end of a break-in.
-        use crate::security::shield_feed::{event_type, push_event, severity};
-        push_event(pcb.pid.0, event_type::PROCESS, severity::CRITICAL, 0, 0, 0);
-    }
-    // An address of the program before: at the end, the kernel would write there in this one.
-    thread.clear_child_tid.store(0, Ordering::Release);
-    // The handlers go with the program. The signals that wait stay, as POSIX wants it: one of them may be the order to end.
-    reset_signals_on_exec(&thread.sched_tcb);
-    thread
-        .sched_tcb
-        .signal_mask
-        .store(saved_signal_mask, Ordering::Release);
-    thread.mask_before.store(crate::process::signal::wait::NO_SAVED_MASK, Ordering::Release);
-
-    // Update address space in scheduler TCB.
-    thread.sched_tcb.cr3_phys = elf_result.cr3;
-    thread.sched_tcb.fs_base = elf_result.tls_base;
-    thread.sched_tcb.user_gs_base = 0;
-
-    // Update thread addresses.
-    thread.addresses = ThreadAddress {
-        entry_point: elf_result.entry_point,
-        initial_rsp: elf_result.initial_stack_top,
-        tls_base: elf_result.tls_base,
-        entry_arg0: elf_result.entry_arg0,
-        sigaltstack_base: 0,
-        sigaltstack_size: 0,
-    };
-    thread
-        .tls_gs_base
-        .store(elf_result.tls_base, Ordering::Release);
-
-    // P1-05 / PROC-01: execve() does not replace the kernel stack of current thread,
-    // but we explicitly republish this kstack in local arch slots to keep
-    // TSS.RSP0 / GS:[0x00] invariant visible and self-documented.
-    #[cfg(target_os = "none")]
-    unsafe {
-        let cpu_id = crate::arch::x86_64::smp::percpu::current_cpu_id() as usize;
-        let kstack_top = thread.sched_tcb.kstack_top();
-        crate::memory::virt::address_space::KERNEL_AS
-            .sync_kernel_half_into(crate::memory::core::PhysAddr::new(elf_result.cr3));
-        crate::arch::x86_64::smp::percpu::set_kernel_rsp(kstack_top);
-        crate::arch::x86_64::tss::update_rsp0(cpu_id, kstack_top);
-        if crate::arch::x86_64::spectre::kpti::kpti_enabled() {
-            crate::arch::x86_64::spectre::kpti::set_current_cr3(elf_result.cr3, thread.sched_tcb.kpti_user_cr3());
-        }
-        crate::arch::x86_64::write_cr3(elf_result.cr3);
-    }
-
-    // BUG-04 / PROC-01 fix: write IA32_FS_BASE MSR immediately.
-    // do_execve() executes in kernel context on current CPU of thread;
-    // new TLS base must be active before first userspace instruction.
-    // Without this WRMSR, %fs points to old base -> userspace crash upon
-    // first TLS access (thread_local!, pthread_self...).
-    #[cfg(target_os = "none")]
-    unsafe {
-        // SAFETY: WRMSR on MSR_FS_BASE = 0xC000_0100 is always defined on
-        // x86_64 (AMD64 v0), and MSR is writable from Ring 0. Context
-        // is that of the current thread on this CPU — local effect, no contention.
-        crate::arch::x86_64::cpu::msr::write_msr(
-            crate::arch::x86_64::cpu::msr::MSR_FS_BASE,
-            elf_result.tls_base,
-        );
-        // execve() starts fresh: do not re-inject old userspace GS.
-        crate::arch::x86_64::cpu::msr::write_msr(
-            crate::arch::x86_64::cpu::msr::MSR_KERNEL_GS_BASE,
-            0,
-        );
-    }
-
-    // While the old memory is still that of the process.
-    crate::drivers::take_back_memory(pcb.pid.0);
-
-    // Update PCB with new address space while serializing against remote AS pins.
-    {
-        let _as_guard = pcb.as_lock.lock();
-        pcb.cr3.store(elf_result.cr3, Ordering::Release);
-        pcb.address_space
-            .store(elf_result.addr_space_ptr, Ordering::Release);
-    }
-    pcb.signal_tcb_vaddr
-        .store(elf_result.signal_tcb_vaddr, Ordering::Release);
-    pcb.brk_start.store(elf_result.brk_start, Ordering::Release);
-    pcb.brk_current
-        .store(elf_result.brk_start, Ordering::Release);
-    pcb.set_name_from_path(path.as_bytes());
-    pcb.set_image_id(elf_result.image_id);
-    crate::security::activity::started_a_program(pcb);
-    crate::security::capability::files::starting(pcb, path.as_bytes(), argv, elf_result.image_id, !elf_result.is_of_the_system);
-
-    pcb.flags.fetch_and(!process_flags::FORKED, Ordering::Release);
-    {
-        use crate::security::ipc_policy::{program_started, ServiceClass};
-        let announced = pcb.next_service.swap(ServiceClass::Unknown as u8, Ordering::AcqRel);
-        program_started(pcb.pid, ServiceClass::from_number(announced.into()).unwrap_or(ServiceClass::Unknown));
-    }
-
-    // Before `EXEC_DONE`, that the parent of a `vfork` waits for.
-    if old_as_ptr != elf_result.addr_space_ptr {
-        crate::process::oom::give_back(|pause| {
-            crate::memory::virt::address_space::fork_impl::KERNEL_AS_CLONER.leave_addr_space(old_as_ptr, Some(pause));
-        });
-    }
-
-    pcb.flags.fetch_or(
-        process_flags::EXEC_DONE | process_flags::VFORK_DONE,
-        Ordering::Release,
-    );
-
-    // Transition to Running.
-    pcb.set_state(ProcessState::Running);
-    // ExoLedger: immutable trace of each binary load (identity change).
-    crate::security::exoledger::exo_ledger_append(crate::security::exoledger::ActionTag::Custom {
-        tag: 0x6578_6563, // b"exec"
-        data: pcb.pid.0 as u64,
-    });
-    notify_vfork_completion(pcb.pid);
-
+    next_program::begin(thread, pcb, next);
     Ok(())
 }

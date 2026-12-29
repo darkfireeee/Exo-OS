@@ -9,8 +9,8 @@ use crate::fs::exofs::cache::BLOB_CACHE;
 use crate::fs::exofs::core::{BlobId, ExofsError};
 use crate::fs::exofs::syscall::blob_names;
 use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
+use crate::process::core::tcb::ProcessThread;
 use crate::security::capability::files;
-use crate::syscall::progress;
 use crate::syscall::validation::write_user_typed;
 
 /// FIX-10: Returns `true` for kernel/system-owned directory hierarchies that
@@ -83,6 +83,30 @@ pub(crate) fn check_fs_mutation_access(normalized_path: &[u8], pid: u32) -> Resu
     check_fs_mutation_access_with_root(normalized_path, pid, caller_has_root_creds(pid))
 }
 
+/// The file that this call of `open` makes, if it makes one. When a fault of the kernel stops the call and it is made again, the name
+/// may be there already: `O_EXCL` would refuse the program its own file.
+struct NewFile(Option<&'static ProcessThread>);
+
+impl NewFile {
+    fn of_this_call() -> Self {
+        Self(ProcessThread::current())
+    }
+
+    fn will_be(&self, blob: BlobId) {
+        self.0.inspect(|thread| *thread.new_file.lock() = blob);
+    }
+
+    fn is(&self, blob: &BlobId) -> bool {
+        self.0.is_some_and(|thread| *thread.new_file.lock() == *blob)
+    }
+}
+
+impl Drop for NewFile {
+    fn drop(&mut self) {
+        self.will_be(BlobId::ZERO);
+    }
+}
+
 /// `open(path, flags, mode)` → fd.
 #[inline]
 pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBridgeError> {
@@ -123,8 +147,11 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
     if existing_entry.is_none() && fd_flags & open_flags::O_CREAT == 0 {
         return Err(FsBridgeError::NotFound);
     }
+    let makes = (fd_flags & open_flags::O_CREAT != 0).then(NewFile::of_this_call);
+    // Made by this call, before a fault of the kernel. Nobody has written in it.
+    let is_new = existing_entry.is_some_and(|(blob, _)| makes.as_ref().is_some_and(|new| new.is(&blob)));
     // Said under the lock of the names: two programs that ask at once do not both get it.
-    if only_new && existing_entry.is_some() {
+    if only_new && existing_entry.is_some() && !is_new {
         return Err(FsBridgeError::Exists);
     }
     if nofollow
@@ -165,7 +192,10 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
         check_fs_mutation_access(normalized_path, pid)?;
     }
     let will_write = open_flags::can_write(fd_flags) || (fd_flags & open_flags::O_TRUNC) != 0;
-    if exists {
+    if is_new {
+        files::made(pid, &blob_id);
+        crate::security::activity::made(normalized_path, &blob_id, pid);
+    } else if exists {
         // A token for this place is enough to write there, or to read the log.
         use crate::security::capability::places::{may_change, may_read};
         let reads_by_right = open_flags::can_read(fd_flags) && !may_read(pid, normalized_path);
@@ -197,6 +227,7 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
             .insert_dirty(blob_id, Vec::new())
             .map_err(exofs_to_bridge_error)?;
         set_up_new_file(blob_id, effective_mode, pid, normalized_path);
+        makes.as_ref().inspect(|new| new.will_be(blob_id));
         name_new_blob(&found.folder, found.name(), blob_id, PATH_INDEX_KIND_FILE)?;
         files::made(pid, &blob_id);
         crate::security::activity::made(normalized_path, &blob_id, pid);
@@ -412,7 +443,6 @@ pub fn fs_mkdir(path: &[u8], mode: u32, pid: u32) -> Result<i64, FsBridgeError> 
     }
     // From here to the end, no other program changes a name.
     let _names = blob_names::lock_names();
-    progress::begin();
     let found = find_path(path, false)?;
     if found.is_root() {
         return Err(FsBridgeError::Exists);
@@ -442,7 +472,6 @@ pub fn fs_rmdir(path: &[u8], pid: u32) -> Result<i64, FsBridgeError> {
     }
     // From here to the end, no other program changes a name.
     let _names = blob_names::lock_names();
-    progress::begin();
     let found = find_path(path, false)?;
     let (blob_id, kind) = found.existing()?;
     if found.is_root() {
@@ -474,7 +503,6 @@ pub fn fs_unlink(path: &[u8], pid: u32) -> Result<i64, FsBridgeError> {
     }
     // From here to the end, no other program changes a name.
     let _names = blob_names::lock_names();
-    progress::begin();
     let found = find_path(path, false)?;
     let (blob_id, kind) = found.existing()?;
     if found.is_root() {
@@ -504,7 +532,6 @@ pub fn fs_rename(old_path: &[u8], new_path: &[u8], pid: u32) -> Result<i64, FsBr
     }
     // From here to the end, no other program changes a name.
     let _names = blob_names::lock_names();
-    progress::begin();
     let old = find_path(old_path, false)?;
     let (src_blob_id, src_kind) = old.existing()?;
     let new = find_path(new_path, false)?;

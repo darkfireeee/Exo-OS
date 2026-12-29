@@ -105,6 +105,18 @@ impl PageTableWalker {
         }
     }
 
+    /// The entry of this page, whatever it says. `None`: there is no table for it, or a page of 2 MiB.
+    pub fn entry(&self, virt: VirtAddr) -> Option<PageTableEntry> {
+        let indexes = [virt.p4_index(), virt.p3_index(), virt.p2_index()];
+        let table = indexes.into_iter().try_fold(self.pml4_phys, |table, index| {
+            // SAFETY: a valid table (`new`), then what a present entry leads to.
+            let entry = unsafe { phys_to_table_ref(table) }[index];
+            (entry.is_present() && !entry.is_huge()).then(|| entry.phys_addr())
+        })?;
+        // SAFETY: as above.
+        Some(unsafe { phys_to_table_ref(table) }[virt.p1_index()])
+    }
+
     /// The first address from `virt` on that has a table of pages: nothing is mapped before it. To be asked again
     /// every 2 MiB, by those who go through more than they know to be used.
     pub fn next_table(&self, virt: VirtAddr) -> u64 {

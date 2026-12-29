@@ -131,7 +131,7 @@ pub fn sys_dup(oldfd: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> 
     };
     use crate::syscall::fs_bridge;
     let pid = current_pid_u32();
-    fs_bridge::bridge_result(fs_bridge::fs_dup(fd as u32, pid))
+    fs_bridge::bridge_result(fs_bridge::fs_dup(fd as u32, pid).inspect(|&copy| crate::syscall::progress::gives(copy as u64)))
 }
 
 /// `dup2(oldfd, newfd)`.
@@ -179,7 +179,10 @@ pub fn sys_fcntl(fd: u64, cmd: u64, arg: u64, _a4: u64, _a5: u64, _a6: u64) -> i
     };
     use crate::syscall::fs_bridge;
     let pid = current_pid_u32();
-    fs_bridge::bridge_result(fs_bridge::fs_fcntl(fd as u32, cmd, arg, pid))
+    // Any of them is the same twice, but a copy.
+    let is_a_copy = matches!(cmd, fs_bridge::F_DUPFD | fs_bridge::F_DUPFD_CLOEXEC);
+    let result = fs_bridge::fs_fcntl(fd as u32, cmd, arg, pid);
+    fs_bridge::bridge_result(result.inspect(|&copy| if is_a_copy { crate::syscall::progress::gives(copy as u64) }))
 }
 
 /// `flock(fd, operation)`.

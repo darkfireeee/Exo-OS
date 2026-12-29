@@ -9,6 +9,7 @@ use spin::Mutex;
 use crate::fs::exofs::core::ExofsError;
 use crate::fs::exofs::syscall::object_fd::{open_flags, ObjectFdEntry, OBJECT_TABLE};
 use crate::fs::exofs::posix_bridge::fcntl_lock::{lock_object, FCNTL_LOCK_TABLE};
+use crate::process::core::tcb::{Closing, ProcessThread};
 use crate::syscall::validation::{read_user_typed, write_user_typed};
 
 #[derive(Clone, Copy)]
@@ -309,9 +310,44 @@ fn drop_record_locks(pid: u32, blob: &crate::fs::exofs::core::types::BlobId) {
 /// `close(fd)`.
 #[inline]
 pub fn fs_close(fd: u32, pid: u32) -> Result<i64, FsBridgeError> {
+    let own = ProcessThread::current();
+    if let Some(cut) = own.and_then(|own| *own.closing.lock()).filter(|cut| cut.number == fd) {
+        return finish_closing(cut, pid);
+    }
     let resolved = resolve_fd(pid, fd)?;
+    if let (Some(own), Some(entry)) = (own, OBJECT_TABLE.look_at(resolved.handle)) {
+        *own.closing.lock() = Some(Closing { number: fd, handle: resolved.handle, blob: entry.blob_id });
+    }
+    let closed = close_resolved(fd, pid, resolved.handle);
+    if let Some(own) = own {
+        *own.closing.lock() = None;
+    }
+    closed
+}
+
+/// The rest of a `close` that a fault of the kernel has cut.
+fn finish_closing(Closing { number, handle, blob }: Closing, pid: u32) -> Result<i64, FsBridgeError> {
+    if process_fd_descriptor(pid, number).is_some_and(|there| there.handle == u64::from(handle)) {
+        close_process_fd(pid, number);
+    }
+    remove_epoll_watches_for_fd(pid, number);
+    let is_there = OBJECT_TABLE.look_at(handle).is_some_and(|entry| entry.blob_id == blob && [0, u64::from(pid)].contains(&entry.owner_uid));
+    if is_there {
+        close_object_handle_with_cleanup(handle);
+    } else if OBJECT_TABLE.open_count_for(&blob) == 0 {
+        cleanup_closed_blob(blob);
+    }
+    drop_record_locks(pid, &blob);
+    notify_io_event(Some(blob));
+    if let Some(own) = ProcessThread::current() {
+        *own.closing.lock() = None;
+    }
+    Ok(0)
+}
+
+fn close_resolved(fd: u32, pid: u32, resolved: u32) -> Result<i64, FsBridgeError> {
     let removed_from_pcb = close_process_fd(pid, fd);
-    let handle = removed_from_pcb.unwrap_or(resolved.handle as u64);
+    let handle = removed_from_pcb.unwrap_or(resolved as u64);
     remove_epoll_watches_for_fd(pid, fd);
     if is_tty_handle_u64(handle) {
         return Ok(0);

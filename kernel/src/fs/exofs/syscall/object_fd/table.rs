@@ -2,9 +2,7 @@
 //!
 //! Extracted from `exofs/syscall/object_fd/mod.rs` so `mod.rs` remains a pure wiring facade.
 
-use crate::scheduler::sync::held;
-use core::cell::UnsafeCell;
-use core::sync::atomic::AtomicU64;
+use crate::scheduler::sync::spinlock::{SpinLock, SpinLockGuard};
 
 use super::entry::{current_owner_pid, owner_matches, ObjectFdEntry};
 use super::flags as open_flags;
@@ -13,28 +11,22 @@ use crate::fs::exofs::core::types::BlobId;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use crate::security::shares::Asker;
 
-pub struct ObjectFdTable {
-    inner: UnsafeCell<ObjectFdTableInner>,
-    lock: AtomicU64,
-}
-
-unsafe impl Sync for ObjectFdTable {}
-unsafe impl Send for ObjectFdTable {}
+pub struct ObjectFdTable(SpinLock<ObjectFdTableInner>);
 
 impl ObjectFdTable {
     pub const fn new_const() -> Self {
-        Self {
-            inner: UnsafeCell::new(ObjectFdTableInner::new()),
-            lock: AtomicU64::new(0),
+        Self(SpinLock::new(ObjectFdTableInner::new()))
+    }
+
+    /// If a fault of the kernel has stopped somebody in the middle of a change, the table is made whole first.
+    #[inline(always)]
+    fn table(&self) -> SpinLockGuard<'_, ObjectFdTableInner> {
+        let mut table = self.0.lock();
+        if self.0.was_cut() {
+            table.put_in_order();
+            self.0.is_sound_again();
         }
-    }
-
-    fn acquire(&self) {
-        held::take_word(&self.lock);
-    }
-
-    fn release(&self) {
-        held::give_word(&self.lock);
+        table
     }
 
     pub fn open(
@@ -53,50 +45,27 @@ impl ObjectFdTable {
             owner_uid
         };
         let asker = Asker::of(effective_owner as u32);
-        self.acquire();
-        // SAFETY: nothing else uses the table until `release`.
-        let opened = unsafe { &mut *self.inner.get() }.open_slot(blob_id, flags, size, effective_owner, asker);
-        self.release();
-        opened
+        self.table().open_slot(blob_id, flags, size, effective_owner, asker)
     }
 
     pub fn close(&self, fd: u32) -> bool {
-        self.acquire();
         let owner = current_owner_pid();
-        let inner = unsafe { &mut *self.inner.get() };
-        let found = match inner.get_entry(fd) {
-            Ok(entry) if owner_matches(entry, owner) => inner.close_and_unlock(fd),
+        let mut table = self.table();
+        match table.get_entry(fd) {
+            Ok(entry) if owner_matches(entry, owner) => table.close_and_unlock(fd),
             _ => false,
-        };
-        self.release();
-        if found {
-        } else {
         }
-        found
     }
 
     /// The file that was closed.
     pub fn close_for_cleanup(&self, fd: u32) -> Option<ObjectFdEntry> {
-        self.acquire();
-        let inner = unsafe { &mut *self.inner.get() };
-        let entry = inner.get_entry(fd).ok();
-        let found = if entry.is_some() {
-            inner.close_and_unlock(fd)
-        } else {
-            false
-        };
-        self.release();
-        if found {
-            entry
-        } else {
-            None
-        }
+        let mut table = self.table();
+        let entry = table.get_entry(fd).ok()?;
+        table.close_and_unlock(fd).then_some(entry)
     }
 
     pub fn get(&self, fd: u32) -> ExofsResult<ObjectFdEntry> {
-        self.acquire();
-        let r = unsafe { &*self.inner.get() }.get_entry(fd);
-        self.release();
+        let r = self.table().get_entry(fd);
         match r {
             Ok(entry) => {
                 if !owner_matches(entry, current_owner_pid()) {
@@ -112,19 +81,13 @@ impl ObjectFdTable {
 
     /// Same, for the kernel that looks at the file of another program than the one that calls.
     pub fn get_for(&self, fd: u32, owner: u64) -> Option<ObjectFdEntry> {
-        self.acquire();
-        // SAFETY: nothing else uses the table until `release`.
-        let entry = unsafe { &*self.inner.get() }.get_entry(fd);
-        self.release();
+        let entry = self.table().get_entry(fd);
         entry.ok().filter(|entry| owner != 0 && entry.owner_uid == owner)
     }
 
     /// Same, whoever has it: for the kernel, that has found this number among the files of a program.
     pub fn look_at(&self, fd: u32) -> Option<ObjectFdEntry> {
-        self.acquire();
-        // SAFETY: nothing else uses the table until `release`.
-        let entry = unsafe { &*self.inner.get() }.get_entry(fd);
-        self.release();
+        let entry = self.table().get_entry(fd);
         entry.ok()
     }
 
@@ -134,86 +97,49 @@ impl ObjectFdTable {
 
     pub fn set_cursor(&self, fd: u32, cursor: u64) -> ExofsResult<()> {
         self.get(fd)?;
-        self.acquire();
-        let r = unsafe { &mut *self.inner.get() }.change(fd, |entry| entry.cursor = cursor);
-        self.release();
-        r
+        self.table().change(fd, |entry| entry.cursor = cursor)
     }
 
     /// Same, unless somebody has moved it meanwhile.
     pub fn move_cursor(&self, fd: u32, from: u64, to: u64) -> ExofsResult<()> {
-        self.acquire();
-        // SAFETY: nothing else uses the table until `release`.
-        let r = unsafe { &mut *self.inner.get() }.change(fd, |entry| {
+        self.table().change(fd, |entry| {
             if entry.cursor == from {
                 entry.cursor = to;
             }
-        });
-        self.release();
-        r
+        })
     }
 
     /// Keeps what the file looked like, until it is closed.
     pub fn set_was(&self, fd: u32, was: u16) -> ExofsResult<()> {
-        self.acquire();
-        // SAFETY: nothing else uses the table until `release`.
-        let r = unsafe { &mut *self.inner.get() }.change(fd, |entry| entry.was = Some(was));
-        self.release();
-        r
+        self.table().change(fd, |entry| entry.was = Some(was))
     }
 
     pub fn set_flocked(&self, fd: u32) -> ExofsResult<()> {
-        self.acquire();
-        // SAFETY: nothing else uses the table until `release`.
-        let r = unsafe { &mut *self.inner.get() }.change(fd, |entry| entry.is_flocked = true);
-        self.release();
-        r
+        self.table().change(fd, |entry| entry.is_flocked = true)
     }
 
     /// What was opened is a folder.
     pub fn set_folder(&self, fd: u32) -> ExofsResult<()> {
-        self.acquire();
-        // SAFETY: nothing else uses the table until `release`.
-        let r = unsafe { &mut *self.inner.get() }.change(fd, |entry| entry.is_folder = true);
-        self.release();
-        r
+        self.table().change(fd, |entry| entry.is_folder = true)
     }
 
     pub fn set_size(&self, fd: u32, size: u64) -> ExofsResult<()> {
         self.get(fd)?;
-        self.acquire();
-        let r = unsafe { &mut *self.inner.get() }.change(fd, |entry| entry.size = size);
-        self.release();
-        r
+        self.table().change(fd, |entry| entry.size = size)
     }
 
     /// A number that the descriptors of the same opened file have in common: they share its cursor.
     pub fn place(&self, fd: u32) -> Option<usize> {
-        self.acquire();
-        // SAFETY: nothing else uses the table until `release`.
-        let place = unsafe { &*self.inner.get() }.canonical_slot_of_fd(fd).ok();
-        self.release();
-        place
+        self.table().canonical_slot_of_fd(fd).ok()
     }
 
     pub fn advance_cursor(&self, fd: u32, n: u64) -> ExofsResult<u64> {
         self.get(fd)?;
-        self.acquire();
-        let inner = unsafe { &mut *self.inner.get() };
-        let idx = inner.canonical_slot_of_fd(fd);
-        match idx {
-            Err(e) => {
-                self.release();
-                Err(e)
-            }
-            Ok(i) => {
-                let entry = inner.entry_mut(i);
-                entry.advance_cursor(n);
-                let new_cursor = entry.cursor;
-                self.release();
-                Ok(new_cursor)
-            }
-        }
+        let mut table = self.table();
+        let index = table.canonical_slot_of_fd(fd)?;
+        let entry = table.entry_mut(index);
+        entry.advance_cursor(n);
+        Ok(entry.cursor)
     }
 
     pub fn dup(&self, fd: u32) -> ExofsResult<u32> {
@@ -228,51 +154,45 @@ impl ObjectFdTable {
     fn dup_for(&self, fd: u32, target_owner: Option<u64>) -> ExofsResult<u32> {
         let owner = current_owner_pid();
         let asker = Asker::of(owner as u32);
-        self.acquire();
-        // SAFETY: nothing else uses the table until `release`.
-        let inner = unsafe { &mut *self.inner.get() };
-        let r = match inner.get_entry(fd) {
-            Ok(entry) if owner_matches(entry, owner) => inner.dup_fd_with_owner(fd, target_owner.unwrap_or(entry.owner_uid), asker),
+        let mut table = self.table();
+        match table.get_entry(fd) {
+            Ok(entry) if owner_matches(entry, owner) => table.dup_fd_with_owner(fd, target_owner.unwrap_or(entry.owner_uid), asker),
             Ok(_) => Err(ExofsError::PermissionDenied),
             Err(err) => Err(err),
-        };
-        self.release();
-        r
+        }
+    }
+
+    /// Another descriptor of the same open file, for another program than the one that has it: they shared it already before the
+    /// kernel has changed.
+    pub fn dup_for_another(&self, fd: u32, target_owner: u64) -> ExofsResult<u32> {
+        let asker = Asker::of(target_owner as u32);
+        self.table().dup_fd_with_owner(fd, target_owner, asker)
     }
 
     /// What a message has brought: whoever takes it pays for it.
     pub fn dup_transferred(&self, fd: u32, target_owner: u64) -> ExofsResult<u32> {
         let asker = Asker::of(target_owner as u32);
-        self.acquire();
-        let inner = unsafe { &mut *self.inner.get() };
-        let r = match inner.get_entry(fd) {
-            Ok(entry) if entry.owner_uid == 0 => inner.dup_fd_with_owner(fd, target_owner, asker),
+        let mut table = self.table();
+        match table.get_entry(fd) {
+            Ok(entry) if entry.owner_uid == 0 => table.dup_fd_with_owner(fd, target_owner, asker),
             Ok(_) => Err(ExofsError::PermissionDenied),
             Err(err) => Err(err),
-        };
-        self.release();
-        r
+        }
     }
 
     pub fn set_status_flags(&self, fd: u32, flags: u32) -> ExofsResult<u32> {
-        self.acquire();
         let owner = current_owner_pid();
-        let inner = unsafe { &mut *self.inner.get() };
-        let r = match inner.get_entry(fd) {
-            Ok(entry) if owner_matches(entry, owner) => inner.set_status_flags(fd, flags),
+        let mut table = self.table();
+        match table.get_entry(fd) {
+            Ok(entry) if owner_matches(entry, owner) => table.set_status_flags(fd, flags),
             Ok(_) => Err(ExofsError::PermissionDenied),
             Err(err) => Err(err),
-        };
-        self.release();
-        r
+        }
     }
 
     #[cfg(test)]
     pub fn open_count(&self) -> u32 {
-        self.acquire();
-        let n = unsafe { &*self.inner.get() }.open_count();
-        self.release();
-        n
+        self.table().open_count()
     }
 
     #[cfg(test)]
@@ -295,10 +215,7 @@ impl ObjectFdTable {
 
     #[cfg(test)]
     pub fn reset_all(&self) {
-        self.acquire();
-        let inner = unsafe { &mut *self.inner.get() };
-        inner.reset();
-        self.release();
+        self.table().reset();
     }
 
     #[cfg(test)]
@@ -309,10 +226,7 @@ impl ObjectFdTable {
 
     /// The files that descriptors lead to, once for each descriptor.
     pub fn for_each_open(&self, mut look: impl FnMut(&BlobId)) {
-        self.acquire();
-        // SAFETY: nothing else uses the table until `release`.
-        unsafe { &*self.inner.get() }.all().for_each(|entry| look(&entry.blob_id));
-        self.release();
+        self.table().all().for_each(|entry| look(&entry.blob_id));
     }
 
     pub fn open_count_for(&self, id: &BlobId) -> usize {
@@ -328,20 +242,12 @@ impl ObjectFdTable {
     }
 
     fn users_of(&self, id: &BlobId) -> Users {
-        self.acquire();
-        // SAFETY: nothing else uses the table until `release`.
-        let users = unsafe { &*self.inner.get() }.users_of(id);
-        self.release();
-        users
+        self.table().users_of(id)
     }
 
     #[cfg(test)]
     pub fn entry_for_blob(&self, id: &BlobId) -> Option<ObjectFdEntry> {
-        self.acquire();
-        // SAFETY: nothing else uses the table until `release`.
-        let found = unsafe { &*self.inner.get() }.of(id).next().copied();
-        self.release();
-        found
+        self.table().of(id).next().copied()
     }
 }
 

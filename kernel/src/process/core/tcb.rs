@@ -20,6 +20,7 @@
 use super::stack_ranges;
 use crate::arch::x86_64::smp::kernel_lock;
 use super::pid::{Pid, Tid};
+use crate::fs::exofs::core::BlobId;
 use crate::process::signal::queue::SigQueue;
 use crate::scheduler::core::task::{
     Priority, ProcessId, SchedPolicy, TaskState, ThreadControlBlock, ThreadId,
@@ -94,6 +95,8 @@ fn try_process_thread_box(
         core::ptr::addr_of_mut!((*raw).saved_mask).write(AtomicU64::new(crate::process::signal::wait::NO_SAVED_MASK));
         core::ptr::addr_of_mut!((*raw).mask_before).write(AtomicU64::new(crate::process::signal::wait::NO_SAVED_MASK));
         core::ptr::addr_of_mut!((*raw).being_made).write(AtomicU32::new(0));
+        core::ptr::addr_of_mut!((*raw).new_file).write(crate::scheduler::sync::spinlock::SpinLock::new(BlobId::ZERO));
+        core::ptr::addr_of_mut!((*raw).closing).write(crate::scheduler::sync::spinlock::SpinLock::new(None));
         core::ptr::addr_of_mut!((*raw).name)
             .write(crate::scheduler::sync::spinlock::SpinLock::new([0u8; 16]));
         core::ptr::addr_of_mut!((*raw).has_to_end).write(AtomicBool::new(false));
@@ -463,6 +466,11 @@ pub struct ProcessThread {
     pub mask_before: AtomicU64,
     /// The process that it is making (`fork`), 0 once its program knows the number.
     pub being_made: AtomicU32,
+    /// The file that it is making (`open`), until its program has it: made again, the call finds it, and it is not somebody else's.
+    pub new_file: crate::scheduler::sync::spinlock::SpinLock<BlobId>,
+    /// What it is closing (`close`), until all of it is done: the number of the descriptor goes first, and nothing else says what is
+    /// left to do.
+    pub closing: crate::scheduler::sync::spinlock::SpinLock<Option<Closing>>,
     /// Per-thread name (16 bytes max, set via `prctl(PR_SET_NAME)`).
     pub name: crate::scheduler::sync::spinlock::SpinLock<[u8; 16]>,
 
@@ -471,7 +479,24 @@ pub struct ProcessThread {
     pub sig_queue: SigQueue,
 }
 
+/// A descriptor of a program that is about to go.
+#[derive(Clone, Copy)]
+pub struct Closing {
+    pub number: u32,
+    pub handle: u32,
+    pub blob: BlobId,
+}
+
 impl ProcessThread {
+    /// The one that runs here. `None` for a thread of the kernel.
+    pub fn current() -> Option<&'static Self> {
+        // SAFETY: the block of the running thread, that is alive.
+        let task = unsafe { crate::scheduler::core::switch::current_thread_raw().as_ref() }?;
+        let pcb = crate::process::core::registry::PROCESS_REGISTRY.find_by_pid(Pid(task.pid.0))?;
+        // SAFETY: the running thread is alive until the end of what it does.
+        unsafe { pcb.find_thread_by_tid(Tid(task.tid as u32)).as_ref() }
+    }
+
     /// Creates a new ProcessThread with a fresh kernel stack.
     ///
     /// # Arguments

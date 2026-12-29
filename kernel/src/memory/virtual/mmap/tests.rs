@@ -121,6 +121,10 @@ fn resolve_mmap_range_and_fixed_noreplace_respect_bounds() {
         unmapped.map(|part| (part.start, part.end, part.backing)),
         Some((VirtAddr::new(0x2000_1000), VirtAddr::new(0x2000_3000), VmaBacking::Anonymous))
     );
+    // Their pages are still to be taken away, and a fault would find it said.
+    assert_eq!(user_as.is_leaving(), Some((VirtAddr::new(0x2000_1000), VirtAddr::new(0x2000_3000), true)));
+    user_as.has_left();
+    assert_eq!(user_as.is_leaving(), None);
     assert!(user_as.verify_vma_range_covered(VirtAddr::new(0x2000_0000), VirtAddr::new(0x2000_1000)));
     assert!(!user_as.verify_vma_range_covered(VirtAddr::new(0x2000_1000), VirtAddr::new(0x2000_3000)));
     assert!(user_as.verify_vma_range_covered(VirtAddr::new(0x2000_3000), VirtAddr::new(0x2000_4000)));

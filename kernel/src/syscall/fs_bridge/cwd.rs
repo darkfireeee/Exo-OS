@@ -80,7 +80,11 @@ pub fn swap_process_umask(pid: u32, mask: u32) -> u32 {
     match PROCESS_REGISTRY
         .find_by_pid(Pid(pid))
     {
-        Some(pcb) => pcb.swap_umask(mask),
+        Some(pcb) => {
+            let before = pcb.swap_umask(mask);
+            crate::syscall::progress::gives(before.into());
+            before
+        }
         None => POSIX_UMASK.swap(mask & 0o777, Ordering::AcqRel),
     }
 }
@@ -148,6 +152,7 @@ pub fn fs_chdir(path: &[u8], pid: u32) -> Result<i64, FsBridgeError> {
 fn set_cwd(pid: u32, path: Vec<u8>) -> Result<i64, FsBridgeError> {
     let path = Arc::try_new(path).map_err(|_| FsBridgeError::NoMemory)?;
     let set = PROCESS_REGISTRY.with_pinned_pid(Pid(pid), |pcb| pcb.working_directory.lock().replace(path));
+    crate::syscall::progress::done();
     set.map(|_| 0).ok_or(FsBridgeError::NotFound)
 }
 

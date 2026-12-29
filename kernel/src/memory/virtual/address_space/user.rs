@@ -16,7 +16,7 @@ use crate::memory::virt::vma::{
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use spin::Mutex;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -43,6 +43,7 @@ pub struct UserAddressSpace {
     owners: AtomicU32,
     /// Changes of the areas that have begun, and not ended.
     changes: AtomicU32,
+    leaving: Leaving,
     /// Bytes of all the areas: what `RLIMIT_AS` bounds, without a walk.
     mapped: AtomicU64,
     pml4_phys: PhysAddr,
@@ -60,6 +61,16 @@ struct UserAsInner {
     vma_tree: VmaTree,
     /// Where the search for a free place starts.
     mmap_hint: VirtAddr,
+}
+
+/// What `munmap` has taken out of the areas, and whose pages are not all gone: whoever gets these addresses next would find them.
+#[derive(Default)]
+struct Leaving {
+    start: AtomicU64,
+    /// 0: nothing.
+    end: AtomicU64,
+    /// The pages are those of this memory only, or are counted.
+    are_own: AtomicBool,
 }
 
 /// A change of the areas is being made ([`UserAddressSpace::changing`]).
@@ -90,6 +101,7 @@ impl UserAddressSpace {
             remote_refs: AtomicU32::new(0),
             owners: AtomicU32::new(1),
             changes: AtomicU32::new(0),
+            leaving: Leaving::default(),
             mapped: AtomicU64::new(0),
             pml4_phys,
             pid,
@@ -305,10 +317,24 @@ impl UserAddressSpace {
 
     /// Whether the program has a page there, even one that it may not touch now.
     pub fn has_a_page(&self, at: VirtAddr) -> bool {
-        use crate::memory::virt::page_table::walker::{PageTableWalker, WalkResult};
-        match PageTableWalker::new(self.pml4_phys).walk_read(at) {
-            WalkResult::Leaf { entry, .. } | WalkResult::HugePage { entry, .. } => entry.frame_or_prot_none().is_some(),
-            WalkResult::NotMapped => false,
+        crate::memory::virt::page_table::walker::PageTableWalker::new(self.pml4_phys).entry(at).is_some_and(|entry| entry.frame_or_prot_none().is_some())
+    }
+
+    /// Takes the pages of `start..end` out of the tables. They belong to somebody else, and stay.
+    ///
+    /// # Safety
+    /// No processor runs this program any more, and nobody else changes these tables.
+    pub unsafe fn forget_pages(&self, start: VirtAddr, end: VirtAddr) {
+        let mut walker = crate::memory::virt::page_table::walker::PageTableWalker::new(self.pml4_phys);
+        let mut at = start.as_u64();
+        while at < end.as_u64() {
+            let next = walker.next_used(VirtAddr::new(at));
+            if next == at {
+                let _is_somebodys = walker.unmap(VirtAddr::new(at));
+                at += crate::memory::core::PAGE_SIZE as u64;
+            } else {
+                at = next;
+            }
         }
     }
 
@@ -450,7 +476,22 @@ impl UserAddressSpace {
         }
 
         self.mapped.fetch_sub(removed.size() as u64, Ordering::Relaxed);
+        self.leaving.start.store(overlap_start.as_u64(), Ordering::Relaxed);
+        self.leaving.are_own.store(matches!(removed.backing, VmaBacking::Anonymous | VmaBacking::File), Ordering::Relaxed);
+        self.leaving.end.store(overlap_end.as_u64(), Ordering::Release);
         Ok(Some(removed))
+    }
+
+    /// The pages of what [`Self::unmap_vma_range_next`] has given are gone.
+    pub fn has_left(&self) {
+        self.leaving.end.store(0, Ordering::Release);
+    }
+
+    /// The addresses that a fault of the kernel has left between the two, and whether their pages are only those of this memory.
+    pub fn is_leaving(&self) -> Option<(VirtAddr, VirtAddr, bool)> {
+        let Leaving { start, end, are_own } = &self.leaving;
+        let end = Some(end.load(Ordering::Acquire)).filter(|&end| end != 0)?;
+        Some((VirtAddr::new(start.load(Ordering::Relaxed)), VirtAddr::new(end), are_own.load(Ordering::Relaxed)))
     }
 
     /// Forgets every area: the process has ended. The shared pages that nobody else has go back to the machine.

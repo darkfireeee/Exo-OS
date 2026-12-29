@@ -18,7 +18,7 @@ use crate::syscall::validation::{
 /// `wait4(pid, status, options, rusage)` -> collected PID or errno.
 pub fn sys_wait4(pid: u64, status_ptr: u64, options: u64, _rusage: u64, _a5: u64, _a6: u64) -> i64 {
     use crate::process::core::pid::Pid;
-    use crate::process::lifecycle::wait::{do_waitpid, WaitError, WaitOptions};
+    use crate::process::lifecycle::wait::{collect, do_waitpid, WaitError, WaitOptions, WaitReason};
     use crate::scheduler::core::task::ThreadControlBlock;
 
     if status_ptr != 0 && status_ptr >= USER_ADDR_MAX {
@@ -41,7 +41,7 @@ pub fn sys_wait4(pid: u64, status_ptr: u64, options: u64, _rusage: u64, _a5: u64
     if options as u32 & !(KNOWN | 0xE000_0000) != 0 {
         return EINVAL;
     }
-    let opts = WaitOptions(options as u32 & KNOWN | WaitOptions::WEXITED);
+    let opts = WaitOptions(options as u32 & KNOWN | WaitOptions::WEXITED | WaitOptions::COLLECTS_LATER);
 
     match do_waitpid(caller_pid, wait_pid, opts, tcb) {
         Ok(result) => {
@@ -50,6 +50,11 @@ pub fn sys_wait4(pid: u64, status_ptr: u64, options: u64, _rusage: u64, _a5: u64
                 if write_user_typed(status_ptr, result.wstatus).is_err() {
                     return EFAULT;
                 }
+            }
+            if matches!(result.reason, WaitReason::Exited | WaitReason::Signaled) {
+                // The last thing that it does: until then, the child can be asked for again.
+                crate::syscall::progress::gives(result.pid.0.into());
+                collect(result.pid, caller_pid);
             }
             result.pid.0 as i64
         }

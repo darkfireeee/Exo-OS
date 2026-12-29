@@ -129,8 +129,12 @@ impl ObjectFdTableInner {
         self.take_from(FREE, index);
         (self.place_mut(index).entry, self.place_mut(index).charge) = (entry, Some(charge));
         self.put_in(list_of(&entry.blob_id), index);
+        self.count(&entry);
+    }
+
+    fn count(&mut self, entry: &ObjectFdEntry) {
         self.open_count += 1;
-        let (users, more) = (self.users.entry(entry.blob_id).or_default(), Users::of(&entry));
+        let (users, more) = (self.users.entry(entry.blob_id).or_default(), Users::of(entry));
         *users = Users { all: users.all + more.all, readers: users.readers + more.readers, writers: users.writers + more.writers };
     }
 
@@ -147,6 +151,48 @@ impl ObjectFdTableInner {
         (self.place_mut(index).entry, self.place_mut(index).charge) = (ObjectFdEntry::empty(), None);
         self.put_in(FREE, index);
         self.open_count -= 1;
+    }
+
+    /// After a fault of the kernel in the middle of a change: the places say what is open, and all the rest is made again from them.
+    pub fn put_in_order(&mut self) {
+        // Its nodes may lead anywhere.
+        core::mem::forget(core::mem::take(&mut self.users));
+        (self.first, self.open_count) = ([NONE; LISTS + 1], 0);
+        let count = self.page_count * PER_PAGE;
+        for index in (0..count).rev() {
+            let place = self.place_mut(index);
+            // One that was being opened, or closed: nobody has its number.
+            if place.entry.is_free() || place.charge.is_none() {
+                (place.entry, place.charge) = (ObjectFdEntry::empty(), None);
+                self.put_in(FREE, index);
+                continue;
+            }
+            let entry = place.entry;
+            self.put_in(list_of(&entry.blob_id), index);
+            self.count(&entry);
+        }
+        // How many share each opened file. One whose first descriptor has gone, and not said who comes after it, starts again
+        // from what it knew.
+        for index in 0..count {
+            let entry = self.place(index).entry;
+            if entry.is_free() {
+                continue;
+            }
+            let shared = self.slot_of_fd(entry.shared_fd).filter(|&at| self.place(at).entry.is_canonical() && self.place(at).entry.blob_id == entry.blob_id);
+            match shared {
+                Some(at) if at == index => {
+                    let users = self.places_of(&entry.blob_id).filter(|&other| self.place(other).entry.shared_fd == entry.fd).count();
+                    self.entry_mut(at).ref_count = users as u32;
+                }
+                Some(_) => {}
+                None => {
+                    let former = entry.shared_fd;
+                    let others: Vec<usize> = self.places_of(&entry.blob_id).filter(|&other| self.place(other).entry.shared_fd == former).collect();
+                    others.iter().for_each(|&other| self.entry_mut(other).shared_fd = entry.fd);
+                    self.entry_mut(index).ref_count = others.len() as u32;
+                }
+            }
+        }
     }
 
     /// The descriptors that lead to a file, by their place.
@@ -213,20 +259,21 @@ impl ObjectFdTableInner {
     pub fn close_slot(&mut self, fd: u32) -> bool {
         let Some(index) = self.slot_of_fd(fd) else { return false };
         let gone = self.place(index).entry;
-        self.empty(index);
         if !gone.is_canonical() {
+            self.empty(index);
             if let Some(shared) = self.slot_of_fd(gone.shared_fd) {
                 let entry = self.entry_mut(shared);
                 entry.ref_count = entry.ref_count.saturating_sub(1);
             }
             return true;
         }
-        if gone.ref_count <= 1 {
+        // Another descriptor of the same opened file keeps its cursor and its flags from now on. Said before this one goes: a fault
+        // of the kernel may come between the two.
+        let others: Option<usize> = self.places_of(&gone.blob_id).find(|&other| other != index && self.place(other).entry.shared_fd == fd);
+        let Some(heir) = others.filter(|_| gone.ref_count > 1) else {
+            self.empty(index);
             return true;
-        }
-        // Another descriptor of the same opened file keeps its cursor and its flags from now on.
-        let others: Option<usize> = self.places_of(&gone.blob_id).find(|&index| self.place(index).entry.shared_fd == fd);
-        let Some(heir) = others else { return true };
+        };
         let ObjectFdEntry { fd: new_fd, owner_uid, .. } = self.place(heir).entry;
         *self.entry_mut(heir) = ObjectFdEntry { fd: new_fd, shared_fd: new_fd, ref_count: gone.ref_count - 1, owner_uid, ..gone };
         let mut next = self.first[list_of(&gone.blob_id)];
@@ -237,6 +284,7 @@ impl ObjectFdTableInner {
             }
             next = place.next;
         }
+        self.empty(index);
         true
     }
 
@@ -330,5 +378,30 @@ impl ObjectFdTableInner {
         }
         let shares = |entry: &ObjectFdEntry| self.all().filter(|other| other.shared_fd == entry.fd).count() as u32;
         seen.iter().all(|&times| times == 1) && self.all().count() == self.open_count as usize && self.all().all(|entry| !entry.is_canonical() || entry.ref_count == shares(entry))
+    }
+
+    /// What a fault of the kernel may leave: the lists and the counts say anything, and one descriptor, in the hands of whoever was
+    /// stopped, is half made.
+    #[cfg(test)]
+    pub fn break_what_is_derived(&mut self, mut random: impl FnMut() -> usize, half_made: usize) {
+        for list in 0..=LISTS {
+            if random() % 3 == 0 {
+                self.first[list] = random() as u32;
+            }
+        }
+        for index in 0..self.page_count * PER_PAGE {
+            let (next, previous) = (random() as u32, random() as u32);
+            let place = self.place_mut(index);
+            (place.next, place.previous) = (next, previous);
+        }
+        self.open_count = random() as u32;
+        for users in self.users.values_mut() {
+            users.all = random() as u32;
+        }
+        let free = (0..self.page_count * PER_PAGE).filter(|&index| self.place(index).entry.is_free()).nth(half_made);
+        if let Some(index) = free {
+            let entry = self.all().next().copied().unwrap_or(ObjectFdEntry::empty());
+            self.place_mut(index).entry = entry;
+        }
     }
 }

@@ -406,6 +406,82 @@ pub fn handle_execve_inplace(frame: &mut SyscallFrame) {
     }
 }
 
+/// Where the new program starts, once the process is its own.
+fn start_program(frame: &mut SyscallFrame, thread: &crate::process::core::tcb::ProcessThread) {
+    // Success: read new entry point from updated ProcessThread.
+    let new_rip = thread.addresses.entry_point;
+    let new_rsp = thread.addresses.initial_rsp;
+
+    // Update frame for SYSRETQ.
+    frame.rbx = 0;
+    frame.rbp = 0;
+    frame.r12 = 0;
+    frame.r13 = 0;
+    frame.r14 = 0;
+    frame.r15 = 0;
+    frame.rdi = thread.addresses.entry_arg0;
+    frame.rsi = 0;
+    frame.rdx = 0;
+    frame.r8 = 0;
+    frame.r9 = 0;
+    frame.r10 = 0;
+    frame.rcx = new_rip; // RIP → new ELF entry point
+    frame.rsp = new_rsp; // RSP → new userspace stack
+    frame.r11 = 0x0202; // RFLAGS: IF=1, reserved bit=1
+    frame.rax = 0; // "success" (not returned — SYSRETQ jumps)
+
+    // SYSRETQ reads gs:[0x08] to restore userspace RSP (ASM stub).
+    // SAFETY: Active kernel GS, gs:[0x08] = user_rsp slot of PerCpuData.
+    unsafe {
+        crate::arch::x86_64::smp::percpu::set_user_rsp(new_rsp);
+    }
+
+    // FIX-EXEC-CR3: execve replaces address space WITHOUT context
+    // switch. The syscall return stub (syscall.rs) reloads CR3 from
+    // the per-CPU slot gs:[0x48] (user CR3), which is only updated by
+    // `set_current_cr3()` during a context switch. Without this
+    // republication, SYSRETQ returns with the OLD CR3: the process
+    // resumes at new entry RIP but in old address space
+    // (init and servers are all linked to the same virtual base),
+    // executing old image code → fork/execve loop without
+    // ever loading the new image.
+    // DIAG E9: 'K' = execve CR3 fix path executed.
+    #[cfg(all(target_arch = "x86_64", debug_assertions, exo_kernel_trace))]
+    crate::arch::x86_64::debug_e9_byte(b'K');
+    let new_kernel_cr3 = thread.sched_tcb.cr3_phys;
+    let new_user_cr3 = thread.sched_tcb.kpti_user_cr3();
+    if crate::arch::x86_64::spectre::kpti::kpti_enabled() {
+        crate::arch::x86_64::spectre::kpti::set_current_cr3(new_kernel_cr3, new_user_cr3);
+    } else {
+        // KPTI disabled: gs:[0x40] and gs:[0x48] MUST remain 0.
+        // Calling set_current_cr3() with KPTI off wrote new_kernel_cr3
+        // into gs:[0x40] and 0 into gs:[0x48]; as context_switch() does
+        // not update gs:[0x40] when KPTI is off, any subsequent
+        // syscall/IRQ/exception entry of another process (PID 1)
+        // reloaded CR3 from this execve from gs:[0x40] and returned
+        // to Ring 3 (gs:[0x48]==0) on the wrong address space (#25).
+        crate::arch::x86_64::smp::percpu::set_kpti_cr3_slots(0, 0);
+        // SAFETY: new_kernel_cr3 = PML4 of new image, kernel half
+        // synchronized by do_execve(); Ring 0.
+        unsafe {
+            crate::arch::x86_64::write_cr3(new_kernel_cr3);
+        }
+    }
+}
+
+/// The rest of an `execve` that a fault of the kernel has cut once the former program was gone.
+pub fn finish_execve(frame: &mut SyscallFrame) {
+    use crate::process::{core::registry::PROCESS_REGISTRY, core::pid::Pid, lifecycle::next_program};
+    // SAFETY: Ring 0, in a system call: the current thread is alive.
+    let Some(task) = (unsafe { crate::scheduler::core::switch::current_thread_raw().as_ref() }) else { return };
+    let Some(pcb) = PROCESS_REGISTRY.find_by_pid(Pid(task.pid.0)) else { return };
+    // SAFETY: it is alone in its process.
+    if let Some(thread) = unsafe { resolve_caller_thread_ptr(pcb, task).as_mut() } {
+        next_program::become_it(thread, pcb);
+        start_program(frame, thread);
+    }
+}
+
 fn execve_inplace(frame: &mut SyscallFrame) {
     use crate::process::core::pid::Pid;
     use crate::process::core::registry::PROCESS_REGISTRY;
@@ -501,65 +577,7 @@ fn execve_inplace(frame: &mut SyscallFrame) {
     match do_execve(thread, pcb, &path, &argv_refs, &envp_refs) {
         Ok(()) => {
             exec_trace(b"execve: ok\n=OK\n");
-            // Success: read new entry point from updated ProcessThread.
-            let new_rip = thread.addresses.entry_point;
-            let new_rsp = thread.addresses.initial_rsp;
-
-            // Update frame for SYSRETQ.
-            frame.rbx = 0;
-            frame.rbp = 0;
-            frame.r12 = 0;
-            frame.r13 = 0;
-            frame.r14 = 0;
-            frame.r15 = 0;
-            frame.rdi = thread.addresses.entry_arg0;
-            frame.rsi = 0;
-            frame.rdx = 0;
-            frame.r8 = 0;
-            frame.r9 = 0;
-            frame.r10 = 0;
-            frame.rcx = new_rip; // RIP → new ELF entry point
-            frame.rsp = new_rsp; // RSP → new userspace stack
-            frame.r11 = 0x0202; // RFLAGS: IF=1, reserved bit=1
-            frame.rax = 0; // "success" (not returned — SYSRETQ jumps)
-
-            // SYSRETQ reads gs:[0x08] to restore userspace RSP (ASM stub).
-            // SAFETY: Active kernel GS, gs:[0x08] = user_rsp slot of PerCpuData.
-            unsafe {
-                crate::arch::x86_64::smp::percpu::set_user_rsp(new_rsp);
-            }
-
-            // FIX-EXEC-CR3: execve replaces address space WITHOUT context
-            // switch. The syscall return stub (syscall.rs) reloads CR3 from
-            // the per-CPU slot gs:[0x48] (user CR3), which is only updated by
-            // `set_current_cr3()` during a context switch. Without this
-            // republication, SYSRETQ returns with the OLD CR3: the process
-            // resumes at new entry RIP but in old address space
-            // (init and servers are all linked to the same virtual base),
-            // executing old image code → fork/execve loop without
-            // ever loading the new image.
-            // DIAG E9: 'K' = execve CR3 fix path executed.
-            #[cfg(all(target_arch = "x86_64", debug_assertions, exo_kernel_trace))]
-            crate::arch::x86_64::debug_e9_byte(b'K');
-            let new_kernel_cr3 = thread.sched_tcb.cr3_phys;
-            let new_user_cr3 = thread.sched_tcb.kpti_user_cr3();
-            if crate::arch::x86_64::spectre::kpti::kpti_enabled() {
-                crate::arch::x86_64::spectre::kpti::set_current_cr3(new_kernel_cr3, new_user_cr3);
-            } else {
-                // KPTI disabled: gs:[0x40] and gs:[0x48] MUST remain 0.
-                // Calling set_current_cr3() with KPTI off wrote new_kernel_cr3
-                // into gs:[0x40] and 0 into gs:[0x48]; as context_switch() does
-                // not update gs:[0x40] when KPTI is off, any subsequent
-                // syscall/IRQ/exception entry of another process (PID 1)
-                // reloaded CR3 from this execve from gs:[0x40] and returned
-                // to Ring 3 (gs:[0x48]==0) on the wrong address space (#25).
-                crate::arch::x86_64::smp::percpu::set_kpti_cr3_slots(0, 0);
-                // SAFETY: new_kernel_cr3 = PML4 of new image, kernel half
-                // synchronized by do_execve(); Ring 0.
-                unsafe {
-                    crate::arch::x86_64::write_cr3(new_kernel_cr3);
-                }
-            }
+            start_program(frame, thread);
         }
         Err(e) => {
             exec_trace(b"execve: err\n");

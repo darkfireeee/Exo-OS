@@ -246,7 +246,7 @@ pub const SCHED_SERVER_BIT: u64 = 1 << 16;
 //       [144] shadow_stack_token : u64   (PKS domain TcbHot)
 //       [152] cet_flags          : u8    (bit 0=CET_EN, bit 1=IBT, bit 2=TOKEN_VALID)
 //       [153] threat_score_u8    : u8    (0..=100)
-//       [160] pt_buffer_phys     : u64   (Phase 4, future LBR/PT)
+//       [160] sleep_until        : u64   (when it wants to wake up, timer/hrtimer.rs)
 //       [168] creation_tsc       : u64   (PID reuse prevention / audit)
 //       [176] kstack_top         : u64   (stable kernel stack top)
 //       [184] kpti_user_cr3      : u64   (per-thread user shadow PML4)
@@ -342,7 +342,7 @@ const _: () = assert!(
 // 2. shadow_stack_token subfield (_cold_reserve[0..7]) = TCB offset 144
 // 3. cet_flags subfield          (_cold_reserve[8])    = TCB offset 152
 // 4. threat_score_u8 subfield    (_cold_reserve[9])    = TCB offset 153
-// 5. pt_buffer_phys subfield     (_cold_reserve[16..23])= TCB offset 160
+// 5. sleep_until subfield        (_cold_reserve[16..23])= TCB offset 160
 // 6. Hardcoded TCB offsets remain unchanged
 
 const _: () = assert!(
@@ -363,7 +363,7 @@ const _: () = assert!(
 );
 const _: () = assert!(
     offset_of!(ThreadControlBlock, _cold_reserve) + 16 == 160,
-    "TCB ExoShield: pt_buffer_phys doit être à l'offset absolu 160"
+    "TCB timer: sleep_until doit être à l'offset absolu 160"
 );
 const _: () = assert!(
     offset_of!(ThreadControlBlock, _cold_reserve) + 24 == 168,
@@ -737,6 +737,14 @@ impl ThreadControlBlock {
     pub fn sleep_timer(&self) -> &AtomicU64 {
         // SAFETY: 8 bytes of the reserve that nothing else uses, aligned (224 = 28 * 8).
         unsafe { &*self._cold_reserve.as_ptr().add(80).cast::<AtomicU64>() }
+    }
+
+    /// When this thread wants to be woken, 0 if it has not said it: what its timer is made from again if a fault of the kernel
+    /// loses it (`_cold_reserve[16..24]`, offset 160).
+    #[inline(always)]
+    pub fn sleep_until(&self) -> &AtomicU64 {
+        // SAFETY: 8 bytes of the reserve that nothing else uses, aligned (160 = 20 * 8).
+        unsafe { &*self._cold_reserve.as_ptr().add(16).cast::<AtomicU64>() }
     }
 
     /// Reads and clears NEED_RESCHED atomically.

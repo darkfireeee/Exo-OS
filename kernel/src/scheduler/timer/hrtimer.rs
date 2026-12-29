@@ -8,7 +8,7 @@
 
 use crate::scheduler::core::preempt::IrqGuard;
 use crate::scheduler::core::runqueue::max_threads;
-use crate::scheduler::core::task::ThreadControlBlock;
+use crate::scheduler::core::task::{TaskState, ThreadControlBlock};
 use crate::scheduler::smp::topology::MAX_CPUS;
 use crate::scheduler::timer::clock::monotonic_ns;
 use alloc::vec::Vec;
@@ -102,12 +102,35 @@ pub fn init(nr_cpus: usize) {
 /// The thread has no other timer, and [`cancel`] is called before its block is freed.
 pub unsafe fn arm(cpu: usize, expiry_ns: u64, thread: NonNull<ThreadControlBlock>) -> bool {
     let _irq = IrqGuard::new();
+    // SAFETY: caller's contract: it is alive.
+    unsafe { thread.as_ref() }.sleep_until().store(expiry_ns, Ordering::Release);
     HEAPS[cpu].lock().insert(cpu, Timer { expiry_ns, thread })
+}
+
+/// The timers of the `nr_cpus` first processors, made again from what the threads want, after a fault of the kernel that may have
+/// come in the middle of a change. `all_threads` gives each of them once.
+pub fn make_again(nr_cpus: usize, all_threads: impl Fn(&mut dyn FnMut(NonNull<ThreadControlBlock>))) {
+    let _irq = IrqGuard::new();
+    let count = nr_cpus.min(MAX_CPUS);
+    HEAPS[..count].iter().for_each(|heap| heap.lock().timers.clear());
+    all_threads(&mut |thread| {
+        // SAFETY: those that are given are alive.
+        let tcb = unsafe { thread.as_ref() };
+        tcb.sleep_timer().store(0, Ordering::Release);
+        let expiry_ns = tcb.sleep_until().load(Ordering::Acquire);
+        if expiry_ns != 0 && tcb.state() == TaskState::Sleeping {
+            let cpu = tcb.current_cpu().0 as usize;
+            let cpu = if cpu < count { cpu } else { 0 };
+            // There is room for all threads: see `init`.
+            let _has_room = HEAPS[cpu].lock().insert(cpu, Timer { expiry_ns, thread });
+        }
+    });
 }
 
 /// Cancels the timer of `thread`, if it has one. When this returns, the timer is not firing.
 pub fn cancel(thread: &ThreadControlBlock) {
     let _irq = IrqGuard::new();
+    thread.sleep_until().store(0, Ordering::Release);
     loop {
         let seen = thread.sleep_timer().load(Ordering::Acquire);
         let Some(cpu) = (seen >> 32).checked_sub(1).map(|cpu| cpu as usize) else {
@@ -185,6 +208,36 @@ mod tests {
                 assert_eq!(place_of(next.thread), place(3, 0));
             }
         }
+    }
+
+    /// The heap says anything after a fault: each thread that sleeps until a time has its timer again, and nobody else has one.
+    #[test]
+    fn timers_are_made_again_from_the_threads() {
+        const CPU: usize = 5;
+        HEAPS[CPU].lock().timers.reserve_exact(64);
+        let threads: Vec<_> = (0..40).map(|_| thread()).collect();
+        for (i, thread) in threads.iter().enumerate() {
+            // SAFETY: leaked threads, one timer each.
+            let tcb = unsafe { thread.as_ref() };
+            tcb.cpu_id.store(CPU as u64, Ordering::Relaxed);
+            tcb.set_state(if i % 4 == 0 { TaskState::Runnable } else { TaskState::Sleeping });
+            // SAFETY: as above.
+            assert!(unsafe { arm(CPU, 1000 - i as u64, *thread) });
+        }
+        // SAFETY: as above.
+        unsafe { cancel(threads[7].as_ref()) };
+        let mut heap = HEAPS[CPU].lock();
+        heap.timers.truncate(11);
+        heap.timers.iter_mut().for_each(|timer| timer.expiry_ns = 3);
+        drop(heap);
+        make_again(CPU + 1, |see| threads.iter().for_each(|&thread| see(thread)));
+        let mut heap = HEAPS[CPU].lock();
+        for i in (0..40).rev().filter(|i| i % 4 != 0 && *i != 7) {
+            assert_eq!(place_of(heap.timers[0].thread), place(CPU, 0));
+            let timer = heap.remove(CPU, 0);
+            assert!((timer.thread, timer.expiry_ns) == (threads[i], 1000 - i as u64));
+        }
+        assert!(heap.timers.is_empty() && place_of(threads[7]) == 0 && place_of(threads[4]) == 0);
     }
 
     #[test]

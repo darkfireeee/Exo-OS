@@ -246,6 +246,8 @@ pub fn sys_rt_sigprocmask(
         let safe_mask = crate::process::signal::mask::SigMask::from(computed).0;
         tcb.signal_mask
             .store(safe_mask, core::sync::atomic::Ordering::Release);
+        // Again, it would say that the mask was this one before.
+        crate::syscall::progress::done();
 
         if let Some(pcb) = PROCESS_REGISTRY.find_by_pid(Pid(tcb.pid.0)) {
             let tid = crate::process::core::pid::Tid(tcb.tid as u32);
@@ -389,7 +391,10 @@ pub fn sys_kill(pid: u64, signum: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -
     }
 
     match send_to_process(target.pid, from(caller, signum, SigInfo::SI_USER)) {
-        Ok(()) => 0,
+        Ok(()) => {
+            crate::syscall::progress::done();
+            0
+        }
         Err(SendError::Full) => EAGAIN,
         Err(_) => ESRCH,
     }
@@ -449,7 +454,11 @@ pub fn sys_tgkill(tgid: u64, tid: u64, signum: u64, _a4: u64, _a5: u64, _a6: u64
 
     // SAFETY: thread_ptr retained by PCB.
     let thread = unsafe { &*thread_ptr };
-    if send_to_thread(pcb, thread, from(caller, u64::from(sig), SigInfo::SI_TKILL)) { 0 } else { EAGAIN }
+    if !send_to_thread(pcb, thread, from(caller, u64::from(sig), SigInfo::SI_TKILL)) {
+        return EAGAIN;
+    }
+    crate::syscall::progress::done();
+    0
 }
 
 /// `sigaltstack(ss, oss)` -> 0 or errno.

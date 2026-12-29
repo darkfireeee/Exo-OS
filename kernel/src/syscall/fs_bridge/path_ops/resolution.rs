@@ -15,7 +15,6 @@ use crate::fs::exofs::path::symlink::{is_valid_symlink_target, SYMLINK_MAX_DEPTH
 use crate::fs::exofs::syscall::blob_names::ROOT;
 use crate::fs::exofs::store;
 use crate::fs::exofs::syscall::blob_load;
-use crate::syscall::progress;
 
 const PATH_MAX: usize = 4096;
 
@@ -161,9 +160,7 @@ fn check_are_now(folder: &BlobId, changes: &[NameChange]) -> Result<(), FsBridge
 /// Changes one or two names of a folder in a single step. The names must be locked.
 pub(super) fn change_names(folder: &BlobId, changes: &[NameChange]) -> Result<(), FsBridgeError> {
     check_are_now(folder, changes)?;
-    in_folder(folder, || BLOB_CACHE.change_names(&[(*folder, changes)]))?;
-    progress::done();
-    Ok(())
+    in_folder(folder, || BLOB_CACHE.change_names(&[(*folder, changes)]))
 }
 
 /// Takes a name from one folder and gives one in another folder, in a single step. The names must be locked.
@@ -171,9 +168,7 @@ pub(super) fn move_name(from: &BlobId, taken: NameChange, to: &BlobId, given: Na
     former::check_is_now(from)?;
     check_are_now(to, core::slice::from_ref(&given))?;
     let changes: [(BlobId, &[NameChange]); 2] = [(*from, &[taken]), (*to, &[given])];
-    blob_load::with_all([from, to], || BLOB_CACHE.change_names(&changes)).map_err(folder_error)?;
-    progress::done();
-    Ok(())
+    blob_load::with_all([from, to], || BLOB_CACHE.change_names(&changes)).map_err(folder_error)
 }
 
 /// `name` leads to `blob` from now on, whatever it led to before.

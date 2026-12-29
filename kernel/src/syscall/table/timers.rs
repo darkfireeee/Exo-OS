@@ -113,15 +113,7 @@ fn process() -> Result<&'static ProcessControlBlock, i64> {
 }
 
 pub(super) fn thread() -> Result<&'static ProcessThread, i64> {
-    let raw = crate::scheduler::core::switch::current_thread_raw();
-    if raw.is_null() {
-        return Err(ESRCH);
-    }
-    // SAFETY: the block of the running thread.
-    let tid = unsafe { (*raw).tid };
-    let thread = process()?.find_thread_by_tid(crate::process::core::pid::Tid(tid as u32));
-    // SAFETY: the running thread is alive until the end of the call.
-    unsafe { thread.as_ref() }.ok_or(ESRCH)
+    ProcessThread::current().ok_or(ESRCH)
 }
 
 // ── timerfd ─────────────────────────────────────────────────────────────────

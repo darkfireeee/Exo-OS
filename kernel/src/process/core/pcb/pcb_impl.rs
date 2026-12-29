@@ -94,6 +94,7 @@ impl ProcessControlBlock {
             cap_table,
             story: spin::Once::new(),
             given_files: SpinLock::new(None),
+            next_program: SpinLock::new(None),
         })
     }
 

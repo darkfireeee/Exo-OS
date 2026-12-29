@@ -315,3 +315,45 @@ fn the_table_has_an_end() {
     assert_eq!(table.open_slot(blob(1), open_flags::O_RDONLY, 0, 7, asker).ok(), Some(all[500]));
     assert!(table.get_entry(u32::MAX).is_err() && table.get_entry(entry::MAX_FDS as u32 + entry::FD_RESERVED).is_err());
 }
+
+/// A fault of the kernel comes in the middle of a change: what is open stays open, with its place in the file, and the rest is right.
+#[test]
+fn a_table_that_was_cut_is_put_in_order() {
+    use crate::security::shares::Asker;
+    let mut table = alloc::boxed::Box::new(table_inner::ObjectFdTableInner::new());
+    let asker = Asker::of(0);
+    let mut random = 0x1234_5678_9ABC_DEF1u64;
+    let mut next = move || {
+        random = random.wrapping_mul(0xD1B5_4A32_D192_ED03).rotate_left(23);
+        (random >> 7) as usize
+    };
+    let mut model: alloc::vec::Vec<(u32, u8, u64)> = alloc::vec::Vec::new();
+    for turn in 0..300u64 {
+        for _ in 0..20 {
+            let any = next() % model.len().max(1);
+            match next() % 5 {
+                0 | 1 if !model.is_empty() => {
+                    let (fd, blob, cursor) = model[any];
+                    model.push((ok(table.dup_fd_with_owner(fd, 7, asker)), blob, cursor));
+                }
+                2 if model.len() > 60 => assert!(table.close_slot(model.swap_remove(any).0)),
+                _ => {
+                    let blob = next() as u8 % 5;
+                    let fd = ok(table.open_slot(make_blob(blob), [open_flags::O_RDONLY, open_flags::O_RDWR][next() % 2], 0, 7, asker));
+                    ok(table.change(fd, |entry| entry.cursor = turn));
+                    model.push((fd, blob, turn));
+                }
+            }
+        }
+        table.break_what_is_derived(&mut next, turn as usize % 40);
+        table.put_in_order();
+        assert!(table.is_sound(), "turn {turn}");
+        assert_eq!(table.open_count() as usize, model.len());
+        for &(fd, blob, cursor) in &model {
+            let entry = ok(table.get_entry(fd));
+            assert_eq!((entry.fd, entry.blob_id, entry.cursor), (fd, make_blob(blob), cursor));
+        }
+    }
+    model.iter().for_each(|&(fd, ..)| assert!(table.close_slot(fd)));
+    assert!(table.is_sound() && table.open_count() == 0);
+}

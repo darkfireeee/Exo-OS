@@ -81,12 +81,10 @@ fn unmap_range(user_as: &UserAddressSpace, addr: u64, len: usize, pause: &dyn Fn
     while cursor < end_raw {
         let piece = end_of_piece(user_as, cursor, end_raw);
         while cursor < piece {
-            // Pages that no area has would be found by whoever gets these addresses next.
-            let changing = user_as.changing();
             match user_as.unmap_vma_range_next(VirtAddr::new(cursor), VirtAddr::new(piece)) {
                 Ok(Some(removed)) => {
                     unmap_and_shootdown_range(user_as, removed.start, removed.end, removed.backing);
-                    drop(changing);
+                    user_as.has_left();
                     cursor = removed.end.as_u64();
                     if let Some(pages) = removed.pages {
                         SharedPages::leave(pages, pause);
@@ -99,6 +97,18 @@ fn unmap_range(user_as: &UserAddressSpace, addr: u64, len: usize, pause: &dyn Fn
         pause();
     }
     Ok(())
+}
+
+/// Ends what a fault of the kernel has cut in [`unmap_range`]. Those of its pages that were out of the tables are lost.
+///
+/// The processor must be alone in the kernel.
+pub fn end_of_munmap(user_as: &UserAddressSpace) {
+    let Some((start, end, are_own)) = user_as.is_leaving() else { return };
+    unmap_and_shootdown_range(user_as, start, end, if are_own { VmaBacking::Anonymous } else { VmaBacking::Shared });
+    // The other processors may still have the addresses of those that were lost.
+    // SAFETY: as in `unmap_and_shootdown_range`.
+    unsafe { crate::memory::virt::shootdown_user(user_as.pml4_phys(), crate::memory::virt::TlbFlushType::All) };
+    user_as.has_left();
 }
 
 /// Takes the pages of the range away. Those that only this program had go back to the machine.

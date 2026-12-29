@@ -6,6 +6,7 @@ pub mod create;
 pub mod exec;
 pub mod exit;
 pub mod fork;
+pub mod next_program;
 pub mod reap;
 pub mod wait;
 

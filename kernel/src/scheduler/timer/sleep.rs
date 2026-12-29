@@ -99,6 +99,23 @@ unsafe fn wake_where_it_is(tcb_nn: NonNull<ThreadControlBlock>) {
     }
 }
 
+/// After a fault of the kernel, that may have stopped somebody who was about to wake a thread: those that sleep until a time have
+/// their timer again, and the others look again at what they wait for, as after a signal.
+///
+/// # Safety
+/// The processor is alone in the kernel, without any lock. `all_threads` gives each thread that is alive, once.
+pub unsafe fn all_look_again(nr_cpus: usize, all_threads: impl Fn(&mut dyn FnMut(NonNull<ThreadControlBlock>))) {
+    hrtimer::make_again(nr_cpus, &all_threads);
+    all_threads(&mut |thread| {
+        // SAFETY: caller's contract.
+        let tcb = unsafe { thread.as_ref() };
+        if tcb.state() == TaskState::Sleeping && tcb.sleep_until().load(Ordering::Acquire) == 0 {
+            // SAFETY: as above.
+            unsafe { wake_thread(thread) };
+        }
+    });
+}
+
 /// Sleep until `target_ns` in the scheduler monotonic clock.
 ///
 /// Returns `false` when the current thread is interrupted by a pending signal or

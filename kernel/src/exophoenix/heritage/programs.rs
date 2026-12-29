@@ -14,7 +14,7 @@ use crate::arch::x86_64::exceptions::landing::Landing;
 use crate::arch::x86_64::exceptions::ExceptionFrame;
 use crate::arch::x86_64::syscall::SyscallFrame;
 use crate::arch::x86_64::terminal::debug_write;
-use crate::exophoenix::recovery::{how_it_goes_on, GoesOn};
+use crate::exophoenix::calls::{how_it_goes_on, GoesOn};
 use crate::fs::exofs::syscall::object_fd::OBJECT_TABLE;
 use crate::memory::core::{phys_to_virt, AllocFlags, VirtAddr, PAGE_SIZE};
 use crate::memory::physical::allocator::buddy::{alloc_page, free_page};
