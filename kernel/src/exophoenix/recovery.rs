@@ -28,7 +28,7 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use super::calls::{choose, far_of, one_more, undo, Call, Next, TOO_MANY};
-use super::{handoff, stall_watch, vote};
+use super::{doors, handoff, stall_watch, vote};
 use super::task_kill::{self, HaltReason};
 use crate::arch::x86_64::exceptions::cpu_faults::df_debug_field;
 use crate::arch::x86_64::exceptions::{exception_return_to_user, ExceptionFrame};
@@ -187,16 +187,18 @@ pub struct Fault {
     pub is_outside: bool,
     /// Nothing has failed: this work has no end.
     pub is_stuck: bool,
+    /// All that the processor had, if it was an exception.
+    pub registers: Option<ExceptionFrame>,
 }
 
 impl Fault {
     pub fn new(cause: &'static str, rip: u64) -> Self {
-        Self { cause, rip, is_outside: false, is_stuck: false }
+        Self { cause, rip, is_outside: false, is_stuck: false, registers: None }
     }
 
     /// That of an exception of the kernel.
     pub fn at(cause: &'static str, frame: &ExceptionFrame) -> Self {
-        Self { cause, rip: frame.rip, is_outside: frame.from_kernel() && frame.rsp >> 63 == 0, is_stuck: false }
+        Self { cause, rip: frame.rip, is_outside: frame.from_kernel() && frame.rsp >> 63 == 0, is_stuck: false, registers: Some(*frame) }
     }
 }
 
@@ -205,7 +207,7 @@ impl Fault {
 ///
 /// # Safety
 /// Interrupts are off. Nothing that runs on the stack of the current thread since `landing` will run again.
-pub unsafe fn give_up(fault: Fault, landing: Option<&'static mut Landing>) -> HaltReason {
+pub unsafe fn give_up(mut fault: Fault, landing: Option<&'static mut Landing>) -> HaltReason {
     if super::heritage::is_at_work() {
         // This kernel is leaving: only what it was writing is given up.
         super::heritage::say_that_it_is_cut(fault.cause, fault.rip);
@@ -219,6 +221,7 @@ pub unsafe fn give_up(fault: Fault, landing: Option<&'static mut Landing>) -> Ha
         return HaltReason::Hopeless;
     }
     let Some(repaired) = vote::repair() else { return HaltReason::CodeUnrepairable };
+    let repaired = repaired + vote::found();
     if !held::tracking_enabled() {
         return HaltReason::NoUserTask;
     }
@@ -266,6 +269,14 @@ pub unsafe fn give_up(fault: Fault, landing: Option<&'static mut Landing>) -> Ha
     if percpu::kernel_rsp() != top && (top.wrapping_sub(KSTACK_SIZE as u64)..top).contains(&here) {
         // SAFETY: the stack of this thread, that this function runs on.
         unsafe { percpu::set_kernel_rsp(top) };
+    }
+    // A program whose registers were on their way has them again. Not if an instruction was wrong: it may be one that moves them.
+    let registers = fault.registers.filter(|registers| landing.is_none() && failed == 0 && repaired == 0 && registers.from_kernel());
+    if let Some(registers) = registers.filter(|_| !thread.is_kthread() && !thread.is_idle()) {
+        // SAFETY: caller's contract. The program of this thread is the only one that this processor had.
+        if let Some(interrupted) = unsafe { doors::put_back(&registers, thread) } {
+            (fault.is_outside, landing) = (false, interrupted);
+        }
     }
     // What this interrupt has interrupted in the kernel brings the fault back each time: it is given up as well.
     if in_a_row >= TOO_MANY - 1 {
@@ -362,7 +373,7 @@ pub unsafe fn give_up(fault: Fault, landing: Option<&'static mut Landing>) -> Ha
     };
     // SAFETY: only read. A program that is not in a call has its last one there.
     let number = if is_program && landing.is_none() { Some(unsafe { (*call).rax }) } else { None };
-    report(fault, thread.pid.0, Given { repaired: repaired + vote::found(), locks, number, failed }, next);
+    report(fault, thread.pid.0, Given { repaired, locks, number, failed }, next);
     GIVEN_UP.fetch_add(1, Ordering::Relaxed);
     if !goes_on_inside {
         let given_up = crate::security::exoledger::ActionTag::Custom { tag: LEDGER_TAG_GIVEN_UP, data: u64::from(thread.pid.0) };

@@ -77,6 +77,12 @@ pub struct SyscallFrame {
 }
 
 impl SyscallFrame {
+    /// That of a call that has not begun, from the registers of its program, in their order here.
+    pub fn not_begun([rax, r9, r8, r10, rdx, rdi, rsi, rsp, r15, r14, r13, r12, rbx, rbp, r11, rcx]: [u64; 16]) -> Self {
+        const NOT_BEGUN: u64 = u64::MAX;
+        Self { rax, r9, r8, r10, rdx, rdi, rsi, rsp, r15, r14, r13, r12, rbx, rbp, r11, rcx, keeps_all: 0, kept_r11: NOT_BEGUN, kept_rcx: WHOLE }
+    }
+
     /// What the program will find in `rcx` and in `r11`.
     pub fn user_rcx_r11(&self) -> (u64, u64) {
         if self.keeps_all != 0 { (self.kept_rcx, self.kept_r11) } else { (self.rcx, self.r11) }
@@ -205,6 +211,7 @@ core::arch::global_asm!(
     // ── 1b. KPTI: switch to kernel CR3 before any kernel stack access ──────────
     // rax contains syscall number: save it in GS:[0x50].
     "mov   qword ptr gs:[0x50], rax",
+    "mov   qword ptr gs:[0x70], {enters}",
     "mov   rax, qword ptr gs:[0x40]",
     "test  rax, rax",
     "jz    998f",
@@ -255,6 +262,7 @@ core::arch::global_asm!(
     // ── 8. Restore rsp to frame start (undoes possible alignment) ───────────────
     // rbx is preserved by syscall_rust_handler (callee-saved ABI)
     "mov   rsp, rbx",
+    "mov   qword ptr gs:[0x70], {leaves}",
     // ── 9. Restore registers directly from frame ─────────────────────────────────
     // Do not rebuild userspace RSP from gs:[0x08]: this slot is per-CPU and
     // can become stale in long paths. SyscallFrame is the single source of
@@ -342,6 +350,8 @@ core::arch::global_asm!(
     ".size syscall_entry_asm, . - syscall_entry_asm",
     ".section .text",
     whole = const WHOLE,
+    enters = const super::smp::percpu::door::CALL_ENTERS,
+    leaves = const super::smp::percpu::door::CALL_LEAVES,
     user_cs = const SYSRETQ_USER_CS64,
     user_ds = const SYSRETQ_USER_DS,
     safe_rsp = const SYSRETQ_SAFE_RSP,

@@ -115,6 +115,10 @@ core::arch::global_asm!(
     ".global exception_go_back",
     "exception_go_back:",
     "mov  rsp, rdi",
+    "test qword ptr [rsp + {cs}], 3",
+    "jz   5f",
+    "mov  qword ptr gs:[0x70], {leaves}",
+    "5:",
     "pop  qword ptr gs:[0x60]",
     "add  rsp, 32",
     "pop  r15",
@@ -152,6 +156,8 @@ core::arch::global_asm!(
     "mov  rbx, rdi",
     "jmp  syscall_exit_asm",
     ".section .text",
+    cs = const core::mem::offset_of!(Landing, frame) + core::mem::offset_of!(ExceptionFrame, cs),
+    leaves = const percpu::door::INTERRUPT_LEAVES,
 );
 
 extern "C" {

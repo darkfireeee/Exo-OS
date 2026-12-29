@@ -23,6 +23,7 @@ core::arch::global_asm!(
     "jz   6f",                      // ZF=1 ⇒ Ring 0 (kernel)
     "swapgs",
     "mov  gs:[0x50], rax", // preserve rax during CR3 switch
+    "mov  qword ptr gs:[0x70], {enters}",
     "mov  rax, gs:[0x40]", // kpti_kernel_cr3
     "test rax, rax",
     "jz   3f",
@@ -55,6 +56,7 @@ core::arch::global_asm!(
     "pop  rax",
     "ret",
     ".section .text",
+    enters = const crate::arch::x86_64::smp::percpu::door::INTERRUPT_ENTERS,
 );
 
 /// Generates the entry of an exception for which the processor pushes an error code. `$work` is the name of its hidden part,

@@ -20,6 +20,7 @@
 //! gs:[0x58]  = u64 : held_end      — end of the list of locks of current thread (`scheduler/sync/held.rs`)
 //! gs:[0x60]  = u64 : landing       — where to go back if this work is given up (`exceptions/landing.rs`)
 //! gs:[0x68]  = u64 : current_again — `!current_tcb`
+//! gs:[0x70]  = u64 : door          — which way between a program and the kernel was taken last ([`door`])
 //! ```
 
 use crate::arch::x86_64::cpu::msr;
@@ -61,6 +62,7 @@ pub struct PerCpuData {
     pub landing: u64,         // 0x60
     /// `!current_tcb`: which of the two is right, after a fault, is told by the queue of this processor ([`mend_current`]).
     pub current_again: u64,   // 0x68
+    pub door: u64,            // 0x70
 
     // Rust data (offsets unconstrained by ASM)
     pub online: bool,
@@ -99,6 +101,23 @@ const _: () = assert!(
     core::mem::offset_of!(PerCpuData, held_end) == 0x58 && core::mem::offset_of!(PerCpuData, landing) == 0x60 && core::mem::offset_of!(PerCpuData, current_again) == 0x68,
     "PerCpuData.held_end, landing and current_again must stay at GS:0x58, GS:0x60 and GS:0x68"
 );
+const _: () = assert!(core::mem::offset_of!(PerCpuData, door) == 0x70, "PerCpuData.door must stay at GS:0x70");
+
+/// What the entries and the exits write in `gs:[0x70]`, as soon as `rax` is in `gs:[0x50]`: for a fault that comes while the registers
+/// of the program are on their way (`exophoenix/doors.rs`).
+pub mod door {
+    pub const CALL_ENTERS: u64 = 1;
+    pub const CALL_LEAVES: u64 = 2;
+    pub const INTERRUPT_ENTERS: u64 = 3;
+    pub const INTERRUPT_LEAVES: u64 = 4;
+}
+
+/// The last door, then what they keep aside of a program: its `rax`, its stack, and its tables.
+pub fn at_the_doors() -> [u64; 4] {
+    let own = per_cpu_ptr(current_cpu_id() as usize);
+    // SAFETY: the area of this processor. The entries change it, and nothing else that runs here.
+    unsafe { [&raw const (*own).door, &raw const (*own).syscall_scratch, &raw const (*own).user_rsp, &raw const (*own).kpti_user_cr3].map(|word| word.read_volatile()) }
+}
 
 // ── Global Per-CPU Data Table ─────────────────────────────────────────────────
 
