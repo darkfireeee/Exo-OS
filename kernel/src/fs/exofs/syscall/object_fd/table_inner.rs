@@ -94,6 +94,10 @@ impl ObjectFdTableInner {
 
     fn take_from(&mut self, list: usize, index: usize) {
         let (next, previous) = (self.place(index).next, self.place(index).previous);
+        // One that is damaged would tie two lists together, and whoever goes through them would never come to an end. The table is put
+        // in order after this.
+        let before = if previous == NONE { self.first[list] } else { self.place(previous as usize).next };
+        assert!(before == index as u32 && (next == NONE || self.place(next as usize).previous == index as u32), "a list of open files is damaged");
         match previous {
             NONE => self.first[list] = next,
             previous => self.place_mut(previous as usize).next = next,
@@ -157,6 +161,7 @@ impl ObjectFdTableInner {
     pub fn put_in_order(&mut self) {
         // Its nodes may lead anywhere.
         core::mem::forget(core::mem::take(&mut self.users));
+        self.page_count = self.pages.iter().take_while(|page| page.len() == PER_PAGE).count();
         (self.first, self.open_count) = ([NONE; LISTS + 1], 0);
         let count = self.page_count * PER_PAGE;
         for index in (0..count).rev() {
@@ -403,5 +408,6 @@ impl ObjectFdTableInner {
             let entry = self.all().next().copied().unwrap_or(ObjectFdEntry::empty());
             self.place_mut(index).entry = entry;
         }
+        self.page_count = random() % (3 * PAGES);
     }
 }
