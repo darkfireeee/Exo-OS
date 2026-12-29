@@ -37,8 +37,10 @@ struct Seen<'a> {
     /// The last door: one of `percpu::door`.
     door: u64,
     fault: &'a ExceptionFrame,
-    /// The top of the stack of the thread, and what is there: whatever was stored below the place of the fault is not any more.
+    /// The top of the stack of the thread, with the registers of its call, and what an interrupt has put there: whatever was stored
+    /// below the place of the fault is not any more.
     stack: u64,
+    call: &'a SyscallFrame,
     top: &'a Top,
     /// `rax` and the stack of the program, that the doors keep aside.
     kept_rax: u64,
@@ -50,16 +52,16 @@ fn is_of_a_program(address: u64) -> bool {
     address >> 47 == 0
 }
 
-impl Seen<'_> {
-    /// Words between the place of the fault and the top of the stack.
-    fn depth(&self) -> Option<usize> {
-        let bytes = self.stack.checked_sub(self.fault.rsp)?;
-        (bytes.is_multiple_of(8) && bytes / 8 <= WORDS as u64 + 1).then_some((bytes / 8) as usize)
-    }
+/// Where an interrupt starts to use the stack: the processor aligns it first.
+fn for_an_interrupt(stack: u64) -> u64 {
+    stack & !15
+}
 
-    fn call(&self) -> &SyscallFrame {
-        // SAFETY: a record of words, at the end of these ones, that are aligned as it is.
-        unsafe { &*self.top.as_ptr().add(WORDS - size_of::<SyscallFrame>() / 8).cast() }
+impl Seen<'_> {
+    /// Words between the place of the fault and `top`.
+    fn depth(&self, top: u64) -> Option<usize> {
+        let bytes = top.checked_sub(self.fault.rsp)?;
+        (bytes.is_multiple_of(8) && bytes / 8 <= WORDS as u64 + 1).then_some((bytes / 8) as usize)
     }
 
     fn had(&self) -> Option<Had> {
@@ -75,12 +77,16 @@ impl Seen<'_> {
                 _ => Had::Call(self.new_call(fault.rax, fault.rsp)),
             });
         }
-        let depth = self.depth()?;
+        let depth = self.depth(self.stack)?;
         match self.door {
-            door::CALL_ENTERS if depth < CALL || depth == CALL && !self.call().is_whole() => Some(Had::Call(self.new_call(self.kept_rax, self.kept_rsp))),
-            door::CALL_LEAVES if (CALL..=CALL + RETURN).contains(&depth) && self.call().is_over() => Some(Had::Result),
+            door::CALL_ENTERS if depth < CALL || depth == CALL && !self.call.is_whole() => return Some(Had::Call(self.new_call(self.kept_rax, self.kept_rsp))),
+            door::CALL_LEAVES if (CALL..=CALL + RETURN).contains(&depth) && self.call.is_over() => return Some(Had::Result),
+            _ => {}
+        }
+        let depth = self.depth(for_an_interrupt(self.stack))?;
+        match self.door {
             // In the kernel for a call, and far from the doors.
-            _ if self.call().is_whole() || depth < WORDS - RIP => None,
+            _ if self.call.is_whole() || depth < WORDS - RIP => None,
             door::INTERRUPT_ENTERS => self.program(|_, now| now, self.kept_rax),
             door::CALL_LEAVES if depth <= WORDS - RAX => self.program(|_, now| now, fault.rax),
             door::INTERRUPT_LEAVES => self.leaves(depth),
@@ -104,7 +110,7 @@ impl Seen<'_> {
 
     /// All registers are those of the program, but the scratch one: `syscall` has just given them back.
     fn is_back(&self) -> bool {
-        let (now, call) = (self.fault, self.call());
+        let (now, call) = (self.fault, self.call);
         call.is_whole()
             && [now.rax, now.r9, now.r8, now.r10, now.rdx, now.rdi, now.rsi, now.rsp, now.r15, now.r14, now.r13, now.r12, now.rbx, now.rbp, now.r11, now.rcx]
                 == [call.rax, call.r9, call.r8, call.r10, call.rdx, call.rdi, call.rsi, call.rsp, call.r15, call.r14, call.r13, call.r12, call.rbx, call.rbp, call.r11, call.rcx]
@@ -153,16 +159,16 @@ fn is_a_door(address: u64) -> bool {
 /// if it was interrupted; for a call, its registers are where they always are.
 ///
 /// # Safety
-/// `thread` is the current one, and has a program. Interrupts are off, `fault` is not on its stack, and nothing of it will run again
-/// above the place of the fault.
+/// `thread` is the current one, and has a program. Interrupts are off, and nothing of it will run again above the place of the
+/// fault. Nobody looks at `fault` after this: it may be where this writes.
 pub(super) unsafe fn put_back(fault: &ExceptionFrame, thread: &ThreadControlBlock) -> Option<Option<&'static mut Landing>> {
     let stack = thread.kstack_top();
-    let at = (stack - size_of::<Landing>() as u64) as *mut Top;
-    // SAFETY: the top of the stack of the thread, that is mapped.
-    let top = unsafe { at.read_volatile() };
-    let [door, kept_rax, kept_rsp, program_cr3] = percpu::at_the_doors();
+    let at = (for_an_interrupt(stack) - size_of::<Landing>() as u64) as *mut Top;
     let call = (stack - size_of::<SyscallFrame>() as u64) as *mut SyscallFrame;
-    match (Seen { door, fault, stack, top: &top, kept_rax, kept_rsp, program_cr3 }).had()? {
+    // SAFETY: the top of the stack of the thread, that is mapped.
+    let (top, before) = unsafe { (at.read_volatile(), call.read_volatile()) };
+    let [door, kept_rax, kept_rsp, program_cr3] = percpu::at_the_doors();
+    match (Seen { door, fault, stack, call: &before, top: &top, kept_rax, kept_rsp, program_cr3 }).had()? {
         // SAFETY: as above. What the fault has put there is known already.
         Had::Call(own) => unsafe { call.write(own) },
         Had::Result => {}
@@ -182,6 +188,7 @@ pub(super) unsafe fn put_back(fault: &ExceptionFrame, thread: &ThreadControlBloc
 mod tests {
     use super::*;
 
+    /// The top of a stack may be there, or 8 bytes below.
     const STACK: u64 = 0xFFFF_C000_0010_0000;
     const DEEP: usize = 64;
     const KERNEL_CR3: u64 = 0x1000;
@@ -195,6 +202,7 @@ mod tests {
         kept_rax: u64,
         kept_rsp: u64,
         door: u64,
+        top: u64,
     }
 
     fn frame_of(mut word: impl FnMut() -> u64) -> ExceptionFrame {
@@ -232,8 +240,12 @@ mod tests {
                 let used = ((STACK - after.now.rsp) / 8) as usize;
                 after.stack[..DEEP - used].fill(0xDEAD_DEAD_DEAD_DEAD);
             }
-            let top = after.stack.last_chunk().unwrap();
-            Seen { door: self.door, fault: &self.now, stack: STACK, top, kept_rax: self.kept_rax, kept_rsp: self.kept_rsp, program_cr3: PROGRAM_CR3 }.had()
+            let end = |top: u64| DEEP - ((STACK - top) / 8) as usize;
+            let top = after.stack[..end(for_an_interrupt(self.top))].last_chunk().unwrap();
+            let words = &after.stack[end(self.top) - size_of::<SyscallFrame>() / 8..];
+            // SAFETY: a record of words, all inside.
+            let call = unsafe { &*words.as_ptr().cast() };
+            Seen { door: self.door, fault: &self.now, stack: self.top, call, top, kept_rax: self.kept_rax, kept_rsp: self.kept_rsp, program_cr3: PROGRAM_CR3 }.had()
         }
 
         fn is_a_call_of(&self, program: &ExceptionFrame, what: &str) {
@@ -253,23 +265,25 @@ mod tests {
     /// Programs with the registers `words`, and what the last visit to the kernel has left on the stack: a call, or an interrupt.
     fn machines() -> Vec<(ExceptionFrame, Machine)> {
         let mut machines = Vec::new();
-        for (round, door) in [door::CALL_LEAVES, door::INTERRUPT_LEAVES, door::CALL_LEAVES, 0].into_iter().enumerate() {
+        let doors = [door::CALL_LEAVES, door::INTERRUPT_LEAVES, door::CALL_LEAVES, 0];
+        for (round, (door, top)) in doors.into_iter().flat_map(|door| [(door, STACK), (door, STACK - 8)]).enumerate() {
             let mut next = round as u64 * 1000;
             let mut program = frame_of(|| {
                 next += 1;
                 next * 0x0101_0101_0101
             });
             (program.rip, program.rsp, program.rflags) = (0x40_1234, 0x7FFF_0000_1238, 0x246);
-            if round == 2 {
+            if round == 5 {
                 // Nothing but zeros, as at the start.
                 program = ExceptionFrame { rip: program.rip, rsp: program.rsp, rflags: program.rflags, cs: 8, ss: 0, ..frame_of(|| 0) };
             }
             let mut stack = [0x5A5A_5A5A; DEEP];
             if door == door::CALL_LEAVES {
                 // `kept_rcx`, `kept_r11`, `keeps_all`: a call that is over.
-                stack[DEEP - 3..].copy_from_slice(&[0, 77, 2]);
+                let end = DEEP - ((STACK - top) / 8) as usize;
+                stack[end - 3..end].copy_from_slice(&[0, 77, 2]);
             }
-            machines.push((program, Machine { now: program, stack, kept_rax: 0xBAD, kept_rsp: 0xBAD, door }));
+            machines.push((program, Machine { now: program, stack, kept_rax: 0xBAD, kept_rsp: 0xBAD, door, top }));
         }
         machines
     }
@@ -293,7 +307,7 @@ mod tests {
             machine.now.rax = program.rax;
             machine.kept_rsp = program.rsp;
             machine.is_a_call_of(&program, "its stack is kept");
-            machine.now.rsp = STACK;
+            machine.now.rsp = machine.top;
             machine.is_a_call_of(&program, "on the stack of the thread");
             let now = program;
             let words = [
@@ -321,7 +335,7 @@ mod tests {
                 garbage += 8;
                 garbage
             });
-            machine.now.rsp = STACK;
+            machine.now.rsp = machine.top;
             [2, 33, 0, call.rcx, call.r11, call.rbp, call.rbx, call.r12, call.r13, call.r14, call.r15, call.rsp, call.rsi, call.rdi, call.rdx, call.r10, call.r8, call.r9, call.rax]
                 .into_iter()
                 .for_each(|word| machine.push(word));
@@ -352,7 +366,7 @@ mod tests {
 
     /// What the processor does for an interrupt of a program.
     fn interrupt(machine: &mut Machine, program: &ExceptionFrame) {
-        machine.now.rsp = STACK;
+        machine.now.rsp = machine.top & !15;
         [0x33, program.rsp, program.rflags, 0x3B, program.rip].into_iter().for_each(|word| machine.push(word));
     }
 
@@ -429,9 +443,10 @@ mod tests {
     fn a_thread_that_is_far_from_the_doors_is_left_alone() {
         for (program, machine) in machines() {
             for door in 0..=4 {
-                for depth in 25..DEEP as u64 {
-                    let mut machine = Machine { now: ExceptionFrame { rsp: STACK - 8 * depth, ..program }, door, ..machine.clone() };
-                    machine.stack[DEEP - 3..].copy_from_slice(&[0, 77, 1]);
+                for depth in 25..DEEP as u64 - 1 {
+                    let mut machine = Machine { now: ExceptionFrame { rsp: machine.top - 8 * depth, ..program }, door, ..machine.clone() };
+                    let end = DEEP - ((STACK - machine.top) / 8) as usize;
+                    machine.stack[end - 3..end].copy_from_slice(&[0, 77, 1]);
                     assert!(machine.had().is_none(), "door {door}, {depth} words");
                 }
             }

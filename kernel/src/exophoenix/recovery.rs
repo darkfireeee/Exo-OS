@@ -28,7 +28,7 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use super::calls::{choose, far_of, one_more, undo, Call, Next, TOO_MANY};
-use super::{doors, handoff, stall_watch, vote};
+use super::{doors, handoff, spare, stall_watch, vote};
 use super::task_kill::{self, HaltReason};
 use crate::arch::x86_64::exceptions::cpu_faults::df_debug_field;
 use crate::arch::x86_64::exceptions::{exception_return_to_user, ExceptionFrame};
@@ -187,8 +187,9 @@ pub struct Fault {
     pub is_outside: bool,
     /// Nothing has failed: this work has no end.
     pub is_stuck: bool,
-    /// All that the processor had, if it was an exception.
-    pub registers: Option<ExceptionFrame>,
+    /// Where all that the processor had is, if it was an exception. Not a copy: `memcpy` may be what is damaged, and nothing is
+    /// repaired yet.
+    pub registers: Option<NonNull<ExceptionFrame>>,
 }
 
 impl Fault {
@@ -198,7 +199,7 @@ impl Fault {
 
     /// That of an exception of the kernel.
     pub fn at(cause: &'static str, frame: &ExceptionFrame) -> Self {
-        Self { cause, rip: frame.rip, is_outside: frame.from_kernel() && frame.rsp >> 63 == 0, is_stuck: false, registers: Some(*frame) }
+        Self { cause, rip: frame.rip, is_outside: frame.from_kernel() && frame.rsp >> 63 == 0, is_stuck: false, registers: Some(NonNull::from(frame)) }
     }
 }
 
@@ -270,11 +271,14 @@ pub unsafe fn give_up(mut fault: Fault, landing: Option<&'static mut Landing>) -
         // SAFETY: the stack of this thread, that this function runs on.
         unsafe { percpu::set_kernel_rsp(top) };
     }
-    // A program whose registers were on their way has them again. Not if an instruction was wrong: it may be one that moves them.
-    let registers = fault.registers.filter(|registers| landing.is_none() && failed == 0 && repaired == 0 && registers.from_kernel());
+    // A program whose registers were on their way has them again. Not if an instruction was wrong, that may have moved them, but one
+    // that has failed itself: it has changed nothing.
+    let is_right = |registers: &ExceptionFrame| repaired == 0 || repaired == 1 && vote::was_damaged_at(registers.rip);
+    // SAFETY: the exception of this fault is not over: its registers are still on the stack.
+    let registers = fault.registers.map(|registers| unsafe { registers.as_ref() }).filter(|registers| landing.is_none() && failed == 0 && registers.from_kernel() && is_right(registers));
     if let Some(registers) = registers.filter(|_| !thread.is_kthread() && !thread.is_idle()) {
         // SAFETY: caller's contract. The program of this thread is the only one that this processor had.
-        if let Some(interrupted) = unsafe { doors::put_back(&registers, thread) } {
+        if let Some(interrupted) = unsafe { doors::put_back(registers, thread) } {
             (fault.is_outside, landing) = (false, interrupted);
         }
     }
@@ -365,6 +369,10 @@ pub unsafe fn give_up(mut fault: Fault, landing: Option<&'static mut Landing>) -
             None => Next::Fail,
         },
     };
+    if next == Next::End && in_a_row >= TOO_MANY && spare::may_be_asked() {
+        // What brings the fault back each time is what the kernel has, and not what the program does: another kernel has it anew.
+        return HaltReason::Hopeless;
+    }
     // SAFETY: only read. A program that is not in a call has its last one there.
     let number = if is_program && landing.is_none() { Some(unsafe { (*call).rax }) } else { None };
     report(fault, thread.pid.0, Given { repaired, locks, number, failed }, next);
@@ -485,6 +493,10 @@ pub fn look_after_the_threads() {
     // SAFETY: alone in the kernel, without any lock.
     if held::tracking_enabled() && unsafe { runqueue::find_the_lost(all_threads) } {
         debug_write("\n[ExoPhoenix] des tâches n'étaient plus dans aucune file : remises\n".as_bytes());
+    }
+    if timer::sleep::is_somebody_late(all_threads) {
+        debug_write("\n[ExoPhoenix] des minuteries étaient perdues : refaites\n".as_bytes());
+        timer::hrtimer::make_again(smp_cpu_count() as usize, all_threads);
     }
     kernel_lock::kernel_lock_leave();
 }

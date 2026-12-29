@@ -116,6 +116,20 @@ pub unsafe fn all_look_again(nr_cpus: usize, all_threads: impl Fn(&mut dyn FnMut
     });
 }
 
+/// Whether a thread sleeps long after its time: its timer is lost.
+pub fn is_somebody_late(all_threads: impl Fn(&mut dyn FnMut(NonNull<ThreadControlBlock>))) -> bool {
+    /// The processor of its timer may be busy, or stopped with its virtual machine.
+    const LATE_NS: u64 = 300_000_000;
+    let (now, mut is_late) = (monotonic_ns(), false);
+    all_threads(&mut |thread| {
+        // SAFETY: those that are given are alive.
+        let tcb = unsafe { thread.as_ref() };
+        let until = tcb.sleep_until().load(Ordering::Acquire);
+        is_late |= until != 0 && until.saturating_add(LATE_NS) < now && tcb.state() == TaskState::Sleeping;
+    });
+    is_late
+}
+
 /// Sleep until `target_ns` in the scheduler monotonic clock.
 ///
 /// Returns `false` when the current thread is interrupted by a pending signal or

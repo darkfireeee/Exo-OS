@@ -73,6 +73,15 @@ pub fn repair_quietly() {
     FOUND.fetch_add(repair().unwrap_or(0), Ordering::Relaxed);
 }
 
+/// Whether the last word of the code that was repaired is a part of the instruction at `address`. Only asked when there was one.
+pub fn was_damaged_at(address: u64) -> bool {
+    /// The longest instruction there is, and a word.
+    const REACH: u64 = 15 + 7;
+    (LAST_PLACE.load(Ordering::Relaxed) + 7).wrapping_sub(address) < REACH
+}
+
+static LAST_PLACE: AtomicU64 = AtomicU64::new(0);
+
 /// What was found by [`repair_quietly`] since the last time.
 pub fn found() -> usize {
     FOUND.swap(0, Ordering::Relaxed)
@@ -250,6 +259,7 @@ impl Section {
                     let [live, a, b] = [three[0].add(at).read_volatile(), three[1].add(at).read_volatile(), three[2].add(at).read_volatile()];
                     if a == b {
                         write_protected(three[0].add(at), a);
+                        LAST_PLACE.store(three[0].add(at) as u64, Ordering::Relaxed);
                         repaired += 1;
                     } else if live == b {
                         three[1].add(at).write_volatile(live);
@@ -305,6 +315,14 @@ mod tests {
                 assert!(three.iter().all(|of| *of == clean()), "{damaged:?}");
             }
         }
+    }
+
+    #[test]
+    fn the_damaged_instruction_is_known_from_its_neighbours() {
+        LAST_PLACE.store(0x1008, Ordering::Relaxed);
+        let found: Vec<u64> = (0x0FE0..0x1020).filter(|&address| was_damaged_at(address)).collect();
+        // Its last byte may be the first one of that word, and its first byte the last one.
+        assert_eq!(found, (0x1008 - 14..=0x1008 + 7).collect::<Vec<_>>());
     }
 
     #[test]

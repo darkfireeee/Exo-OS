@@ -35,6 +35,8 @@ use crate::scheduler::{core::preempt, sync::held};
 
 pub use again::{go_on, make_programs};
 pub use files::save_on;
+#[cfg(not(test))]
+pub use place::fill_the_reserve;
 pub use record::{pack, unpack};
 
 /// The step under way. 0: nobody leaves.
@@ -117,10 +119,7 @@ pub unsafe fn write() {
             }
             FILES => files::write().map(|letter| letter.map(spare::leave)).is_ok(),
             // They would find older files than those that they have written.
-            PROGRAMS if !is_done(FILES) => {
-                debug_write("\n[ExoPhoenix] aucun programme n'est gardé : ce qu'ils ont écrit est perdu\n".as_bytes());
-                false
-            }
+            PROGRAMS if !is_done(FILES) => false,
             // SAFETY: caller's contract.
             PROGRAMS => unsafe { programs::write() }.map(spare::leave_programs).is_some(),
             _ => true,

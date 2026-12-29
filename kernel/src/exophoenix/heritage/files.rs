@@ -106,7 +106,11 @@ pub(super) fn write() -> Result<Option<u64>, ()> {
     if contents.is_empty() && rights.is_empty() {
         return Ok(None);
     }
-    letter_of(&contents, &rights).map(Some).ok_or(())
+    let letter = letter_of(&contents, &rights);
+    if letter.is_none() {
+        debug_write("\n[ExoPhoenix] ce que les programmes ont écrit est perdu : aucun n'est gardé\n".as_bytes());
+    }
+    letter.map(Some).ok_or(())
 }
 
 /// `None` if there is no disk to save them on, or no memory.

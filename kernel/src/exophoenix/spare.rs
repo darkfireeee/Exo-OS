@@ -327,6 +327,15 @@ pub fn take_over() {
     take_over_from(None);
 }
 
+/// Whether the spare kernel can be asked for what is the trouble of one program only: once, then not for a while. A program that
+/// brings faults on purpose must not stop all the others again and again.
+pub fn may_be_asked() -> bool {
+    const A_WHILE_NS: u64 = 300_000_000_000;
+    let note = note();
+    let age = crate::scheduler::timer::monotonic_ns().saturating_sub(STARTED_AT.load(Ordering::Relaxed));
+    is_sound() && (note.all.load(Ordering::Relaxed) == 0 || age > A_WHILE_NS)
+}
+
 /// `frame`: what this processor was doing, if an NMI has asked it.
 #[cfg(target_os = "none")]
 fn take_over_from(frame: Option<&ExceptionFrame>) {

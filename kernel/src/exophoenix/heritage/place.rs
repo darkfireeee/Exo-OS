@@ -28,13 +28,28 @@ pub unsafe fn seal_of(page: u64) -> u64 {
 #[cfg(not(test))]
 mod machine {
     use super::Sheet;
+    use core::sync::atomic::{AtomicU64, Ordering};
     use crate::memory::core::{phys_to_virt, AllocFlags, Frame, PhysAddr, VirtAddr};
     use crate::memory::physical::allocator::buddy::{alloc_page, free_page};
     use crate::memory::physical::frame::descriptor::{FrameFlags, FRAME_DESCRIPTORS};
 
+    /// Pages for a kernel that leaves: what gives memory may be what is damaged.
+    static RESERVE: [AtomicU64; 96] = [const { AtomicU64::new(0) }; 96];
+
+    /// Called once, when all is well.
+    pub fn fill_the_reserve() {
+        for place in &RESERVE {
+            if let Ok(frame) = alloc_page(AllocFlags::NONE) {
+                place.store(frame.phys_addr().as_u64(), Ordering::Release);
+            }
+        }
+    }
+
     /// A new page. `None` if there is no memory.
     pub fn take() -> Option<u64> {
-        alloc_page(AllocFlags::NONE).ok().map(|frame| frame.phys_addr().as_u64())
+        let kept = || RESERVE.iter().map(|place| place.swap(0, Ordering::AcqRel)).find(|&page| page != 0);
+        let is_leaving = crate::exophoenix::heritage::is_at_work();
+        is_leaving.then(kept).flatten().or_else(|| alloc_page(AllocFlags::NONE).ok().map(|frame| frame.phys_addr().as_u64()))
     }
 
     /// Where the kernel sees this page.
