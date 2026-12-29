@@ -108,6 +108,11 @@ pub fn missed(pid: u32, id: i32) -> Option<u32> {
     find(pid, id, |alarm| alarm.missed)
 }
 
+/// Whether something will come for this process later.
+pub fn has_some(pid: u32) -> bool {
+    ALARMS.lock().iter().any(|alarm| alarm.pid == pid)
+}
+
 pub fn delete(pid: u32, id: i32) -> bool {
     let mut alarms = ALARMS.lock();
     let at = alarms.iter().position(|a| a.pid == pid && a.id == id);

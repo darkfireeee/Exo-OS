@@ -311,6 +311,15 @@ impl Frame {
 pub struct PageFlags(u64);
 
 impl PageFlags {
+    pub const fn bits(self) -> u64 {
+        self.0
+    }
+
+    /// Those that [`Self::bits`] has given.
+    pub const fn from_bits(bits: u64) -> Self {
+        PageFlags(bits)
+    }
+
     // ── x86_64 hardware bits ───────────────────────────────────────────────
 
     /// Bit P: page present in physical memory.

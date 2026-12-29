@@ -17,7 +17,7 @@ extern "C" fn count(_signal: i32) {
 
 /// Gives a number to each register, and looks at them `turns` times. Returns what they hold if one has
 /// changed.
-fn hold(turns: u64) -> Option<[u64; 15]> {
+pub fn hold(turns: u64) -> Option<[u64; 15]> {
     let mut found = [0u64; 15];
     let lost: u64;
     // SAFETY: every register is declared as lost, but `rbx` and `rbp`, that are put back. The stack ends

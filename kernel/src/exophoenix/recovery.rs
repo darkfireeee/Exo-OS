@@ -278,6 +278,35 @@ fn choose(call: Option<Call>, in_a_row: u64) -> Next {
     }
 }
 
+/// How a program goes on that will never come back to this kernel.
+pub(super) enum GoesOn {
+    MakesItAgain,
+    /// The call is over for it, with this result.
+    With(u64),
+    Never,
+}
+
+/// For a program whose system call was stopped for good. `has_waited`: it was asleep.
+///
+/// # Safety
+/// `call` has the registers of `own`, that is in a system call. The processor is alone in the kernel.
+pub(super) unsafe fn how_it_goes_on(call: *mut SyscallFrame, own: &ProcessThread, pcb: &ProcessControlBlock, has_waited: bool) -> GoesOn {
+    // SAFETY: caller's contract.
+    let stopped = unsafe {
+        let (number, was_over) = ((*call).rax, (*call).is_over());
+        let is_undone = !was_over && undo(call, own, pcb);
+        Call { number, is_over: (*call).is_over(), has_waited, is_undone, far: progress::of(&*call) }
+    };
+    match choose(Some(stopped), 1) {
+        Next::Again => GoesOn::MakesItAgain,
+        // SAFETY: as above.
+        Next::Result => GoesOn::With(unsafe { (*call).rax }),
+        Next::Give(result) => GoesOn::With(result),
+        Next::Fail => GoesOn::With(crate::syscall::errno::EIO as u64),
+        _ => GoesOn::Never,
+    }
+}
+
 /// Undoes what others would see of a system call that has stopped anywhere.
 ///
 /// # Safety
@@ -349,6 +378,7 @@ impl Fault {
 pub unsafe fn give_up(fault: Fault, landing: Option<&'static mut Landing>) -> HaltReason {
     if super::heritage::is_at_work() {
         // This kernel is leaving: only what it was writing is given up.
+        super::heritage::say_that_it_is_cut(fault.cause, fault.rip);
         super::spare::take_over();
     }
     // Before anything else, that may need them. This function never returns to one that has the former guard.

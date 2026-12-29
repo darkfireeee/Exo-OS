@@ -102,6 +102,11 @@ pub fn run_security_helper(args: &[String]) -> ! {
                 }
             }
         }
+        // For `scripts/qemu/run_replace_check.py`: a file, then how many turns.
+        Some("survivor") => {
+            let turns = args.get(2).and_then(|turns| turns.parse().ok()).unwrap_or(1000);
+            std::process::exit(crate::survivor::run(args.get(1).map_or("/home/user/survivor.txt", String::as_str), turns));
+        }
         // For `scripts/qemu/run_memory_check.py`.
         Some("ipc-speed") => {
             let result = args.get(1).map_or_else(crate::ipc_speed::show, |what| crate::ipc_speed::repeat(what));

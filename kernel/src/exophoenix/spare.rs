@@ -16,6 +16,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use super::heritage;
 use crate::arch::x86_64::boot::change_over::{self, copy};
 use crate::arch::x86_64::boot::high_half;
+use crate::arch::x86_64::exceptions::ExceptionFrame;
 use crate::arch::x86_64::terminal::debug_write;
 
 /// `.text`, `.rodata` and `.data`: the linker script checks that they are not larger.
@@ -63,10 +64,13 @@ struct Note {
     /// How many times in a row the kernel was replaced soon after its start, and how many times in all.
     soon: AtomicU64,
     all: AtomicU64,
-    /// The clock of the processor when the last one gave its place.
+    /// The clock of the processor when the last one gave its place, and that of the programs (ns).
     at: AtomicU64,
-    /// The letter that the last one has left (`heritage/`), 0 if there is none.
-    left: AtomicU64,
+    time: AtomicU64,
+    /// The letters that the last one has left (`heritage/`), for the files and for the programs. 0 if there is none.
+    left: [AtomicU64; 2],
+    /// What the numbers of files depend on (`activity::secret_of`), 0 if nobody has asked for any.
+    secret: [AtomicU64; 4],
 }
 
 const READY: u64 = 0x5350_4152_454B_4552;
@@ -123,7 +127,7 @@ pub unsafe fn keep(magic: u32, info: u64, start: u64, end: u64) {
         note.state.store(0, Ordering::Relaxed);
         note.soon.store(0, Ordering::Relaxed);
         note.all.store(0, Ordering::Relaxed);
-        note.left.store(0, Ordering::Relaxed);
+        note.left.iter().chain(&note.secret).for_each(|word| word.store(0, Ordering::Relaxed));
         let size = (end - start) as usize;
         let Some(told) = size_of_info(magic, info).filter(|_| size <= IMAGE) else { return };
         copy(start as *const u8, &raw mut (*spare).image as *mut u8, size);
@@ -144,14 +148,60 @@ fn sums_now(size: usize) -> [u64; 2] {
     unsafe { [sum((&raw const (*spare).image).cast(), size / 8), sum((&raw const (*spare).info).cast(), INFO / 8)] }
 }
 
-/// The letter of the kernel before this one, 0 if it has not left any.
+/// That of the kernel before this one.
+pub fn former_secret() -> Option<[u8; 32]> {
+    if times() == 0 {
+        return None;
+    }
+    let mut key = [0; 32];
+    key.as_chunks_mut().0.iter_mut().zip(&note().secret).for_each(|(part, word)| *part = word.load(Ordering::Relaxed).to_le_bytes());
+    (key != [0; 32]).then_some(key)
+}
+
+fn letter(which: usize) -> u64 {
+    if cfg!(test) || note().state.load(Ordering::Acquire) == READY { note().left[which].load(Ordering::Acquire) } else { 0 }
+}
+
+/// What the kernel before this one has left of its files, 0 if there is nothing.
 pub fn left() -> u64 {
-    if cfg!(test) || note().state.load(Ordering::Acquire) == READY { note().left.load(Ordering::Acquire) } else { 0 }
+    letter(0)
 }
 
 /// This letter is for the next kernel. 0: there is none any more.
 pub fn leave(letter: u64) {
-    note().left.store(letter, Ordering::Release);
+    note().left[0].store(letter, Ordering::Release);
+}
+
+/// As [`left`], for the programs.
+pub fn left_programs() -> u64 {
+    letter(1)
+}
+
+pub fn leave_programs(letter: u64) {
+    note().left[1].store(letter, Ordering::Release);
+}
+
+/// Where the clock of the programs starts (ns), when that of the processor is `now` and does `hz` a second: it never goes back, and
+/// some of them were there before this kernel.
+pub fn first_time(now: u64, hz: u64) -> u64 {
+    if times() == 0 {
+        return 0;
+    }
+    let first = goes_on_from(note().time.load(Ordering::Relaxed), now.wrapping_sub(note().at.load(Ordering::Relaxed)), hz);
+    STARTED_AT.store(first, Ordering::Relaxed);
+    first
+}
+
+/// The clock of the programs when this kernel has started (ns).
+static STARTED_AT: AtomicU64 = AtomicU64::new(0);
+
+/// `last`, and what has gone by since: `turns` of a clock that does `hz` a second. What a damaged kernel could not have told is 0.
+fn goes_on_from(last: u64, turns: u64, hz: u64) -> u64 {
+    const SECOND: u64 = 1_000_000_000;
+    /// No machine is on for so long, and no kernel takes so long to start.
+    const MOST: [u64; 2] = [100 * 365 * 86_400 * SECOND, 3_600 * SECOND];
+    let since = u64::try_from(u128::from(turns) * u128::from(SECOND) / u128::from(hz.max(1))).unwrap_or(u64::MAX);
+    if last > MOST[0] || since > MOST[1] { 0 } else { last + since }
 }
 
 /// How many times the kernel was replaced since the machine has started.
@@ -216,16 +266,28 @@ const IS_DONE_IN_MS: u64 = 10_000;
 
 /// Called first by the handler of the interrupts that nothing holds back. `true`: there is nothing else to do.
 #[inline]
-pub fn handle_nmi() -> bool {
-    if WHO.load(Ordering::Acquire) != 0 {
+pub fn handle_nmi(frame: &ExceptionFrame) -> bool {
+    let is_first = crate::arch::x86_64::smp::percpu::current_cpu_id() == 0;
+    let is_leaving = WHO.load(Ordering::Acquire) != 0;
+    // Whoever asks does so again and again.
+    if (if is_first { !is_leaving && IS_ASKED.load(Ordering::Acquire) } else { is_leaving }) && heritage::stopped::is_at_a_door(frame) {
+        return true;
+    }
+    if is_leaving {
+        if !is_first {
+            // SAFETY: the first processor stops this one: nothing else runs here any more.
+            unsafe { heritage::stopped::write_down(Some(frame)) };
+            crate::arch::x86_64::halt_cpu();
+        }
         // It is already leaving: whoever else asks has nothing to add.
         if heritage::is_stuck() {
+            heritage::say_that_it_is_cut("trop long", frame.rip);
             take_over();
         }
         return true;
     }
-    if IS_ASKED.load(Ordering::Acquire) && crate::arch::x86_64::smp::percpu::current_cpu_id() == 0 {
-        take_over();
+    if IS_ASKED.load(Ordering::Acquire) && is_first {
+        take_over_from(Some(frame));
     }
     false
 }
@@ -260,6 +322,12 @@ unsafe fn leave_on_own_stack() -> ! {
 /// finished to start: a machine that cannot start stops, and says why.
 #[cfg(target_os = "none")]
 pub fn take_over() {
+    take_over_from(None);
+}
+
+/// `frame`: what this processor was doing, if an NMI has asked it.
+#[cfg(target_os = "none")]
+fn take_over_from(frame: Option<&ExceptionFrame>) {
     use crate::arch::x86_64::apic::ipi;
     use crate::arch::x86_64::smp::percpu;
     use crate::arch::x86_64::cpu::tsc::tsc_delay_ms;
@@ -275,9 +343,14 @@ pub fn take_over() {
     let me = percpu::current_cpu_id();
     if me != 0 {
         if !IS_ASKED.swap(true, Ordering::AcqRel) {
-            ipi::send_ipi_nmi(percpu::per_cpu(0).lapic_id as u32);
             // The first processor stops this one.
-            tsc_delay_ms(COMES_IN_MS);
+            for _ in 0..COMES_IN_MS {
+                ipi::send_ipi_nmi(percpu::per_cpu(0).lapic_id as u32);
+                tsc_delay_ms(1);
+                if WHO.load(Ordering::Acquire) != 0 {
+                    break;
+                }
+            }
             if WHO.load(Ordering::Acquire) == 0 {
                 start_the_machine_again("le premier processeur ne répond pas");
             }
@@ -293,7 +366,7 @@ pub fn take_over() {
     if !is_sound() {
         start_the_machine_again("pas de noyau de rechange intact");
     }
-    let is_soon = crate::scheduler::timer::monotonic_ns() < SOON_NS;
+    let is_soon = crate::scheduler::timer::monotonic_ns().saturating_sub(STARTED_AT.load(Ordering::Relaxed)) < SOON_NS;
     let soon = if is_soon { note.soon.load(Ordering::Relaxed) + 1 } else { 1 };
     if soon > MOST {
         start_the_machine_again("le noyau de rechange ne tient pas non plus");
@@ -301,9 +374,16 @@ pub fn take_over() {
     note.soon.store(soon, Ordering::Relaxed);
     note.all.fetch_add(1, Ordering::Relaxed);
     note.at.store(crate::arch::x86_64::cpu::tsc::read_tsc(), Ordering::Relaxed);
+    note.time.store(crate::scheduler::timer::clock::monotonic_ns(), Ordering::Relaxed);
+    if let Some(key) = crate::security::activity::key() {
+        note.secret.iter().zip(key.as_chunks().0).for_each(|(word, part)| word.store(u64::from_le_bytes(*part), Ordering::Relaxed));
+    }
     debug_write("\n[ExoPhoenix] noyau remplacé par sa copie intacte\n".as_bytes());
 
-    // Nothing else may write in memory from here on.
+    // Nothing else may write in memory from here on. The others first say what their programs were doing.
+    // SAFETY: this processor only leaves from here on.
+    unsafe { heritage::stopped::write_down(frame) };
+    heritage::stopped::ask_the_others(crate::arch::x86_64::smp::init::smp_cpu_count());
     ipi::stop_the_others();
     crate::drivers::stop_all_cards();
     // SAFETY: as it says.
@@ -379,9 +459,24 @@ fn start_the_machine_again(why: &str) -> ! {
 #[cfg(not(target_os = "none"))]
 pub fn take_over() {}
 
+#[cfg(not(target_os = "none"))]
+fn take_over_from(_frame: Option<&ExceptionFrame>) {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_clock_of_programs_never_goes_back() {
+        const SECOND: u64 = 1_000_000_000;
+        assert_eq!(goes_on_from(5 * SECOND, 6_000, 2_000), 8 * SECOND);
+        assert_eq!(goes_on_from(5 * SECOND, 0, 2_000), 5 * SECOND);
+        // A processor that does not say how fast it is.
+        assert_eq!(goes_on_from(5 * SECOND, 3, 0), 8 * SECOND);
+        // What only a damaged kernel says: the clock starts as on a machine that was just switched on.
+        assert_eq!(goes_on_from(u64::MAX, 6_000, 2_000), 0);
+        assert_eq!(goes_on_from(5 * SECOND, u64::MAX, 2_000), 0);
+    }
 
     /// One bit anywhere changes the sum, and so does the order.
     #[test]

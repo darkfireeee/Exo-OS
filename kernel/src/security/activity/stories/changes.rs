@@ -35,13 +35,22 @@ static MADE: [AtomicU64; 4096] = [const { AtomicU64::new(0) }; 4096];
 /// The same for those that a story has read.
 static READ: [AtomicU64; 4096] = [const { AtomicU64::new(0) }; 4096];
 
+static KEY: spin::Once<[u8; 32]> = spin::Once::new();
+
+/// What [`secret_of`] depends on, if it was asked: for the next kernel.
+pub fn key() -> Option<[u8; 32]> {
+    KEY.get().copied()
+}
+
 /// A number that no program can choose for its files.
 pub fn secret_of(blob: &BlobId) -> u64 {
-    static KEY: spin::Once<[u8; 32]> = spin::Once::new();
     let key = KEY.call_once(|| {
-        let mut key = [0; 32];
-        crate::security::rng_fill(&mut key);
-        key
+        // Programs that the kernel before this one has left have such numbers.
+        crate::exophoenix::spare::former_secret().unwrap_or_else(|| {
+            let mut key = [0; 32];
+            crate::security::rng_fill(&mut key);
+            key
+        })
     });
     let hash = blake3::keyed_hash(key, &blob.0);
     u64::from_le_bytes(hash.as_bytes()[..8].try_into().unwrap_or_default())

@@ -298,6 +298,25 @@ impl UserAddressSpace {
         Some((from, to, vma.flags, vma.backing))
     }
 
+    /// Gives each area to `see`, from the lowest one on.
+    pub fn each_area(&self, see: &mut dyn FnMut(&VmaDescriptor)) {
+        self.inner.lock().vma_tree.iter().for_each(see);
+    }
+
+    /// Whether the program has a page there, even one that it may not touch now.
+    pub fn has_a_page(&self, at: VirtAddr) -> bool {
+        use crate::memory::virt::page_table::walker::{PageTableWalker, WalkResult};
+        match PageTableWalker::new(self.pml4_phys).walk_read(at) {
+            WalkResult::Leaf { entry, .. } | WalkResult::HugePage { entry, .. } => entry.frame_or_prot_none().is_some(),
+            WalkResult::NotMapped => false,
+        }
+    }
+
+    /// More than one process has this memory (`CLONE_VM`).
+    pub fn has_several_owners(&self) -> bool {
+        self.owners.load(Ordering::Acquire) > 1
+    }
+
     /// Marks all private writable VMAs as CoW after fork().
     pub fn mark_all_writable_vmas_cow(&self) {
         let mut inner = self.inner.lock();

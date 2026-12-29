@@ -225,6 +225,10 @@ impl ServiceClass {
 /// A new program runs as `pid`: it is the service that `init` has announced for it, or none. Neither its name nor its
 /// user makes it a service, and a service that starts another program is not one any more.
 pub fn program_started(pid: Pid, announced: ServiceClass) {
+    if announced == ServiceClass::Exosh {
+        // The last one: all the servers are there.
+        crate::exophoenix::heritage::go_on();
+    }
     if !register_service_class(pid, announced) {
         unregister_service(pid);
     }

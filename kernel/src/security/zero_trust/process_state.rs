@@ -85,6 +85,25 @@ pub fn record_pledge_restrictions(pid: u32, flags: u64) -> bool {
     true
 }
 
+/// What a process has promised, and all that it was forbidden, for the kernel that comes after this one. `None`: somebody suspects
+/// it, and is looking at what it does.
+pub fn to_be_kept(pid: u32) -> Option<[u64; 2]> {
+    let place = pid as usize;
+    let is_trusted_as_others = PROCESS_TRUST_OVERRIDE.get(place)?.load(Ordering::Acquire) == 0;
+    let active = all_restrictions(pid);
+    (is_trusted_as_others && active & restriction_flags::AWAITS_A_LOOK == 0).then(|| [PROCESS_BASE_PLEDGE[place].load(Ordering::Acquire), active])
+}
+
+/// Gives them to the process that has this number again.
+pub fn take_back_restrictions(pid: u32, [promised, active]: [u64; 2]) {
+    if promised != 0 {
+        let _ = record_pledge_restrictions(pid, promised);
+    }
+    if active != 0 {
+        let _ = restrict_process(pid, active);
+    }
+}
+
 /// Active restrictions of process `pid` (0 = none).
 #[inline]
 pub fn process_restrictions(pid: u32) -> u64 {

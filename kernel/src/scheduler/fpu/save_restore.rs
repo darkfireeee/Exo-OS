@@ -113,6 +113,33 @@ pub unsafe fn xrstor_for(tcb: &mut ThreadControlBlock) {
     tcb.set_fpu_loaded(true);
 }
 
+/// What was stored for this thread, as words. Empty if it has never used these registers.
+///
+/// # Safety
+/// No processor stores them meanwhile.
+pub unsafe fn saved_words(tcb: &ThreadControlBlock) -> alloc::vec::Vec<u64> {
+    // SAFETY: caller's contract: the area of this thread, if it has one.
+    let Some(state) = (unsafe { (tcb.fpu_state_ptr as *const FpuState).as_ref() }) else { return alloc::vec::Vec::new() };
+    let start = state.as_ptr().cast::<u64>();
+    // SAFETY: inside of the area, that is aligned on 64 bytes.
+    (0..state.active_size / 8).map(|i| unsafe { start.add(i).read() }).collect()
+}
+
+/// Gives them to a thread that has never run, if this machine stores them in the same way.
+///
+/// # Safety
+/// The area of `tcb` is its own.
+pub unsafe fn take_words(tcb: &mut ThreadControlBlock, words: &[u64]) {
+    // SAFETY: caller's contract.
+    let Some(state) = (unsafe { (tcb.fpu_state_ptr as *mut FpuState).as_mut() }) else { return };
+    state.refresh_size();
+    if words.len() == state.active_size / 8 {
+        // SAFETY: as many as the area has.
+        unsafe { state.as_mut_ptr().cast::<u64>().copy_from_nonoverlapping(words.as_ptr(), words.len()) };
+    }
+    tcb.set_fpu_loaded(false);
+}
+
 /// Copies parent's FPU/SIMD state into `child` across `fork()`.
 /// If `parent` currently holds live FPU registers (`fpu_loaded()`), saves directly
 /// from hardware into `child`'s `FpuState`; otherwise copies `parent`'s saved buffer.

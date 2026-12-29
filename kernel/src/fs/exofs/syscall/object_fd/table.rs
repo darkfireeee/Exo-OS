@@ -119,6 +119,15 @@ impl ObjectFdTable {
         entry.ok().filter(|entry| owner != 0 && entry.owner_uid == owner)
     }
 
+    /// Same, whoever has it: for the kernel, that has found this number among the files of a program.
+    pub fn look_at(&self, fd: u32) -> Option<ObjectFdEntry> {
+        self.acquire();
+        // SAFETY: nothing else uses the table until `release`.
+        let entry = unsafe { &*self.inner.get() }.get_entry(fd);
+        self.release();
+        entry.ok()
+    }
+
     pub fn blob_id_of(&self, fd: u32) -> ExofsResult<BlobId> {
         self.get(fd).map(|e| e.blob_id)
     }

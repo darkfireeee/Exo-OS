@@ -16,6 +16,10 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+mod kept;
+
+pub use kept::{take_back, to_be_kept};
+
 use super::questions;
 use super::rights::Rights;
 use crate::fs::exofs::core::types::BlobId;

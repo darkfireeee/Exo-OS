@@ -9,7 +9,7 @@ mod story;
 mod tests;
 
 pub use changes::{
-    closed, has_another_name, has_moved, made, mapped, opening, removing, renaming, secret_of,
+    closed, has_another_name, has_moved, key, made, mapped, opening, removing, renaming, secret_of,
     unmapped,
 };
 pub(super) use changes::{read_file, size_of_file};

@@ -49,7 +49,6 @@ impl VmaFlags {
     pub const fn contains(self, other: VmaFlags) -> bool {
         (self.0 & other.0) == other.0
     }
-    #[cfg(test)]
     pub const fn bits(self) -> u32 {
         self.0
     }

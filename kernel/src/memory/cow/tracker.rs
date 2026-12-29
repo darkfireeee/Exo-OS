@@ -32,6 +32,12 @@ impl CowTracker {
         entry.sharers.fetch_update(Ordering::AcqRel, Ordering::Acquire, less).map_or(NOT_SHARED, |count| count - 1)
     }
 
+    /// Nobody shares anything: only before any program has started.
+    #[cfg(not(test))]
+    pub fn forget_all(&self) {
+        FRAME_DESCRIPTORS.each(&mut |entry| entry.sharers.store(0, Ordering::Release));
+    }
+
     /// Programs that use the page.
     pub fn ref_count(&self, frame: Frame) -> u32 {
         self.tracked_ref_count(frame).unwrap_or(1)

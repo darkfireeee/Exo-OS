@@ -9,7 +9,7 @@ pub const RLIMIT_CORE: u32 = 4;
 pub const RLIMIT_NPROC: u32 = 6;
 pub const RLIMIT_NOFILE: u32 = 7;
 pub const RLIMIT_AS: u32 = 9;
-const COUNT: usize = 16;
+pub const COUNT: usize = 16;
 
 pub const RLIM_INFINITY: u64 = u64::MAX;
 /// Descriptors of a program until it asks for more, and the most that a table has.
@@ -82,6 +82,11 @@ impl Limits {
     }
 
     /// For a child: those of its parent.
+    /// Soft and hard, one after the other, for each of them.
+    pub fn set_all(&self, values: &[u64]) {
+        self.0.iter().flatten().zip(values).for_each(|(limit, &value)| limit.store(value, Ordering::Relaxed));
+    }
+
     pub fn copy_from(&self, parent: &Limits) {
         for (mine, theirs) in self.0.iter().zip(&parent.0) {
             mine[0].store(theirs[0].load(Ordering::Acquire), Ordering::Release);

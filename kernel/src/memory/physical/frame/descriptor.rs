@@ -26,6 +26,8 @@ impl FrameFlags {
     pub const ORPHAN: FrameFlags = FrameFlags(1 << 5);
     /// The kernel that was there before has left something in it (`exophoenix/heritage/`): given to nobody until it is read.
     pub const KEPT: FrameFlags = FrameFlags(1 << 6);
+    /// With [`Self::KEPT`]: several programs may have it, none of them could write in it.
+    pub const KEPT_TO_SHARE: FrameFlags = FrameFlags(1 << 7);
     /// Frame that holds the header of a large kernel allocation (`heap/large/vmalloc.rs`).
     pub const HEAP_HEADER: FrameFlags = FrameFlags(1 << 12);
     /// Frame reserved by firmware/BIOS (never allocated).
@@ -53,7 +55,7 @@ impl FrameFlags {
 // One entry for each page, from address 0 to the end of the memory: 8 bytes for 4 KiB. The boot code takes
 // the room in the memory itself, so that the table is as large as the machine needs.
 
-use crate::memory::core::types::Frame;
+use crate::memory::core::types::{Frame, PhysAddr};
 use crate::memory::core::PAGE_SIZE;
 use core::sync::atomic::{AtomicPtr, AtomicUsize};
 
@@ -133,6 +135,12 @@ impl FrameDescriptorTable {
     pub unsafe fn init(&self, entries: *mut FrameDescEntry, count: usize) {
         self.entries.store(entries, Ordering::Release);
         self.count.store(count, Ordering::Release);
+    }
+
+    /// Gives each entry to `see`.
+    #[cfg(not(test))]
+    pub fn each(&self, see: &mut dyn FnMut(&FrameDescEntry)) {
+        (0..self.count.load(Ordering::Acquire) as u64).filter_map(|page| self.find(Frame::from_phys_addr(PhysAddr::new(page * PAGE_SIZE as u64)))).for_each(see);
     }
 
     /// The entry of a page, None if it is not memory: the registers of a device, for example.

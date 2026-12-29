@@ -6,17 +6,22 @@ nothing can be done for this kernel any more, and its untouched copy takes its p
 
   - a file that was on the disk is there, new programs run, and all the processors work;
   - what had just been written, and was not on the disk yet, is there as well: contents, names, removals;
+  - programs go on: one of them looks at all that it has (registers, memory, threads, a child, files, signals, the time) again and
+    again, through several kernels, and finds no difference (`tests/exo-compliance/src/survivor.rs`);
   - if the kernel that leaves meets a fault while it writes this down, it gives its place all the same;
   - it works from any processor, and several times, even with an interrupt that nothing holds back (NMI) still to come;
   - a copy that is damaged is not used: the machine starts again as a whole, and says why;
   - nothing can write in the copy, by any address that the kernel has.
 
     python3 scripts/qemu/run_replace_check.py --iso exo-os.iso --disk target/iso/exofs-root.img \\
-        --kernel target/x86_64-unknown-none/release/exo-os-kernel
+        --kernel target/x86_64-unknown-none/release/exo-os-kernel \\
+        [--rootfs target/rootfs-pure-staging --runner target/exofs-rootfs/bin/exo-compliance-runner]
 """
 from __future__ import annotations
 
 import argparse
+import bisect
+import random
 import re
 import shutil
 import sys
@@ -27,6 +32,7 @@ from pathlib import Path
 from guest import GuestError, Machine, slide_of, symbols
 from run_fault_campaign import CS, REPLACED, RIP, Gdb
 from run_kernel_place_check import rewritable
+from run_storage_check import make_disk
 
 AGAIN = "la machine redémarre : pas de noyau de rechange intact"
 HOPELESS = "-> arrêt, ".encode()
@@ -46,9 +52,9 @@ class Bench:
     def address(self, name: str) -> int:
         return next(at for symbol, at in symbols(self.args.kernel).items() if symbol.endswith(name))
 
-    def machine(self, name: str, smp: int) -> tuple[Machine, Path]:
+    def machine(self, name: str, smp: int, root: Path | None = None) -> tuple[Machine, Path]:
         disk, gdb = self.work / f"{name}.img", self.work / f"{name}.gdb"
-        shutil.copyfile(self.args.disk, disk)
+        shutil.copyfile(root or self.args.disk, disk)
         return Machine(self.args.iso, disk, smp=smp, extra=("-gdb", f"unix:{gdb},server=on,wait=off")), gdb
 
     def break_down(self, vm: Machine, gdb: Gdb, cpu: int, end: str, late: int | None = None, with_a_fault: bool = False) -> bool:
@@ -81,6 +87,67 @@ class Bench:
             # The machine starts again as a whole: the emulator stops there.
             pass
         return not late and vm.wait(end.encode(), 10, start)
+
+    def give_up(self, vm: Machine, gdb: Gdb, cpu: int, rng: random.Random) -> str | None:
+        """This processor finds that the code of the kernel cannot be repaired, wherever it is in the kernel. Returns where. Not at a
+        door: a program that is entering has not said yet where it was, and the emulator likes to stop there."""
+        table = sorted((at, name) for name, at in symbols(self.args.kernel).items())
+        doors = range(self.address("__entry_text_start"), self.address("__entry_text_end"))
+        wanted = self.address("vote::give_this_kernel_up")
+        gdb.stop()
+        slide = slide_of(vm.monitor("info registers"), self.args.kernel)
+        gdb.go_on()
+        for _ in range(400):
+            gdb.stop()
+            gdb.look_at(cpu)
+            registers = gdb.registers()
+            at = registers[RIP] - slide
+            name = "" if registers[CS] & 3 else table[bisect.bisect(table, (at, "~")) - 1][1]
+            is_there = name and at not in doors and not name.startswith("work_of_")
+            if is_there:
+                gdb.set_register(RIP, slide + wanted)
+            gdb.go_on()
+            if is_there:
+                return name
+            time.sleep(0.003 + rng.random() / 200)
+        return None
+
+    def programs(self) -> None:
+        """A program and its child, through two kernels."""
+        if not self.args.runner:
+            print("SKIP  programs go on: no --runner", flush=True)
+            return
+        # The system that is delivered, with one more program.
+        root, disk = self.work / "root", self.work / "programs.img"
+        shutil.copytree(self.args.rootfs, root, symlinks=True)
+        shutil.copy2(self.args.runner, root / "bin")
+        make_disk(root, disk, {}, 128 << 20)
+        for smp in (2, 4):
+            rng = random.Random(smp)
+            vm, path = self.machine(f"programs{smp}", smp, disk)
+            with vm:
+                vm.boot()
+                begin = len(vm.log())
+                vm.run(f"/bin/exo-compliance-runner --sec-helper survivor {HOME}/survivor.txt 1000 &")
+                self.check(f"{smp} processors: a program and its child work", vm.wait(b"survivor: ready", 60, begin), vm.log()[-600:])
+                gdb = Gdb(path)
+                gdb.ask("?")
+                gdb.go_on()
+                for turn in (1, 2):
+                    time.sleep(1 + rng.random())
+                    is_early = b"survivor: all" not in vm.log()[begin:]
+                    start = len(vm.log())
+                    place = self.give_up(vm, gdb, rng.randrange(smp), rng)
+                    is_back = vm.wait(b"service graph booted", 180, start)
+                    said = vm.log()[start:].decode("utf-8", "replace")
+                    is_kept = "2 programmes repris" in said
+                    self.check(f"{smp} processors: kernel {turn + 1} has both, the former one has stopped in {place}", is_early and is_back and is_kept, said[-900:])
+                ends = (b"survivor: all is right", b"survivor: WRONG")
+                until = time.time() + 180
+                while time.time() < until and not any(end in vm.log()[begin:] for end in ends):
+                    time.sleep(1)
+                verdict = re.findall(r"survivor: ([^\r\n]*)", vm.log()[begin:].decode("utf-8", "replace"))
+                self.check(f"{smp} processors: they find all that they had", any(said.startswith("all is right") for said in verdict), verdict)
 
     def replaced(self) -> None:
         vm, path = self.machine("replaced", 2)
@@ -154,10 +221,13 @@ def main() -> int:
     ap.add_argument("--iso", type=Path, required=True)
     ap.add_argument("--disk", type=Path, required=True)
     ap.add_argument("--kernel", type=Path, required=True)
+    ap.add_argument("--rootfs", type=Path, help="staged root directory of the same system")
+    ap.add_argument("--runner", type=Path, help="exo-compliance-runner, that this system does not have")
+    ap.add_argument("--only", default="", help="run the cases whose name contains this")
     args = ap.parse_args()
     with tempfile.TemporaryDirectory(prefix="exo-replace-") as work:
         bench = Bench(args, Path(work))
-        for case in (bench.replaced, bench.damaged):
+        for case in (case for case in (bench.replaced, bench.programs, bench.damaged) if args.only in case.__name__):
             try:
                 case()
             except (GuestError, OSError) as error:

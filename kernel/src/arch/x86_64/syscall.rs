@@ -90,9 +90,10 @@ impl SyscallFrame {
         }
     }
 
-    /// All registers of the program are there. Not if a fault has come while they were stored.
+    /// All registers of the program are there. Not if a fault has come while they were stored, nor if what is there is not a system
+    /// call: an interrupt has the flags of the program in the place of `keeps_all`, that are never 0 nor 1.
     pub fn is_whole(&self) -> bool {
-        self.keeps_all != 0 || matches!(self.kept_rcx, WHOLE | OVER)
+        matches!((self.keeps_all, self.kept_rcx), (1, _) | (0, WHOLE | OVER))
     }
 
     pub fn is_over(&self) -> bool {

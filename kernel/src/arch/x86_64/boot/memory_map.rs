@@ -359,12 +359,12 @@ unsafe fn init_from_regions(regions: impl Iterator<Item = (u64, u64, MemoryRegio
         let was_used = BOOTSTRAP_BITMAP.tracked_is_free(Frame::containing(PhysAddr::new(page))) == Some(false);
         is_memory && !was_used && !taken(Some(place)).any(|(from, to)| from < page + PAGE && page < to)
     };
-    let has_a_letter = heritage::memory::keep(&is_free, &mut |page| BUDDY.is_only_kept(Frame::containing(PhysAddr::new(page))));
+    let has_a_letter = heritage::memory::keep(&is_free);
     // SAFETY: the zones are ready, and this memory is free.
     let give = |start, end| unsafe { init_phase2b_buddy_free_region(PhysAddr::new(start), PhysAddr::new(end)) };
     each_free(ram_end, Some(place), &mut |start, end| {
         if has_a_letter {
-            heritage::memory::each_other(start, end, &mut |start, end| give(start, end));
+            heritage::memory::each_other(start, end, &mut |start, end| give(start, end), &mut |page| BUDDY.is_only_kept(Frame::containing(PhysAddr::new(page))));
         } else {
             give(start, end);
         }

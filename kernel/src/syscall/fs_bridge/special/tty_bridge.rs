@@ -61,6 +61,11 @@ impl TtyInputBuffer {
     }
 }
 
+/// That of the terminal, that all its descriptors have.
+pub fn tty_handle() -> u32 {
+    TTY_PTS0_HANDLE
+}
+
 #[inline]
 pub fn is_tty_handle(handle: u32) -> bool {
     handle == TTY_PTS0_HANDLE

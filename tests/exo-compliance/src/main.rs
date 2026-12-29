@@ -46,6 +46,7 @@ mod standing;
 mod streams;
 mod threads;
 mod timers;
+mod survivor;
 mod together;
 
 const SELF_BIN: &str = "/bin/exo-compliance-runner";

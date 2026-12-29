@@ -22,7 +22,7 @@
 //   `time_init()` replaces Phase 2c of kernel_init():
 //     - init_hpet_post_memory()     → HPET UC remapping + counter activation
 //     - calibrate_tsc()             → multi-source window + fallback chain
-//     - init_ktime(tsc_now, 0, hz)  → seqlock activated
+//     - init_ktime(tsc_now, start, hz)  → seqlock activated
 //     - clock::init(hz)             → scheduler clock compatibility shim
 //     - init_bsp_percpu()           → BSP offset = 0
 // ════════════════════════════════════════════════════════════════════════════
@@ -73,7 +73,7 @@ pub unsafe fn time_init() {
     let tsc_now = rdtscp_init();
 
     // ── Step 5: Initialize ktime seqlock ──────────────────────────────────────
-    ktime::init_ktime(tsc_now, 0, tsc_hz);
+    ktime::init_ktime(tsc_now, crate::exophoenix::spare::first_time(tsc_now, tsc_hz), tsc_hz);
 
     // ── Step 5b: Seed wall-clock offset from CMOS RTC (UTC) ───────────────────
     // Without a battery, it starts again from an old date: certificates would all seem to come from

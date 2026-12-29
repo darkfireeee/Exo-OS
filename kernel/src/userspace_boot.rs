@@ -51,6 +51,7 @@ pub fn boot_userspace() -> BootUserspaceStatus {
     match create_init_process_from_elf(elf) {
         Ok(handle) => {
             crate::exophoenix::set_state(crate::exophoenix::PhoenixState::Normal);
+            crate::exophoenix::heritage::make_programs();
             debug_byte(b'D');
             BootUserspaceStatus::Started {
                 init_pid: handle.pid.0,

@@ -28,6 +28,7 @@ pub use choose::{
     schedule_idle_cpu_once, schedule_yield,
 };
 pub use current::{
+    runs_on,
     CURRENT_THREAD_PER_CPU, ContextSwitchOutHook, account_running_vruntime, current_thread_raw,
     install_context_switch_out_hook, notify_cpu_reschedule, start_thread, time_used_ns,
 };
@@ -114,6 +115,7 @@ pub unsafe fn context_switch(prev: &mut ThreadControlBlock, next: &mut ThreadCon
     crate::arch::x86_64::smp::kernel_lock::must_be_alone();
     if crate::exophoenix::heritage::is_at_work() {
         // Nobody runs any more: what this kernel was writing would wait for ever.
+        crate::exophoenix::heritage::say_that_it_is_cut("une attente", 0);
         crate::exophoenix::spare::take_over();
     }
     let cpu_idx = percpu::current_cpu_id() as usize;

@@ -141,6 +141,11 @@ impl<const N: usize> PidBitmap<N> {
 
     /// Frees the given ID (resets bit to 1).
     /// Panics (debug) if the ID was already free.
+    fn take(&self, id: u32) -> bool {
+        let mask = 1u64 << (id % 64);
+        self.words[(id / 64) as usize].fetch_and(!mask, Ordering::AcqRel) & mask != 0
+    }
+
     fn free(&self, id: u32) {
         let w = (id / 64) as usize;
         let bit = id % 64;
@@ -272,6 +277,16 @@ impl PidAllocator {
                 Err(PidAllocError::Exhausted)
             }
         }
+    }
+
+    /// Takes this one. `false` if somebody has it, or if there is none like it.
+    pub fn take(&self, id: u32) -> bool {
+        let is_free = (self.first_usable..=self.total_capacity).contains(&id) && self.bitmap.take(id);
+        if is_free {
+            self.alloc_count.fetch_add(1, Ordering::Relaxed);
+            self.current_used.fetch_add(1, Ordering::Relaxed);
+        }
+        is_free
     }
 
     /// True if `spare` more IDs than one are left.

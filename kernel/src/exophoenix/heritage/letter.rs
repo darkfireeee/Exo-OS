@@ -58,6 +58,22 @@ impl Writer {
         unsafe { place::at(self.page).cast::<u64>().add(SEAL).write(seal(self.page, self.number)) };
     }
 
+    /// Where it is now, for [`Self::back_to`].
+    pub fn mark(&self) -> (u64, u64, usize) {
+        (self.page, self.number, self.used)
+    }
+
+    /// What was written since is written over. The pages that it had are lost until the next start.
+    pub fn back_to(&mut self, mark: (u64, u64, usize)) {
+        (self.page, self.number, self.used) = mark;
+        // SAFETY: the page of this writer: it is the last one again.
+        unsafe {
+            let words = place::at(self.page).cast::<u64>();
+            words.add(NEXT).write(0);
+            words.add(self.used).write_bytes(0, WORDS - self.used);
+        }
+    }
+
     /// The address of the letter.
     pub fn finish(mut self) -> u64 {
         self.close();

@@ -62,11 +62,31 @@ mod machine {
         }
     }
 
+    pub fn is_kept_to_share(page: u64) -> bool {
+        descriptor(page).is_some_and(|page| page.flags().contains(FrameFlags::KEPT_TO_SHARE))
+    }
+
+    pub fn keep_to_share(page: u64) {
+        if let Some(page) = descriptor(page) {
+            page.set_flag(FrameFlags::KEPT_TO_SHARE);
+        }
+    }
+
+    /// No page is kept any more, nor shared. Nobody has any yet.
+    pub fn forget_all() {
+        FRAME_DESCRIPTORS.each(&mut |page| {
+            page.clear_flag(FrameFlags::KEPT);
+            page.clear_flag(FrameFlags::KEPT_TO_SHARE);
+        });
+        crate::memory::cow::tracker::COW_TRACKER.forget_all();
+    }
+
     /// From now on, this page is as one that somebody has asked for. `false` if it was so already.
     pub fn is_somebodys(page: u64) -> bool {
         let was_kept = is_kept(page);
         if let Some(page) = descriptor(page) {
             page.clear_flag(FrameFlags::KEPT);
+            page.clear_flag(FrameFlags::KEPT_TO_SHARE);
         }
         was_kept
     }
@@ -84,12 +104,16 @@ mod simulated {
     use alloc::boxed::Box;
     extern crate std;
     use std::collections::BTreeSet;
-    use std::sync::Mutex;
+    use std::cell::RefCell;
 
     #[repr(C, align(4096))]
     struct Aligned(Sheet);
 
-    static KEPT: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+    std::thread_local! {
+        /// Each test has its own machine.
+        static KEPT: RefCell<BTreeSet<u64>> = const { RefCell::new(BTreeSet::new()) };
+        static TO_SHARE: RefCell<BTreeSet<u64>> = const { RefCell::new(BTreeSet::new()) };
+    }
 
     pub fn take() -> Option<u64> {
         // Full of what somebody else has left.
@@ -105,15 +129,29 @@ mod simulated {
     }
 
     pub fn is_kept(page: u64) -> bool {
-        KEPT.lock().unwrap().contains(&page)
+        KEPT.with_borrow(|kept| kept.contains(&page))
     }
 
     pub fn keep(page: u64) {
-        KEPT.lock().unwrap().insert(page);
+        KEPT.with_borrow_mut(|kept| kept.insert(page));
+    }
+
+    pub fn is_kept_to_share(page: u64) -> bool {
+        TO_SHARE.with_borrow(|kept| kept.contains(&page))
+    }
+
+    pub fn keep_to_share(page: u64) {
+        TO_SHARE.with_borrow_mut(|kept| kept.insert(page));
+    }
+
+    pub fn forget_all() {
+        KEPT.take();
+        TO_SHARE.take();
     }
 
     pub fn is_somebodys(page: u64) -> bool {
-        KEPT.lock().unwrap().remove(&page)
+        TO_SHARE.with_borrow_mut(|kept| kept.remove(&page));
+        KEPT.with_borrow_mut(|kept| kept.remove(&page))
     }
 
     pub fn give_back(page: u64) {

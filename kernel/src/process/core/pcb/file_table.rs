@@ -232,6 +232,11 @@ impl OpenFileTable {
         self.descriptors[at].take()
     }
 
+    /// Gives the number, the handle and the flags of each of them to `see`.
+    pub fn each(&self, see: &mut dyn FnMut(usize, u64, u32)) {
+        self.descriptors.iter().enumerate().filter_map(|(number, slot)| slot.map(|fd| (number, fd))).for_each(|(number, fd)| see(number, fd.handle, fd.flags));
+    }
+
     /// Takes any descriptor out of the table.
     fn take_any(&mut self) -> Option<FileDescriptor> {
         let taken = self.descriptors.iter_mut().find_map(Option::take)?;

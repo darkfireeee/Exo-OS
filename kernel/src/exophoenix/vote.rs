@@ -182,6 +182,7 @@ fn repair_and_tell() {
 
 /// Code that nobody can repair is not left to do harm until it brings a fault: the untouched copy takes the place of this kernel.
 #[cold]
+#[inline(never)]
 fn give_this_kernel_up() {
     static IS_SAID: AtomicBool = AtomicBool::new(false);
     // There may be no copy: then the kernel goes on as long as it can.

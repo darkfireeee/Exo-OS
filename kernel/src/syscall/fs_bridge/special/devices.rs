@@ -29,6 +29,11 @@ fn device_of(blob: BlobId) -> Option<u64> {
     }
 }
 
+/// One of these files: it is the same for every kernel, and nobody keeps anything of it.
+pub fn is_device(blob: &BlobId) -> bool {
+    device_of(*blob).is_some()
+}
+
 /// Opens one of these paths; `None` for any other.
 pub fn open_device(path: &[u8], flags: u32, pid: u32) -> Option<Result<i64, FsBridgeError>> {
     let blob = pseudo_blob_id(PSEUDO_DEVICE_TAG, device_at(path)?);

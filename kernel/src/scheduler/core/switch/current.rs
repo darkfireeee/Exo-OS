@@ -44,6 +44,11 @@ pub fn account_running_vruntime(cpu_idx: usize, tcb: &ThreadControlBlock) {
     }
 }
 
+/// Whether `cpu` runs this thread.
+pub fn runs_on(cpu: u32, thread: *const ThreadControlBlock) -> bool {
+    CURRENT_THREAD_PER_CPU.get(cpu as usize).is_some_and(|current| current.load(Ordering::Acquire) == thread as usize)
+}
+
 /// Time that a thread has had on processors, that of now included.
 pub fn time_used_ns(thread: &ThreadControlBlock) -> u64 {
     let before = thread.run_time_acc.load(Ordering::Relaxed);
