@@ -311,6 +311,15 @@ def judge(system: System) -> dict:
     return result | {"end": "nobody lost" if result["seen"] else "no effect"}
 
 
+def where(system: System) -> list[dict]:
+    """What each processor of a stopped machine is doing, and the addresses of the kernel on its stack."""
+    processors = []
+    for rip, rsp in zip(*(re.findall(name + r"=([0-9a-f]{16})", system.monitor("info registers -a")) for name in ("RIP", "RSP"))):
+        words = re.findall(r"0x([0-9a-f]{16})", system.monitor(f"x /200gx 0x{rsp}")) if int(rsp, 16) >= KERNEL else []
+        processors.append({"rip": rip, "rsp": rsp, "stack": [word for word in words if word.startswith("ffffff")][:24]})
+    return processors
+
+
 def campaign(args, number: int, count: int, work: Path, program: Path, disk: Path, out) -> None:
     folder = work / f"machine{number}"
     folder.mkdir()
@@ -331,6 +340,8 @@ def campaign(args, number: int, count: int, work: Path, program: Path, disk: Pat
             system.gdb.go_on()
             result = judge(system)
             system.gdb.stop()
+            if result["end"] == "machine lost":
+                result["where"] = where(system)
         except OSError as error:
             print(f"machine {number}: {error}", file=sys.stderr, flush=True)
             if system:
