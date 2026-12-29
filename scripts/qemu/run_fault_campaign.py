@@ -266,7 +266,7 @@ def judge(system: System) -> dict:
             is_replaced, asked, end = True, False, time.time() + args.wait
         text = text[after:] if is_replaced else text
         looks = list(LINE.finditer(text))
-        if len(looks) >= (1 if is_replaced else 3):
+        if len(looks) >= 3:
             break
         if DEAD.search(text):
             # What comes next may take a while: the first processor has to be asked, and the copy checked.
@@ -287,14 +287,11 @@ def judge(system: System) -> dict:
     result = {"seen": bool(SEEN.search(text)), "log": text if len(text) < 4000 else text[:2000] + "\n[...]\n" + text[-2000:]}
     if is_replaced:
         text = text[text.rfind(REPLACED):]
-    looks = list(LINE.finditer(text))
-    if is_replaced and looks and not DEAD.search(text):
-        # The programs are gone. The files are there, and new programs run.
         back = re.search(r"en marche (\d+) ms", text)
-        result |= {"line": looks[-1][0], "back": int(back[1]) if back else None}
-        return result | {"end": "kernel replaced" if looks[-1][7] == looks[-1][8] == looks[-1][9] == "0" else "machine damaged"}
+        result |= {"replaced": True, "back": int(back[1]) if back else None}
+    looks = list(LINE.finditer(text))
     # The first one may have been in the middle of its work.
-    if len(looks) < 2 or DEAD.search(text):
+    if len(looks) < (1 if is_replaced else 2) or DEAD.search(text):
         return result | {"end": "machine lost"}
     last = looks[-1]
     # Both were zero before the fault (`is_well`).
@@ -303,9 +300,13 @@ def judge(system: System) -> dict:
     if any(wrong) or any(int(look[i]) == -1000 for look in looks for i in (7, 8)):
         return result | {"end": "something wrong"}
     lost = [name for name, works, count in zip(WITNESSES, last[2], refused) if works == "0" or count]
+    if is_replaced and len(lost) > 1 and last[7] == last[8] == last[9] == "0":
+        # The programs are gone. The files are there, and new programs run.
+        return result | {"end": "kernel replaced", "lost": lost}
     if any(int(last[i]) for i in (7, 8, 9)) or len(lost) > 1:
         return result | {"end": "machine damaged", "lost": lost}
-    if lost or not args.linux and asked:
+    # The one that looks was lost: the shell had to start another one.
+    if lost or not args.linux and asked and not is_replaced:
         return result | {"end": "one program lost", "lost": lost}
     return result | {"end": "nobody lost" if result["seen"] else "no effect"}
 
@@ -355,7 +356,12 @@ def report(results: list[dict]) -> str:
         if ends:
             good = ends["nobody lost"] + ends["one program lost"]
             lines.append(f"{kind:10}" + "".join(f"{ends[end]:>18}" for end in ENDS) + (f"{100 * good / counted:>9.1f}%" if counted else ""))
-    gaps = sorted(result["gap"] for result in results if result["end"] in ("nobody lost", "one program lost"))
+    replaced = Counter(result["end"] for result in results if result.get("replaced"))
+    if replaced:
+        times = sorted(result["back"] for result in results if result.get("replaced") and result["back"])
+        lines.append(f"replaced its kernel {sum(replaced.values())} times ({', '.join(f'{end}: {count}' for end, count in replaced.most_common())})"
+                     + (f", in {statistics.median(times)} ms (median), {times[-1]} (worst)" if times else ""))
+    gaps = sorted(result["gap"] for result in results if result["end"] in ("nobody lost", "one program lost") and not result.get("replaced"))
     if gaps:
         lines.append(f"longest time without an answer, when it goes on: {statistics.median(gaps):.1f} ms (median), {gaps[int(len(gaps) * .95)]:.1f} (95 %), {gaps[-1]:.1f} (worst)")
     return "\n".join(lines)

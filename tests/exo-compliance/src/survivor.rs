@@ -1,12 +1,13 @@
 //! A program that goes on while the kernel under it is replaced (`scripts/qemu/run_replace_check.py`).
 //!
 //! It looks at all that a program has, again and again: every register of its threads, those of floating point, its memory and that
-//! of its child since a `fork`, its files and where it is in them, who it is, what it does for signals, and the time. None of this
-//! says that the kernel has changed: a single difference is a failure.
+//! of its child since a `fork`, its files and where it is in them, who it is, what it does for signals, the time, and the programs that
+//! work with it (`relatives.rs`). None of this says that the kernel has changed: a single difference is a failure.
 
 use crate::cores::{call, child, wait};
 use crate::raw::*;
 use crate::registers::hold;
+use crate::relatives;
 use exo_abi::numbers::*;
 use std::cell::Cell;
 use std::fs::File;
@@ -20,10 +21,10 @@ const SIGUSR2: u64 = 12;
 const PAGE: u64 = 4096;
 const EIO: i64 = -5;
 /// What the child answers once all was right for it.
-const RIGHT: i32 = 7;
+pub const RIGHT: i32 = 7;
 
 static SIGNALS: AtomicU64 = AtomicU64::new(0);
-static IS_OVER: AtomicBool = AtomicBool::new(false);
+pub static IS_OVER: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static OWN: Cell<u64> = const { Cell::new(0) };
@@ -37,7 +38,7 @@ extern "C" fn end(_signal: i32) {
     IS_OVER.store(true, SeqCst);
 }
 
-fn handle(signal: u64, handler: extern "C" fn(i32)) -> Result<(), String> {
+pub fn handle(signal: u64, handler: extern "C" fn(i32)) -> Result<(), String> {
     let action = KernelSigAction {
         sa_handler: handler as *const () as u64,
         sa_flags: SA_RESTORER,
@@ -92,7 +93,7 @@ impl Memory {
 }
 
 /// On the terminal, and in the journal of the kernel: the terminal has changed as well.
-fn say(line: &str) {
+pub fn say(line: &str) {
     exo_log_line(&format!("survivor: {line}"));
     println!("survivor: {line}");
 }
@@ -145,7 +146,13 @@ fn go_on(path: &str, turns: u64) -> Result<(), String> {
     handle(SIGUSR2, end)?;
     call(SYS_UMASK, 0o27, 0, 0);
     let mut memory = Memory::new();
-    let pid = child(|| child_goes_on(&mut memory))?;
+    let copy = child(|| child_goes_on(&mut memory))?;
+    let (by_pipes, pipe, through_pipes) = relatives::talk(false)?;
+    let (by_socket, socket, through_a_socket) = relatives::talk(true)?;
+    let (in_memory, through_memory) = relatives::share(None)?;
+    let (in_a_file, through_a_file) = relatives::share(Some(&format!("{path}.memory")))?;
+    let alarmed = relatives::alarmed()?;
+    relatives::send_for_later()?;
 
     // A page that it has closed for itself.
     // SAFETY: a new mapping, that nothing else uses.
@@ -201,6 +208,11 @@ fn go_on(path: &str, turns: u64) -> Result<(), String> {
         })),
         start("the first of two that answer each other", player(0)),
         start("the second one", player(1)),
+        start("pipes", through_pipes),
+        start("a connection", through_a_socket),
+        start("memory that two programs have", through_memory),
+        start("a file that two programs have in memory", through_a_file),
+        start("children", Box::new(relatives::has_children)),
     ];
 
     let mut file = File::create(path).map_err(text)?;
@@ -256,10 +268,17 @@ fn go_on(path: &str, turns: u64) -> Result<(), String> {
     if unsafe { (closed as *const u64).read_volatile() } != 0xC105_ED {
         return Err("the page that was closed".into());
     }
-    call(SYS_KILL, pid, SIGUSR2, 0);
-    let status = wait(pid);
-    if status != i64::from(RIGHT) << 8 {
-        return Err(format!("the child: status {status:#x}"));
+    relatives::take_what_waited()?;
+    // The last ones first: each of them has the pipes and the connection of those before it.
+    for (name, pid, end) in [
+        ("with a timer", alarmed, None), ("that has a file in memory", in_a_file, None), ("that has memory with it", in_memory, None),
+        ("of the connection", by_socket, Some(socket)), ("of the pipes", by_pipes, Some(pipe)), ("that has a copy of its memory", copy, None),
+    ] {
+        end.map_or_else(|| call(SYS_KILL, pid, SIGUSR2, 0), |end| call(SYS_CLOSE, end, 0, 0));
+        let status = wait(pid);
+        if status != i64::from(RIGHT) << 8 {
+            return Err(format!("the child {name}: status {status:#x}"));
+        }
     }
     let found = std::fs::read_to_string(path).map_err(text)?;
     if found != written {

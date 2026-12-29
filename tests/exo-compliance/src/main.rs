@@ -35,6 +35,7 @@ mod phoenix_qualification;
 mod place;
 mod raw;
 mod registers;
+mod relatives;
 mod scaling;
 mod security_and_phoenix;
 mod shared_files;
