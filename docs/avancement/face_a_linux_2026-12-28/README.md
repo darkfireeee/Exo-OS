@@ -44,15 +44,26 @@ repart. Sept programmes disent ensuite ce qu'ils ont perdu. Seules comptent les 
 
 | | Linux 6.8 | Exo-OS |
 |---|---|---|
-| Pannes qui ont eu un effet | 112 | 378 |
-| **Tout continue, ou un seul programme perdu** | **25,9 %** | **95,8 %** |
+| Pannes qui ont eu un effet | 274 | 529 |
+| **Tout continue, ou un seul programme perdu** | **17,9 %** | **96,0 %** |
 
-Pour Exo-OS, en détail : 303 fois personne ne perd rien, 59 fois un programme, 5 fois le noyau est remplacé, 5 fois plusieurs programmes sont
-perdus, 1 fois un programme reçoit une donnée fausse, 5 fois la machine est perdue. Quand tout continue, le plus long moment sans réponse
-est de 5 ms (médiane), et de 31 ms dans 95 % des cas.
+En détail, par nombre de pannes :
 
-Cette campagne a montré six causes pour les six derniers cas. Cinq sont corrigées depuis, et la sixième est réduite (registre, PHX-18 à
-PHX-23). **Le résultat avec ces corrections n'est pas encore mesuré.**
+| | Linux 6.8 | Exo-OS |
+|---|---|---|
+| Personne ne perd rien | 5 | 441 |
+| Un seul programme perdu | 44 | 67 |
+| Le noyau est remplacé, les programmes sont perdus | | 6 |
+| Plusieurs programmes perdus | 7 | 4 |
+| Un programme reçoit une donnée fausse | 1 | 6 |
+| Machine perdue | 217 | 5 |
+
+Mêmes tirages, même outil et même ordinateur, le 28 décembre 2026, avec le noyau de `fda8dc03`. Sur les 217 machines Linux perdues, 189 ont
+écrit une panique ou une erreur grave, et 28 n'ont plus rien dit pendant 60 s. Quand tout continue, le plus long moment sans réponse d'Exo-OS
+est de 5 ms (médiane), et de 500 ms dans 95 % des cas. L'ordinateur faisait autre chose en même temps.
+
+Une campagne plus petite avait donné 25,9 % sur 112 pannes pour Linux et 95,8 % sur 378 pour Exo-OS. **Ce qui n'est pas bon :** l'objectif est de
+98,5 %, et les données fausses sont passées de 1 sur 378 à 6 sur 529. Ces 21 cas ne sont pas encore corrigés.
 
 ```bash
 python3 scripts/qemu/run_fault_campaign.py --count 200
