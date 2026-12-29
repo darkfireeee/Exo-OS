@@ -4,6 +4,7 @@
 //! that is damaged (`exophoenix/vote.rs`) may give any number of bytes to `rep`: it then writes over all the memory of the machine, and
 //! nothing is left that could repair anything. Here, each number is compared with the one that was asked for, that was kept
 //! elsewhere. If it is more, the kernel stops there, as for any other fault, and the code is repaired before the work is made again.
+//! Nobody asks for 4 GiB: such a size is the result of a wrong subtraction, and is refused as well.
 
 macro_rules! blocks {
     ($copy:literal, $move:literal, $set:literal) => {
@@ -15,6 +16,9 @@ macro_rules! blocks {
             concat!($copy, ":"),
             "mov  rax, rdi",
             "mov  r10, rdx", // what was asked for
+            "mov  r9, rdx",
+            "shr  r9, 32",
+            "jnz  9f",
             // Forwards. Up to a multiple of 8, by words, then what is left.
             "2:",
             "mov  ecx, edi",
@@ -48,6 +52,9 @@ macro_rules! blocks {
             concat!($move, ":"),
             "mov  rax, rdi",
             "mov  r10, rdx",
+            "mov  r9, rdx",
+            "shr  r9, 32",
+            "jnz  9b",
             "mov  rcx, rdi",
             "sub  rcx, rsi",
             "cmp  rcx, rdx",
@@ -78,6 +85,9 @@ macro_rules! blocks {
             concat!($set, ":"),
             "mov  r8, rdi",
             "mov  r10, rdx",
+            "mov  r9, rdx",
+            "shr  r9, 32",
+            "jnz  9b",
             "movzx eax, sil",
             "movabs rcx, 0x0101010101010101",
             "imul rax, rcx",
@@ -150,6 +160,36 @@ mod tests {
                 let answer = unsafe { exo_memmove(there.as_mut_ptr().add(to), there.as_ptr().add(16), size) };
                 assert!(answer == there[to..].as_mut_ptr() && there == expected, "{size} bytes from 16 to {to}");
             }
+        }
+    }
+
+    /// A size that is the result of a wrong subtraction stops there, instead of writing over all the memory.
+    #[test]
+    fn a_size_that_nobody_has_is_refused() {
+        use std::os::unix::process::ExitStatusExt;
+        const WHICH: &str = "EXO_BLOCKS_WHICH";
+        const SIGILL: i32 = 4;
+        let sizes = [1usize << 32, 1 << 63, usize::MAX - 9];
+        if let Ok(which) = std::env::var(WHICH) {
+            let (which, mut there, from) = (which.parse::<usize>().unwrap(), [0u8; 64], [1u8; 64]);
+            let size = sizes[which / 3];
+            // SAFETY: none: this process is there to be stopped.
+            unsafe {
+                match which % 3 {
+                    0 => exo_memcpy(there.as_mut_ptr(), from.as_ptr(), size),
+                    1 => exo_memmove(there.as_mut_ptr(), from.as_ptr(), size),
+                    _ => exo_memset(there.as_mut_ptr(), 1, size),
+                };
+            }
+            std::process::exit(0);
+        }
+        for which in 0..9 {
+            let mut again = std::process::Command::new(std::env::current_exe().unwrap());
+            again.args(["--exact", "arch::x86_64::blocks::tests::a_size_that_nobody_has_is_refused"]).env(WHICH, which.to_string());
+            let output = again.output().unwrap();
+            // Each test may have a process of its own: then only these words say how it has ended.
+            let words = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.signal() == Some(SIGILL) || words.contains("exited with signal 4\n"), "case {which}: {words}");
         }
     }
 
