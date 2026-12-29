@@ -26,7 +26,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use super::percpu;
 use crate::arch::x86_64::cpu::tsc;
-use crate::exophoenix::{interrupts, stall_watch};
+use crate::exophoenix::{interrupts, stall_watch, vote};
 use crate::memory::virt::address_space::tlb;
 
 const NOBODY: u32 = u32::MAX;
@@ -65,10 +65,24 @@ impl Door {
         }
     }
 
-    /// `wait` waits until the counter that it gets has the value that it gets.
-    fn enter_alone(&self, note: impl Fn(u32), wait: impl FnOnce(&AtomicU32, u32)) {
-        let ticket = self.take_ticket(note);
-        wait(&self.served, ticket);
+    /// Takes a ticket, and comes back when it is its turn: when `counter` has its value. `wait` waits for that, and is not believed:
+    /// one damaged instruction in it would let two processors in together, and nobody would know.
+    #[inline(always)]
+    fn come(&self, counter: &AtomicU32, note: impl Fn(u32), wait: impl Fn(&AtomicU32, u32)) -> u32 {
+        let mut ticket = self.take_ticket(&note);
+        loop {
+            wait(counter, ticket);
+            match counter.load(Ordering::Acquire).wrapping_sub(ticket) as i32 {
+                0 => return ticket,
+                // Its turn has gone by, without a word: another one was let in too early.
+                1.. => ticket = self.take_ticket(&note),
+                _ => vote::repair_quietly(),
+            }
+        }
+    }
+
+    fn enter_alone(&self, note: impl Fn(u32), wait: impl Fn(&AtomicU32, u32)) {
+        self.come(&self.served, note, wait);
     }
 
     fn leave_alone(&self) {
@@ -79,9 +93,8 @@ impl Door {
     }
 
     /// `inside` runs before the next one may enter.
-    fn enter_shared(&self, note: impl Fn(u32), wait: impl FnOnce(&AtomicU32, u32), inside: impl FnOnce()) {
-        let ticket = self.take_ticket(note);
-        wait(&self.sharing, ticket);
+    fn enter_shared(&self, note: impl Fn(u32), wait: impl Fn(&AtomicU32, u32), inside: impl FnOnce()) {
+        let ticket = self.come(&self.sharing, note, wait);
         inside();
         self.sharing.store(ticket.wrapping_add(1), Ordering::Release);
     }
@@ -281,13 +294,14 @@ pub fn silence(since: u64) -> u64 {
     tsc::read_tsc().saturating_sub(LAST_SIGN.load(Ordering::Acquire).max(since))
 }
 
-/// Waits until `counter` has come to `ticket`.
+/// Waits until `counter` has come to `ticket`, or is past it.
 fn wait_for(counter: &AtomicU32, ticket: u32, me: u32) {
-    if counter.load(Ordering::Acquire) != ticket {
+    let is_to_come = || (counter.load(Ordering::Acquire).wrapping_sub(ticket) as i32) < 0;
+    if is_to_come() {
         assert!(OWNER.load(Ordering::Acquire) != me && !is_sharing(me), "a processor waits for itself");
         let since = tsc::read_tsc();
         let step = if core::ptr::eq(counter, &DOOR.served) { COMES_ALONE } else { COMES_SHARED };
-        while counter.load(Ordering::Acquire) != ticket {
+        while is_to_come() {
             // The others only know what is noted: it must be what this one waits for.
             step_of(me).begin(step, ticket);
             answer_others(me, since);
@@ -612,6 +626,35 @@ mod tests {
         assert_eq!(numbers.0.into_inner(), (u64::from(TURNS), u64::from(TURNS)));
     }
 
+    /// Whoever waits is told that it may come in, and it is not true. Then nobody has called it, and its turn is over.
+    #[test]
+    fn nobody_comes_in_before_its_turn() {
+        for start in [0, u32::MAX - 3] {
+            let new = |at| AtomicU32::new(at);
+            let door = Door { next: new(start), served: new(start), sharing: new(start) };
+            for shares in [false, true] {
+                let first = door.next.load(Ordering::Relaxed);
+                door.enter_alone(|_| (), wait);
+                let (times, seen) = (core::cell::Cell::new(0), core::cell::RefCell::new(std::vec::Vec::new()));
+                let lies = |_: &AtomicU32, ticket| {
+                    seen.borrow_mut().push(ticket);
+                    times.set(times.get() + 1);
+                    if times.get() == 4 {
+                        // The one inside leaves, and then another one that was never there.
+                        door.leave_alone();
+                        door.leave_alone();
+                    }
+                };
+                if shares { door.enter_shared(|_| (), lies, || ()) } else { door.enter_alone(|_| (), lies) }
+                let at = |i| first.wrapping_add(i);
+                assert_eq!(*seen.borrow(), [at(1), at(1), at(1), at(1), at(2)]);
+                if shares { door.leave_shared() } else { door.leave_alone() }
+                assert_eq!(door.served.load(Ordering::Relaxed), at(3));
+                assert_eq!(door.sharing.load(Ordering::Relaxed), at(3));
+            }
+        }
+    }
+
     /// One has gone without giving its ticket back. The others come in all the same, in their order.
     #[test]
     fn a_door_that_nobody_keeps_opens_again() {
@@ -668,15 +711,12 @@ mod tests {
         door.enter_alone(|_| (), is_there);
         door.go_on_shared();
         door.enter_shared(|_| (), is_there, || {});
-        let last = core::cell::Cell::new(0);
-        door.enter_alone(|_| (), |counter, ticket| {
-            must_wait(counter, ticket);
-            last.set(ticket);
-        });
+        let last = door.take_ticket(|_| ());
+        must_wait(&door.served, last);
         door.leave_shared();
-        assert_ne!(door.served.load(Ordering::Relaxed), last.get());
+        must_wait(&door.served, last);
         door.leave_shared();
-        assert_eq!(door.served.load(Ordering::Relaxed), last.get());
+        is_there(&door.served, last);
         door.leave_alone();
         door.enter_shared(|_| (), is_there, || {});
         door.leave_shared();
@@ -691,15 +731,14 @@ mod tests {
             door.enter_shared(|_| (), is_there, || {});
         }
         // One that wants to be alone waits for the three, and those behind it wait for it.
-        let ticket = core::cell::Cell::new(0);
-        door.enter_alone(|_| (), |_, mine| ticket.set(mine));
-        assert_eq!((ticket.get(), door.served.load(Ordering::Relaxed)), (3, 0));
+        let ticket = door.take_ticket(|_| ());
+        assert_eq!((ticket, door.served.load(Ordering::Relaxed)), (3, 0));
         door.next.fetch_add(1, Ordering::Relaxed);
         for _ in 0..3 {
-            assert_ne!(door.served.load(Ordering::Relaxed), ticket.get());
+            assert_ne!(door.served.load(Ordering::Relaxed), ticket);
             door.leave_shared();
         }
-        assert_eq!(door.served.load(Ordering::Relaxed), ticket.get());
+        assert_eq!(door.served.load(Ordering::Relaxed), ticket);
         assert_ne!(door.sharing.load(Ordering::Relaxed), 4);
         assert!(door.has_others());
         door.leave_alone();
