@@ -93,6 +93,10 @@ fn can_start_again(call: Call) -> bool {
         // The same twice. At worst, a descriptor stays open that nobody knows.
         SYS_DUP2 | SYS_DUP3 | SYS_PIPE | SYS_PIPE2 | SYS_SOCKET | SYS_SOCKETPAIR | SYS_EPOLL_CREATE1 | SYS_EVENTFD2 | SYS_TIMERFD_CREATE
         | SYS_SIGNALFD4 | SYS_MEMFD_CREATE | SYS_FLOCK | SYS_PRCTL | SYS_SETPGID => true,
+        // They never come back: a program has nothing after them, and would go on with whatever is there.
+        SYS_EXIT | SYS_EXIT_GROUP => true,
+        // Its registers are changed last (`syscall/dispatch/signals.rs`), and this is no call that may fail.
+        SYS_RT_SIGRETURN => true,
         _ => false,
     }
 }
@@ -239,6 +243,15 @@ mod tests {
         assert_eq!(choose(asleep(SYS_WRITE), 1), Next::Fail);
         for call in [SYS_FORK, SYS_EXECVE] {
             assert_eq!(choose(Some(Call { number: call, is_undone: true, ..Call::default() }), 1), Next::Again);
+        }
+    }
+
+    /// An `exit` that fails would let the program run on after its end.
+    #[test]
+    fn what_never_comes_back_does_not_fail() {
+        for call in [SYS_EXIT, SYS_EXIT_GROUP, SYS_RT_SIGRETURN] {
+            assert_eq!(choose(stopped(call), 1), Next::Again);
+            assert_eq!(choose(stopped(call), TOO_MANY), Next::End);
         }
     }
 

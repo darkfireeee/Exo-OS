@@ -64,29 +64,6 @@ pub fn handle_sigreturn_inplace(frame: &mut SyscallFrame) {
 
     restore_fpu_regs_from_bytes(&fpregs);
 
-    // Restore general registers into arch frame (read by SYSRETQ).
-    frame.rcx = regs.rip;
-    frame.r11 = sanitize_user_rflags(regs.rflags);
-    frame.keep_rcx_r11(regs.rcx, regs.r11);
-    frame.rax = regs.rax;
-    frame.rdi = regs.rdi;
-    frame.rsi = regs.rsi;
-    frame.rdx = regs.rdx;
-    frame.r8 = regs.r8;
-    frame.r9 = regs.r9;
-    frame.r10 = regs.r10;
-    frame.r12 = regs.r12;
-    frame.r13 = regs.r13;
-    frame.r14 = regs.r14;
-    frame.r15 = regs.r15;
-    frame.rbx = regs.rbx;
-    frame.rbp = regs.rbp;
-    // SAFETY: Active kernel GS, gs:[0x08] = user_rsp slot of PerCpuData.
-    unsafe {
-        crate::arch::x86_64::smp::percpu::set_user_rsp(regs.rsp);
-    }
-    frame.rsp = regs.rsp;
-
     // Restore signal mask, TLS, and handler flag on per-thread state.
     let tcb_ptr = unsafe { crate::arch::x86_64::smp::percpu::read_current_tcb() };
     if tcb_ptr != 0 {
@@ -144,6 +121,28 @@ pub fn handle_sigreturn_inplace(frame: &mut SyscallFrame) {
             }
         }
     }
+    // The registers last. Up to those that say where the program is, and which call it makes, a fault of the kernel lets it make
+    // this one again: nothing that it needs has changed.
+    frame.rdi = regs.rdi;
+    frame.rsi = regs.rsi;
+    frame.rdx = regs.rdx;
+    frame.r8 = regs.r8;
+    frame.r9 = regs.r9;
+    frame.r10 = regs.r10;
+    frame.r12 = regs.r12;
+    frame.r13 = regs.r13;
+    frame.r14 = regs.r14;
+    frame.r15 = regs.r15;
+    frame.rbx = regs.rbx;
+    frame.rbp = regs.rbp;
+    // SAFETY: Active kernel GS, gs:[0x08] = user_rsp slot of PerCpuData.
+    unsafe {
+        crate::arch::x86_64::smp::percpu::set_user_rsp(regs.rsp);
+    }
+    core::sync::atomic::compiler_fence(Ordering::SeqCst);
+    (frame.rcx, frame.r11) = (regs.rip, sanitize_user_rflags(regs.rflags));
+    (frame.rsp, frame.rax) = (regs.rsp, regs.rax);
+    frame.keep_rcx_r11(regs.rcx, regs.r11);
 }
 
 /// Calls that have done nothing yet when a signal cuts them, and that do the same if they begin again. The others have a
