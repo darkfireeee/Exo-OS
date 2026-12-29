@@ -281,6 +281,13 @@ impl SlubCache {
     fn alloc_partial(&self, inner: &mut SlubCacheInner) -> Option<NonNull<u8>> {
         while !inner.partial.is_null() {
             let h = inner.partial;
+            // SAFETY: only its place is looked at, unless it can be read.
+            if !unsafe { is_a_page(h) } {
+                // What follows is lost, and never given to anybody.
+                inner.full_count += inner.partial_count;
+                (inner.partial, inner.partial_count) = (core::ptr::null_mut(), 0);
+                return None;
+            }
             // SAFETY: inner.partial points to a valid SlubHeader.
             let header = unsafe { &mut *h };
             if header.freelist.is_null() {
@@ -357,6 +364,11 @@ impl SlubCache {
             return None;
         }
         let h = inner.empty;
+        // SAFETY: only its place is looked at, unless it can be read.
+        if !unsafe { is_a_page(h) } {
+            (inner.empty, inner.empty_count) = (core::ptr::null_mut(), 0);
+            return None;
+        }
         // SAFETY: non-null empty (verified); moving to partial under lock.
         unsafe {
             slub_list_remove(h, &mut inner.empty, &mut inner.empty_count);
@@ -498,6 +510,26 @@ fn align_up_slub(val: usize, align: usize) -> usize {
 // LIST OPERATIONS
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Whether there is a page of objects at `node`: the links between the pages may be damaged, as any memory, and what they lead to is
+/// changed.
+///
+/// # Safety
+/// The lock of the cache is held.
+#[inline]
+unsafe fn is_a_page(node: *mut SlubHeader) -> bool {
+    let at = node as usize;
+    #[cfg(not(test))]
+    let is_memory = {
+        use crate::memory::core::layout::{physmap_limit, PHYS_MAP_BASE};
+        (at as u64).wrapping_sub(PHYS_MAP_BASE.as_u64()) < physmap_limit()
+    };
+    // The pages of the tests are in the heap of a program.
+    #[cfg(test)]
+    let is_memory = at >> 47 == 0;
+    // SAFETY: all the memory of the machine is there.
+    at != 0 && at.is_multiple_of(PAGE_SIZE) && is_memory && unsafe { (*node).freelist_key } == SlubHeader::key_of(at)
+}
+
 unsafe fn slub_list_push_front(
     node: *mut SlubHeader,
     head: &mut *mut SlubHeader,
@@ -505,7 +537,7 @@ unsafe fn slub_list_push_front(
 ) {
     (*node).prev = core::ptr::null_mut();
     (*node).next = *head;
-    if !(*head).is_null() {
+    if is_a_page(*head) {
         (*(*head)).prev = node;
     }
     *head = node;
@@ -518,12 +550,13 @@ unsafe fn slub_list_remove(node: *mut SlubHeader, head: &mut *mut SlubHeader, co
     }
     let prev = (*node).prev;
     let next = (*node).next;
-    if !prev.is_null() {
-        (*prev).next = next;
-    } else {
+    // Its neighbours must know it: a link that is damaged, or a list that was given up, leads elsewhere.
+    if *head == node {
         *head = next;
+    } else if is_a_page(prev) && (*prev).next == node {
+        (*prev).next = next;
     }
-    if !next.is_null() {
+    if is_a_page(next) && (*next).prev == node {
         (*next).prev = prev;
     }
     (*node).prev = core::ptr::null_mut();
@@ -638,6 +671,55 @@ mod tests {
                 }
             }
             assert_eq!(cache.double_frees.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    /// Something else has written over the links between the pages: what is lost is lost, but nothing is read where they lead.
+    #[test]
+    fn links_that_are_damaged_lead_nowhere() {
+        const WILD: [usize; 3] = [0x8060_4020_1008_0402, 0x0000_7FFF_FFFF_F123, 0xFFFF_BFFF_FFFF_F000];
+        for wild in WILD {
+            for what in 0..5 {
+                let mut memory = pages(4);
+                let cache = SlubCache::new(SizeClassInfo::new(512, 64));
+                let objects = full(&cache, &mut memory);
+                // One free object in each page, that is then in the list.
+                let each = PAGE_SIZE / 512 - 1;
+                for page in 0..4 {
+                    // SAFETY: each object is given back once.
+                    unsafe { cache.put(objects[page * each]) };
+                }
+                {
+                    let mut inner = cache.inner.lock();
+                    let first = inner.partial;
+                    // SAFETY: a page of the test.
+                    unsafe {
+                        match what {
+                            0 => (*first).next = wild as *mut _,
+                            1 => (*first).prev = wild as *mut _,
+                            2 => (*(*first).next).prev = wild as *mut _,
+                            3 => inner.partial = wild as *mut _,
+                            _ => inner.empty = wild as *mut _,
+                        }
+                    }
+                }
+                let mut again: Vec<_> = core::iter::from_fn(|| {
+                    let mut inner = cache.inner.lock();
+                    cache.alloc_partial(&mut inner).or_else(|| cache.reactivate_empty(&mut inner))
+                })
+                .collect();
+                assert!(again.len() >= if what == 3 { 0 } else { 1 } && again.len() <= 4, "{what}: {}", again.len());
+                again.sort();
+                again.dedup();
+                assert!(again.iter().all(|object| (0..4).any(|page| objects[page * each] == *object)));
+                // And pages still come and go.
+                for (i, &object) in objects.iter().enumerate() {
+                    if i % each != 0 || again.contains(&object) {
+                        // SAFETY: each object is given back once.
+                        unsafe { cache.put(object) };
+                    }
+                }
+            }
         }
     }
 
