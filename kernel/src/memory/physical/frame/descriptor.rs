@@ -163,6 +163,7 @@ impl FrameDescriptorTable {
 }
 
 #[cfg(not(test))]
+#[link_section = ".data.settled"]
 pub static FRAME_DESCRIPTORS: FrameDescriptorTable =
     FrameDescriptorTable { entries: AtomicPtr::new(core::ptr::null_mut()), count: AtomicUsize::new(0) };
 

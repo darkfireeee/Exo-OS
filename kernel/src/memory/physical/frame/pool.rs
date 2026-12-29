@@ -97,6 +97,7 @@ impl FramePool {
 static POOLS: [FramePool; MAX_CPUS] = [const { FramePool::new() }; MAX_CPUS];
 
 /// False until every CPU knows its number.
+#[link_section = ".data.settled"]
 static IS_USED: AtomicBool = AtomicBool::new(false);
 
 /// To be called at the end of the boot.

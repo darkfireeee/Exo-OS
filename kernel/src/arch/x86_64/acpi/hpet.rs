@@ -42,8 +42,11 @@ pub struct HpetInfo {
     pub is_64bit: bool,       // 64-bit main counter
 }
 
+#[link_section = ".data.settled"]
 static HPET_BASE: AtomicU64 = AtomicU64::new(0);
+#[link_section = ".data.settled"]
 static HPET_PERIOD_FS: AtomicU32 = AtomicU32::new(0);
+#[link_section = ".data.settled"]
 static HPET_FREQ_HZ: AtomicU64 = AtomicU64::new(0);
 
 // ── HPET MMIO Read / Write ───────────────────────────────────────────────────

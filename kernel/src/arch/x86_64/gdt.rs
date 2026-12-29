@@ -96,38 +96,41 @@ impl GdtDescriptor {
         Self(0)
     }
 
+    // In all of them, the last bit of the type says that the segment was used: the processor would write it, and what is settled
+    // (`exophoenix/vote.rs`) never changes.
+
     /// 64-bit kernel code segment (L=1, D/B=0)
     const fn kernel_code64() -> Self {
         // Access: P=1, DPL=0, S=1, Type=0xA (code exec+read)
         // Flags: G=1, L=1 (64-bit), D=0
-        Self::new(0, 0x000F_FFFF, 0x9A, 0xA)
+        Self::new(0, 0x000F_FFFF, 0x9B, 0xA)
     }
 
     /// 64-bit kernel data segment
     const fn kernel_data64() -> Self {
         // Access: P=1, DPL=0, S=1, Type=0x2 (data r/w)
         // Flags: G=1, B=1 (32-bit stack, ignored in 64-bit)
-        Self::new(0, 0x000F_FFFF, 0x92, 0xC)
+        Self::new(0, 0x000F_FFFF, 0x93, 0xC)
     }
 
     /// 32-bit user code segment (compat mode, DPL=3)
     const fn user_code32() -> Self {
         // Access: P=1, DPL=3, S=1, Type=0xA
         // Flags: G=1, D=1 (32-bit)
-        Self::new(0, 0x000F_FFFF, 0xFA, 0xC)
+        Self::new(0, 0x000F_FFFF, 0xFB, 0xC)
     }
 
     /// 64-bit user data segment (DPL=3)
     const fn user_data64() -> Self {
         // Access: P=1, DPL=3, S=1, Type=0x2
-        Self::new(0, 0x000F_FFFF, 0xF2, 0xC)
+        Self::new(0, 0x000F_FFFF, 0xF3, 0xC)
     }
 
     /// 64-bit user code segment (DPL=3, L=1)
     const fn user_code64() -> Self {
         // Access: P=1, DPL=3, S=1, Type=0xA
         // Flags: G=1, L=1
-        Self::new(0, 0x000F_FFFF, 0xFA, 0xA)
+        Self::new(0, 0x000F_FFFF, 0xFB, 0xA)
     }
 
     /// TSS descriptor (lower 8 bytes of a 16-byte System Segment)
@@ -204,6 +207,7 @@ impl Gdt {
 
 // ── Static Per-CPU GDTs ──────────────────────────────────────────────────────
 
+#[link_section = ".data.settled"]
 static mut CPU_GDTS: [Gdt; MAX_CPUS] = [Gdt::new(); MAX_CPUS];
 /// Start and size of the table of a processor.
 pub fn gdt_range(cpu_id: usize) -> (u64, usize) {

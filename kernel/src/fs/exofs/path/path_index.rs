@@ -9,7 +9,7 @@
 //! marked [`REMOVED`], until there are many of them. What is written on the disk has none.
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use crate::memory::utils::map::Map;
 use alloc::vec::Vec;
 use core::hash::Hasher;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -54,7 +54,9 @@ pub fn check_name(name: &[u8]) -> ExofsResult<()> {
 
 // ── Hash of the names ─────────────────────────────────────────────────────────
 
+#[link_section = ".data.settled"]
 static KEY_IS_READY: AtomicBool = AtomicBool::new(false);
+#[link_section = ".data.settled"]
 static KEY: [AtomicU64; 2] = [AtomicU64::new(0xA5), AtomicU64::new(0xC3)];
 
 /// Another key at each start: nobody can choose names that all fall in the same place.
@@ -172,12 +174,12 @@ pub fn salvage_names(list: &[u8], is_known: impl Fn(&ObjectId) -> bool) -> Vec<(
 /// A whole list of names, for what makes one: a new folder, or the repair of a damaged one.
 pub struct PathIndex {
     parent: ObjectId,
-    names: BTreeMap<Box<[u8]>, (ObjectId, u8)>,
+    names: Map<Box<[u8]>, (ObjectId, u8)>,
 }
 
 impl PathIndex {
     pub const fn new(parent: ObjectId) -> Self {
-        Self { parent, names: BTreeMap::new() }
+        Self { parent, names: Map::new() }
     }
 
     /// Refuses a damaged list.

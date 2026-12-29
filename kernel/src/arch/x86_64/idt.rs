@@ -201,6 +201,7 @@ impl InterruptDescriptorTable {
     }
 }
 
+#[link_section = ".data.settled"]
 static mut IDT: InterruptDescriptorTable = InterruptDescriptorTable::new();
 static IDT_INITIALIZED: AtomicBool = AtomicBool::new(false);
 static IDT_SEALED_FINGERPRINT: AtomicU64 = AtomicU64::new(0);

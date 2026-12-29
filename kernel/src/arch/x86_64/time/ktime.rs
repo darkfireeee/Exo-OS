@@ -52,6 +52,7 @@ impl KtimeState {
 }
 
 /// Global instance — initialized ONCE by `init_ktime()`.
+#[link_section = ".data.settled"]
 static KTIME_STATE: KtimeState = KtimeState::new();
 
 // ── ISR-safe read ────────────────────────────────────────────────────────────
@@ -168,6 +169,7 @@ pub(crate) fn update_ktime_anchor(tsc_now: u64, ns_now: u64, new_tsc_hz: u64) {
 
     // Even seq = stable state.
     KTIME_STATE.seq.fetch_add(1, Ordering::Release);
+    crate::exophoenix::vote::settled_has_changed();
 }
 
 /// Returns the calibrated TSC frequency in kHz (clamped >= 1 to avoid div-by-zero).

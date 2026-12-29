@@ -39,8 +39,10 @@ pub const IOAPIC_DEST_PHYSICAL: u64 = 0;
 const MAX_IOAPICS: usize = crate::memory::core::FIXMAP_IOAPIC_COUNT;
 
 // Static structure of up to 8 potential I/O APICs
+#[link_section = ".data.settled"]
 static IOAPIC_BASES: [AtomicUsize; MAX_IOAPICS] = [const { AtomicUsize::new(0) }; MAX_IOAPICS];
 static IOAPIC_GSI_BASE: [AtomicU8; MAX_IOAPICS] = [const { AtomicU8::new(0) }; MAX_IOAPICS];
+#[link_section = ".data.settled"]
 static IOAPIC_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 // ── MMIO Read / Write ─────────────────────────────────────────────────────────

@@ -31,6 +31,7 @@ pub const MAX_CPUS: usize = 256;
 
 // ── Online CPU Counter ────────────────────────────────────────────────────────
 
+#[link_section = ".data.settled"]
 static ONLINE_CPU_COUNT: AtomicU32 = AtomicU32::new(0);
 
 /// Returns the number of currently initialized CPUs (BSP + reported APs)

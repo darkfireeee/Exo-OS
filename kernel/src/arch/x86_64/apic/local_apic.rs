@@ -16,6 +16,7 @@ use core::sync::atomic::{AtomicU32, AtomicU8, AtomicUsize, Ordering};
 pub const LAPIC_DEFAULT_BASE: u64 = 0xFEE0_0000;
 
 /// Current LAPIC physical base (may differ after ACPI remapping).
+#[link_section = ".data.settled"]
 static LAPIC_PHYS_BASE: AtomicUsize = AtomicUsize::new(LAPIC_DEFAULT_BASE as usize);
 /// Virtual base used by MMIO accesses.
 ///
@@ -24,6 +25,7 @@ static LAPIC_PHYS_BASE: AtomicUsize = AtomicUsize::new(LAPIC_DEFAULT_BASE as usi
 /// the high kernel fixmap, shared across userspace CR3s.
 #[link_section = ".data.settled"]
 static LAPIC_MMIO_BASE: AtomicUsize = AtomicUsize::new(LAPIC_DEFAULT_BASE as usize);
+#[link_section = ".data.settled"]
 static LAPIC_TIMER_OWNER: AtomicU8 = AtomicU8::new(LapicTimerOwner::None as u8);
 #[link_section = ".data.settled"]
 static SCHEDULER_TIMER_USES_TSC_DEADLINE: AtomicU8 = AtomicU8::new(0);
@@ -509,6 +511,7 @@ pub fn init_local_apic() {
 
 // ── Instrumentation ───────────────────────────────────────────────────────────
 
+#[link_section = ".data.settled"]
 static TIMER_TICKS_PER_US: AtomicU32 = AtomicU32::new(0);
 static TIMER_TICKSPER_MS: AtomicU32 = AtomicU32::new(0);
 static TIMER_CALIBRATED: core::sync::atomic::AtomicBool =

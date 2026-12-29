@@ -33,6 +33,7 @@ const INIT_IPI_DELAY_MS: u64 = 10; // 10ms after INIT IPI
 const STARTUP_IPI_DELAY_MS: u64 = 1; // 1ms between the two SIPIs
 const AP_STARTUP_TIMEOUT_MS: u64 = 100; // timeout waiting for each AP
 
+#[link_section = ".data.settled"]
 static SMP_BOOT_DONE: AtomicBool = AtomicBool::new(false);
 
 /// Returns the number of logical CPUs online

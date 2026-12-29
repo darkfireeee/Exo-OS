@@ -20,6 +20,7 @@ const ICW4_8086: u8 = 0x01;
 const MASTER_OFFSET: u8 = crate::arch::x86_64::idt::IRQ_BASE;
 const SLAVE_OFFSET: u8 = crate::arch::x86_64::idt::IRQ_BASE + 8;
 
+#[link_section = ".data.settled"]
 static PIC_MASKED: AtomicBool = AtomicBool::new(false);
 
 #[inline(always)]

@@ -276,8 +276,11 @@ unsafe impl Sync for FutexHashTable {}
 
 pub static FUTEX_TABLE: FutexHashTable = unsafe { core::mem::zeroed() };
 
+#[link_section = ".data.settled"]
 static FUTEX_SEED_K0: AtomicU64 = AtomicU64::new(0);
+#[link_section = ".data.settled"]
 static FUTEX_SEED_K1: AtomicU64 = AtomicU64::new(0);
+#[link_section = ".data.settled"]
 static FUTEX_SEED_SET: AtomicU8 = AtomicU8::new(0);
 
 /// Initializes SipHash seed from `security::crypto::rng` (boot step 18).

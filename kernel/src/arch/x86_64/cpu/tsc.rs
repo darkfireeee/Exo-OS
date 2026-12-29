@@ -16,18 +16,22 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 // ── TSC globals ───────────────────────────────────────────────────────────────
 
 /// TSC frequency in Hz (determined during calibration)
+#[link_section = ".data.settled"]
 static TSC_HZ: AtomicU64 = AtomicU64::new(0);
 
 /// TSC frequency in kHz (rounded)
+#[link_section = ".data.settled"]
 static TSC_KHZ: AtomicU64 = AtomicU64::new(0);
 
 /// Invariant TSC available (invariant_tsc = constant rate across C-states)
+#[link_section = ".data.settled"]
 static TSC_INVARIANT: AtomicBool = AtomicBool::new(false);
 
 /// TSC value at boot (absolute reference point)
 static TSC_BOOT_VALUE: AtomicU64 = AtomicU64::new(0);
 
 /// Calibration completed
+#[link_section = ".data.settled"]
 static TSC_CALIBRATED: AtomicBool = AtomicBool::new(false);
 
 // ── TSC Reading ───────────────────────────────────────────────────────────────

@@ -49,6 +49,21 @@ pub fn watch_what_is_settled() {
     }
 }
 
+/// To be called after a change of something that is settled: it is right as it is now. The other processors are stopped, or this one
+/// is the only one.
+pub fn settled_has_changed() {
+    let section = &SECTIONS[SETTLED];
+    let [live, first, second] = section.three.each_ref().map(|place| place.load(Ordering::Acquire));
+    for at in 0..section.words.load(Ordering::Acquire) {
+        // SAFETY: three places of as many words, that stay for good (`watch`). Only their processor uses them now.
+        unsafe {
+            let word = live.add(at).read_volatile();
+            first.add(at).write_volatile(word);
+            second.add(at).write_volatile(word);
+        }
+    }
+}
+
 /// Starts to watch a section: `.text` is number 0 and `.rodata` number 1. `copy` is one of it, that stays where it is for good.
 /// Without memory for the other copy, it is not watched.
 ///
