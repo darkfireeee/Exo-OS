@@ -22,9 +22,13 @@ pub const MAX_VMAS_PER_PROCESS: usize = 65536;
 ///
 /// Nodes are pointers to VmaDescriptors allocated on the kernel heap.
 /// An inserted VMA belongs to the tree until `remove()` or `Drop`.
+///
+/// They are also in a list, that a single write changes: a fault of the kernel in the middle of a rotation loses a part of the tree,
+/// and never of the list, from which [`VmaTree::mend`] makes the tree again.
 pub struct VmaTree {
     root: *mut VmaDescriptor,
     count: usize,
+    all: *mut VmaDescriptor,
 }
 
 // SAFETY: VmaTree is protected by the parent address space lock.
@@ -42,6 +46,7 @@ impl VmaTree {
         VmaTree {
             root: core::ptr::null_mut(),
             count: 0,
+            all: core::ptr::null_mut(),
         }
     }
 
@@ -72,19 +77,70 @@ impl VmaTree {
     /// `vma` must point to a valid VmaDescriptor not already
     /// inserted into another tree.
     pub unsafe fn insert(&mut self, vma: *mut VmaDescriptor) -> bool {
-        if self.count >= MAX_VMAS_PER_PROCESS {
+        if self.count >= MAX_VMAS_PER_PROCESS || self.find_first_overlapping((*vma).start, (*vma).end).is_some() {
             return false;
         }
-        if self.root.is_null() {
-            self.root = vma;
-            self.count = 1;
-            return true;
+        self.insert_over(vma);
+        true
+    }
+
+    /// The same for the end of an area that is there: the caller cuts that one where this one starts, just after. If a fault of the
+    /// kernel comes in between, [`Self::mend`] does it.
+    ///
+    /// # Safety
+    /// As for [`Self::insert`]. There is room for one more ([`Self::len`]).
+    pub unsafe fn insert_over(&mut self, vma: *mut VmaDescriptor) {
+        ((*vma).next_of_all, (*vma).previous_of_all) = (self.all, core::ptr::null_mut());
+        in_this_order();
+        self.all = vma;
+        in_this_order();
+        if let Some(next) = (*vma).next_of_all.as_mut() {
+            next.previous_of_all = vma;
         }
-        if Self::insert_node(&mut self.root, vma) {
+        Self::insert_node(&mut self.root, vma);
+        self.count += 1;
+    }
+
+    /// Takes it out of the list. From then on, it is not in the tree whatever happens.
+    ///
+    /// # Safety
+    /// It is in the list.
+    unsafe fn leave_the_list(&mut self, vma: *mut VmaDescriptor) {
+        let (next, previous) = ((*vma).next_of_all, (*vma).previous_of_all);
+        match previous.as_mut() {
+            Some(previous) => previous.next_of_all = next,
+            None => self.all = next,
+        }
+        in_this_order();
+        if let Some(next) = next.as_mut() {
+            next.previous_of_all = previous;
+        }
+    }
+
+    /// Makes the tree again after a fault of the kernel in the middle of a change. An area that was about to be cut where another one
+    /// starts is cut there.
+    pub fn mend(&mut self) {
+        let (mut area, mut previous) = (self.all, core::ptr::null_mut());
+        (self.root, self.count) = (core::ptr::null_mut(), 0);
+        // More than that would be a list that leads back to itself.
+        while !area.is_null() && self.count <= MAX_VMAS_PER_PROCESS {
+            // SAFETY: those of the list are valid, and nobody else has them.
+            unsafe {
+                (*area).previous_of_all = previous;
+                Self::insert_node(&mut self.root, area);
+                (previous, area) = (area, (*area).next_of_all);
+            }
             self.count += 1;
-            true
-        } else {
-            false
+        }
+        let mut last: Option<&mut VmaDescriptor> = None;
+        // SAFETY: as above: each of them once, in the order of their addresses.
+        unsafe {
+            Self::for_each_mut_node(self.root, &mut |area| {
+                if let Some(last) = last.take().filter(|last| last.end > area.start) {
+                    last.end = area.start;
+                }
+                last = Some(&mut *core::ptr::from_mut(area));
+            });
         }
     }
 
@@ -93,11 +149,11 @@ impl VmaTree {
     /// Returns a pointer to the removed descriptor, or `None`.
     pub fn remove(&mut self, start: VirtAddr) -> Option<*mut VmaDescriptor> {
         // SAFETY: Exclusive access.
-        let removed = unsafe { Self::remove_node(&mut self.root, start) };
-        if removed.is_some() {
-            self.count = self.count.saturating_sub(1);
-        }
-        removed
+        let removed = unsafe { Self::remove_node(&mut self.root, start) }?;
+        self.count = self.count.saturating_sub(1);
+        // SAFETY: it was in the tree until now.
+        unsafe { self.leave_the_list(removed) };
+        Some(removed)
     }
 
     /// Finds the leftmost VMA overlapping `[start, end)` in O(log n).
@@ -160,7 +216,7 @@ impl VmaTree {
     fn clear_owned(&mut self) {
         // SAFETY: `self` owns all nodes still attached to `root`.
         unsafe { drop_subtree(self.root) };
-        self.root = core::ptr::null_mut();
+        (self.root, self.all) = (core::ptr::null_mut(), core::ptr::null_mut());
         self.count = 0;
     }
 
@@ -200,33 +256,19 @@ impl VmaTree {
         None
     }
 
-    unsafe fn insert_node(root: &mut *mut VmaDescriptor, vma: *mut VmaDescriptor) -> bool {
+    unsafe fn insert_node(root: &mut *mut VmaDescriptor, vma: *mut VmaDescriptor) {
         let node = *root;
         if node.is_null() {
             *root = vma;
             (*vma).rb_left = core::ptr::null_mut();
             (*vma).rb_right = core::ptr::null_mut();
             (*vma).rb_height = 1;
-            return true;
+            return;
         }
         let n = &mut *node;
-        let vma_ref = &*vma;
-        // Overlap: reject
-        if vma_ref.start.as_u64() < n.end.as_u64() && vma_ref.end.as_u64() > n.start.as_u64() {
-            return false;
-        }
-        if vma_ref.start.as_u64() < n.start.as_u64() {
-            if !Self::insert_node(&mut n.rb_left, vma) {
-                return false;
-            }
-        } else {
-            if !Self::insert_node(&mut n.rb_right, vma) {
-                return false;
-            }
-        }
+        Self::insert_node(if (*vma).start < n.start { &mut n.rb_left } else { &mut n.rb_right }, vma);
         n.rb_height = 1 + Self::height(n.rb_left).max(Self::height(n.rb_right));
         Self::rebalance(root);
-        true
     }
 
     unsafe fn remove_node(
@@ -401,6 +443,12 @@ impl VmaTree {
     }
 }
 
+/// What a fault of the kernel finds: the writes before are done, and those after are not.
+#[inline(always)]
+fn in_this_order() {
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
 impl Drop for VmaTree {
     fn drop(&mut self) {
         self.clear_owned();
@@ -492,5 +540,98 @@ impl<'a> Iterator for VmaTreeIter<'a> {
             cur = unsafe { (*cur).rb_left };
         }
         Some(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::descriptor::VmaBacking;
+    use super::*;
+    use crate::memory::core::PageFlags;
+    use std::vec::Vec;
+
+    fn area(start: u64, end: u64) -> *mut VmaDescriptor {
+        let mut area = VmaDescriptor::new(VirtAddr::new(start), VirtAddr::new(end), VmaFlags::READ, PageFlags::USER, VmaBacking::Anonymous);
+        area.file_offset = start * 3;
+        Box::into_raw(Box::new(area))
+    }
+
+    fn all(tree: &VmaTree) -> Vec<(u64, u64)> {
+        tree.iter().map(|area| (area.start.as_u64(), area.end.as_u64())).collect()
+    }
+
+    fn is_balanced(tree: &VmaTree) -> bool {
+        // SAFETY: the areas of the tree.
+        tree.iter().all(|area| unsafe {
+            let (left, right) = (VmaTree::height(area.rb_left), VmaTree::height(area.rb_right));
+            left.abs_diff(right) <= 1 && area.rb_height == 1 + left.max(right)
+        })
+    }
+
+    /// Areas come and go. Each time, all the pointers of the tree say anything: it is made again from the list.
+    #[test]
+    fn a_tree_that_was_cut_is_made_again() {
+        const P: u64 = 4096;
+        let (mut tree, mut model) = (VmaTree::new(), std::collections::BTreeMap::new());
+        let mut random = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            random = random.wrapping_mul(0xD1B5_4A32_D192_ED03).rotate_left(23);
+            random >> 7
+        };
+        for turn in 0..2000 {
+            for _ in 0..next() % 8 {
+                let start = next() % 300 * 4 * P;
+                if next() % 3 == 0 {
+                    let removed = tree.remove(VirtAddr::new(start));
+                    assert_eq!(removed.is_some(), model.remove(&start).is_some());
+                    // SAFETY: out of the tree, that had it.
+                    removed.into_iter().for_each(|area| drop(unsafe { Box::from_raw(area) }));
+                } else {
+                    let new = area(start, start + (1 + next() % 4) * P);
+                    // SAFETY: a new area.
+                    let is_in = unsafe { tree.insert(new) };
+                    assert_eq!(is_in, !model.contains_key(&start));
+                    // SAFETY: the tree has not taken it, or it stays there.
+                    unsafe { if is_in { model.insert(start, (*new).end.as_u64()) } else { drop(Box::from_raw(new)); None } };
+                }
+            }
+            if turn % 3 == 0 {
+                // SAFETY: those of the tree. Nothing follows these pointers before `mend`.
+                let nodes: Vec<_> = tree.iter().map(|area| core::ptr::from_ref(area).cast_mut()).collect();
+                for &node in &nodes {
+                    let any = |at: u64| nodes[at as usize % nodes.len()];
+                    // SAFETY: as above.
+                    unsafe { ((*node).rb_left, (*node).rb_right, (*node).rb_height, (*node).previous_of_all) = (any(next()), any(next()), next() as i32, any(next())) };
+                }
+                tree.root = nodes.first().copied().unwrap_or(core::ptr::null_mut());
+                tree.count = next() as usize;
+                tree.mend();
+            }
+            assert_eq!(all(&tree), model.iter().map(|(&start, &end)| (start, end)).collect::<Vec<_>>());
+            assert!(is_balanced(&tree) && tree.len() == model.len());
+        }
+        assert!(tree.len() > 50, "{}", tree.len());
+    }
+
+    /// The end of an area is there as another one, and the area was not cut yet.
+    #[test]
+    fn an_area_ends_where_the_next_one_starts() {
+        let mut tree = VmaTree::new();
+        // SAFETY: new areas.
+        unsafe {
+            assert!(tree.insert(area(0x1000, 0x9000)) && tree.insert(area(0x9000, 0xA000)));
+            assert!(!tree.insert(Box::leak(Box::from_raw(area(0x8000, 0x9000)))));
+            tree.insert_over(area(0x6000, 0x9000));
+            tree.mend();
+            assert_eq!(all(&tree), [(0x1000, 0x6000), (0x6000, 0x9000), (0x9000, 0xA000)]);
+            // Twice, as for `mprotect` in the middle.
+            tree.insert_over(area(0x5000, 0x6000));
+            tree.insert_over(area(0x3000, 0x5000));
+        }
+        tree.mend();
+        assert_eq!(all(&tree), [(0x1000, 0x3000), (0x3000, 0x5000), (0x5000, 0x6000), (0x6000, 0x9000), (0x9000, 0xA000)]);
+        tree.mend();
+        assert_eq!(tree.len(), 5);
+        assert_eq!(tree.find(VirtAddr::new(0x3000)).map(|area| area.file_offset), Some(0x9000));
     }
 }

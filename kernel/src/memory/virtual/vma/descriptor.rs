@@ -181,6 +181,9 @@ pub struct VmaDescriptor {
     pub(crate) rb_left: *mut VmaDescriptor,
     pub(crate) rb_right: *mut VmaDescriptor,
     pub(crate) rb_height: i32,
+    /// All the areas of the tree, in no order: see [`VmaTree`](super::VmaTree).
+    pub(super) next_of_all: *mut VmaDescriptor,
+    pub(super) previous_of_all: *mut VmaDescriptor,
 
     pub _pad: [u8; 4],
 }
@@ -211,6 +214,8 @@ impl VmaDescriptor {
             rb_left: core::ptr::null_mut(),
             rb_right: core::ptr::null_mut(),
             rb_height: 1,
+            next_of_all: core::ptr::null_mut(),
+            previous_of_all: core::ptr::null_mut(),
             _pad: [0; 4],
         }
     }

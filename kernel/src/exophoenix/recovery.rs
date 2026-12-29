@@ -346,18 +346,12 @@ pub unsafe fn give_up(mut fault: Fault, landing: Option<&'static mut Landing>) -
                 let becomes = own.as_ref().is_some_and(|(_, pcb)| next_program::is_under_way(pcb));
                 Call { number, is_over, has_waited: undone.is_some(), is_undone, far, becomes }
             });
-            let is_lost = own.as_ref().is_some_and(|(_, pcb)| {
-                let memory = pcb.address_space_ptr() as *const UserAddressSpace;
-                // SAFETY: that of the current process, that is alive.
-                unsafe { memory.as_ref() }.is_some_and(|memory| {
-                    let is_lost = memory.is_half_changed();
-                    if !is_lost {
-                        end_of_munmap(memory);
-                    }
-                    is_lost
-                })
-            });
-            Some(match if is_lost { Next::End } else { choose(stopped, in_a_row) } {
+            // SAFETY: the memory of the current process, that is alive.
+            if let Some(memory) = own.as_ref().and_then(|(_, pcb)| unsafe { pcb.address_space_ptr().cast::<UserAddressSpace>().as_ref() }) {
+                memory.mend();
+                end_of_munmap(memory);
+            }
+            Some(match choose(stopped, in_a_row) {
                 // Its registers were being stored, or it has none yet: nothing says how it could go on.
                 _ if !is_whole => if own.as_ref().is_some_and(|(_, pcb)| pcb.pid == Pid::INIT) { return None } else { Next::End },
                 // Without it, there is no system.

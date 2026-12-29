@@ -377,10 +377,15 @@ impl UserAddressSpace {
         Changing(self)
     }
 
-    /// Asked after a fault of the kernel, by a processor that is alone in it: whether nobody can tell any more what this memory
-    /// has. The program must not go on: it could find something else than what it has written.
-    pub fn is_half_changed(&self) -> bool {
-        self.changes.load(Ordering::Relaxed) != 0
+    /// After a fault of the kernel, by a processor that is alone in it: the areas are what they were before the change that was cut, or
+    /// after a part of it. The call that was making it is made again.
+    pub fn mend(&self) {
+        if self.changes.swap(0, Ordering::Relaxed) == 0 {
+            return;
+        }
+        let mut inner = self.inner.lock();
+        inner.vma_tree.mend();
+        self.mapped.store(inner.vma_tree.iter().map(|vma| vma.size() as u64).sum(), Ordering::Relaxed);
     }
 
     /// Registers a new VMA in the address space.
@@ -432,53 +437,28 @@ impl UserAddressSpace {
         let has_left = v_start.as_u64() < overlap_start.as_u64();
         let has_right = overlap_end.as_u64() < v_end.as_u64();
         let removed = vma.part(overlap_start, overlap_end);
-
-        match (has_left, has_right) {
-            (false, false) => {
-                let ptr = inner.vma_tree.remove(v_start).ok_or(true)?;
-                // SAFETY: `remove` transfers descriptor ownership out of the tree.
-                let _ = unsafe { Box::from_raw(ptr) };
-            }
-            (true, false) => {
-                let vma_mut = inner.vma_tree.find_mut(v_start).ok_or(true)?;
-                vma_mut.end = overlap_start;
-            }
-            (false, true) => {
-                let ptr = inner.vma_tree.remove(v_start).ok_or(true)?;
-                // SAFETY: exclusive tree lock held and `ptr` is uniquely owned here.
-                unsafe {
-                    (*ptr).file_offset = (*ptr).offset_of(overlap_end);
-                    (*ptr).start = overlap_end;
-                    if !inner.vma_tree.insert(ptr) {
-                        let _ = Box::from_raw(ptr);
-                        return Err(true);
-                    }
-                }
-            }
-            (true, true) => {
-                let right = vma.part(overlap_end, v_end);
-                if inner.vma_tree.len() >= MAX_VMAS_PER_PROCESS {
-                    return Err(true);
-                }
-                let right_ptr = Box::into_raw(Box::new(right));
-
-                let Some(vma_mut) = inner.vma_tree.find_mut(v_start) else {
-                    let _ = unsafe { Box::from_raw(right_ptr) };
-                    return Err(true);
-                };
-                vma_mut.end = overlap_start;
-                // SAFETY: `right_ptr` does not overlap the shrunken left VMA or any other VMA.
-                if !unsafe { inner.vma_tree.insert(right_ptr) } {
-                    let _ = unsafe { Box::from_raw(right_ptr) };
-                    return Err(true);
-                }
-            }
+        if has_left && has_right && inner.vma_tree.len() >= MAX_VMAS_PER_PROCESS {
+            return Err(true);
         }
-
-        self.mapped.fetch_sub(removed.size() as u64, Ordering::Relaxed);
+        let right = if has_right { Some(Box::try_new(vma.part(overlap_end, v_end)).map_err(|_| true)?) } else { None };
+        // Said before anything changes. A fault of the kernel may come anywhere from here on: what is right of the hole is there
+        // before the rest goes.
         self.leaving.start.store(overlap_start.as_u64(), Ordering::Relaxed);
         self.leaving.are_own.store(matches!(removed.backing, VmaBacking::Anonymous | VmaBacking::File), Ordering::Relaxed);
         self.leaving.end.store(overlap_end.as_u64(), Ordering::Release);
+        if let Some(right) = right {
+            // SAFETY: a new area, that starts inside of the one that is cut, or goes, just below.
+            unsafe { inner.vma_tree.insert_over(Box::into_raw(right)) };
+        }
+        if has_left {
+            inner.vma_tree.find_mut(v_start).ok_or(true)?.end = overlap_start;
+        } else {
+            let former = inner.vma_tree.remove(v_start).ok_or(true)?;
+            // SAFETY: `remove` transfers descriptor ownership out of the tree.
+            drop(unsafe { Box::from_raw(former) });
+        }
+
+        self.mapped.fetch_sub(removed.size() as u64, Ordering::Relaxed);
         Ok(Some(removed))
     }
 
@@ -498,13 +478,9 @@ impl UserAddressSpace {
     ///
     /// The pages that only this process still shares go as well: `pause` is called between two pieces of them.
     pub fn forget_areas(&self, pause: &dyn Fn()) {
+        self.mend();
         let mut areas = core::mem::take(&mut self.inner.lock().vma_tree);
         self.mapped.store(0, Ordering::Relaxed);
-        if self.is_half_changed() {
-            // What they lead to may be anything. The pages are found by their tables.
-            core::mem::forget(areas);
-            return;
-        }
         areas.for_each_mut(|area| {
             if let Some(pages) = area.pages.take() {
                 SharedPages::leave(pages, pause);
@@ -597,56 +573,26 @@ impl UserAddressSpace {
             return Err(ProtectError::TooManyVmas);
         }
 
-        let mut middle_desc = vma_ref.part(sub_start, sub_end);
-        let after_ptr = if has_after {
-            Some(Box::into_raw(Box::new(vma_ref.part(sub_end, v_end))))
+        let new = |part| Box::try_new(part).map_err(|_| ProtectError::TooManyVmas);
+        let after = if has_after { Some(new(vma_ref.part(sub_end, v_end))?) } else { None };
+        let middle = if has_before {
+            let mut middle = new(vma_ref.part(sub_start, sub_end))?;
+            (middle.flags, middle.page_flags) = (effective_vma_flags, effective_page_flags);
+            Some(middle)
         } else {
             None
         };
-
-        if has_before {
-            middle_desc.flags = effective_vma_flags;
-            middle_desc.page_flags = effective_page_flags;
-            let middle_ptr = Box::into_raw(Box::new(middle_desc));
-
-            let Some(vma_mut) = inner.vma_tree.find_mut(cursor) else {
-                unsafe {
-                    drop(Box::from_raw(middle_ptr));
-                    if let Some(ap) = after_ptr {
-                        drop(Box::from_raw(ap));
-                    }
-                }
-                return Err(ProtectError::NotMapped);
-            };
-            vma_mut.end = sub_start;
-            // SAFETY: `middle_ptr` lies strictly after `sub_start` and before `after_ptr`.
-            if !unsafe { inner.vma_tree.insert(middle_ptr) } {
-                unsafe {
-                    drop(Box::from_raw(middle_ptr));
-                    if let Some(ap) = after_ptr {
-                        drop(Box::from_raw(ap));
-                    }
-                }
-                return Err(ProtectError::TooManyVmas);
-            }
-        } else {
-            let Some(vma_mut) = inner.vma_tree.find_mut(cursor) else {
-                if let Some(ap) = after_ptr {
-                    unsafe { drop(Box::from_raw(ap)) };
-                }
-                return Err(ProtectError::NotMapped);
-            };
-            vma_mut.end = sub_end;
-            vma_mut.flags = effective_vma_flags;
-            vma_mut.page_flags = effective_page_flags;
+        // From the end to the start: a fault of the kernel may come between any two of these, and each part is there before the one
+        // before it is cut.
+        for (part, start) in [(after, sub_end), (middle, sub_start)] {
+            let Some(part) = part else { continue };
+            // SAFETY: a new area, that starts inside of the one that is cut just below.
+            unsafe { inner.vma_tree.insert_over(Box::into_raw(part)) };
+            inner.vma_tree.find_mut(v_start).ok_or(ProtectError::NotMapped)?.end = start;
         }
-
-        if let Some(ap) = after_ptr {
-            // SAFETY: `ap` lies strictly in `[sub_end, v_end)` after `middle`.
-            if !unsafe { inner.vma_tree.insert(ap) } {
-                unsafe { drop(Box::from_raw(ap)) };
-                return Err(ProtectError::TooManyVmas);
-            }
+        if !has_before {
+            let area = inner.vma_tree.find_mut(v_start).ok_or(ProtectError::NotMapped)?;
+            (area.flags, area.page_flags) = (effective_vma_flags, effective_page_flags);
         }
 
         Ok(Some((sub_start, sub_end, effective_page_flags, is_shared)))

@@ -195,9 +195,7 @@ unsafe fn describe(pcb: &ProcessControlBlock) -> Result<Described, Reason> {
     let is_alive = matches!(pcb.state(), ProcessState::Running | ProcessState::Stopped) && !pcb.is_exiting();
     // SAFETY: the memory of a process that is alive.
     let memory = unsafe { pcb.address_space_ptr().cast::<UserAddressSpace>().as_ref() }.filter(|_| is_alive).ok_or(None)?;
-    if memory.is_half_changed() {
-        return Err(Some("sa mémoire était en train de changer"));
-    }
+    memory.mend();
     if let Some((start, end, _)) = memory.is_leaving() {
         // SAFETY: caller's contract. `munmap` was taking them away: they are those of nobody for the next kernel.
         unsafe { memory.forget_pages(start, end) };
