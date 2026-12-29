@@ -106,6 +106,14 @@ pub fn gives(result: u64) {
     }
 }
 
+/// The same for a call that has told nothing so far, and that has nothing left to do.
+#[inline]
+pub fn ends_with(result: u64) {
+    if let Some(place) = place().filter(|place| **place == UNKNOWN) {
+        *place = result + 1;
+    }
+}
+
 /// `count` more bytes have changed side.
 #[inline]
 pub fn moved(count: usize) {

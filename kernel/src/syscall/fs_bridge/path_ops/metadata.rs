@@ -257,6 +257,8 @@ pub fn fs_mknod(path: &[u8], mode: u32, dev: u64, pid: u32) -> Result<i64, FsBri
         mode,
         pid,
     )? as u32;
+    // That is not the result of this call.
+    crate::syscall::progress::untold();
     if kind == S_IFIFO {
         if let Ok(resolved) = resolve_fd(pid, fd) {
             if let Ok(entry) = OBJECT_TABLE.get(resolved.handle) {

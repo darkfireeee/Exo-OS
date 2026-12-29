@@ -307,6 +307,8 @@ pub fn fs_open(path: &[u8], flags: u32, mode: u32, pid: u32) -> Result<i64, FsBr
             .map_err(exofs_to_bridge_error)?;
     }
     if let Some(logical_fd) = install_process_fd(pid, fd as u64, fd_table_flags(flags, fd_flags)) {
+        // Before the file is no longer known as that of this call.
+        crate::syscall::progress::ends_with(logical_fd as u64);
         Ok(logical_fd as i64)
     } else {
         Ok(fd as i64)
