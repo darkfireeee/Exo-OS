@@ -20,11 +20,22 @@ mod tests;
 pub use freeze::{FREEZE_TIMEOUT_MS, count_acked_peer_cores};
 #[cfg(feature = "phoenix-fault-injection")]
 pub(crate) use keys::{WakeError, find_crypto_server_runtime_pid, renew_keys};
-pub use switch::{force_phoenix_switch_cycle, force_phoenix_switch_cycle_with_mode};
+pub use switch::{end_what_was_cut, force_phoenix_switch_cycle, force_phoenix_switch_cycle_with_mode};
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 
 use keys::PhoenixWakeRequest;
+
+/// Between two looks at a mailbox, for a wait that has an end: the servers that answer may need long on a slow machine, and the
+/// interrupts are off meanwhile. This is not a processor that is stuck.
+///
+/// # Safety
+/// Called where another thread may run, without any lock.
+pub(super) unsafe fn wait_a_moment() {
+    super::stall_watch::still_working();
+    // SAFETY: caller's contract.
+    unsafe { crate::scheduler::core::switch::cooperative_reschedule() };
+}
 
 static IOMMU_DRAIN_CONFIRMED: AtomicBool = AtomicBool::new(false);
 static FORGE_FAILURE_COUNT: AtomicU32 = AtomicU32::new(0);

@@ -25,9 +25,9 @@ pub(crate) fn consume_ap_stall_for_slot(slot: usize) -> bool {
     false
 }
 
-/// Consumes whether a controlled `F2` AP stall occurred during the last freeze timeout.
-pub(crate) fn take_controlled_ap_stall_occurred() -> bool {
-    AP_STALL_OCCURRED.swap(false, Ordering::AcqRel)
+/// Whether a processor is playing dead: it does not answer to an NMI either.
+pub(crate) fn is_a_processor_stalled() -> bool {
+    AP_STALL_OCCURRED.load(Ordering::Acquire)
 }
 
 /// `F2` (P6.1 / `CORR-33`):
@@ -61,14 +61,15 @@ pub extern "C" fn phoenix_inject_ap_stall_freeze(target_slot: u64) -> i64 {
     AP_STALL_OCCURRED.store(false, Ordering::Release);
     AP_STALL_TARGET_SLOT.store(slot, Ordering::Release);
 
-    let Ok(rec) = handoff::force_phoenix_switch_cycle_with_mode(
+    let switched = handoff::force_phoenix_switch_cycle_with_mode(
         PHOENIX_REASON_FORCE_SYSCALL,
         PHOENIX_MODE_SOFT_FORCE,
-    ) else {
-        AP_STALL_TARGET_SLOT.store(AP_STALL_NONE, Ordering::Release);
+    );
+    AP_STALL_TARGET_SLOT.store(AP_STALL_NONE, Ordering::Release);
+    AP_STALL_OCCURRED.store(false, Ordering::Release);
+    let Ok(rec) = switched else {
         return EIO;
     };
-    AP_STALL_TARGET_SLOT.store(AP_STALL_NONE, Ordering::Release);
 
     if !rec.is_degraded() {
         return EIO;

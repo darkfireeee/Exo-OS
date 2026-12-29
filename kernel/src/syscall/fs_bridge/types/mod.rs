@@ -12,11 +12,12 @@ mod steps;
 mod unlinked;
 
 pub use errors::{
+    START_AGAIN_ALONE, only_alone,
     FsBridgeError, bridge_result, errno_to_fs_error, exofs_to_bridge_error, ipc_to_fs_error,
 };
 pub use exec_policy::{
     BLOB_EXEC_NOEXEC_MOUNT, BLOB_EXEC_POLICY, BLOB_EXEC_TRUSTED_SYSTEM, BLOB_EXEC_WRITTEN_RUNTIME,
-    BlobExecPolicyRecord, blob_exec_policy_flags, is_noexec_mount_path, is_trusted_system_exec_path,
+    blob_exec_policy_flags, is_noexec_mount_path, is_trusted_system_exec_path,
     note_written_file, remove_blob_exec_policy, update_blob_exec_policy,
 };
 pub use linux::{
@@ -52,7 +53,7 @@ pub use stat::{
     linux_statx_from_stat, stat_mode_for_blob, statfs_snapshot, stream_stat,
 };
 pub use steps::{
-    NEXT_PSEUDO_ID, POSIX_UMASK, TTY_ENDPOINT_CACHE, TTY_STDIN, close_exec_handles_for_pid,
+    NEXT_PSEUDO_ID, POSIX_UMASK, TTY_ENDPOINT_CACHE, TTY_STDIN,
     dup_handle_for_fork, fs_link_with_follow, read_signed_offset,
     read_user_bytes, vec_with_zeroes, vectored_io,
 };

@@ -158,7 +158,7 @@ pub fn net_accept(fd: i32, addr_ptr: u64, addr_len_ptr: u64) -> Result<i64, i64>
         let _ = dispatch_for(sock.owner_pid, NET_OP_CLOSE, child_handle, 0, 0, 0, 0);
         return Err(ENOMEM);
     }
-    let obj_fd = match OBJECT_TABLE.open(blob_id, open_flags::O_RDWR, 0, 0, pid as u64) {
+    let obj_fd = match OBJECT_TABLE.open(blob_id, open_flags::O_RDWR, 0, pid as u64) {
         Ok(f) => f,
         Err(_) => {
             let _ = dispatch_for(sock.owner_pid, NET_OP_CLOSE, child_handle, 0, 0, 0, 0);

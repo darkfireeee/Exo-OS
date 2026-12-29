@@ -15,6 +15,11 @@ pub struct SocketStorage<'a> {
 
 impl<'a> SocketStorage<'a> {
     pub const EMPTY: Self = Self { inner: None };
+
+    /// Exo-OS: whether a socket is there.
+    pub const fn is_used(&self) -> bool {
+        self.inner.is_some()
+    }
 }
 
 /// An item of a socket set.

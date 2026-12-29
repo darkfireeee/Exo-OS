@@ -11,12 +11,16 @@ pub mod fault_inject;
 pub mod forge;
 pub mod golden_mirror;
 pub mod handoff;
+pub mod heritage;
 pub mod interrupts;
+pub mod recovery;
 pub mod resurrection;
+pub mod spare;
 pub mod ssr;
 pub mod stage0;
 pub mod stall_watch;
 pub mod task_kill;
+pub mod vote;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]

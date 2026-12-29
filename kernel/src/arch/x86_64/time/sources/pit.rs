@@ -46,6 +46,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 // ── PIT ports ─────────────────────────────────────────────────────────────────
 
+const PIT_CHANNEL0: u16 = 0x40; // Channel 0 (IRQ0, that this kernel does not use)
 const PIT_CHANNEL2: u16 = 0x42; // Channel 2 (speaker / calibration)
 const PIT_CONTROL: u16 = 0x43; // Control register (OCW)
 const PIT_GATE: u16 = 0x61; // Speaker/gate port for channel 2
@@ -60,6 +61,8 @@ const PIT_GATE61_OUT2: u8 = 1 << 5; // 1 = Channel 2 output is HIGH (end of one-
 
 /// Channel 2, LSB+MSB, Mode 0 (one-shot), Binary.
 const PIT_OCW_CH2_MODE0: u8 = 0xB0;
+/// The same for channel 0.
+const PIT_OCW_CH0_MODE0: u8 = 0x30;
 
 // ── Calibration constants ─────────────────────────────────────────────────────
 
@@ -93,6 +96,19 @@ impl ClockSource for PitSource {
 }
 
 // ── PIT configuration ─────────────────────────────────────────────────────────
+
+/// The firmware leaves channel 0 with an interrupt 18 times a second, for ever. From now on it sends one more at most.
+pub fn stop_ticking() {
+    // SAFETY: the ports of channel 0, that nothing else uses.
+    unsafe {
+        outb_raw(PIT_CONTROL, PIT_OCW_CH0_MODE0);
+        io_delay();
+        for _ in 0..2 {
+            outb_raw(PIT_CHANNEL0, 0);
+            io_delay();
+        }
+    }
+}
 
 /// Configures channel 2 in mode 0 (one-shot) with the given count.
 /// Channel 2 is used for TSC calibration (no IRQ — polled reading).

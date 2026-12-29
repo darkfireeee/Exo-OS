@@ -6,17 +6,14 @@
 
 extern crate alloc;
 
-use crate::fs::exofs::core::{DiskOffset, ExofsError, ExofsResult};
+use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use crate::fs::exofs::recovery::boot_recovery::BlockDevice;
 use crate::memory::core::{Frame, PageFlags, PhysAddr, VirtAddr, PAGE_SIZE};
 use crate::memory::physical::allocator::{alloc_pages, free_pages};
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, Ordering};
-use exo_virtio_blk::hal::{install_hal_ops, ExoHalOps};
 use exo_virtio_blk::ExoVirtioBlkDevice;
-use spin::Mutex;
+use spin::{Mutex, MutexGuard};
 
 pub const DEFAULT_VIRTIO_BLK_CAPACITY_BYTES: usize = 512 * 1024 * 1024;
 
@@ -32,18 +29,36 @@ impl VirtioBlockAdapter {
             device: Mutex::new(device),
         })
     }
+
+    /// The device, ready for a request.
+    fn lock(&self) -> ExofsResult<MutexGuard<'_, ExoVirtioBlkDevice>> {
+        let mut device = self.device.lock();
+        if self.device.was_cut() {
+            device.start_again().map_err(|_| ExofsError::IoError)?;
+            self.device.is_sound_again();
+        }
+        Ok(device)
+    }
 }
 
 impl BlockDevice for VirtioBlockAdapter {
     fn read_block(&self, lba: u64, buf: &mut [u8]) -> ExofsResult<()> {
-        let mut dev = self.device.lock();
-        dev.read_block(lba, buf)
+        let mut dev = self.lock()?;
+        dev.read_blocks(lba, buf)
             .map_err(|_| crate::fs::exofs::core::error::ExofsError::IoError)
     }
 
+    fn read_blocks(&self, lba: u64, out: &mut [u8]) -> ExofsResult<()> {
+        self.read_block(lba, out)
+    }
+
+    fn write_blocks(&self, lba: u64, bytes: &[u8]) -> ExofsResult<()> {
+        self.write_block(lba, bytes)
+    }
+
     fn write_block(&self, lba: u64, buf: &[u8]) -> ExofsResult<()> {
-        let mut dev = self.device.lock();
-        dev.write_block(lba, buf)
+        let mut dev = self.lock()?;
+        dev.write_blocks(lba, buf)
             .map_err(|_| crate::fs::exofs::core::error::ExofsError::IoError)
     }
 
@@ -56,8 +71,7 @@ impl BlockDevice for VirtioBlockAdapter {
     }
 
     fn flush(&self) -> ExofsResult<()> {
-        self.device
-            .lock()
+        self.lock()?
             .flush()
             .map_err(|_| crate::fs::exofs::core::error::ExofsError::IoError)
     }
@@ -71,7 +85,6 @@ pub fn register_global_disk(device: Arc<dyn BlockDevice>) -> bool {
         return false;
     }
     *disk = Some(device);
-    crate::fs::exofs::epoch::epoch_barriers::register_nvme_flush_fn(flush_global_disk);
     true
 }
 
@@ -85,8 +98,6 @@ pub fn current_global_disk() -> Option<Arc<dyn BlockDevice>> {
 pub fn replace_global_disk(device: Arc<dyn BlockDevice>) {
     *GLOBAL_DISK.lock() = Some(device);
 }
-
-static VIRTIO_HAL_INSTALLED: AtomicBool = AtomicBool::new(false);
 
 fn pages_to_order(pages: usize) -> Option<usize> {
     if pages == 0 {
@@ -214,17 +225,32 @@ pub(crate) unsafe fn kernel_mmio_phys_to_virt(paddr: usize, size: usize) -> Opti
     NonNull::new(virt as *mut u8)
 }
 
-fn install_kernel_hal_once() {
-    if VIRTIO_HAL_INSTALLED
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok()
-    {
-        install_hal_ops(ExoHalOps {
-            dma_alloc: kernel_dma_alloc,
-            dma_dealloc: kernel_dma_dealloc,
-            mmio_phys_to_virt: kernel_mmio_phys_to_virt,
-        });
-    }
+/// What the driver gets from the kernel (`exo_virtio_blk::hal`).
+#[no_mangle]
+extern "Rust" fn exo_virtio_dma_alloc(pages: usize) -> Option<(usize, NonNull<u8>)> {
+    kernel_dma_alloc(pages)
+}
+
+/// # Safety
+/// What `exo_virtio_dma_alloc` has given, and that no device uses any more.
+#[no_mangle]
+unsafe extern "Rust" fn exo_virtio_dma_dealloc(paddr: usize, vaddr: NonNull<u8>, pages: usize) -> bool {
+    // SAFETY: caller's contract.
+    unsafe { kernel_dma_dealloc(paddr, vaddr, pages) }
+}
+
+/// # Safety
+/// The registers of a device that the caller owns.
+#[no_mangle]
+unsafe extern "Rust" fn exo_virtio_mmio(paddr: usize, size: usize) -> Option<NonNull<u8>> {
+    // SAFETY: caller's contract.
+    unsafe { kernel_mmio_phys_to_virt(paddr, size) }
+}
+
+#[no_mangle]
+extern "Rust" fn exo_virtio_phys_of(vaddr: usize) -> Option<usize> {
+    use crate::memory::core::layout::{PHYS_MAP_BASE, PHYS_MAP_END};
+    (PHYS_MAP_BASE.as_u64()..PHYS_MAP_END.as_u64()).contains(&(vaddr as u64)).then(|| vaddr - PHYS_MAP_BASE.as_u64() as usize)
 }
 
 #[inline(always)]
@@ -239,7 +265,6 @@ pub fn open_legacy_pci() -> Option<Arc<dyn BlockDevice>> {
         vdbg(b'X');
         return None;
     };
-    install_kernel_hal_once();
     let adapter = VirtioBlockAdapter::new_legacy_pci(io_base).ok()?;
     vdbg(b'1');
     Some(Arc::new(adapter))
@@ -249,86 +274,8 @@ pub fn has_global_disk() -> bool {
     GLOBAL_DISK.lock().is_some()
 }
 
-pub fn with_global_disk<T, F>(f: F) -> ExofsResult<T>
-where
-    F: FnOnce(&dyn BlockDevice) -> ExofsResult<T>,
-{
-    let device = {
-        let disk = GLOBAL_DISK.lock();
-        disk.as_ref().cloned().ok_or(ExofsError::Resource)?
-    };
-    f(device.as_ref())
-}
-
 pub fn flush_global_disk() -> ExofsResult<()> {
-    with_global_disk(|device| device.flush())
-}
-
-pub fn write_at_offset(offset: DiskOffset, data: &[u8]) -> ExofsResult<usize> {
-    if data.is_empty() {
-        return Ok(0);
-    }
-    with_global_disk(|device| {
-        let block_size = device.block_size() as usize;
-        if block_size == 0 {
-            return Err(ExofsError::InvalidSize);
-        }
-        let start_lba = offset.0 / block_size as u64;
-        let block_off = (offset.0 % block_size as u64) as usize;
-        let mut written = 0usize;
-        let mut lba = start_lba;
-        let mut block = Vec::new();
-        block
-            .try_reserve_exact(block_size)
-            .map_err(|_| ExofsError::NoMemory)?;
-        block.resize(block_size, 0);
-
-        while written < data.len() {
-            device.read_block(lba, &mut block)?;
-            let off = if written == 0 { block_off } else { 0 };
-            let chunk = core::cmp::min(block_size.saturating_sub(off), data.len() - written);
-            block[off..off + chunk].copy_from_slice(&data[written..written + chunk]);
-            device.write_block(lba, &block)?;
-            written = written.saturating_add(chunk);
-            lba = lba.saturating_add(1);
-            crate::fs::exofs::syscall::object_store::maybe_yield_io();
-        }
-        Ok(written)
-    })
-}
-
-pub fn read_at_offset(offset: DiskOffset, len: usize) -> ExofsResult<Vec<u8>> {
-    let mut out = Vec::new();
-    if len == 0 {
-        return Ok(out);
-    }
-    with_global_disk(|device| {
-        let block_size = device.block_size() as usize;
-        if block_size == 0 {
-            return Err(ExofsError::InvalidSize);
-        }
-        out.try_reserve(len).map_err(|_| ExofsError::NoMemory)?;
-        let start_lba = offset.0 / block_size as u64;
-        let block_off = (offset.0 % block_size as u64) as usize;
-        let mut read = 0usize;
-        let mut lba = start_lba;
-        let mut block = Vec::new();
-        block
-            .try_reserve_exact(block_size)
-            .map_err(|_| ExofsError::NoMemory)?;
-        block.resize(block_size, 0);
-
-        while read < len {
-            device.read_block(lba, &mut block)?;
-            let off = if read == 0 { block_off } else { 0 };
-            let chunk = core::cmp::min(block_size.saturating_sub(off), len - read);
-            out.extend_from_slice(&block[off..off + chunk]);
-            read = read.saturating_add(chunk);
-            lba = lba.saturating_add(1);
-            crate::fs::exofs::syscall::object_store::maybe_yield_io();
-        }
-        Ok(out)
-    })
+    current_global_disk().ok_or(ExofsError::Resource)?.flush()
 }
 
 /// Returns the size in bytes of the currently registered global disk.
@@ -355,12 +302,15 @@ pub fn unregister_global_disk() {
 pub fn set_global_disk_for_test(device: Arc<dyn BlockDevice>) {
     let mut disk = GLOBAL_DISK.lock();
     *disk = Some(device);
+    crate::fs::exofs::store::forget();
 }
 
 #[cfg(test)]
 pub fn clear_global_disk_for_test() {
     let mut disk = GLOBAL_DISK.lock();
     *disk = None;
+    #[cfg(test)]
+    crate::fs::exofs::store::forget();
 }
 
 #[cfg(test)]

@@ -78,18 +78,20 @@ pub(super) struct RtRunQueue {
 
 impl RtRunQueue {
     pub(super) fn new(capacity: usize) -> Self {
+        let entries = (0..capacity).map(|_| RtEntry { tcb: None, next: RT_QUEUE_NONE, prev: RT_QUEUE_NONE }).collect();
+        let mut queue = Self { heads: [RT_QUEUE_NONE; RT_LEVELS], entries, free_head: 0, bitmap: RtBitmap::default(), count: 0 };
+        queue.empty();
+        queue
+    }
+
+    /// Forgets all threads.
+    pub(super) fn empty(&mut self) {
         // Free list: 0 -> 1 -> 2 -> ... -> capacity-1 -> NONE
-        let mut entries: Vec<RtEntry> = (1..=capacity)
-            .map(|next| RtEntry { tcb: None, next: next as u16, prev: RT_QUEUE_NONE })
-            .collect();
-        entries[capacity - 1].next = RT_QUEUE_NONE;
-        Self {
-            heads: [RT_QUEUE_NONE; RT_LEVELS],
-            entries,
-            free_head: 0,
-            bitmap: RtBitmap::default(),
-            count: 0,
+        let last = self.entries.len() - 1;
+        for (i, entry) in self.entries.iter_mut().enumerate() {
+            *entry = RtEntry { tcb: None, next: if i == last { RT_QUEUE_NONE } else { i as u16 + 1 }, prev: RT_QUEUE_NONE };
         }
+        (self.heads, self.free_head, self.bitmap, self.count) = ([RT_QUEUE_NONE; RT_LEVELS], 0, RtBitmap::default(), 0);
     }
 
     /// Enqueues an RT thread at the end of its priority queue (FIFO within level).

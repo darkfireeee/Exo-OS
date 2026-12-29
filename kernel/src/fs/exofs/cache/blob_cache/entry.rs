@@ -1,30 +1,15 @@
-//! One content in memory, page by page.
+//! One content in memory: the pages that somebody has used, and those that are not on the disk yet.
 
-use alloc::sync::Arc;
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use super::folder::FolderIndex;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
+use crate::fs::exofs::store::{Page, BLOCK};
 use crate::memory::core::constants::{BUDDY_MAX_BYTES, PAGE_SIZE};
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
-
-#[cfg(test)]
-use crate::fs::exofs::test_support::TestUnwrapExt;
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Constants
-// ─────────────────────────────────────────────────────────────────────────────
-
-pub(super) const BLOB_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
-pub(super) const BLOB_ALLOC_PAGE_BYTES: usize = 4096;
-pub(super) const ARC_HEADER_BYTES: usize = core::mem::size_of::<usize>() * 2;
-pub(super) const BLOB_PAGE_SIZE: usize = BLOB_ALLOC_PAGE_BYTES - ARC_HEADER_BYTES;
-
-pub(super) type Page = Arc<[u8; BLOB_PAGE_SIZE]>;
 
 /// Largest buffer the kernel can allocate in one piece: a buddy block, less its header page.
 pub(super) const MAX_CONTIGUOUS_BYTES: usize = BUDDY_MAX_BYTES - PAGE_SIZE;
@@ -47,250 +32,444 @@ pub(crate) fn contiguous_buffer<T>(len: usize) -> ExofsResult<Vec<T>> {
 /// two versions of the same blob can always be ordered (within one boot).
 static NEXT_VERSION: AtomicU64 = AtomicU64::new(1);
 
-/// Takes a content version newer than every version handed out so far.
-pub(crate) fn next_content_version() -> u64 {
+fn next_content_version() -> u64 {
     NEXT_VERSION.fetch_add(1, Ordering::Relaxed)
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// BlobEntry
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Entry in the blob cache.
-pub(super) struct BlobEntry {
-    /// Blob data, split into pages whose total allocation including
-    /// the Arc header fits in 4 KiB.
-    pub(super) pages: Vec<Option<Arc<[u8; BLOB_PAGE_SIZE]>>>,
-    /// Shared contiguous snapshot for full reads via `get()`.
-    pub(super) snapshot: Option<Arc<[u8]>>,
-    /// Logical size of the blob.
-    pub(super) len: usize,
-    /// `true` if entry was modified and not yet written to disk.
-    pub(super) dirty: bool,
-    /// Changes with every modification of the content.
-    pub(super) version: u64,
-    /// Last access ticks.
-    pub(super) last_accessed: u64,
-    /// Number of accesses.
-    access_count: u64,
+pub(super) fn blocks_of(len: usize) -> u64 {
+    len.div_ceil(BLOCK) as u64
 }
 
+/// True if they are all zero.
+pub(super) fn is_zero(bytes: &[u8]) -> bool {
+    // By eight words: most pages that are not end at the first ones, and those that are have to be read whole.
+    let (lines, rest) = bytes.as_chunks::<64>();
+    let any = |line: &[u8; 64]| line.as_chunks::<8>().0.iter().fold(0, |any, word| any | u64::from_ne_bytes(*word));
+    lines.iter().all(|line| any(line) == 0) && rest.iter().all(|&byte| byte == 0)
+}
+
+/// A page that is in memory.
+pub(super) struct Slot {
+    /// `None`: it is all zeros.
+    pub page: Option<Page>,
+    /// The disk does not have it.
+    pub is_dirty: bool,
+    /// Since the last time that somebody looked for pages to give up.
+    was_used: bool,
+}
+
+pub(super) struct BlobEntry {
+    pages: BTreeMap<u64, Slot>,
+    /// How many of them are dirty.
+    dirty_pages: u64,
+    pub len: usize,
+    /// Something has to be saved: pages, or the size.
+    pub dirty: bool,
+    /// Changes with every modification of the content.
+    pub version: u64,
+    /// Pages at the start that the disk has, and that still count: one of them that is not in `pages` has to be read. The
+    /// others are zeros.
+    kept: u64,
+    /// The fewest pages that the content has had since it was frozen.
+    low: u64,
+    /// Where its names are, if this is a folder that somebody has used. It is then whole.
+    pub folder: Option<Box<FolderIndex>>,
+    pub was_used: bool,
+    /// The pages that tasks have read, and are about to use: from the first one to before the second one. They do not leave.
+    held: Vec<(u64, u64)>,
+}
+
+/// What a save writes of a content, and what tells later that it is this one that was saved.
+pub struct Frozen {
+    pub(super) id: crate::fs::exofs::core::BlobId,
+    pub(super) version: u64,
+    pub len: usize,
+    /// Pages of the disk that still count, at the start.
+    pub kept: u64,
+    /// The others, in order. `None` for zeros.
+    pub pages: Vec<(u64, Option<Page>)>,
+}
+
+/// Longest write in place.
+pub(super) const IN_PLACE: usize = 16 << 10;
+
 impl BlobEntry {
-    pub(super) fn new(data: Vec<u8>, now: u64) -> ExofsResult<Self> {
-        let len = data.len();
-        let mut entry = Self {
-            pages: Vec::new(),
-            snapshot: None,
-            len,
-            dirty: false,
-            version: next_content_version(),
-            last_accessed: now,
-            access_count: 1,
-        };
-        if len != 0 {
-            let page_count = len.saturating_add(BLOB_PAGE_SIZE - 1) / BLOB_PAGE_SIZE;
-            entry
-                .pages
-                .try_reserve(page_count)
-                .map_err(|_| ExofsError::NoMemory)?;
-            let mut offset = 0usize;
-            while offset < len {
-                let n = (len - offset).min(BLOB_PAGE_SIZE);
-                entry
-                    .pages
-                    .push(Self::page_from_slice(&data[offset..offset + n])?);
-                offset = offset.wrapping_add(n);
-            }
+    pub fn new(data: &[u8], dirty: bool) -> ExofsResult<Self> {
+        let mut entry = Self::of_the_disk(0);
+        entry.len = data.len();
+        for (index, piece) in data.chunks(BLOCK).enumerate() {
+            let page = if is_zero(piece) { None } else { Some(Page::with(None, 0, piece)?) };
+            entry.set(index as u64, page, dirty);
         }
+        entry.dirty = dirty;
         Ok(entry)
     }
 
-    pub(super) fn is_zero_slice(data: &[u8]) -> bool {
-        let mut i = 0usize;
-        while i < data.len() {
-            if data[i] != 0 {
-                return false;
+    /// A content that the disk has, of which nothing is here yet.
+    pub fn of_the_disk(len: usize) -> Self {
+        let blocks = blocks_of(len);
+        Self {
+            pages: BTreeMap::new(), dirty_pages: 0, len, dirty: false, version: next_content_version(), kept: blocks, low: blocks,
+            folder: None, was_used: true, held: Vec::new(),
+        }
+    }
+
+    /// Pages in memory.
+    pub fn held(&self) -> u64 {
+        self.pages.len() as u64
+    }
+
+    /// Counts its pages again. One that is not on the disk makes the content so.
+    pub fn count_again(&mut self) {
+        self.dirty_pages = self.pages.values().filter(|slot| slot.is_dirty).count() as u64;
+        self.dirty |= self.dirty_pages != 0;
+    }
+
+    /// Pages that cannot leave the memory, unless they are saved.
+    pub fn dirty_pages(&self) -> u64 {
+        self.dirty_pages
+    }
+
+    pub(super) fn set(&mut self, index: u64, page: Option<Page>, is_dirty: bool) {
+        let old = self.pages.insert(index, Slot { page, is_dirty, was_used: true });
+        self.dirty_pages += u64::from(is_dirty);
+        self.dirty_pages -= u64::from(old.is_some_and(|old| old.is_dirty));
+    }
+
+    /// A page of a clean content, read from the disk. Nothing happens if it is here: it may be newer.
+    pub fn give(&mut self, index: u64, page: Option<Page>) {
+        if index < self.kept && !self.pages.contains_key(&index) {
+            self.set(index, page, false);
+        }
+    }
+
+    /// `PagesAbsent` if it has to be read from the disk, `None` for zeros.
+    pub(super) fn page(&mut self, index: u64) -> ExofsResult<Option<&Page>> {
+        match self.pages.get_mut(&index) {
+            Some(slot) => {
+                slot.was_used = true;
+                Ok(slot.page.as_ref())
             }
-            i = i.wrapping_add(1);
+            None if index < self.kept => Err(ExofsError::PagesAbsent),
+            None => Ok(None),
         }
-        true
     }
 
-    /// Fails without stopping the kernel when memory runs out.
-    fn zero_page() -> ExofsResult<Arc<[u8; BLOB_PAGE_SIZE]>> {
-        Arc::try_new([0u8; BLOB_PAGE_SIZE]).map_err(|_| ExofsError::NoMemory)
+    /// Same, without telling that it was used. For who knows that it is here.
+    pub(super) fn page_here(&self, index: u64) -> Option<&Page> {
+        self.pages.get(&index)?.page.as_ref()
     }
 
-    pub(super) fn page_from_slice(data: &[u8]) -> ExofsResult<Option<Arc<[u8; BLOB_PAGE_SIZE]>>> {
-        if Self::is_zero_slice(data) {
-            return Ok(None);
-        }
-        let mut page = Self::zero_page()?;
-        Arc::get_mut(&mut page).ok_or(ExofsError::InternalError)?[..data.len()]
-            .copy_from_slice(data);
-        Ok(Some(page))
+    /// The first pages of `first..end` that have to be read, all in a row. `None`: they are here. Some more if the page before
+    /// them is here: whoever reads one page after the other will want the next ones.
+    pub fn absent(&self, first: u64, end: u64) -> Option<(u64, u64)> {
+        const MOST: u64 = 64;
+        const AHEAD: u64 = 32;
+        let is_absent = |index: &u64| !self.pages.contains_key(index);
+        let start = (first..end.min(self.kept)).find(is_absent)?;
+        let is_next = start == 0 || !is_absent(&(start - 1));
+        let wanted = (end - start).max(if is_next { AHEAD } else { 1 }).min(MOST);
+        let count = (start..self.kept).take(wanted as usize).take_while(is_absent).count();
+        Some((start, count as u64))
     }
 
-    pub(super) fn touch(&mut self, now: u64) {
-        self.last_accessed = now;
-        self.access_count = self.access_count.wrapping_add(1);
-    }
-
-    pub(super) fn len(&self) -> u64 {
-        self.len as u64
-    }
-
-    pub(super) fn to_vec(&self) -> ExofsResult<Vec<u8>> {
-        let mut out = contiguous_buffer(self.len)?;
-        let mut copied = 0usize;
-        while copied < self.len {
-            let page_idx = copied / BLOB_PAGE_SIZE;
-            let page_off = copied % BLOB_PAGE_SIZE;
-            let n = (self.len - copied).min(BLOB_PAGE_SIZE - page_off);
-            if let Some(page) = &self.pages[page_idx] {
-                out.extend_from_slice(&page[page_off..page_off + n]);
-            } else {
-                let new_len = out.len().saturating_add(n);
-                out.resize(new_len, 0);
-            }
-            copied = copied.wrapping_add(n);
-        }
-        Ok(out)
-    }
-
-    pub(super) fn materialize_snapshot(&mut self) -> ExofsResult<Arc<[u8]>> {
-        if let Some(snapshot) = &self.snapshot {
-            return Ok(Arc::clone(snapshot));
-        }
-        let data = self.to_vec()?;
-        let snapshot: Arc<[u8]> = Arc::from(data.into_boxed_slice());
-        self.snapshot = Some(Arc::clone(&snapshot));
-        Ok(snapshot)
-    }
-
-    pub(super) fn read_range(&self, offset: usize, count: usize) -> ExofsResult<Vec<u8>> {
-        if count == 0 || offset >= self.len {
-            return Ok(Vec::new());
-        }
-        let read_len = count.min(self.len - offset);
-        let mut out = contiguous_buffer(read_len)?;
-
-        let mut copied = 0usize;
-        while copied < read_len {
-            let pos = offset + copied;
-            let page_idx = pos / BLOB_PAGE_SIZE;
-            let page_off = pos % BLOB_PAGE_SIZE;
-            let n = (read_len - copied).min(BLOB_PAGE_SIZE - page_off);
-            if let Some(page) = &self.pages[page_idx] {
-                out.extend_from_slice(&page[page_off..page_off + n]);
-            } else {
-                let new_len = out.len().saturating_add(n);
-                out.resize(new_len, 0);
-            }
-            copied = copied.wrapping_add(n);
-        }
-        Ok(out)
-    }
-
-    fn ensure_page(&mut self, page_idx: usize) -> ExofsResult<()> {
-        if self.pages.len() <= page_idx {
-            let needed = page_idx
-                .checked_add(1)
-                .and_then(|target| target.checked_sub(self.pages.len()))
-                .ok_or(ExofsError::NoSpace)?;
-            self.pages
-                .try_reserve(needed)
-                .map_err(|_| ExofsError::NoMemory)?;
-        }
-        while self.pages.len() <= page_idx {
-            self.pages.push(None);
+    /// Makes a page ready to be changed in place: a copy takes its place if a save or a reader has it. After this,
+    /// [`Self::page_to_change`] does not fail.
+    pub(super) fn own(&mut self, index: u64) -> ExofsResult<()> {
+        let is_there = self.page(index)?.is_some();
+        let slot = self.pages.get_mut(&index).filter(|_| is_there);
+        let Some(slot) = slot else {
+            let is_dirty = self.pages.get(&index).is_some_and(|slot| slot.is_dirty);
+            self.set(index, Some(Page::with(None, 0, &[])?), is_dirty);
+            return Ok(());
+        };
+        if slot.page.as_mut().is_some_and(|page| page.alone().is_none()) {
+            slot.page = Some(Page::with(slot.page.as_ref(), 0, &[])?);
         }
         Ok(())
     }
 
+    /// The bytes of a page, that the disk will not have any more.
+    pub(super) fn page_to_change(&mut self, index: u64) -> ExofsResult<&mut [u8; BLOCK]> {
+        self.own(index)?;
+        let slot = self.pages.get_mut(&index).ok_or(ExofsError::InternalError)?;
+        self.dirty_pages += u64::from(!core::mem::replace(&mut slot.is_dirty, true));
+        slot.page.as_mut().and_then(Page::alone).ok_or(ExofsError::InternalError)
+    }
+
+    fn has_changed(&mut self) {
+        self.dirty = true;
+        self.version = next_content_version();
+    }
+
+    /// For who has changed the pages by itself.
+    pub(super) fn names_have_changed(&mut self, len: usize) {
+        self.len = len;
+        self.has_changed();
+    }
+
+    // ── Reading ──────────────────────────────────────────────────────────────
+
+    /// The bytes from `offset` on, `count` at most. `PagesAbsent` if some have to be read first.
+    pub fn read_range(&mut self, offset: usize, count: usize) -> ExofsResult<Vec<u8>> {
+        let end = self.len.min(offset.saturating_add(count));
+        if offset >= end {
+            return Ok(Vec::new());
+        }
+        let mut out = contiguous_buffer(end - offset)?;
+        for (index, from, size) in pieces(offset, end - offset) {
+            match self.page(index)? {
+                Some(page) => out.extend_from_slice(&page[from..from + size]),
+                None => out.resize(out.len() + size, 0),
+            }
+        }
+        Ok(out)
+    }
+
+    // ── Writing ──────────────────────────────────────────────────────────────
+
     /// The pages of which a write in `[offset, end)` keeps a part: the first one and the last one.
-    pub(super) fn kept_pages(&self, offset: usize, end: usize) -> [Option<Page>; 2] {
-        let kept = |at: usize| self.pages.get(at / BLOB_PAGE_SIZE).filter(|_| at % BLOB_PAGE_SIZE != 0).cloned().flatten();
-        [kept(offset), kept(end)]
+    pub fn partial_pages(&mut self, offset: usize, end: usize) -> ExofsResult<[Option<Page>; 2]> {
+        let mut partial = |at: usize| if at % BLOCK == 0 { Ok(None) } else { self.page((at / BLOCK) as u64).map(|page| page.cloned()) };
+        Ok([partial(offset)?, partial(end)?])
     }
 
     /// Installs all together the pages of [`changed_pages`]: until then, nothing has changed.
-    pub(super) fn install(&mut self, offset: usize, end: usize, changed: Vec<Option<Page>>) -> ExofsResult<()> {
-        let first = offset / BLOB_PAGE_SIZE;
-        self.ensure_page(first + changed.len() - 1)?;
-        for (place, page) in self.pages[first..].iter_mut().zip(changed) {
-            *place = page;
+    pub fn install(&mut self, offset: usize, end: usize, changed: Vec<Option<Page>>) {
+        for (index, page) in ((offset / BLOCK) as u64..).zip(changed) {
+            self.set(index, page, true);
         }
         self.len = self.len.max(end);
-        self.snapshot = None;
-        self.version = next_content_version();
+        self.folder = None;
+        self.has_changed();
+    }
+
+    /// Writes in the pages that are there. Nothing has changed if it fails: what it needs is made first.
+    ///
+    /// For a write of a few pages, that is over before the others miss the cache. See [`changed_pages`] for a longer one.
+    pub fn write_in_place(&mut self, offset: usize, bytes: &[u8]) -> ExofsResult<()> {
+        const PAGES: usize = IN_PLACE / BLOCK + 2;
+        let first = (offset / BLOCK) as u64;
+        let cut = |done: &mut usize, size: usize| {
+            *done += size;
+            &bytes[*done - size..*done]
+        };
+        let mut new: [Option<Page>; PAGES] = [const { None }; PAGES];
+        let mut are_zeros = [false; PAGES];
+        let mut done = 0;
+        for (index, from, size) in pieces(offset, bytes.len()) {
+            let piece = cut(&mut done, size);
+            let is_whole = size == BLOCK;
+            // A page that is written from end to end does not have to be read first.
+            if !is_whole {
+                self.page(index)?;
+            }
+            let page = self.pages.get_mut(&index).and_then(|slot| slot.page.as_mut());
+            let is_empty = is_zero(piece);
+            are_zeros[(index - first) as usize] = is_empty;
+            let stays_zero = is_empty && (is_whole || page.is_none());
+            let (is_alone, former) = match page {
+                Some(page) => (page.alone().is_some(), Some(&*page)),
+                None => (false, None),
+            };
+            if !stays_zero && !is_alone {
+                new[(index - first) as usize] = Some(Page::with(former.filter(|_| !is_whole), from, piece)?);
+            }
+        }
+        let mut done = 0;
+        for (index, from, size) in pieces(offset, bytes.len()) {
+            let piece = cut(&mut done, size);
+            let is_empty = are_zeros[(index - first) as usize];
+            let page = match new[(index - first) as usize].take() {
+                Some(new) => Some(new),
+                None => {
+                    let mut page = self.pages.get_mut(&index).and_then(|slot| slot.page.take()).filter(|_| size != BLOCK || !is_empty);
+                    if let Some(content) = page.as_mut().and_then(Page::alone) {
+                        content[from..from + size].copy_from_slice(piece);
+                    }
+                    page
+                }
+            };
+            // A page of zeros takes no room.
+            self.set(index, page.filter(|page| !is_empty || !is_zero(&page[..])), true);
+        }
+        self.len = self.len.max(offset + bytes.len());
+        self.folder = None;
+        self.has_changed();
         Ok(())
+    }
+
+    /// Changes the size: what is added is zeros. `PagesAbsent` if the page that is cut has to be read first.
+    pub fn resize(&mut self, len: usize) -> ExofsResult<()> {
+        if len < self.len {
+            return self.cut_to(len);
+        }
+        self.len = len;
+        self.folder = None;
+        self.has_changed();
+        Ok(())
+    }
+
+    /// Nothing stays beyond `len`, even if something has come there that `self.len` does not tell yet.
+    pub(super) fn cut_to(&mut self, len: usize) -> ExofsResult<()> {
+        let blocks = blocks_of(len);
+        // The end of the last page must be zero if the content grows again.
+        if len % BLOCK != 0 && self.page(blocks - 1)?.is_some() {
+            self.page_to_change(blocks - 1)?[len % BLOCK..].fill(0);
+        }
+        let gone = self.pages.split_off(&blocks);
+        self.dirty_pages = self.dirty_pages.saturating_sub(gone.values().filter(|slot| slot.is_dirty).count() as u64);
+        self.cut(blocks);
+        self.len = len;
+        self.folder = None;
+        self.has_changed();
+        Ok(())
+    }
+
+    fn cut(&mut self, blocks: u64) {
+        self.kept = self.kept.min(blocks);
+        self.low = self.low.min(blocks);
+    }
+
+    /// Another content takes the place of this one, all of it new.
+    pub(super) fn replace(&mut self, pages: Vec<Option<Page>>, len: usize) {
+        // A fault of the kernel meanwhile leaves the former one, or this one.
+        let pages: BTreeMap<u64, Slot> = (0..).zip(pages).map(|(index, page)| (index, Slot { page, is_dirty: true, was_used: true })).collect();
+        self.folder = None;
+        self.dirty_pages = pages.len() as u64;
+        let former = core::mem::replace(&mut self.pages, pages);
+        self.len = len;
+        self.cut(blocks_of(len));
+        self.has_changed();
+        drop(former);
+    }
+
+    /// This one takes the place of a content that the disk may have.
+    pub fn takes_the_place_of(&mut self, old: &mut BlobEntry) {
+        // Nothing of the old one counts any more, and all of the new one is dirty.
+        self.kept = 0;
+        self.low = old.low.min(blocks_of(self.len));
+        self.held = core::mem::take(&mut old.held);
+    }
+
+    // ── Saving ───────────────────────────────────────────────────────────────
+
+    pub fn freeze(&mut self, id: crate::fs::exofs::core::BlobId) -> ExofsResult<Frozen> {
+        let mut pages = Vec::new();
+        pages.try_reserve_exact(self.dirty_pages as usize).map_err(|_| ExofsError::NoMemory)?;
+        pages.extend(self.pages.iter().filter(|(_, slot)| slot.is_dirty).map(|(&index, slot)| (index, slot.page.clone())));
+        self.low = blocks_of(self.len);
+        Ok(Frozen { id, version: self.version, len: self.len, kept: self.kept, pages })
+    }
+
+    /// The disk has what was frozen. Pages that have changed since wait for the next save.
+    pub fn is_saved(&mut self, frozen: &Frozen) {
+        for (index, page) in &frozen.pages {
+            let Some(slot) = self.pages.get_mut(index).filter(|slot| slot.is_dirty) else { continue };
+            let is_same = match (&slot.page, page) {
+                (Some(now), Some(saved)) => now.is(saved),
+                (now, saved) => now.is_none() && saved.is_none(),
+            };
+            if is_same {
+                slot.is_dirty = false;
+                self.dirty_pages -= 1;
+            }
+        }
+        self.kept = blocks_of(frozen.len).min(self.low);
+        if self.version == frozen.version {
+            self.dirty = false;
+        }
+    }
+
+    // ── Leaving ──────────────────────────────────────────────────────────────
+
+    /// Gives up to `wanted` pages up, from the page `from` on: those that the disk has, and that nobody has used since the
+    /// last time. Returns where to go on, `None` at the end.
+    pub fn give_up(&mut self, from: u64, wanted: u64) -> Option<u64> {
+        const AT_ONCE: usize = 256;
+        if self.folder.is_some() {
+            // All of it, or nothing.
+            if self.dirty || self.is_held() || core::mem::replace(&mut self.was_used, false) {
+                return None;
+            }
+            self.folder = None;
+            self.pages.clear();
+            return None;
+        }
+        let (kept, mut left, mut next) = (self.kept, wanted, None);
+        let held = &self.held;
+        let is_held = |index: u64| held.iter().any(|&(first, end)| (first..end).contains(&index));
+        let mut gone: Vec<u64> = Vec::new();
+        for (seen, (&index, slot)) in self.pages.range_mut(from..).enumerate() {
+            if seen == AT_ONCE || left == 0 {
+                next = Some(index);
+                break;
+            }
+            let stays = slot.is_dirty || index >= kept || is_held(index) || core::mem::replace(&mut slot.was_used, false);
+            // Without memory to note it, it stays.
+            if !stays && gone.try_reserve(1).is_ok() {
+                gone.push(index);
+                left -= 1;
+            }
+        }
+        gone.iter().for_each(|index| drop(self.pages.remove(index)));
+        next
+    }
+
+    /// See `BlobCache::hold`.
+    pub fn hold(&mut self, pages: (u64, u64)) -> ExofsResult<()> {
+        self.held.try_reserve(1).map_err(|_| ExofsError::NoMemory)?;
+        self.held.push(pages);
+        Ok(())
+    }
+
+    pub fn let_go(&mut self, pages: (u64, u64)) {
+        if let Some(i) = self.held.iter().position(|held| *held == pages) {
+            self.held.swap_remove(i);
+        }
+    }
+
+    pub fn is_held(&self) -> bool {
+        !self.held.is_empty()
+    }
+
+    /// True if nothing is lost when it leaves.
+    pub fn is_only_a_copy(&self) -> bool {
+        !self.dirty && !self.is_held() && self.pages.is_empty() && self.kept == blocks_of(self.len)
     }
 
     #[cfg(test)]
-    pub(super) fn write_range(&mut self, offset: usize, bytes: &[u8]) -> ExofsResult<()> {
-        let end = offset + bytes.len();
-        let changed = changed_pages(self.kept_pages(offset, end), offset, bytes)?;
-        self.install(offset, end, changed)
-    }
-
-    pub(super) fn resize(&mut self, new_len: usize) -> ExofsResult<()> {
-        self.version = next_content_version();
-        if new_len == 0 {
-            self.pages.clear();
-            self.snapshot = None;
-            self.len = 0;
-            return Ok(());
-        }
-
-        if new_len > self.len {
-            let last_page = (new_len - 1) / BLOB_PAGE_SIZE;
-            self.ensure_page(last_page)?;
-        } else {
-            // The end of the last page must be zero if the blob grows again.
-            let last_page = (new_len - 1) / BLOB_PAGE_SIZE;
-            let tail = new_len - last_page * BLOB_PAGE_SIZE;
-            let cut = match self.pages.get(last_page) {
-                Some(Some(page)) => Self::page_from_slice(&page[..tail])?,
-                _ => None,
-            };
-            self.pages.truncate(last_page + 1);
-            if let Some(last) = self.pages.get_mut(last_page) {
-                *last = cut;
-            }
-        }
-
-        self.len = new_len;
-        self.snapshot = None;
-        Ok(())
+    pub fn all_pages(&self) -> impl Iterator<Item = (u64, Option<&Page>)> {
+        self.pages.iter().map(|(&index, slot)| (index, slot.page.as_ref()))
     }
 }
 
-/// The pages of a blob once `bytes`, that are not empty, are written at `offset`. `kept`: see
-/// [`BlobEntry::kept_pages`]. None of this needs the cache.
-pub(super) fn changed_pages(kept: [Option<Page>; 2], offset: usize, bytes: &[u8]) -> ExofsResult<Vec<Option<Page>>> {
-    let end = offset + bytes.len();
-    let (first, last) = (offset / BLOB_PAGE_SIZE, (end - 1) / BLOB_PAGE_SIZE);
-    let mut changed = contiguous_buffer(last - first + 1)?;
-    let mut copied = 0;
-    while copied < bytes.len() {
-        let from = (offset + copied) % BLOB_PAGE_SIZE;
-        let size = (bytes.len() - copied).min(BLOB_PAGE_SIZE - from);
-        let piece = &bytes[copied..copied + size];
+/// The parts of `[offset, offset + count)` in each page: its number, where the part starts there, and its size.
+pub(super) fn pieces(offset: usize, count: usize) -> impl Iterator<Item = (u64, usize, usize)> {
+    let mut done = 0;
+    core::iter::from_fn(move || {
+        let (page, from) = ((offset + done) / BLOCK, (offset + done) % BLOCK);
+        let size = (count - done).min(BLOCK - from);
+        done += size;
+        (size != 0).then_some((page as u64, from, size))
+    })
+}
+
+/// The pages of a blob once `bytes`, that are not empty, are written at `offset`. `partial`: see
+/// [`BlobEntry::partial_pages`]. None of this needs the cache.
+pub(super) fn changed_pages(partial: [Option<Page>; 2], offset: usize, bytes: &[u8]) -> ExofsResult<Vec<Option<Page>>> {
+    let mut changed = contiguous_buffer(bytes.len() / BLOCK + 2)?;
+    let mut done = 0;
+    for (_, from, size) in pieces(offset, bytes.len()) {
+        let piece = &bytes[done..done + size];
+        done += size;
         // The same page if the write is inside a single one.
-        let former = if from != 0 { &kept[0] } else if from + size != BLOB_PAGE_SIZE { &kept[1] } else { &None };
-        let mut page = None;
-        if former.is_some() || !BlobEntry::is_zero_slice(piece) {
-            let mut new = BlobEntry::zero_page()?;
-            let content = Arc::get_mut(&mut new).ok_or(ExofsError::InternalError)?;
-            if let Some(former) = former {
-                content.copy_from_slice(&former[..]);
-            }
-            content[from..from + size].copy_from_slice(piece);
-            page = (!BlobEntry::is_zero_slice(content)).then_some(new);
-        }
-        changed.push(page);
-        copied += size;
+        let former = if from != 0 { &partial[0] } else if size != BLOCK { &partial[1] } else { &None };
+        let is_empty = is_zero(piece);
+        changed.push(match former {
+            None if is_empty => None,
+            former => Some(Page::with(former.as_ref(), from, piece)?).filter(|page| !is_empty || !is_zero(&page[..])),
+        });
     }
     Ok(changed)
 }

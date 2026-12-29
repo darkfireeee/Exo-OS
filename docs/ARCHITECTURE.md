@@ -24,7 +24,7 @@ On `x86_64`, hardware privilege levels 1 and 2 are **not** used. System servers 
 
 | Layer | Hardware Ring | Runtime | Components |
 | :--- | :---: | :--- | :--- |
-| **Ring 0 (Stratum 0)** | DPL 0 | `#![no_std]`, `panic = "abort"` | `kernel/` (Kernel A + Kernel B ExoPhoenix sentinel) |
+| **Ring 0 (Stratum 0)** | DPL 0 | `#![no_std]`, `panic = "abort"` | `kernel/` (one kernel; ExoPhoenix is part of it) |
 | **Logical Stratum 1** | **DPL 3 (Ring 3)** | `#![no_std]`, `panic = "abort"`, `exo-srv-rt` | `init_server` (PID 1), `memory_server`, `vfs_server`, `crypto_server`, `device_server`, `scheduler_server`, `input_server`, `fb_server`, `tty_server`, `network_server`, `audio_server`, `usb_server`, `exo_shield`, `virtio_drivers`, hardware drivers |
 | **Stratum 2 / Userspace** | **DPL 3 (Ring 3)** | Rust `std` (`x86_64-unknown-exo.json`, `-Z build-std`) | `exo_compositor`, `exosh`, `net_policy_server`, `userspace/apps/coreutils` (`33` binaries) |
 
@@ -46,13 +46,15 @@ Locks are ordered strictly from Layer 0 (`memory/`) down to Layer 3 (`fs/`); FS 
 
 ---
 
-## 4. ExoPhoenix Dual-Kernel Recovery & ExoFS Placement
+## 4. ExoPhoenix Recovery & ExoFS Placement
+
+- **One kernel:** the names `Kernel A` and `Kernel B` come from the design. A single kernel runs: it stops its other processors, checks its own code against the mirror, repairs it and goes on. When it cannot go on, an untouched copy of it starts in its place (`exophoenix/spare.rs`): the files are there, the programs that were running are not.
 
 - **Shared Status Region (SSR v7, `libs/exo-phoenix-ssr/src/lib.rs`):** `64 KiB` (`0x1_0000`) physical region at `SSR_BASE_PHYS = 0x0100_0000` (`SSR_MAGIC = "EXPH"`, `v7.0`, `SSR_MAX_CORES_LAYOUT = 256`).
 - **Golden RAM Mirror (`kernel/src/exophoenix/golden_mirror.rs`):** Read-only RAM copy (`<= 8 MiB` budget, `~2.69 MiB` used) holding Kernel A `.text`, `.rodata`, and the **6 critical Stratum 1 `#![no_std]` ELFs** (`init_server`, `memory_server`, `vfs_server`, `crypto_server`, `device_server`, `fb_server`).
 - **Why ExoFS remains in Ring 0:** `kernel/src/exophoenix/forge.rs` and `golden_mirror.rs` load Kernel A and driver images from `BLOB_CACHE` / `BlobId`. Moving ExoFS wholesale to Stratum 1 creates a circular recovery dependency with ExoPhoenix. Ongoing consolidation therefore keeps the minimal core in Ring 0 while pruning dead code (what the kernel never reached is gone, all over the kernel: 260,000 lines became 149,000).
 - **Why the NVMe, SATA and VirtIO disk adapters are in Ring 0 (`kernel/src/fs/exofs_hal/`):** the disk holds the drivers, the last log lines before a fault, and the files that ExoPhoenix needs while the servers are down. A driver in Stratum 1 would have to be loaded from the disk that it drives. The adapters stay small (about 900 lines, one queue, no interrupt), and take everything read from the controller as hostile. The IOMMU does not confine a disk yet (`HW-02` in the register): a disk whose firmware is hostile can reach the memory. Network cards, USB, sound and video stay in Stratum 1.
-- **Why one processor at a time runs in the kernel (`arch/x86_64/smp/kernel_lock.rs`):** the kernel was written for one processor. A single lock makes the programs run everywhere at once without a hidden race in the lines below. Programs that call the kernel without end wait for each other: this is the price, and the lock can later be split one subsystem at a time.
+- **Who may be in the kernel at the same time (`arch/x86_64/smp/kernel_lock.rs`):** the kernel was written for one processor, and a single lock keeps that true for all that was not made for more. Several processors share it for what was checked one by one, in `kernel/src/syscall/together/`: reads and writes of files in memory, `open`, `stat` and `close`, pipes, sockets and messages, memory and page faults, `fork`, the end of a program. A tick of the clock only takes it if it has something to do there. While one waits for the disk, the others go on.
 - **Network recovery model (Option A):** ExoPhoenix assumes **documented fast reconvergence** (stateless UDP recovery + client-side TCP reconnect). In-SSR TCP state survival is explicitly rejected: `TcpStateStore` (`64 × 6,176 B = 386 KiB` in `servers/network_server/src/tcp_store.rs`) does not fit in the `64 KiB` SSR, excludes `smoltcp` internal state, and `transient_drain.rs` clears `store` on drain.
 
 ---

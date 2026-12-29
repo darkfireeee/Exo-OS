@@ -131,6 +131,8 @@ fn handle_fork_like_with_clone(
                     return EINTR;
                 }
             }
+            // The program gets the number next: see `lifecycle::fork::undo`.
+            ctx.parent_thread.being_made.store(0, core::sync::atomic::Ordering::Release);
             result.child_pid.0 as i64
         }
         Err(e) => {
@@ -387,7 +389,24 @@ pub fn copy_userspace_argv(
 /// ## Note: argv/envp
 /// The `argv` and `envp` arrays are copied before image replacement via
 /// centralized userspace primitives (`copy_from_user` / `UserStr`).
+///
+/// Made again after a fault of the kernel, this may find a former program that has lost its other threads and some files: if the
+/// new one cannot start now, nothing goes on.
 pub fn handle_execve_inplace(frame: &mut SyscallFrame) {
+    use crate::process::core::pcb::process_flags::REPLACED;
+    use crate::process::{core::{pid::Pid, registry::PROCESS_REGISTRY}, signal::{delivery::send_signal_to_pid, Signal}};
+
+    // SAFETY: Ring 0, in a system call: the current thread is alive.
+    let pid = unsafe { crate::scheduler::core::switch::current_thread_raw().as_ref() }.map(|thread| Pid(thread.pid.0));
+    let own = pid.and_then(|pid| PROCESS_REGISTRY.find_by_pid(pid));
+    let was_cut = own.is_some_and(|pcb| pcb.flags.load(core::sync::atomic::Ordering::Acquire) & REPLACED != 0);
+    execve_inplace(frame);
+    if let Some(pcb) = own.filter(|_| was_cut && (frame.rax as i64) < 0) {
+        let _ = send_signal_to_pid(pcb.pid, Signal::SIGKILL);
+    }
+}
+
+fn execve_inplace(frame: &mut SyscallFrame) {
     use crate::process::core::pid::Pid;
     use crate::process::core::registry::PROCESS_REGISTRY;
     use crate::process::lifecycle::exec::{do_execve, ElfLoadError, ExecError};

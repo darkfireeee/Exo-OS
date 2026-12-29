@@ -142,6 +142,24 @@ pub fn run() -> Result<(), String> {
         })?;
     }
 
+    // A program that starts, as large as one can be. The kernel reads all of it, and takes its fingerprint. Never the same one twice:
+    // it would remember it.
+    const PROGRAM: &str = "/home/var55-program";
+    let mut version = 0u8;
+    let started = others_go_on("the start of a large program", &shared, || {
+        use std::os::unix::fs::PermissionsExt;
+        let text = |error: std::io::Error| format!("{PROGRAM}: {error}");
+        version += 1;
+        let mut bytes = std::fs::read("/bin/true").map_err(text)?;
+        bytes.resize(15 * MIB as usize, version);
+        std::fs::write(PROGRAM, &bytes).map_err(text)?;
+        std::fs::set_permissions(PROGRAM, std::fs::Permissions::from_mode(0o755)).map_err(text)?;
+        let status = std::process::Command::new(PROGRAM).status().map_err(text)?;
+        if status.success() { Ok(()) } else { Err(format!("{PROGRAM}: {status}")) }
+    });
+    let _ = std::fs::remove_file(PROGRAM);
+    started?;
+
     // A file that is saved.
     let file = open(c"/tmp/long-call", 0o1102)?;
     let content = new_memory(8 * MIB, MAP_PRIVATE)?;

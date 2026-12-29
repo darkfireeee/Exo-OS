@@ -30,11 +30,7 @@ pub fn store_eventfd_state(blob_id: BlobId, value: u64, flags: u32) -> Result<()
     let mut data = Vec::new();
     data.extend_from_slice(&value.to_le_bytes());
     data.push((flags & EFD_SEMAPHORE) as u8);
-    BLOB_CACHE
-        .insert(blob_id, data)
-        .map_err(exofs_to_bridge_error)?;
-    let _ = BLOB_CACHE.mark_dirty(&blob_id);
-    Ok(())
+    BLOB_CACHE.insert(blob_id, data).map_err(exofs_to_bridge_error)
 }
 
 #[inline]
@@ -89,7 +85,6 @@ pub fn fs_eventfd2(initval: u32, flags: u32, pid: u32) -> Result<i64, FsBridgeEr
             blob_id,
             open_flags::O_RDWR,
             size_of::<u64>() as u64,
-            0,
             pid as u64,
         )
         .map_err(exofs_to_bridge_error)?;

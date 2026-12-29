@@ -58,16 +58,22 @@ def answer(vm: "Machine", start: int, timeout: float) -> bytes:
     raise GuestError(f"`admin` does not end: {vm.log()[-300:].decode('utf-8', 'replace')}")
 
 
-def monitor(qmp: socket.socket, line: str) -> str:
-    """The answer of QEMU to a line of its monitor."""
-    request = {"execute": "human-monitor-command", "arguments": {"command-line": line}}
+def ask(qmp: socket.socket, command: str, arguments: dict | None = None) -> object:
+    """The answer of QEMU to a command. What it tells by itself may come before."""
+    request = {"execute": command} | ({"arguments": arguments} if arguments else {})
     qmp.sendall((json.dumps(request) + "\r\n").encode())
     received = b""
     while True:
         received += qmp.recv(1 << 20)
-        for answer in received.split(b"\r\n")[:-1]:
-            if b'"return"' in answer:
-                return json.loads(answer)["return"]
+        for line in received.split(b"\r\n")[:-1]:
+            answer = json.loads(line)
+            if "return" in answer or "error" in answer:
+                return answer.get("return")
+
+
+def monitor(qmp: socket.socket, line: str) -> str:
+    """The answer of QEMU to a line of its monitor."""
+    return str(ask(qmp, "human-monitor-command", {"command-line": line}) or "")
 
 
 @functools.cache
@@ -83,12 +89,11 @@ def slide_of(registers: str, kernel: Path) -> int:
     return int(re.search(r"IDT= *([0-9a-f]+)", registers).group(1), 16) - linked
 
 
+@functools.lru_cache
 def host_tool(package: str) -> Path:
-    """A program of this repository for the host. The images may have been built on another machine."""
-    path = REPO / "target/debug" / package
-    if not path.exists():
-        subprocess.run(["cargo", "build", "--locked", "-p", package], cwd=REPO, check=True, capture_output=True)
-    return path
+    """A program of this repository for the host, as its sources are now: one of before makes disks that the kernel refuses."""
+    subprocess.run(["cargo", "build", "--locked", "-p", package], cwd=REPO, check=True, capture_output=True)
+    return REPO / "target/debug" / package
 
 
 BUSES = {
@@ -158,10 +163,8 @@ class Machine:
         self.close()
 
     def _qmp(self, command: str, arguments: dict | None = None) -> None:
-        request = {"execute": command} | ({"arguments": arguments} if arguments else {})
         try:
-            self.qmp.sendall((json.dumps(request) + "\r\n").encode())
-            self.qmp.recv(65536)
+            ask(self.qmp, command, arguments)
         except OSError as err:
             time.sleep(0.5)
             raise GuestError("the machine stopped" if self.is_off() else f"QEMU does not answer: {err}") from err

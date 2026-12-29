@@ -7,16 +7,16 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::super::support::MockBlockDevice;
-use super::super::test_catalog_v2_crash::{assert_store_accounting, simulate_reboot, teardown};
+use super::super::crash::{assert_store_accounting, simulate_reboot, teardown};
 use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
-use crate::fs::exofs::syscall::epoch_commit::commit_current_epoch;
+use crate::fs::exofs::syscall::saving::save_changes;
 use crate::fs::exofs::syscall::object_fd::open_flags;
-use crate::fs::exofs::syscall::object_store;
+use crate::fs::exofs::store;
 use crate::syscall::fs_bridge::{
     fs_close, fs_link, fs_open, fs_pipe2, fs_read, fs_rmdir, fs_unlink, fs_write,
 };
 use super::support::{
-    BS, DATA_START, HEAP_END, PID, blob_content, blob_of, bytes, commit, first_block_of,
+    BS, DATA_END, DATA_START, PID, blob_content, blob_of, bytes, commit, first_block_of,
     forget_saved_content, free_blocks, mapped_blobs, mkdir, names, open_rw, read, rename, start,
     write_file, write_program,
 };
@@ -41,12 +41,10 @@ fn removed_files_give_their_space_back() {
         fs_unlink(format!("/d/g{i}").as_bytes(), PID).expect("unlink");
     }
     fs_rmdir(b"/d/sub", PID).expect("rmdir");
-    // Two saves: the epoch blobs of older commits come and go as well.
     commit();
-    commit();
-    assert!(mapped_blobs() <= blobs + 6, "{} blobs left, {blobs} before", mapped_blobs());
+    assert_eq!(mapped_blobs(), blobs);
     assert!(free_blocks() + 12 >= free, "{} free, {free} before", free_blocks());
-    assert_store_accounting(HEAP_END, false);
+    assert_store_accounting();
     simulate_reboot();
     assert_eq!(names("/d"), BTreeSet::new());
     teardown();
@@ -65,11 +63,11 @@ fn an_open_file_keeps_its_content_until_closed() {
     let mut out = vec![0u8; 3 * BS];
     assert_eq!(fs_read(fd, out.as_mut_ptr() as u64, out.len(), PID).expect("read"), 3 * BS as i64);
     assert_eq!(out, bytes(1, 3 * BS));
-    assert!(object_store::lookup_mapping(&blob).expect("lookup").is_some());
+    assert!(store::has(&blob).expect("disk"));
     fs_close(fd, PID).expect("close");
     write_file("/other", &bytes(2, 10));
     commit();
-    assert!(object_store::lookup_mapping(&blob).expect("lookup").is_none(), "freed after close");
+    assert!(!store::has(&blob).expect("disk"), "freed after close");
     teardown();
 }
 
@@ -89,7 +87,7 @@ fn a_removed_file_still_open_by_a_native_call_keeps_its_blocks() {
     close_fd(fd);
     forget_saved_content();
     commit();
-    assert!(object_store::lookup_mapping(&blob).unwrap().is_none(), "freed once closed");
+    assert!(!store::has(&blob).expect("disk"), "freed once closed");
     teardown();
 }
 
@@ -136,7 +134,7 @@ fn a_file_removed_while_in_use_is_freed_after_a_restart() {
         fs_unlink(b"/prog", PID).expect("unlink");
         commit();
         for blob in &blobs {
-            assert!(object_store::lookup_mapping(blob).unwrap().is_some(), "still in use");
+            assert!(store::has(blob).expect("disk"), "still in use");
         }
         if cut {
             // The next save is lost: what the previous one recorded is enough.
@@ -151,11 +149,11 @@ fn a_file_removed_while_in_use_is_freed_after_a_restart() {
         write_file("/x", b"any change");
         commit();
         for blob in &blobs {
-            assert!(object_store::lookup_mapping(blob).unwrap().is_none(), "freed");
+            assert!(!store::has(blob).expect("disk"), "freed");
         }
         commit();
-        // The root, two files, and at most three epochs: the record itself is gone too.
-        assert!(mapped_blobs() <= 1 + 2 + 6, "{} blobs", mapped_blobs());
+        // The root and two files: the record itself is gone too.
+        assert_eq!(mapped_blobs(), 1 + 2);
         simulate_reboot();
         assert_eq!(names("/"), BTreeSet::from(["kept".to_string(), "x".to_string()]));
         teardown();
@@ -176,7 +174,7 @@ fn too_many_removed_open_files_never_saved_are_freed_once_closed() {
 fn a_failed_save_does_not_forget_what_was_removed() {
     use super::super::support::FailMode;
     let flush = |dev: &MockBlockDevice| dev.set_fail_flush(true);
-    let data = |dev: &MockBlockDevice| dev.inject_failure(DATA_START, HEAP_END - DATA_START, FailMode::FailWrite);
+    let data = |dev: &MockBlockDevice| dev.inject_failure(DATA_START, DATA_END - DATA_START, FailMode::FailWrite);
     // The error comes after, or before, the removal is visible in RAM.
     for fail in [&flush as &dyn Fn(&MockBlockDevice), &data] {
         let dev = start();
@@ -185,13 +183,13 @@ fn a_failed_save_does_not_forget_what_was_removed() {
         let blob = blob_of("/a");
         fs_unlink(b"/a", PID).expect("unlink");
         fail(&dev);
-        assert!(commit_current_epoch().is_err());
+        assert!(save_changes().is_err());
         dev.set_fail_flush(false);
         dev.clear_failures();
         commit();
-        assert!(object_store::lookup_mapping(&blob).unwrap().is_none(), "still on disk");
+        assert!(!store::has(&blob).expect("disk"), "still on disk");
         simulate_reboot();
-        assert!(object_store::lookup_mapping(&blob).unwrap().is_none(), "back after a reboot");
+        assert!(!store::has(&blob).expect("disk"), "back after a reboot");
         teardown();
     }
 }
@@ -205,11 +203,11 @@ fn the_last_name_frees_the_file_not_the_first() {
     let blob = blob_of("/l");
     fs_unlink(b"/a", PID).expect("unlink a");
     commit();
-    assert!(object_store::lookup_mapping(&blob).expect("lookup").is_some());
+    assert!(store::has(&blob).expect("disk"));
     assert_eq!(read("/l"), Some(bytes(1, 5 * BS)));
     fs_unlink(b"/l", PID).expect("unlink l");
     commit();
-    assert!(object_store::lookup_mapping(&blob).expect("lookup").is_none());
+    assert!(!store::has(&blob).expect("disk"));
     teardown();
 }
 
@@ -222,29 +220,37 @@ fn replacing_a_file_by_rename_frees_the_old_one() {
     write_file("/conf.tmp", &bytes(2, 100));
     rename("/conf.tmp", "/conf");
     commit();
-    assert!(object_store::lookup_mapping(&old).expect("lookup").is_none());
+    assert!(!store::has(&old).expect("disk"));
     assert_eq!(read("/conf"), Some(bytes(2, 100)));
     teardown();
 }
 
+/// A name may hide in the directory nobody can read. A file whose names are counted is freed all the same; one whose record
+/// was lost is not.
 #[test]
-fn an_unreadable_directory_blocks_every_removal() {
-    // A name may hide in the directory nobody can read: free nothing.
-    let dev = start();
-    mkdir("/bad");
-    write_file("/bad/n", &bytes(1, 10));
-    write_file("/a", &bytes(2, 10));
-    commit();
-    let mut block = dev.snapshot_storage();
-    let at = first_block_of("/bad") as usize * BS;
-    block[at] ^= 0xFF;
-    let blob = blob_of("/a");
-    dev.restore_storage(&block);
-    simulate_reboot();
-    fs_unlink(b"/a", PID).expect("unlink");
-    commit();
-    assert!(object_store::lookup_mapping(&blob).expect("lookup").is_some());
-    teardown();
+fn an_unreadable_directory_blocks_what_nobody_has_counted() {
+    use crate::fs::exofs::syscall::attributes;
+    for is_counted in [true, false] {
+        let dev = start();
+        mkdir("/bad");
+        write_file("/bad/n", &bytes(1, 10));
+        write_file("/a", &bytes(2, 10));
+        let blob = blob_of("/a");
+        if !is_counted {
+            attributes::forget(&blob);
+            attributes::lock(blob, attributes::S_IFREG);
+        }
+        commit();
+        let mut block = dev.snapshot_storage();
+        let at = first_block_of("/bad") as usize * BS;
+        block[at] ^= 0xFF;
+        dev.restore_storage(&block);
+        simulate_reboot();
+        fs_unlink(b"/a", PID).expect("unlink");
+        commit();
+        assert_eq!(store::has(&blob), Ok(!is_counted));
+        teardown();
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -271,7 +277,7 @@ fn pipes_never_reach_the_disk() {
     commit();
     assert!(mapped_blobs() <= before + 3, "{} blobs, {before} before", mapped_blobs());
     // Memory pressure must not drop what is still in a pipe.
-    BLOB_CACHE.evict_n(1000);
+    BLOB_CACHE.forget_what_is_saved();
     for (i, fd) in readers.iter().enumerate() {
         let mut out = vec![0u8; 500];
         assert_eq!(fs_read(*fd, out.as_mut_ptr() as u64, 500, PID).expect("read pipe"), 500);

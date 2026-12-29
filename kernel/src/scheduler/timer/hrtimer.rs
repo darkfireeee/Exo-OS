@@ -123,7 +123,14 @@ pub fn cancel(thread: &ThreadControlBlock) {
     }
 }
 
-/// Wakes the threads whose time has come on the CPU `cpu`. Called by its tick.
+/// True if the time of a thread has come on the CPU `cpu`.
+pub fn has_expired(cpu: usize) -> bool {
+    let _irq = IrqGuard::new();
+    let now = monotonic_ns();
+    HEAPS[cpu].lock().timers.first().is_some_and(|timer| timer.expiry_ns <= now)
+}
+
+/// Wakes the threads whose time has come on the CPU `cpu`. Called by its tick, alone in the kernel.
 pub fn fire_expired(cpu: usize) -> usize {
     let _irq = IrqGuard::new();
     let now = monotonic_ns();
@@ -195,6 +202,7 @@ mod tests {
             cancel(b.as_ref());
         }
         assert!(HEAPS[CPU].lock().timers.is_empty());
+        assert!(!has_expired(CPU));
         assert_eq!(fire_expired(CPU), 0);
     }
 }

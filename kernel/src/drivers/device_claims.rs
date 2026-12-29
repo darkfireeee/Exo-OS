@@ -230,6 +230,10 @@ pub fn revoke_claims_for_pid(pid: u32) {
     claims.retain(|c| c.owner_pid.0 != pid);
 }
 
+pub fn is_owner(pid: u32) -> bool {
+    DEVICE_CLAIMS.read().iter().any(|claim| claim.owner_pid.0 == pid)
+}
+
 pub fn bdf_of_pid(pid: u32) -> Option<PciBdf> {
     let claims = DEVICE_CLAIMS.read();
     claims

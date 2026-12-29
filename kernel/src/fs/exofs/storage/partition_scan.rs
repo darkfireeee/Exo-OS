@@ -97,11 +97,12 @@ impl PartitionOffsetDevice {
     }
 
     #[inline]
-    fn map_lba(&self, lba: u64) -> ExofsResult<u64> {
+    fn map_lba(&self, lba: u64, bytes: usize) -> ExofsResult<u64> {
         // Strict bound: reject any I/O beyond the partition (prevents
         // reading/writing into a neighboring partition if an upper layer
         // passes a wrong LBA).
-        if lba >= self.sectors {
+        let count = (bytes as u64).div_ceil(self.inner.block_size().max(1).into()).max(1);
+        if lba >= self.sectors || count > self.sectors - lba {
             return Err(crate::fs::exofs::core::ExofsError::IoError);
         }
         self.base_lba
@@ -112,12 +113,20 @@ impl PartitionOffsetDevice {
 
 impl BlockDevice for PartitionOffsetDevice {
     fn read_block(&self, lba: u64, buf: &mut [u8]) -> ExofsResult<()> {
-        let phys = self.map_lba(lba)?;
+        let phys = self.map_lba(lba, buf.len())?;
         self.inner.read_block(phys, buf)
     }
 
+    fn read_blocks(&self, lba: u64, out: &mut [u8]) -> ExofsResult<()> {
+        self.inner.read_blocks(self.map_lba(lba, out.len())?, out)
+    }
+
+    fn write_blocks(&self, lba: u64, bytes: &[u8]) -> ExofsResult<()> {
+        self.inner.write_blocks(self.map_lba(lba, bytes.len())?, bytes)
+    }
+
     fn write_block(&self, lba: u64, buf: &[u8]) -> ExofsResult<()> {
-        let phys = self.map_lba(lba)?;
+        let phys = self.map_lba(lba, buf.len())?;
         self.inner.write_block(phys, buf)
     }
 

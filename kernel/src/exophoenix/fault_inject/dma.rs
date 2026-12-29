@@ -132,6 +132,8 @@ pub(super) fn poll_vtd_fault_matching(
                 return Some(fault);
             }
         }
+        // A device is waited for, and not for ever: this processor is not stuck.
+        crate::exophoenix::stall_watch::still_working();
         core::hint::spin_loop();
     }
     if let Some(fault) = INTEL_VTD.poll_hardware_dmar_fault() {

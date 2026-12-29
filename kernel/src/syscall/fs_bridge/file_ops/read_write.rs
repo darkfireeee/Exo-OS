@@ -8,8 +8,9 @@ use spin::Mutex;
 use crate::fs::exofs::cache::BLOB_CACHE;
 use crate::fs::exofs::core::{BlobId, ExofsError};
 use crate::fs::exofs::syscall::object_fd::{open_flags, ObjectFdEntry, OBJECT_TABLE};
-use crate::fs::exofs::syscall::{blob_load, blob_names, object_store};
+use crate::fs::exofs::syscall::{blob_load, blob_names};
 use crate::scheduler::core::switch::make_room;
+use crate::syscall::progress;
 use crate::syscall::validation::{copy_from_user, copy_to_user, read_user_typed, write_user_typed};
 use super::super::{
     FsBridgeError, KernelFdKind, O_NONBLOCK, PSEUDO_EVENTFD_TAG, 
@@ -112,8 +113,9 @@ pub fn fs_read(fd: u32, buf_ptr: u64, count: usize, pid: u32) -> Result<i64, FsB
     // The place is taken first: a large read lets the others go on, and two threads never get the same bytes.
     let len = blob_len(&entry.blob_id).map_err(exofs_to_bridge_error)? as u64;
     let end = start.saturating_add((count as u64).min(len.saturating_sub(start)));
+    progress::unsure();
     OBJECT_TABLE.set_cursor(obj_fd, end).map_err(exofs_to_bridge_error)?;
-    let read = match copy_blob_to_user(&entry.blob_id, start as usize, buf_ptr, count, &|| make_room(0)) {
+    let read = match copy_blob_to_user(&entry.blob_id, start as usize, buf_ptr, count, Some(&|| make_room(0))) {
         Err(FsBridgeError::NotFound) if entry.size == 0 => Ok(0),
         read => read,
     };
@@ -204,7 +206,12 @@ pub fn fs_write(fd: u32, buf_ptr: u64, count: usize, pid: u32) -> Result<i64, Fs
 /// Writes into an ordinary file: at the end with `O_APPEND`, at the position of the open file without it.
 fn write_file_bytes(obj_fd: u32, entry: &ObjectFdEntry, input: &[u8]) -> Result<i64, FsBridgeError> {
     note_write(entry.blob_id);
-    let start = if entry.flags & open_flags::O_APPEND != 0 {
+    let is_at_end = entry.flags & open_flags::O_APPEND != 0;
+    if !is_at_end {
+        // The same bytes at the same place, as often as needed, until the place has moved.
+        progress::begin();
+    }
+    let start = if is_at_end {
         blob_load::append(entry.blob_id, input).map_err(exofs_to_bridge_error)?
     } else {
         let start = entry.cursor as usize;
@@ -217,6 +224,7 @@ fn write_file_bytes(obj_fd: u32, entry: &ObjectFdEntry, input: &[u8]) -> Result<
     OBJECT_TABLE
         .set_cursor(obj_fd, end as u64)
         .map_err(exofs_to_bridge_error)?;
+    progress::moved(input.len());
     OBJECT_TABLE
         .set_size(obj_fd, end as u64)
         .map_err(exofs_to_bridge_error)?;

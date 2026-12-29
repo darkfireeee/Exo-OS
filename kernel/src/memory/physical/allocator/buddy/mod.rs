@@ -116,6 +116,14 @@ impl GlobalBuddyAllocator {
             .sum()
     }
 
+    /// A page that the boot does not give, but that will be given back.
+    pub fn is_only_kept(&self, frame: Frame) {
+        let phys = frame.start_address();
+        if let Some(zone) = self.zones.iter().find(|zone| zone.is_initialized() && (zone.phys_start..zone.phys_end).contains(&phys)) {
+            zone.one_more_frame();
+        }
+    }
+
     /// Marks allocator as initialized.
     pub fn mark_initialized(&self) {
         self.initialized.store(true, Ordering::Release);

@@ -19,7 +19,7 @@
 
 ## 2. Cryptographic Verification Cost (Bounded, Not `O(1)`)
 
-On **every** dual-kernel switch (`t1 → t2`, under `cli`, zero heap allocation, zero disk I/O), `kernel/src/exophoenix/golden_mirror.rs` runs an **uncached full BLAKE3 hash** over:
+On **every** switch (`t1 → t2`, under `cli`, zero heap allocation, zero disk I/O), `kernel/src/exophoenix/golden_mirror.rs` runs an **uncached full BLAKE3 hash** over:
 - The read-only Golden RAM Mirror (`~2.69 MiB`: Kernel A `.text` + `.rodata` + 7 Stratum 1 `#![no_std]` ELFs)
 - Live Kernel A `.text` (`__text_start..__text_end`) and `.rodata` (`__rodata_start..__rodata_end`)
 

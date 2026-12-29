@@ -8,7 +8,7 @@ use spin::Mutex;
 use crate::fs::exofs::cache::BLOB_CACHE;
 use crate::fs::exofs::core::{BlobId, ExofsError};
 use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
-use crate::fs::exofs::syscall::{blob_load, blob_names, object_store};
+use crate::fs::exofs::syscall::{blob_load, blob_names};
 use crate::syscall::validation::{copy_from_user, copy_to_user, read_user_typed, write_user_typed};
 use super::super::{
     BLOB_EXEC_NOEXEC_MOUNT, BLOB_EXEC_TRUSTED_SYSTEM, BLOB_EXEC_WRITTEN_RUNTIME, F_SEAL_WRITE,
@@ -189,7 +189,7 @@ pub fn fs_mmap_file(
     let va = do_mmap(addr, len, temp_prot & 0x3, flags | 0x20, -1, 0)?;
     // An unreadable file must not look like a file full of zeros. In one piece: what may be executed is what was checked,
     // and the other threads do not get to write there before it is closed.
-    if let Err(err) = copy_blob_to_user(&entry.blob_id, off as usize, va as u64, len, &|| ()) {
+    if let Err(err) = copy_blob_to_user(&entry.blob_id, off as usize, va as u64, len, None) {
         let _ = do_munmap(va as u64, len);
         return Err(match err {
             FsBridgeError::Fault => MmapError::InvalidAddress,

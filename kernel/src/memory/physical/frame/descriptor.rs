@@ -24,6 +24,8 @@ impl FrameFlags {
     pub const PINNED: FrameFlags = FrameFlags(1 << 4);
     /// A pinned page that its owner has given back: it goes to the machine when it is let go.
     pub const ORPHAN: FrameFlags = FrameFlags(1 << 5);
+    /// The kernel that was there before has left something in it (`exophoenix/heritage/`): given to nobody until it is read.
+    pub const KEPT: FrameFlags = FrameFlags(1 << 6);
     /// Frame that holds the header of a large kernel allocation (`heap/large/vmalloc.rs`).
     pub const HEAP_HEADER: FrameFlags = FrameFlags(1 << 12);
     /// Frame reserved by firmware/BIOS (never allocated).

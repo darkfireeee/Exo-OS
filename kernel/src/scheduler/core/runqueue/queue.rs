@@ -122,8 +122,23 @@ impl PerCpuRunQueue {
             debug_assert!(false, "RunQueue::enqueue: file pleine ou échec d'enfilage pour {policy:?}");
             return false;
         }
+        // It is looked for where its record says that it is: before its first turn, nobody else has written it there.
+        tcb_ref.assign_cpu(self.cpu);
         self.nr_running.fetch_add(1, Ordering::Relaxed);
         true
+    }
+
+    /// Forgets all those who wait, whatever state the lists are in: the caller puts them back.
+    pub(super) fn empty(&mut self) {
+        self.rt.empty();
+        self.cfs.tasks.clear();
+        self.cfs.woken = None;
+        self.nr_running.store(0, Ordering::Relaxed);
+    }
+
+    /// Whether this thread waits here.
+    pub(super) fn has(&self, tcb: NonNull<ThreadControlBlock>) -> bool {
+        self.cfs.tasks.contains(&tcb) || self.rt.count != 0 && self.rt.entries.iter().any(|entry| entry.tcb == Some(tcb))
     }
 
     /// Removes a specific thread from queue (migration, death signal).

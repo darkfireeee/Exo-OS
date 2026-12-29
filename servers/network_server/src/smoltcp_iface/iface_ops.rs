@@ -1,4 +1,4 @@
-use super::domains::{domain_for, ext_socket_set, socket_set_for, SocketDomain};
+use super::domains::{domain_for, ext_socket_set, socket_set_for, with_room_for, SocketDomain};
 use crate::links::Side;
 use crate::places::Places;
 use crate::loopback_dev::{LoopbackIpDevice, LOOPBACK_QUEUE};
@@ -83,7 +83,7 @@ impl SmoltcpIface {
             let mut from_set = socket_set_for(self.socket_domains[slot]);
             from_set.remove(old_handle)
         };
-        let mut to_set = socket_set_for(target);
+        let mut to_set = with_room_for(target);
         let new_handle = match sock {
             Socket::Tcp(mut s) => {
                 s.set_ack_delay(target.acknowledgement_delay());
@@ -102,7 +102,7 @@ impl SmoltcpIface {
     fn make_tcp_again(&mut self, slot: usize, snapshot: &SocketSnapshot) {
         if let Some(former) = self.socket_handles[slot].take() {
             let domain = self.socket_domains[slot];
-            let mut sockets = socket_set_for(domain);
+            let mut sockets = with_room_for(domain);
             sockets.remove(former);
             self.socket_handles[slot] = Some(sockets.add(make_tcp_socket(memory_of(self.places.of(slot)), domain)));
             drop(sockets);
@@ -116,7 +116,7 @@ impl SmoltcpIface {
         }
         let slot = self.take_free_slot().ok_or(syscall::ENOBUFS)?;
 
-        let mut sockets = ext_socket_set();
+        let mut sockets = with_room_for(SocketDomain::External);
         let handle = match kind {
             SocketKind::Tcp => sockets.add(make_tcp_socket(memory_of(self.places.of(slot)), SocketDomain::External)),
             SocketKind::Udp => sockets.add(make_udp_socket(slot)),
@@ -188,14 +188,14 @@ impl SmoltcpIface {
         let mut activity = false;
         let has_only_v6 = !SocketDomain::LoopbackV6.is_empty();
         let domains = SocketDomain::INSIDE.into_iter().take(1 + usize::from(has_only_v6));
+        let mut send = |lo_iface: &mut Interface| {
+            domains.clone().fold(false, |has_changed, domain| {
+                let result = lo_iface.poll_egress(now, &mut lo_dev, &mut socket_set_for(domain));
+                has_changed | matches!(result, PollResult::SocketStateChanged)
+            })
+        };
+        let mut has_sent = send(lo_iface);
         for _ in 0..32 {
-            let mut send = |lo_iface: &mut Interface| {
-                domains.clone().fold(false, |has_changed, domain| {
-                    let result = lo_iface.poll_egress(now, &mut lo_dev, &mut socket_set_for(domain));
-                    has_changed | matches!(result, PollResult::SocketStateChanged)
-                })
-            };
-            let eg = send(lo_iface);
             let mut ing_any = false;
             for _ in 0..16 {
                 // SAFETY: serialized under NETWORK_SERVICE mutex.
@@ -213,16 +213,12 @@ impl SmoltcpIface {
                     }
                 }
             }
-            let eg2 = send(lo_iface);
-            // SAFETY: serialized under NETWORK_SERVICE mutex.
-            let q_empty = unsafe { (*LOOPBACK_QUEUE.queue.get()).is_empty() };
-            let progressed = ing_any || eg || eg2;
-            if progressed {
-                activity = true;
-            }
-            if !progressed && q_empty {
+            activity |= has_sent;
+            // What has come in is all that can have something more to send.
+            if !ing_any {
                 break;
             }
+            has_sent = send(lo_iface);
         }
         activity
     }
@@ -605,7 +601,7 @@ impl SmoltcpIface {
         let Some(slot) = self.take_free_slot() else {
             return false;
         };
-        let mut sockets = ext_socket_set();
+        let mut sockets = with_room_for(SocketDomain::External);
         let mut sock = make_udp_socket(slot);
         let _ = sock.bind(IpListenEndpoint {
             addr: None,

@@ -3,12 +3,14 @@
 //! The place of each one is on its own kernel stack, and the thread takes it away itself, whatever has woken it: what it
 //! waits for, a signal, or the order to end. So no table can be full, and nothing is left of a thread that is gone.
 
+use super::held::HeldLock;
 use super::spinlock::SpinLock;
 use crate::scheduler::core::task::{CpuId, TaskState, ThreadControlBlock};
 use core::ptr::{null_mut, NonNull};
 use core::sync::atomic::Ordering;
 
 struct Place {
+    queue: *const WaitQueue,
     thread: NonNull<ThreadControlBlock>,
     next: *mut Place,
     previous: *mut Place,
@@ -62,6 +64,15 @@ impl Line {
 
 pub struct WaitQueue(SpinLock<Line>);
 
+/// # Safety
+/// `place` is that of the current thread, that will not come back to `wait`.
+unsafe fn leave_the_line(place: *const (), _entry: u64) -> bool {
+    let place = place.cast::<Place>().cast_mut();
+    // SAFETY: caller's contract. The queue is alive: this thread was waiting there.
+    unsafe { (*(*place).queue).0.lock().leave(place) };
+    false
+}
+
 impl WaitQueue {
     pub const fn new() -> Self {
         Self(SpinLock::new(Line { first: null_mut(), last: null_mut() }))
@@ -99,8 +110,10 @@ impl WaitQueue {
     /// `thread` is the calling thread, which may sleep: it has no lock that somebody else could need.
     pub unsafe fn wait(&self, thread: NonNull<ThreadControlBlock>, is_over: impl FnOnce() -> bool) -> bool {
         crate::scheduler::core::preempt::assert_preempt_enabled();
-        let mut place = Place { thread, next: null_mut(), previous: null_mut(), is_in_line: false };
+        let mut place = Place { queue: self, thread, next: null_mut(), previous: null_mut(), is_in_line: false };
         let place = &raw mut place;
+        // If what this thread does is given up, its place goes with its stack.
+        let _known = HeldLock::new(place.cast_const().cast(), leave_the_line);
         // SAFETY: the thread that calls is alive.
         let tcb = unsafe { &mut *thread.as_ptr() };
         let cpu = CpuId(tcb.cpu_id.load(Ordering::Relaxed) as u32);
@@ -142,7 +155,7 @@ mod tests {
         threads.iter_mut().zip(1..).for_each(|(thread, tid)| thread.tid = tid);
         let mut places: std::vec::Vec<_> = threads
             .iter_mut()
-            .map(|thread| Place { thread: NonNull::from(&mut **thread), next: null_mut(), previous: null_mut(), is_in_line: false })
+            .map(|thread| Place { queue: core::ptr::null(), thread: NonNull::from(&mut **thread), next: null_mut(), previous: null_mut(), is_in_line: false })
             .collect();
         let places = places.as_mut_ptr();
         let mut line = Line { first: null_mut(), last: null_mut() };

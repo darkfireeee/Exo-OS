@@ -5,7 +5,7 @@
 
 use super::{
     capability, crypto_init,
-    exoargos, exocage, exoledger, exonmi, exoseal, integrity_check, integrity_init,
+    exoargos, exocage, exoledger, exoseal, integrity_check, integrity_init,
     stack_protector};
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -136,7 +136,6 @@ pub fn security_init() {
     );
     probe(b'v');
 
-    exonmi::exonmi_init();
     probe(b'w');
 
     let current_tcb = crate::scheduler::core::switch::current_thread_raw();

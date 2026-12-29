@@ -8,10 +8,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::support::{MockBlockDevice, OrderedOp};
-use super::test_catalog_v2_crash::{assert_store_accounting, run_crash_matrix, setup_disk, simulate_reboot, teardown};
+use super::crash::{assert_store_accounting, run_crash_matrix, setup_disk, simulate_reboot, teardown};
 use crate::fs::exofs::recovery::boot_recovery::boot_recovery_sequence;
 use crate::fs::exofs::recovery::check::Check;
-use crate::fs::exofs::syscall::epoch_commit::commit_current_epoch;
+use crate::fs::exofs::syscall::saving::save_changes;
 use crate::fs::exofs::syscall::object_fd::open_flags;
 use crate::process::core::{pcb::{Credentials, ProcessControlBlock}, pid::Pid, registry::PROCESS_REGISTRY};
 use crate::security::activity::{self, before::Given, on_disk};
@@ -77,7 +77,7 @@ fn read(path: &str) -> Option<Vec<u8>> {
 }
 
 fn commit() {
-    commit_current_epoch().expect("commit");
+    save_changes().expect("commit");
 }
 
 /// The three ways: in its place, another file in its place, and removed.
@@ -108,7 +108,7 @@ fn disk_is_good() {
     let mut check = Check::start(false, &mut out).expect("check");
     while !check.step(&mut out).expect("check") {}
     assert_eq!(check.totals().problems(), 0, "{}", String::from_utf8_lossy(&out));
-    assert_store_accounting(HEAP_END, false);
+    assert_store_accounting();
 }
 
 /// After a restart: the files are good, or a person can have them back. `true`: they had to.

@@ -397,6 +397,21 @@ fn set_interrupt_line(bdf: PciBdf, on: bool) {
 /// nobody listens to, such as a disk that the kernel polls, would keep it asserted, and the driver
 /// of another card would be called without end.
 pub fn silence_all_cards() {
+    each_card(|bdf| set_interrupt_line(bdf, false));
+}
+
+/// No card reads nor writes the memory any more, nor interrupts: the kernel that comes next does not know them yet. Bridges go
+/// on: they do nothing by themselves.
+pub fn stop_all_cards() {
+    each_card(|bdf| {
+        if pci_cfg_read8(bdf, PCI_HEADER_TYPE_OFFSET) & 0x7F == 0 {
+            let command = pci_cfg_read16(bdf, PCI_COMMAND_OFFSET);
+            pci_cfg_write16(bdf, PCI_COMMAND_OFFSET, command & !PCI_COMMAND_BUS_MASTER | PCI_COMMAND_INTX_OFF);
+        }
+    });
+}
+
+fn each_card(mut act: impl FnMut(PciBdf)) {
     for bus in 0..=u8::MAX {
         for dev in 0..32 {
             let first = PciBdf { bus, dev, func: 0 };
@@ -406,7 +421,7 @@ pub fn silence_all_cards() {
             let count = if pci_cfg_read8(first, PCI_HEADER_TYPE_OFFSET) & 0x80 != 0 { 8 } else { 1 };
             for bdf in (0..count).map(|func| PciBdf { bus, dev, func }) {
                 if pci_cfg_read16(bdf, 0x00) != u16::MAX {
-                    set_interrupt_line(bdf, false);
+                    act(bdf);
                 }
             }
         }

@@ -34,6 +34,9 @@ pub fn socket_read_to_user(
         return Err(FsBridgeError::Fault);
     }
     let mut patience = Patience::receiving(blob_id);
+    if consume {
+        crate::syscall::progress::begin();
+    }
     loop {
         let gen = io_wait_gen();
         let guard = SOCKET_PAYLOAD_LOCK.lock();
@@ -87,6 +90,7 @@ pub fn write_unix_socket_bytes(
         return append_socket_payload(peer, &[]);
     }
     let mut patience = Patience::sending(self_blob);
+    crate::syscall::progress::begin();
     loop {
         let gen = io_wait_gen();
         if socket_is_write_shutdown(self_blob) || is_socket_closed(peer) {
@@ -160,9 +164,9 @@ pub fn fs_socketpair(
 fn open_socketpair(a_blob: BlobId, b_blob: BlobId, ty: i32, sv_ptr: u64, pid: u32) -> Result<i64, FsBridgeError> {
     let obj_flags = open_flags::O_RDWR | ((ty as u32) & O_NONBLOCK);
     let a_fd = OBJECT_TABLE
-        .open(a_blob, obj_flags, 0, 0, pid as u64)
+        .open(a_blob, obj_flags, 0, pid as u64)
         .map_err(exofs_to_bridge_error)?;
-    let b_fd = match OBJECT_TABLE.open(b_blob, obj_flags, 0, 0, pid as u64) {
+    let b_fd = match OBJECT_TABLE.open(b_blob, obj_flags, 0, pid as u64) {
         Ok(fd) => fd,
         Err(err) => {
             let _ = OBJECT_TABLE.close(a_fd);
@@ -216,7 +220,7 @@ pub fn fs_unix_socket(domain: i32, ty: i32, protocol: i32, pid: u32) -> Result<i
 fn open_unix_socket(blob_id: BlobId, ty: i32, pid: u32) -> Result<i64, FsBridgeError> {
     let obj_flags = open_flags::O_RDWR | ((ty as u32) & O_NONBLOCK);
     let obj_fd = OBJECT_TABLE
-        .open(blob_id, obj_flags, 0, 0, pid as u64)
+        .open(blob_id, obj_flags, 0, pid as u64)
         .map_err(exofs_to_bridge_error)?;
     if process_has_fd_table(pid) {
         let fd_flags = fd_table_flags(ty as u32, open_flags::O_RDWR);
@@ -275,18 +279,17 @@ pub fn fs_unix_bind(
         }
     } else {
         let _names = crate::fs::exofs::syscall::blob_names::lock_names();
-        if path_entry(&normalized).is_ok() {
+        let found = find_path(&normalized, false)?;
+        if found.entry.is_some() {
             return Err(FsBridgeError::AddrInUse);
         }
-        let (parent_path, leaf) = split_parent_and_leaf(&normalized)?;
-        ensure_directory_exists(&parent_path)?;
-        check_name_change(&normalized, None, pid)?;
+        check_name_change(&normalized, &found.folder, None, pid)?;
         let file_blob = allocate_fresh_file_blob(&normalized)?;
         BLOB_CACHE
             .insert_dirty(file_blob, Vec::new())
             .map_err(exofs_to_bridge_error)?;
         set_up_new_file(file_blob, S_IFSOCK | apply_umask(0o777, 0o777, pid), pid, &normalized);
-        name_new_blob(&parent_path, &leaf, file_blob, PATH_INDEX_KIND_FILE)?;
+        name_new_blob(&found.folder, found.name(), file_blob, PATH_INDEX_KIND_FILE)?;
     }
 
     {
@@ -553,7 +556,7 @@ fn let_in(server_blob: BlobId, addr_ptr: u64, addr_len_ptr: u64, pid: u32) -> Re
         write_sockaddr_un(addr_ptr, addr_len_ptr, &peer_path)?;
     }
     let s_fd = OBJECT_TABLE
-        .open(server_blob, open_flags::O_RDWR, 0, 0, pid as u64)
+        .open(server_blob, open_flags::O_RDWR, 0, pid as u64)
         .map_err(exofs_to_bridge_error)?;
     if process_has_fd_table(pid) {
         let fd_flags = fd_table_flags(0, open_flags::O_RDWR);

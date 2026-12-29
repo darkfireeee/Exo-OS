@@ -38,10 +38,7 @@ fn store(blob: BlobId, words: &[u64]) -> Result<(), FsBridgeError> {
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(words.len() * 8).map_err(|_| FsBridgeError::NoMemory)?;
     words.iter().for_each(|word| bytes.extend_from_slice(&word.to_le_bytes()));
-    BLOB_CACHE.insert(blob, bytes).map_err(exofs_to_bridge_error)?;
-    // Not to be forgotten when memory runs short.
-    let _ = BLOB_CACHE.mark_dirty(&blob);
-    Ok(())
+    BLOB_CACHE.insert(blob, bytes).map_err(exofs_to_bridge_error)
 }
 
 fn open(tag: u8, words: &[u64], flags: u32, pid: u32) -> Result<i64, FsBridgeError> {
@@ -54,7 +51,7 @@ fn open(tag: u8, words: &[u64], flags: u32, pid: u32) -> Result<i64, FsBridgeErr
     let blob = next_pseudo_blob(tag);
     store(blob, words)?;
     let handle = OBJECT_TABLE
-        .open(blob, open_flags::O_RDWR, 0, 0, pid.into())
+        .open(blob, open_flags::O_RDWR, 0, pid.into())
         .map_err(|e| {
             BLOB_CACHE.invalidate(&blob);
             exofs_to_bridge_error(e)

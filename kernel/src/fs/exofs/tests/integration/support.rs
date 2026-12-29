@@ -9,7 +9,6 @@ use spin::Mutex;
 
 use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
 use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
-use crate::fs::exofs::syscall::object_store::OBJECT_STORE;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use crate::fs::exofs::recovery::boot_recovery::BlockDevice;
 use crate::fs::exofs::storage::virtio_adapter;
@@ -73,9 +72,7 @@ impl BlockDevice for MockBlockDevice {
 }
 
 pub(crate) fn reset_state() {
-    let _ = BLOB_CACHE.flush_all();
-    OBJECT_TABLE.reset_all();
-    OBJECT_STORE.reset_all();
+    crate::fs::exofs::tests::crash::reset_ram_state();
     virtio_adapter::clear_global_disk_for_test();
 }
 

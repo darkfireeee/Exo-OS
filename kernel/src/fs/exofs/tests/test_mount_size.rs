@@ -1,7 +1,7 @@
 //! test_mount_size.rs — Mount-size calculation and GPT partition bounds tests.
 //!
 //! Covers the 6 scenarios required for `exofs-ramdisk-mount`:
-//! 1. Raw disk smaller than 512 MiB (8 MiB): accepted, size matches disk, epoch restored on reboot.
+//! 1. Raw disk smaller than 512 MiB (8 MiB): accepted, size matches disk, contents found again on reboot.
 //! 2. Raw disk larger than 512 MiB (simulated 1 GiB sparse device): accepted, size matches disk.
 //! 3. No disk registered: `prepare_mount_device()` returns `Ok(None)`, no synthetic size invented.
 //! 4. Valid GPT ExoFS ROOT partition: size matches partition, `PartitionOffsetDevice` view installed.
@@ -25,17 +25,13 @@ use exo_partition::mbr::{MBR_SIGNATURE, MBR_TYPE_GPT_PROTECTIVE};
 
 use super::support::{install_mock_disk, reset_state, MockBlockDevice};
 use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
-use crate::fs::exofs::core::{DiskOffset, ExofsError, ExofsResult};
-use crate::fs::exofs::epoch::epoch_barriers::register_nvme_flush_fn;
+use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult};
 use crate::fs::exofs::lifecycle::prepare_mount_device;
 use crate::fs::exofs::recovery::boot_recovery::{boot_recovery_sequence, BlockDevice};
 use crate::fs::exofs::storage::partition_scan::scan_root;
 use crate::fs::exofs::storage::virtio_adapter;
-use crate::fs::exofs::syscall::epoch_commit::{
-    commit_current_epoch, current_epoch, reset_epoch_counter,
-};
-use crate::fs::exofs::syscall::object_fd::OBJECT_TABLE;
-use crate::fs::exofs::syscall::object_store::OBJECT_STORE;
+use crate::fs::exofs::syscall::saving::save_changes;
+use crate::fs::exofs::syscall::blob_load::content;
 
 const BLOCK_SIZE: u32 = 512;
 const BS: usize = BLOCK_SIZE as usize;
@@ -103,7 +99,6 @@ impl BlockDevice for SparseBlockDevice {
 
 fn teardown() {
     reset_state();
-    reset_epoch_counter();
 }
 
 /// Writes `bytes` at byte offset `off` within logical block `lba`.
@@ -172,46 +167,37 @@ fn write_gpt(disk: &dyn BlockDevice, root_start: u64, root_end: u64) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Test 1: Small raw disk (< 512 MiB) accepted and epoch restored across reboot
+// Test 1: Small raw disk (< 512 MiB) accepted and contents found again after a reboot
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[test]
-fn mount_small_disk_accepted_and_epoch_restored() {
+fn mount_small_disk_accepted_and_contents_found_again() {
     reset_state();
-    reset_epoch_counter();
 
     const BLOCKS_8_MIB: usize = 16_384;
     const SIZE_8_MIB: u64 = (BLOCKS_8_MIB as u64) * (BLOCK_SIZE as u64);
 
     let _dev = install_mock_disk(BLOCK_SIZE, BLOCKS_8_MIB);
-    register_nvme_flush_fn(virtio_adapter::flush_global_disk);
 
     let mount_size =
         prepare_mount_device().expect("8 MiB raw disk must be accepted by prepare_mount_device");
     assert_eq!(mount_size, Some(SIZE_8_MIB));
     boot_recovery_sequence().expect("initial boot_recovery_sequence must succeed on 8 MiB disk");
 
-    // Commit one epoch to disk slots.
-    let committed = commit_current_epoch().expect("commit on 8 MiB disk failed");
-    assert_eq!(committed.new_epoch, 2);
+    let blob = BlobId([1; 32]);
+    BLOB_CACHE.insert_dirty(blob, vec![5; 5000]).expect("content");
+    save_changes().expect("save on 8 MiB disk failed");
 
     // Simulate a reboot: clear RAM state while keeping the same disk registered.
-    BLOB_CACHE.flush_all_force();
-    OBJECT_TABLE.reset_all();
-    OBJECT_STORE.reset_all();
-    reset_epoch_counter();
-    assert_eq!(current_epoch(), 1);
+    super::crash::reset_ram_state();
+    assert!(!BLOB_CACHE.contains(&blob));
 
-    // Remount and recover: size must still be 8 MiB and epoch must be restored to 2.
+    // Remount: size must still be 8 MiB and the content must be there.
     let reboot_size =
         prepare_mount_device().expect("prepare_mount_device on reboot must accept 8 MiB disk");
     assert_eq!(reboot_size, Some(SIZE_8_MIB));
     boot_recovery_sequence().expect("boot_recovery_sequence on reboot must succeed");
-    assert_eq!(
-        current_epoch(),
-        2,
-        "epoch must be restored from disk slot instead of resetting to 1"
-    );
+    assert_eq!(content(&blob), Ok(Some(vec![5; 5000])));
 
     teardown();
 }
@@ -223,7 +209,6 @@ fn mount_small_disk_accepted_and_epoch_restored() {
 #[test]
 fn mount_large_disk_accepted() {
     reset_state();
-    reset_epoch_counter();
 
     const BLOCKS_1_GIB: u64 = 2_097_152;
     const SIZE_1_GIB: u64 = BLOCKS_1_GIB * (BLOCK_SIZE as u64);
@@ -247,7 +232,6 @@ fn mount_large_disk_accepted() {
 #[test]
 fn mount_no_disk_ok() {
     reset_state();
-    reset_epoch_counter();
 
     virtio_adapter::clear_global_disk_for_test();
     assert!(!virtio_adapter::has_global_disk());
@@ -271,7 +255,6 @@ fn mount_no_disk_ok() {
 #[test]
 fn mount_valid_gpt_partition() {
     reset_state();
-    reset_epoch_counter();
 
     const DISK_BLOCKS: usize = 8_192;
     const PART_START: u64 = 4_096;
@@ -312,7 +295,6 @@ fn mount_partition_exceeds_disk_rejected() {
     // Case (a): partition exceeds physical disk by a single block (start = N - 1, sectors = 2).
     {
         reset_state();
-        reset_epoch_counter();
 
         let disk = Arc::new(MockBlockDevice::new(BLOCK_SIZE, DISK_BLOCKS));
         let start = (DISK_BLOCKS as u64) - 1;
@@ -328,14 +310,7 @@ fn mount_partition_exceeds_disk_rejected() {
             "global disk must be unregistered after rejecting out-of-bounds partition"
         );
         assert!(virtio_adapter::current_global_disk().is_none());
-        assert_eq!(
-            virtio_adapter::read_at_offset(DiskOffset::ZERO, BS),
-            Err(ExofsError::Resource)
-        );
-        assert_eq!(
-            virtio_adapter::write_at_offset(DiskOffset::ZERO, &[0xFF; BS]),
-            Err(ExofsError::Resource)
-        );
+        assert_eq!(virtio_adapter::flush_global_disk(), Err(ExofsError::Resource));
         assert_eq!(
             snapshot_gpt_blocks(disk.as_ref()),
             before,
@@ -348,7 +323,6 @@ fn mount_partition_exceeds_disk_rejected() {
     // Case (b): partition largely exceeds physical disk (4096..6144 on a 4096-block disk).
     {
         reset_state();
-        reset_epoch_counter();
 
         let disk = Arc::new(MockBlockDevice::new(BLOCK_SIZE, DISK_BLOCKS));
         write_gpt(disk.as_ref(), 4_096, 4_096 + 2_048 - 1);
@@ -362,14 +336,7 @@ fn mount_partition_exceeds_disk_rejected() {
             "global disk must be unregistered after rejecting truncated GPT disk"
         );
         assert!(virtio_adapter::current_global_disk().is_none());
-        assert_eq!(
-            virtio_adapter::read_at_offset(DiskOffset::ZERO, BS),
-            Err(ExofsError::Resource)
-        );
-        assert_eq!(
-            virtio_adapter::write_at_offset(DiskOffset::ZERO, &[0xFF; BS]),
-            Err(ExofsError::Resource)
-        );
+        assert_eq!(virtio_adapter::flush_global_disk(), Err(ExofsError::Resource));
         assert_eq!(
             snapshot_gpt_blocks(disk.as_ref()),
             before,
@@ -387,7 +354,6 @@ fn mount_partition_exceeds_disk_rejected() {
 #[test]
 fn mount_partition_u64_overflow_rejected() {
     reset_state();
-    reset_epoch_counter();
 
     let disk = Arc::new(MockBlockDevice::new(BLOCK_SIZE, 256));
     // start_lba = u64::MAX - 1, end_lba = u64::MAX -> sectors = 2, start + sectors overflows u64.

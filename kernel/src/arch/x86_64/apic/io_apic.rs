@@ -167,6 +167,18 @@ pub fn route_irq(gsi: u32, vector: u8, dest_apic: u8, active_low: bool, level: b
     write_rte(gsi, rte)
 }
 
+/// True if this line exists, and nobody has asked for what comes by it.
+pub fn is_unused(gsi: u32) -> bool {
+    read_rte(gsi).is_some_and(|rte| rte & IOAPIC_RTE_MASKED != 0)
+}
+
+/// What comes by this line is a non-maskable interrupt for every processor.
+pub fn send_nmi_to_all(gsi: u32) -> bool {
+    const NMI: u64 = 0b100 << 8;
+    const ALL: u64 = 0xFF << 56;
+    write_rte(gsi, NMI | IOAPIC_DEST_PHYSICAL | ALL)
+}
+
 /// Masks a hardware IRQ (prevents delivery)
 pub fn mask_irq(gsi: u32) {
     if let Some(rte) = read_rte(gsi) {

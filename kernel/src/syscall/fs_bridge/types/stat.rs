@@ -8,6 +8,7 @@ use spin::Mutex;
 use crate::security::capability::files;
 use crate::fs::exofs::cache::BLOB_CACHE;
 use crate::fs::exofs::core::{BlobId, ExofsError, ObjectId};
+use crate::fs::exofs::store::BLOCK;
 use crate::fs::exofs::syscall::object_fd::OBJECT_TABLE;
 use crate::ipc::core::types::IpcError;
 use crate::syscall::validation::{copy_from_user, read_user_typed};
@@ -22,14 +23,15 @@ use super::numbers::{
 #[inline]
 pub fn statfs_snapshot() -> LinuxStatFs {
     let bsize = STAT_BLOCK_SIZE as u64;
-    let nothing = BlobId::ZERO;
-    let (total, free) = match crate::fs::exofs::syscall::object_store::room_for(&nothing) {
-        Ok(Some(room)) => {
-            let taken = room.reserve + BLOB_CACHE.unsaved_blocks(room.block_size, &nothing);
-            (room.total * room.block_size, room.unused.saturating_sub(taken) * room.block_size)
+    let store = crate::fs::exofs::store::mounted();
+    let (total, free, files) = match store {
+        Ok(Some(store)) => {
+            let room = store.room();
+            let free = room.for_files(BLOB_CACHE.unsaved());
+            (room.total * BLOCK as u64, free * BLOCK as u64, room.contents)
         }
         // Without a disk, files live in memory.
-        _ => (BLOB_CACHE.max_bytes(), BLOB_CACHE.max_bytes().saturating_sub(BLOB_CACHE.used_bytes())),
+        _ => (BLOB_CACHE.max_bytes(), BLOB_CACHE.max_bytes().saturating_sub(BLOB_CACHE.used_bytes()), BLOB_CACHE.n_entries() as u64),
     };
     let (blocks, free) = (total / bsize, free / bsize);
 
@@ -39,7 +41,7 @@ pub fn statfs_snapshot() -> LinuxStatFs {
         f_blocks: blocks,
         f_bfree: free,
         f_bavail: free,
-        f_files: BLOB_CACHE.n_entries() as u64,
+        f_files: files,
         f_ffree: u64::MAX / 2,
         f_fsid: [0x4558, 0x4F46],
         f_namelen: 255,
@@ -105,7 +107,8 @@ pub fn linux_stat_for_blob_meta(
     LinuxStat {
         st_dev: 0,
         st_ino: inode_from_blob_id(&blob_id),
-        st_nlink: 1,
+        // 0 for a file without a name, that somebody still has open. A folder has only one.
+        st_nlink: crate::fs::exofs::syscall::attributes::names(&blob_id).unwrap_or(1).into(),
         st_mode: stat_mode_for_blob(&blob_id, kind, is_dir),
         st_uid: owner.uid,
         st_gid: owner.gid,

@@ -67,26 +67,46 @@ impl SocketDomain {
 struct Places {
     places: UnsafeCell<[MaybeUninit<SocketStorage<'static>>; SOCKET_STORAGE_LEN]>,
     initialized: UnsafeCell<bool>,
+    /// All the places after that many are empty: nobody looks at them for each packet.
+    used: UnsafeCell<usize>,
 }
 
 // SAFETY: network_server serializes access to SmoltcpIface under NETWORK_SERVICE.
 unsafe impl Sync for Places {}
 
 static SETS: [Places; 4] = [const {
-    Places { places: UnsafeCell::new([const { MaybeUninit::uninit() }; SOCKET_STORAGE_LEN]), initialized: UnsafeCell::new(false) }
+    Places { places: UnsafeCell::new([const { MaybeUninit::uninit() }; SOCKET_STORAGE_LEN]), initialized: UnsafeCell::new(false), used: UnsafeCell::new(0) }
 }; 4];
 
+/// The sockets of `domain`, to be used. There is no room for a new one: see [`with_room_for`].
 pub(super) fn socket_set_for(domain: SocketDomain) -> SocketSet<'static> {
+    let places = places_of(domain);
+    // SAFETY: as in `places_of`.
+    let used = unsafe { &mut *SETS[domain as usize].used.get() };
+    while *used != 0 && !places[*used - 1].is_used() {
+        *used -= 1;
+    }
+    SocketSet::new(&mut places[..*used])
+}
+
+/// The same with all its places, to add a socket: it takes the first one that is free.
+pub(super) fn with_room_for(domain: SocketDomain) -> SocketSet<'static> {
+    let places = places_of(domain);
+    // SAFETY: as in `places_of`. The next `socket_set_for` finds the last one.
+    unsafe { *SETS[domain as usize].used.get() = SOCKET_STORAGE_LEN };
+    SocketSet::new(places)
+}
+
+fn places_of(domain: SocketDomain) -> &'static mut [SocketStorage<'static>] {
     let set = &SETS[domain as usize];
     // SAFETY: a single service thread uses this storage under the global NETWORK_SERVICE mutex.
-    let places = unsafe {
+    unsafe {
         let places = &mut *set.places.get();
         if !core::mem::replace(&mut *set.initialized.get(), true) {
             places.fill_with(|| MaybeUninit::new(SocketStorage::EMPTY));
         }
         core::slice::from_raw_parts_mut(places.as_mut_ptr() as *mut SocketStorage<'static>, SOCKET_STORAGE_LEN)
-    };
-    SocketSet::new(places)
+    }
 }
 
 pub(super) fn ext_socket_set() -> SocketSet<'static> {

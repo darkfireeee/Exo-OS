@@ -9,14 +9,14 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::super::support::{MockBlockDevice, OrderedOp};
-use super::super::test_catalog_v2_crash::{assert_store_accounting, run_crash_matrix, setup_disk};
+use super::super::crash::{assert_store_accounting, run_crash_matrix, setup_disk};
 use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
 use crate::fs::exofs::core::{BlobId, ExofsError};
 use crate::fs::exofs::recovery::boot_recovery::boot_recovery_sequence;
 use crate::fs::exofs::syscall::blob_load;
-use crate::fs::exofs::syscall::epoch_commit::commit_current_epoch;
+use crate::fs::exofs::syscall::saving::save_changes;
 use crate::fs::exofs::syscall::object_fd::open_flags;
-use crate::fs::exofs::syscall::object_store::{self, OBJECT_STORE};
+use crate::fs::exofs::store::{self, Page, Save, Store};
 use crate::syscall::fs_bridge::path_ops::resolution::{load_path_index, path_entry};
 use crate::syscall::fs_bridge::{
     fs_bridge_init, fs_close, fs_mkdir, fs_open, fs_rename, fs_write, FsBridgeError,
@@ -24,8 +24,9 @@ use crate::syscall::fs_bridge::{
 
 pub(super) const BS: usize = 4096;
 pub(super) const BLOCKS_16_MIB: usize = 4096;
-pub(super) const HEAP_END: u64 = 4094;
-pub(super) const DATA_START: u64 = 2048;
+/// What contents can have on such a disk.
+pub(super) const DATA_START: u64 = 24;
+pub(super) const DATA_END: u64 = 4094;
 pub(super) const PID: u32 = 7;
 const KIND_DIR: u8 = 0;
 
@@ -89,14 +90,15 @@ pub(super) fn rename(from: &str, to: &str) {
 
 /// One round of the write-back thread.
 pub(super) fn commit() {
-    commit_current_epoch().expect("commit");
+    save_changes().unwrap_or_else(|error| panic!("commit: {error:?}, {:?}, {:?}", store::mounted().map(|store| store.map(|store| store.room())), BLOB_CACHE.unsaved()));
+}
+
+pub(super) fn disk() -> Arc<Store> {
+    store::mounted().expect("store").expect("disk")
 }
 
 pub(super) fn blob_content(blob: &BlobId) -> Option<Vec<u8>> {
-    match BLOB_CACHE.get(blob) {
-        Some(data) => Some(data.to_vec()),
-        None => object_store::load_blob_data_if_available(blob).expect("disk read"),
-    }
+    blob_load::content(blob).expect("content")
 }
 
 /// Content seen under a name, `None` if the name does not exist.
@@ -114,8 +116,7 @@ pub(super) fn names(dir: &str) -> BTreeSet<String> {
         .unwrap_or_else(|e| panic!("directory {dir} unreadable: {e:?}"));
     index
         .entries()
-        .iter()
-        .map(|e| String::from_utf8(e.name_bytes().to_vec()).expect("utf-8 name"))
+        .map(|(name, ..)| String::from_utf8(name.to_vec()).expect("utf-8 name"))
         .collect()
 }
 
@@ -129,9 +130,9 @@ pub(super) fn tree() -> BTreeMap<String, Option<Vec<u8>>> {
         let at = if dir.is_empty() { "/" } else { dir.as_str() };
         let index = load_path_index(at.as_bytes())
             .unwrap_or_else(|e| panic!("directory {at} unreadable: {e:?}"));
-        for e in index.entries() {
-            let path = format!("{dir}/{}", core::str::from_utf8(e.name_bytes()).expect("utf-8"));
-            if e.kind == KIND_DIR {
+        for (name, _, kind) in index.entries() {
+            let path = format!("{dir}/{}", core::str::from_utf8(name).expect("utf-8"));
+            if kind == KIND_DIR {
                 out.insert(path.clone(), None);
                 todo.push(path);
             } else {
@@ -144,18 +145,13 @@ pub(super) fn tree() -> BTreeMap<String, Option<Vec<u8>>> {
     out
 }
 
-/// Every block of the data area is accounted for exactly once, right after a boot. (The
-/// boot itself retires the blobs of old epochs, so some blocks may be waiting.)
 pub(super) fn check_blocks_after_boot() {
-    assert!(OBJECT_STORE.test_accounting_snapshot().active_writes.is_empty());
-    assert_store_accounting(HEAP_END, false);
+    assert_store_accounting();
 }
 
-/// Blobs on the disk, without the list of rights and dates that is always there.
+/// Contents on the disk.
 pub(super) fn mapped_blobs() -> usize {
-    let list = BlobId::from_bytes_blake3(b"exofs:attributes");
-    let list = usize::from(object_store::lookup_mapping(&list).expect("lookup").is_some());
-    OBJECT_STORE.test_accounting_snapshot().mappings.len() - list
+    disk().room().contents as usize
 }
 
 pub(super) fn blob_of(path: &str) -> BlobId {
@@ -163,7 +159,7 @@ pub(super) fn blob_of(path: &str) -> BlobId {
 }
 
 pub(super) fn first_block_of(path: &str) -> u64 {
-    object_store::lookup_mapping(&blob_of(path)).expect("lookup").expect("saved").base_lba
+    disk().first_block(&blob_of(path)).expect("saved")
 }
 
 /// Runs `action` once, right after the first data block written by the next save.
@@ -262,11 +258,18 @@ pub(super) fn call_during_a_save(
 // FS-05: disk full
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Free blocks left in the data area.
+/// Free blocks left on the disk.
 pub(super) fn free_blocks() -> u64 {
-    let snap = OBJECT_STORE.test_accounting_snapshot();
-    let listed: u64 = snap.free_extents.iter().map(|&(_, n)| n).sum();
-    listed + HEAP_END - snap.next_lba.max(DATA_START)
+    disk().room().free
+}
+
+/// Leaves only `left` free blocks, whatever the files need.
+pub(super) fn fill_disk(left: u64) {
+    // Its tables take some too, one for each 256 blocks.
+    let count = (free_blocks() - left) / 257 * 256 + ((free_blocks() - left) % 257).saturating_sub(1);
+    let page = Page::with(None, 0, &[7; BS]).expect("page");
+    let filler = store::Change { blob: BlobId([0x5A; 32]), size: count * BS as u64, kept: 0, blocks: (0..count).map(|i| (i, Some(page.clone()))).collect(), is_file: false };
+    disk().save(&Save { changes: &[filler], ..Save::default() }).expect("fill");
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -275,7 +278,7 @@ pub(super) fn free_blocks() -> u64 {
 
 /// What the cache does when it needs room: everything already saved leaves it.
 pub(super) fn forget_saved_content() {
-    BLOB_CACHE.evict_n(BLOB_CACHE.n_entries());
+    BLOB_CACHE.forget_what_is_saved();
 }
 
 pub(super) fn open_rw(path: &str) -> u32 {
@@ -294,7 +297,7 @@ pub(super) fn together(programs: u32, work: impl Fn(u32) + Send + Sync + 'static
     let stopped = Arc::clone(&stop);
     let system = std::thread::spawn(move || {
         while !stopped.load(Ordering::Acquire) {
-            match commit_current_epoch() {
+            match save_changes() {
                 Ok(_) | Err(ExofsError::CommitInProgress) => {}
                 Err(e) => panic!("commit: {e:?}"),
             }

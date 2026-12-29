@@ -2,10 +2,7 @@
 
 use crate::arch::x86_64::apic::{self, local_apic, x2apic};
 use crate::arch::x86_64::cpu::tsc;
-use crate::exophoenix::{golden_mirror, handoff, resurrection, ssr};
-use crate::fs::exofs::core::flags::EpochFlags;
-use crate::fs::exofs::core::{DiskOffset, EpochId, ObjectId as ExofsObjectId};
-use crate::fs::exofs::epoch::epoch_record::{count_valid_records, select_best_record, EpochRecord};
+use crate::exophoenix::{golden_mirror, handoff, resurrection, ssr, vote};
 use crate::syscall::errno::{EFAULT, EINVAL, EIO};
 use crate::syscall::validation::{copy_to_user, check_user_buffer};
 use exo_phoenix_ssr::metrics::{
@@ -162,7 +159,8 @@ pub extern "C" fn phoenix_inject_kernel_a_text_corrupt() -> i64 {
     ) else {
         return EIO;
     };
-    if !record.text_healed() {
+    // The clock of any processor looks at the code as well, and may have been the first.
+    if !record.text_healed() && !vote::was_damaged_lately() {
         return EIO;
     }
 
@@ -205,74 +203,10 @@ pub extern "C" fn phoenix_inject_strate1_cold_kill(out_ptr: u64, out_len: u64) -
     0
 }
 
-/// `F5` (CORR-13 / EPOCH-01..10): Verifies $O(1)$ triple-slot A/B/C ExoFS epoch recovery
-/// across simulated crashes between NVMe Barriers 1/2 and 2/3, plus flushes live ExoFS state.
+/// `F5`: the power goes while a save writes the root of the disk. The root before it is used if both copies are torn, and the
+/// new one if one of them is whole.
 #[no_mangle]
 #[inline(never)]
 pub extern "C" fn phoenix_inject_exofs_crash_mid_epoch() -> i64 {
-    let root_n0 = ExofsObjectId([0xA1; 32]);
-    let root_n1 = ExofsObjectId([0xB2; 32]);
-    let root_n2 = ExofsObjectId([0xC3; 32]);
-
-    // Build valid committed epochs N-1=100, N=101, N+1=102.
-    let committed = EpochFlags::from_bits_unchecked(1);
-    let rec_100 = EpochRecord::new(
-        EpochId(100),
-        committed,
-        1_000,
-        root_n0,
-        DiskOffset(0x10000),
-        DiskOffset(0),
-    );
-    let rec_101 = EpochRecord::new(
-        EpochId(101),
-        committed,
-        2_000,
-        root_n1,
-        DiskOffset(0x20000),
-        DiskOffset(0x10000),
-    );
-    let mut rec_102_torn = EpochRecord::new(
-        EpochId(102),
-        committed,
-        3_000,
-        root_n2,
-        DiskOffset(0x30000),
-        DiskOffset(0x20000),
-    );
-
-    // Scenario B1: Crash between NVMe Barrier 1 & 2 -> slot B (epoch 102) has torn CRC.
-    rec_102_torn.checksum[0] ^= 0xFF;
-    let valid_b1 = count_valid_records(Some(&rec_101), Some(&rec_102_torn), Some(&rec_100));
-    let best_b1 = select_best_record(Some(&rec_101), Some(&rec_102_torn), Some(&rec_100));
-    if valid_b1 != 2 || best_b1.map(|r| r.epoch_id().0) != Some(101) {
-        return EIO;
-    }
-
-    // Scenario B2: Crash between NVMe Barrier 2 & 3 -> slot B (epoch 102) committed validly,
-    // slot C (epoch 103) torn mid-write -> O(1) recovery selects max valid epoch 102.
-    let rec_102_good = EpochRecord::new(
-        EpochId(102),
-        committed,
-        3_000,
-        root_n2,
-        DiskOffset(0x30000),
-        DiskOffset(0x20000),
-    );
-    let mut rec_103_torn = EpochRecord::new(
-        EpochId(103),
-        committed,
-        4_000,
-        root_n0,
-        DiskOffset(0x40000),
-        DiskOffset(0x30000),
-    );
-    rec_103_torn.magic ^= 0x55AA_55AA;
-    let valid_b2 = count_valid_records(Some(&rec_101), Some(&rec_102_good), Some(&rec_103_torn));
-    let best_b2 = select_best_record(Some(&rec_101), Some(&rec_102_good), Some(&rec_103_torn));
-    if valid_b2 != 2 || best_b2.map(|r| r.epoch_id().0) != Some(102) {
-        return EIO;
-    }
-
-    0
+    if crate::fs::exofs::store::a_torn_root_is_left_out() { 0 } else { EIO }
 }

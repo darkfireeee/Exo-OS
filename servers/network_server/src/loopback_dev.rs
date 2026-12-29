@@ -4,8 +4,8 @@ use core::cell::UnsafeCell;
 use smoltcp::phy::{Checksum, Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::time::Instant;
 
-/// 16 KiB of data with the headers of IPv6 and TCP: the cost of a packet hardly depends on its size.
-pub const LOOPBACK_MTU: usize = 16 * 1024 + 80;
+/// The largest packet of IP: the cost of one hardly depends on its size.
+pub const LOOPBACK_MTU: usize = 65_535;
 const LOOPBACK_RING_LEN: usize = 64;
 const _: () = assert!(LOOPBACK_RING_LEN.is_power_of_two());
 
@@ -19,14 +19,24 @@ unsafe impl Sync for Places {}
 static PLACES: Places = Places([const { UnsafeCell::new([0; LOOPBACK_MTU]) }; LOOPBACK_RING_LEN + 1]);
 
 pub struct LoopbackQueue {
-    lens: [usize; LOOPBACK_RING_LEN],
+    /// Place and size of the packets that wait, in the order in which they came.
+    waiting: [(usize, usize); LOOPBACK_RING_LEN],
     head: usize,
     count: usize,
+    /// The places that no packet has. The last one to be given back is the first one to be taken: most of the time, there
+    /// are few packets, and the memory of the others is never used.
+    free: [usize; LOOPBACK_RING_LEN],
 }
 
 impl LoopbackQueue {
     const fn new() -> Self {
-        Self { lens: [0; LOOPBACK_RING_LEN], head: 0, count: 0 }
+        let mut free = [0; LOOPBACK_RING_LEN];
+        let mut place = 0;
+        while place < LOOPBACK_RING_LEN {
+            free[place] = place;
+            place += 1;
+        }
+        Self { waiting: [(0, 0); LOOPBACK_RING_LEN], head: 0, count: 0, free }
     }
 
     /// Takes a place for a packet of `len` bytes. `None` if there is none left.
@@ -34,23 +44,23 @@ impl LoopbackQueue {
         if self.count >= LOOPBACK_RING_LEN || len > LOOPBACK_MTU {
             return None;
         }
-        let place = (self.head + self.count) & (LOOPBACK_RING_LEN - 1);
-        self.lens[place] = len;
+        let place = self.free[LOOPBACK_RING_LEN - 1 - self.count];
+        self.waiting[self.head.wrapping_add(self.count) & (LOOPBACK_RING_LEN - 1)] = (place, len);
         self.count += 1;
         Some(place)
     }
 
     /// Place and size of the next packet to come out.
     fn next(&self) -> Option<(usize, usize)> {
-        let place = self.head & (LOOPBACK_RING_LEN - 1);
-        (self.count != 0).then(|| (place, self.lens[place]))
+        (self.count != 0).then(|| self.waiting[self.head & (LOOPBACK_RING_LEN - 1)])
     }
 
     /// The next packet has been read: its place is free.
     fn give_back(&mut self) {
-        debug_assert!(self.count != 0);
+        let Some((place, _)) = self.next() else { return };
         self.head = self.head.wrapping_add(1);
         self.count -= 1;
+        self.free[LOOPBACK_RING_LEN - 1 - self.count] = place;
     }
 
     /// The next packet to come out.

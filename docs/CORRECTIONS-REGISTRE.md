@@ -21,21 +21,21 @@ Fautes injectées **depuis l'hôte** par le stub GDB de QEMU, dans l'image `make
 | `pf` | Défaut de page dans un appel système | Système mort | **Tâche tuée, shell vivant** |
 | `panic` | `unwrap()` sur `None` dans le noyau | Non testé (arrêt, lu) | **Tâche tuée, shell vivant** |
 | `server` | `#UD` dans un appel système de `crypto_server` | Non testé | **Serveur tué puis relancé par init** |
-| `lock` | `#UD` avec un verrou noyau tenu | Non testé | Arrêt franc, raison affichée (voulu) |
-| `irq` | `#UD` dans l'interruption timer | Non testé | Arrêt franc, raison affichée (voulu) |
+| `lock` | `#UD` avec un verrou noyau tenu | Non testé | **Verrou rendu, appel refait ou programme prévenu, shell vivant** |
+| `irq` | `#UD` dans l'interruption timer | Non testé | **Interruption abandonnée, personne ne perd rien** |
 | `counters` | Rien ; 2 794 entrées d'appels système | — | Aucun verrou resté à charge |
 | `heal` | Corruption de `.text` entre deux bascules | `.text` réparé | `.text` réparé |
 | `heal-cold` | Corruption **avant** la 1re bascule | **Non réparé**, `RESULT=PASS` | **`.text` réparé** (`HEALED=1`) |
 | `text` | Fonction noyau corrompue, puis exécutée | Système mort | **Une seule tâche tuée, `.text` réparé**, la fonction remarche ensuite |
-| `mirror` | Comme `text`, mais la copie de référence est corrompue aussi | Non testé | Arrêt franc, raison affichée (voulu) |
-| `deadlock` | Boucle infinie, interruptions coupées | Système mort, rien détecté | **Tâche tuée au bout de 10 s, shell vivant** (2 cœurs ou plus) |
-| `deadlock-lock` | Même blocage, avec un verrou noyau tenu | Non testé | Arrêt franc, raison affichée (voulu) |
-| `loop` | Boucle infinie, interruptions actives | Système mort, rien détecté | **Tâche tuée au bout de 10 s, shell vivant**, même sur un seul cœur |
-| `loop-lock` | Même boucle, avec un verrou noyau tenu | Non testé | Raison affichée, tâche laissée en place : le système reste figé tant qu'elle boucle (voulu) |
+| `mirror` | Comme `text`, mais les trois copies sont corrompues | Non testé | **Une copie intacte du noyau prend sa place, avec la raison affichée** ; les fichiers restent, les programmes repartent de zéro |
+| `deadlock` | Boucle infinie, interruptions coupées | Système mort, rien détecté | **Travail abandonné au bout d'environ 1 s, shell vivant** (un seul cœur aussi, avec un HPET) |
+| `deadlock-lock` | Même blocage, avec un verrou noyau tenu | Non testé | **Verrou rendu, shell vivant** |
+| `loop` | Boucle infinie, interruptions actives | Système mort, rien détecté | **Travail abandonné au bout de 3 s, shell vivant**, même sur un seul cœur |
+| `loop-lock` | Même boucle, avec un verrou noyau tenu | Non testé | **Verrou rendu, shell vivant** |
 | `uptr` | Un programme donne à ExoFS une adresse du noyau comme tampon, puis une page en lecture seule | **Les deux sont écrites** | **Refusé (`EFAULT`)**, shell vivant |
 
-**Ce qui est défendable aujourd'hui (QEMU TCG) :** survie à une faute dans un appel système quand la tâche ne tient aucun verrou noyau, relance d'un serveur système fautif, sortie d'un blocage avec interruptions coupées (2 cœurs ou plus) ou d'une boucle avec interruptions actives, bascule commandée, réparation du code noyau corrompu, après une faute ou pendant une bascule commandée.
-**Ce qui ne l'est pas :** survie à *toute* faute Ring 0, intégrité du flot de contrôle par le matériel (CET), détection immédiate d'une corruption qui ne provoque aucune faute.
+**Ce qui est défendable aujourd'hui (QEMU TCG) :** la survie à presque toutes les fautes du noyau, où qu'elles tombent (`run_fault_campaign.py`, comparée à Linux dans la même machine), la sortie d'un blocage, la réparation du code avant qu'il ne serve, et le remplacement du noyau par une copie intacte quand rien d'autre ne suffit (`run_replace_check.py`).
+**Ce qui ne l'est pas :** survie à *toute* faute (une petite part perd encore un programme, plus rarement la machine), programmes gardés quand le noyau est remplacé, intégrité du flot de contrôle par le matériel (CET), et tout ce qui demande une vraie machine.
 
 Rejouer un cas :
 
@@ -70,7 +70,7 @@ Sorties brutes : [avant](avancement/phoenix_pure_injection_2026-12-22/), [après
   *Corrigé :* le cœur 1 surveille le battement du cœur 0 (`stall_watch.rs`). Après 10 s sans progrès, il lui envoie une NMI, et la tâche bloquée suit la même politique qu'une faute : tuée, ou arrêt franc si elle tient un verrou.
   *Marge :* sous TCG, le plus long silence mesuré du battement est de 63 ms pour des lectures et copies de 2 Mo, et de 214 ms pour une bascule.
   *Boucle avec interruptions actives :* le timer du cœur 0 la détecte lui-même après 10 s passées dans le noyau sans appel système, changement de tâche ni retour au programme. Même politique, sauf qu'une tâche impossible à tuer est signalée et laissée en place : elle peut encore finir, mais le système reste figé d'ici là.
-  *Limite :* un blocage avec interruptions coupées n'est pas surveillé sur une machine à un seul cœur (le démarrage le signale).
+  *Depuis le 28 décembre 2026 :* environ 1 s au lieu de 10 (`PHX-13`), et un compteur de la carte mère (HPET) surveille aussi une machine à un seul cœur, ou dont l'horloge est elle-même bloquée (`security/exonmi.rs`). Seule une machine sans ce compteur et avec un seul cœur n'est pas surveillée ; le démarrage le dit.
 - [x] **SEC-01 · CRITICAL · Exécuté — Un programme pouvait faire écrire le noyau dans sa propre mémoire.** Les appels système ExoFS (500 et suivants) vérifiaient seulement que l'adresse du tampon était sous 128 To, or le noyau est chargé vers 1 Mo. L'écriture a été démontrée ; la lecture passait par la même vérification (lu). Une adresse non mappée tuait aussi le programme au lieu de renvoyer une erreur.
   *Corrigé :* ExoFS utilise la copie commune, qui vérifie chaque page (`exofs/syscall/validation.rs`). Cas `uptr` du banc.
 - [x] **SEC-02 · CRITICAL · Exécuté — Le noyau ignorait la lecture seule des pages.** `CR0.WP` valait 0 sur les 4 cœurs : le noyau pouvait écraser son propre code, ou une page partagée entre processus. Sous QEMU, les autres cœurs tournaient aussi avec leurs caches coupés (`CR0.CD = 1`).
@@ -102,18 +102,57 @@ Sorties brutes : [avant](avancement/phoenix_pure_injection_2026-12-22/), [après
   *Corrigé :* `DriverLink::follow_driver`.
 - [x] **NET-02 · MINOR · Exécuté — Un serveur relancé ne pouvait pas reprendre son nom** si son numéro de point d'accès contient son PID (`net_policy_server`).
   *Corrigé :* le nom d'un processus mort est libéré (`endpoints.rs`).
-- [ ] **PHX-05 · MAJOR · Lu + binaire — Kernel B ne tourne pas.**
+- [x] **PHX-05 · MAJOR · Lu + binaire — Kernel B ne tourne pas.**
   `stage0_init()` (`stage0/mod.rs:193`), seul point d'entrée de la boucle `sentinel::run_forever()`, n'a aucun appelant. Aucun symbole `sentinel::` ne figure dans le binaire `pure`, ce qui est cohérent avec du code éliminé à l'édition de liens. Le démarrage n'appelle que `stage0_init_all_steps(true)` (`boot_seq.rs:132`).
-  *Correction :* démarrer réellement Kernel B sur un cœur réservé, ou retirer « dual-kernel » des affirmations.
+  *Fait le 28 décembre 2026 :* le code qui ne tournait pas est retiré, et les documents (README, CLAIMS, architecture, `docs-en`) disent qu'il n'y a qu'un noyau. Un vrai second noyau prend maintenant la suite quand le premier ne peut plus continuer (`PHX-16`).
 - [x] **PHX-06 · MAJOR · Exécuté — Un `panic!` Rust arrêtait directement la machine.**
   *Corrigé :* même traitement que PHX-01. `alloc_error_handler` arrête toujours la machine.
-- [ ] **PHX-07 · MAJOR · Lu — Le test F1 ne prouve pas la survie.**
+- [x] **PHX-07 · MAJOR · Lu — Le test F1 ne prouve pas la survie.**
   `#UD` : la reprise est armée juste avant la faute (`fault_inject/`) et le gestionnaire saute l'instruction (`resurrection.rs:168`). Blocage : la boucle injectée attend un drapeau que le gestionnaire NMI positionne (`fault_inject/`), et la NMI est envoyée par le test lui-même.
-  *Correction :* remplacer F1 par les cas du nouveau banc, déjà disponibles (§1).
+  *Corrigé le 28 décembre 2026 :* la preuve vient de `run_fault_campaign.py`, qui abîme de l'extérieur le noyau livré, au hasard, et compare avec Linux. F1 ne sert plus qu'à vérifier les compteurs.
 - [ ] **PHX-08 · MAJOR · Lu — Le chemin « reconstruction par la forge » ne peut pas réussir.**
   `register_ring1_driver_reload_hook` (`forge.rs:45`) n'est jamais appelé et la table des pilotes ne contient que `BlobId::ZERO` (`hardware_scan.rs:194`). `reconstruct_kernel_a()` échoue donc dès qu'un périphérique PCI existe.
   *Correction :* supprimer ce code ou le terminer.
-- [ ] **PHX-09 · MINOR · Lu — Limites connues de la mise à mort.** Les ressources de la tâche tuée fuient (références, épingles d'époque ExoFS). Les écrivains `SeqLock` et les initialisations `Once` ne sont pas comptés comme verrous. Aucun plafond sur le nombre de fautes survécues, alors qu'un attaquant peut en provoquer à répétition.
+- [x] **PHX-09 · MINOR · Lu — Limites connues de la mise à mort.** Les ressources de la tâche tuée fuyaient, et rien ne limitait le nombre de fautes survécues.
+  *Corrigé le 28 décembre 2026 :* le programme n'est plus tué (`PHX-11`). Quatre fautes de suite en moins d'une seconde chacune finissent celui qui les provoque. *Reste :* quelques pages de mémoire perdues à chaque fois, et les écrivains `SeqLock` et les initialisations `Once`, que rien ne note.
+- [x] **PHX-11 · CRITICAL · Exécuté (pannes au hasard) — Une faute du noyau arrêtait la machine dès qu'un verrou était tenu**, ou qu'elle tombait dans une interruption, une tâche du noyau, un changement de tâche ou `init`. Avec des pannes au hasard, c'était le cas le plus fréquent.
+  *Corrigé :* `exophoenix/recovery.rs`. Le noyau abandonne ce qu'il faisait et tout le reste continue : le programme refait l'appel, ou reçoit une erreur (`EIO`), et une interruption revient à ce qu'elle avait interrompu. Les verrous savent à tout instant qui les a, les files de tâches sont refaites, un `fork` ou un `execve` à moitié fait est annulé, et les octets déjà passés dans un tube sont comptés.
+- [x] **PHX-12 · MAJOR · Exécuté (pannes au hasard) — Un code du noyau abîmé n'était cherché qu'après une faute.** Il pouvait donner de mauvaises réponses pendant longtemps. *Corrigé :* l'horloge compare une page du code à chaque milliseconde ; tout le noyau est vu en moins d'une seconde. L'empreinte de chaque page dit si c'est le code ou sa copie qui est abîmé.
+- [x] **PHX-13 · MAJOR · Exécuté — Un cœur bloqué arrêtait la machine pendant 10 s.** *Corrigé :* environ 1 s. Un premier signal (NMI) vérifie que le cœur tourne et n'a pas été mis en pause avec sa machine virtuelle ; le second abandonne son travail.
+- [x] **SEC-89 · MAJOR · Exécuté — Une faute à l'entrée d'un appel aurait rendu des registres incomplets au programme**, avec une adresse du noyau dedans. *Trouvé par* la campagne pendant l'écriture de `PHX-11`, jamais envoyé. *Corrigé :* les registres disent s'ils sont complets.
+- [x] **SEC-90 · CRITICAL · Exécuté (`VAR-57`) — Un programme sans aucun droit faisait copier le noyau à l'envers.** Il suffit de changer le sens des copies du processeur (`std`), puis de toucher une page neuve ou d'attendre l'horloge : ni les fautes ni les interruptions ne remettaient ce sens. Le noyau effaçait alors la mémoire voisine au lieu de la page. Sur la version d'avant, l'attaque bloque toute la machine en quelques secondes. La faille était là depuis le début ; la campagne de pannes l'a montrée, sur un `memmove` du noyau coupé au milieu.
+  *Corrigé :* toutes les entrées du noyau remettent le bon sens, `NMI` compris. Elles referment aussi la mémoire des programmes (`AC`, que `popf` ouvrait et qui désarmait `SMAP` pendant une faute). Un gestionnaire de signal démarre dans le bon sens, comme sous Linux.
+- [x] **PHX-14 · MAJOR · Exécuté — La reprise pouvait tourner sans fin, ou s'arrêter à sa première faute.** L'adresse de retour de l'interruption abandonnée restait en place, et la suivante revenait à elle-même. *Corrigé.* Une faute pendant la reprise n'arrête plus la machine : la reprise suivante saute l'étape qui a échoué.
+- [x] **PHX-15 · MAJOR · Exécuté (pannes au hasard) — Après certaines reprises, la machine restait figée pour toujours.** Cinq causes, chacune reproduite par des fautes visées :
+  une interruption coupée avant son acquittement, et l'horloge de ce cœur ne battait plus ; un cœur qui attendait son propre départ du noyau ; un verrou du pilote de disque que le noyau ne connaissait pas, donc un disque muet ; des adresses retirées qu'un autre cœur connaissait encore ; des comptes de la mémoire des fichiers laissés à moitié changés. *Corrigé :* les cinq.
+- [x] **PHX-17 · CRITICAL · Exécuté (pannes au hasard) — Un verrou que plus personne n'avait n'était jamais rendu**, et des tâches n'étaient plus dans aucune file. *Corrigé :* qui attend un verrou vérifie que celui qui l'a le tient encore, et un cœur au repos cherche les tâches oubliées. Les verrous du pilote de disque sont maintenant ceux du noyau : le disque répond de nouveau après une faute.
+- [x] **PHX-18 · CRITICAL · Exécuté (panne au hasard, puis test à chaque étape) — Une faute au milieu d'un `rename` rendait le dossier illisible pour toujours** (`EIO`), et donc souvent toute la machine. Le nom pouvait aussi n'être plus nulle part. *Corrigé :* ce qui va être écrasé est noté avant (`blob_cache/undo.rs`), et le prochain qui touche aux dossiers remet tout comme avant.
+- [x] **PHX-19 · CRITICAL · Exécuté (panne au hasard) — Un `munmap` coupé puis refait pouvait laisser d'anciennes données dans une mémoire annoncée vide.** Seulement celles du même programme. *Corrigé :* si une faute tombe pendant que la mémoire d'un programme change, il est arrêté : il ne continue jamais avec une mémoire fausse.
+- [x] **PHX-21 · MAJOR · Exécuté (pannes au hasard) — Le code qui sert le plus pouvait rester abîmé un tiers de seconde**, assez pour des milliers de mauvais résultats. *Corrigé :* l'entrée des appels, l'horloge, les fautes et les changements de tâche sont vérifiés toutes les quelques millisecondes. *Reste :* pendant ces quelques millisecondes, un programme peut encore recevoir une mauvaise réponse (2 essais sur 6, en visant l'instruction par où passent tous les appels).
+- [x] **PHX-22 · CRITICAL · Exécuté (panne au hasard, puis `run_replace_check.py`) — Le remplacement du noyau pouvait lui-même éteindre la machine.** Un signal que rien ne retient (NMI), arrivé pendant qu'un autre était traité, tombait au milieu du changement, sans personne pour le recevoir. C'était le cas dès que deux cœurs étaient bloqués ensemble. *Corrigé :* les derniers pas savent le recevoir.
+- [x] **PHX-23 · MAJOR · Exécuté (pannes au hasard) — Un seul bit abîmé dans ce qu'un cœur sait de lui-même perdait la machine :** la tâche en cours, ou le fait d'être dans le noyau. *Corrigé :* la tâche en cours est connue trois fois et la majorité l'emporte ; être dans le noyau est un nombre de 64 bits, qu'aucun bit isolé ne donne.
+- [x] **PHX-24 · CRITICAL · Exécuté (`switch-deaf`) — Un cœur qui répondait trop tard à une bascule était perdu pour toujours.** Au bout de 0,1 s, il était réinitialisé, et personne ne lui disait quoi faire ensuite. Si c'était le premier cœur, toute la machine redémarrait. Les interruptions des cartes étaient aussi coupées sans jamais revenir. Un cœur sain peut répondre trop tard : il suffit que l'hôte de la machine virtuelle soit chargé. *Trouvé par* l'audit de sécurité, sur un ordinateur lent. *Corrigé :* un cœur qui n'entend pas reçoit un signal que rien ne retient (NMI), s'arrête où il est, puis continue. Celui qui n'entend même pas cela ne tourne pas : il est laissé en paix.
+- [x] **PHX-25 · MAJOR · Exécuté — Sur un ordinateur lent, une bascule passait pour un blocage et était coupée au milieu.** Elle vérifie tout le code du noyau, interruptions coupées : plus d'une seconde ici. *Corrigé :* ce travail dit régulièrement qu'il avance. Une bascule qui échoue, ou qu'une faute coupe, rend toujours la main aux autres cœurs (`switch-cut`).
+- [x] **PHX-26 · MINOR · Exécuté — Le noyau croyait avoir perdu des tâches qui attendaient seulement leur tour**, sur un hôte chargé. Il refaisait alors ses files pour rien. *Corrigé :* une tâche n'est perdue que si aucune file ne la contient.
+- [x] **PHX-30 · MAJOR · Exécuté (`replace`, 7 attaques sur disque simulé) — Quand le noyau était remplacé, les fichiers écrits juste avant étaient perdus**, comme après une coupure de courant. *Corrigé :* l'ancien noyau laisse au nouveau une lettre qui dit quelles pages ne sont pas encore sur le disque, chacune avec un sceau. Le nouveau fait cette dernière sauvegarde avant que quiconque lise le disque. Un seul bit faux, et rien n'en est pris. Si l'ancien tombe encore en panne en l'écrivant, il cède sa place quand même.
+- [x] **PHX-35 · MAJOR · Exécuté (GitHub, `phoenix-mirror`) — Un code noyau que rien ne pouvait réparer restait en service.** Le noyau trouvait lui-même le dégât, écrivait « irréparable » à chaque coup d'horloge, et continuait jusqu'à ce que quelqu'un exécute la partie abîmée. *Corrigé :* sa copie intacte prend sa place aussitôt.
+- [x] **PHX-34 · MAJOR · Exécuté (`phoenix-gi05` sur un ordinateur chargé) — Attendre la réponse d'un serveur passait pour un blocage.** Pendant un redémarrage des serveurs, le noyau attendait sans signe de vie. *Corrigé :* ces attentes, qui ont toutes une fin, donnent un signe. Un programme qui attend une place dans la boîte d'un serveur dort au lieu de tourner à vide.
+- [x] **PHX-33 · CRITICAL · Exécuté (`storage-ide`) — Sur certaines cartes mères, tous les délais du détecteur de blocage étaient dix fois trop courts.** La minuterie de secours (HPET) n'y a qu'une ligne libre, que la vieille horloge du PC (PIT) utilise aussi. Le détecteur recevait donc 20 interruptions par seconde au lieu de 2, et les comptait comme autant de demi-secondes : un travail de 100 ms passait pour un blocage, et le noyau était remplacé après 1,5 s d'attente au lieu de 15. *Corrigé :* la vieille horloge est arrêtée, et le détecteur compte le temps qui passe, plus le nombre d'interruptions : celles des autres ne l'accélèrent plus.
+- [x] **PHX-32 · MAJOR · Exécuté (`storage-ide` sur un ordinateur lent) — Lancer un programme pouvait passer pour un blocage.** Le noyau calculait l'empreinte de tout le fichier d'une traite, sans signe de vie. Jugé bloqué, il recommençait depuis le début, et finissait par être remplacé. *Corrigé :* l'empreinte se calcule par morceaux de 64 Kio, et les autres travaillent entre deux. Une copie inutile du programme en mémoire est supprimée. Attaque ajoutée à `VAR-55` (un programme de 15 Mio).
+- [x] **PHX-31 · MAJOR · Exécuté (`storage-ide`) — Sur un ordinateur lent avec un vieux disque IDE, un long transfert passait pour un blocage** : la lecture échouait, et la machine pouvait s'arrêter. *Corrigé :* le pilote signale chaque secteur transmis. Un disque muet reste détecté.
+- [x] **PHX-28 · CRITICAL · Exécuté (`replace`) — Sur une machine lente, le noyau de rechange se sabotait.** Le processeur qui demande le remplacement attendait le premier 200 ms, puis redémarrait toute la machine. Or le premier relit d'abord les 8 Mio de la copie : ralenti, il était coupé en plein travail, 4 fois sur 4. *Corrigé :* on attend d'abord qu'il arrive (1 s), puis qu'il finisse (10 s). Même ralenti : 24 remplacements sur 24.
+- [x] **PHX-29 · MAJOR · Exécuté (`phoenix-lock`) — Une faute du noyau pendant le lancement d'un programme arrêtait ce programme** dès la fermeture des fichiers de l'ancien. *Corrigé :* le lancement est recommencé, sauf dans ses toutes dernières étapes. S'il ne peut plus réussir la seconde fois, l'ancien programme ne reprend pas à moitié : il est arrêté.
+- [x] **PHX-27 · CRITICAL · Exécuté (`VAR-54`) — Un simple utilisateur pouvait faire remplacer le noyau, et perdre à tous leurs programmes.** Il lui suffisait d'ouvrir le même fichier des milliers de fois dans plusieurs programmes, puis de les finir : à chaque fermeture, le noyau recomptait tous ceux qui avaient ce fichier. Chaque fin de programme bloquait la machine plus d'une seconde, et cinq blocages en 20 s font remplacer le noyau. *Corrigé :* ces nombres sont tenus à jour, et un programme qui ferme beaucoup de fichiers laisse travailler les autres entre deux.
+- [x] **PHX-16 · CRITICAL · Exécuté (`run_replace_check.py`) — Quand rien ne pouvait plus réparer le noyau, la machine s'arrêtait.** *Corrigé :* une copie intacte du noyau, prise avant sa première instruction, prend sa place (`exophoenix/spare.rs`). Ni le micrologiciel ni le chargeur ne sont redémarrés. Les fichiers sont ceux du dernier enregistrement et `init` relance les programmes : **ceux qui tournaient sont perdus**.
+  Le remplacement vient aussi quand les fautes se suivent sans fin (60 en 2 s), quand des cœurs se bloquent sans cesse (5 fois en 20 s), ou quand personne ne sort du noyau pendant 15 s. La copie n'est modifiable par aucune adresse, et n'est utilisée que si son empreinte est bonne. Sinon, ou après cinq noyaux de suite qui n'ont pas tenu une minute, toute la machine redémarre.
+  *Limite :* une faute qui empêche le processeur d'entrer dans le noyau (triple faute) redémarre la machine par le micrologiciel.
+- [x] **FS-60 · CRITICAL · Exécuté (test) — Un enregistrement coupé par une faute du noyau perdait des droits de fichiers et des suppressions sans le dire** : ils étaient déjà retirés de la liste de ce qui reste à écrire. Le plan des blocs libres pouvait aussi rester à moitié changé, et tout enregistrement échouait ensuite. *Corrigé :* rien ne quitte ces listes avant que le disque ait tout. Ce que le noyau sait du disque est relu sur le disque, qui n'est jamais au milieu d'un changement, et l'appareil est remis à zéro si une demande était en route.
+- [x] **FS-61 · CRITICAL · Exécuté (test) — N'importe quel programme pouvait rendre le disque inutilisable au démarrage suivant**, en écrivant un seul octet plus loin que la taille du disque dans un de ses fichiers (`lseek`, puis `write`). Le fichier était enregistré, puis refusé au démarrage, et tout le disque avec lui. La faille venait du nouveau format, jamais fusionné dans `main`. *Corrigé :* l'écriture est refusée (`ENOSPC`), et le stockage n'enregistre jamais ce qu'il ne saurait pas relire.
+- [x] **FS-62 · CRITICAL · Exécuté (test) — Une partie perdue d'un très grand fichier se lisait comme des zéros, sans erreur.** Il faut plus de 250 Mio et les deux copies du même bloc abîmées. *Corrigé :* une partie manquante se voit, et donne une erreur de lecture.
+- [x] **FS-63 · MAJOR · Exécuté (test) — Un bloc d'index abîmé dans un grand fichier bloquait les enregistrements de tous les fichiers** dès qu'on effaçait ou modifiait celui-là. *Corrigé :* seule la partie abîmée est perdue, et ses blocs sont retrouvés au démarrage suivant.
+- [x] **SEC-91 · Exécuté (`VAR-58`) — Anciennes versions des fichiers, que personne ne peut effacer avant leur date** (`/.versions/<date>/…`). Le disque prend un point par heure s'il y a du nouveau, gardé 2 jours, et un par jour gardé 30 jours. Aucun appel ne les retire, ni pour l'administrateur ni pour un programme qui a tous les droits, et leur date ne dépend pas de l'heure que les programmes peuvent changer. On y lit les fichiers comme ailleurs, avec les droits d'alors **et** ceux de maintenant ; une copie suffit pour revenir en arrière.
+- [x] **SEC-92 · MINOR · Exécuté (`kernel-place`) — Un programme voyait 4 pages de code du noyau, au lieu de 3 au plus.** Les 41 portes d'entrée contenaient chacune tout leur code, allongé par les dernières protections. *Corrigé :* l'entrée et la sortie n'existent qu'une fois, et le reste est caché : une seule page reste visible.
+  *À savoir :* un fichier effacé garde sa place sur le disque jusqu'à la fin des points qui le voient, 30 jours au plus. Sous 10 % de place libre, le disque ne prend plus de nouveau point ; les anciens restent. *Limite :* qui a la machine en main peut toujours effacer le disque entier.
 
 ---
 
@@ -611,6 +650,35 @@ attaques sont `VAR-51` (vies des programmes), `VAR-52` (mémoire), `VAR-53` (mes
 - [x] **SEC-86 · MAJOR · Exécuté — Un script qui abîme des fichiers n'attendait pas ExoShield.** Le noyau voit la perte d'un fichier quand il est fermé. Avec `head > fichier`, c'est la fin de `head` qui le ferme : c'est un programme mourant qui devait attendre, et le script passait au fichier suivant. ExoShield le retenait à son tour suivant, parfois après la fin. *Corrigé :* tous les programmes de la même commande attendent. *Trouvé par* `given-for-ever`, qui échouait deux fois sur cinq.
 - [x] **SEC-87 · MINOR · Exécuté — Exo-OS demandait la permission pour rien** : pour un fichier d'une clé USB pourtant nommé dans la commande (`cat /mnt/usb/a.txt`), et pour un script qui crée un dossier dans un dossier qu'il vient de créer. On finit par répondre oui sans lire. *Corrigé :* les noms sont cherchés aussi sur les clés, et `mkdir` a ce que son script peut faire. Un fichier de la clé qui n'est pas nommé se demande toujours : essai ajouté à `usb-sticks`.
 
+### Vitesse, plusieurs cœurs, et un nouveau rangement du disque (28 décembre 2026)
+
+Le même programme tourne sur Exo-OS et sur Linux 6.8, dans le même émulateur (`scripts/qemu/compare_with_linux.py`). Chaque lenteur a été cherchée
+dans le compte exact des instructions, fonction par fonction. Plusieurs étaient des défauts.
+
+**Fichiers et disque**
+
+- [x] **FS-56 · MAJOR · Exécuté — Un disque ne pouvait contenir que 8 190 fichiers et dossiers**, quelle que soit sa taille ; un fichier ne pouvait pas dépasser la mémoire réservée aux fichiers ; changer un octet réécrivait tout le fichier, et la liste de tous les autres. *Corrigé :* nouveau rangement (`fs/exofs/store/`), par blocs de 4 Kio qui ont chacun leur somme de contrôle. Une sauvegarde n'écrit que ce qui a changé, et existe en entier ou pas du tout. **Le format du disque change :** un ancien disque est converti à son premier démarrage, et un noyau plus ancien le refuse ensuite.
+- [x] **FS-57 · MAJOR · Exécuté — `rm -r` oubliait des fichiers d'un grand dossier** (186 sur 400), et un nom pouvait être donné deux fois : la liste changeait d'ordre pendant qu'on la lisait. *Corrigé :* l'ordre ne dépend plus des autres noms.
+- [x] **FS-58 · MAJOR · Exécuté (test unitaire) — Déplacer un fichier d'un dossier à un autre se faisait en deux temps** : une coupure de courant entre les deux pouvait laisser deux noms, ou aucun. *Corrigé :* un seul temps. Le nombre de noms d'un fichier (`st_nlink`) est gardé avec lui, et il est juste.
+- [x] **FS-59 · MAJOR · Exécuté — Lire un fichier échouait (« plus de place ») quand la mémoire des fichiers était pleine de choses pas encore écrites.** *Corrigé :* celui qui écrit attend le disque dès la moitié ; celui qui lit attend aussi, au lieu d'échouer. *Trouvé par* le banc « un fichier plus grand que la mémoire ».
+- [x] **HW-29 · CRITICAL · Lu — Sans mémoire libre, le pilote VirtIO donnait l'adresse 0 au disque**, qui y lisait ou y écrivait sans que rien ne le dise. *Corrigé :* sa mémoire est réservée au démarrage.
+- [x] **HW-30 · MAJOR · Lu — Le numéro de secteur était coupé à 28 ou 32 bits par le pilote IDE** : au-delà de 128 Gio, il aurait écrit ailleurs. *Corrigé :* la demande est refusée.
+
+**Plusieurs cœurs**
+
+- [x] **CPU-25 · MAJOR · Mesuré — L'horloge de chaque cœur prenait le noyau pour elle seule, mille fois par seconde.** *Corrigé :* elle ne le prend que s'il y a quelque chose à y faire. Un cœur sans travail non plus.
+- [x] **CPU-26 · MAJOR · Mesuré — `open`, `stat`, `close`, `fork`, la fin d'un programme et `pwrite` n'avançaient qu'un cœur à la fois.** *Corrigé :* ils partagent le noyau (`syscall/together/`), avec les mêmes contrôles ; s'il faut lire le disque ou poser une question, l'appel recommence seul, sans avoir rien changé. Pendant qu'un cœur attend le disque, les autres travaillent.
+- [x] **CPU-27 · MINOR · Mesuré — Un `fork` parcourait des tables presque vides entrée par entrée**, et préparait 128 Kio de pile page par page. *Corrigé :* huit entrées à la fois, et 16 piles gardées prêtes (remises à zéro avant de servir).
+- [x] **CPU-28 · MAJOR · Exécuté (`VAR-30`, `VAR-51`) — Un nouveau programme pouvait attendre plus de 10 s son premier tour.** Avant ce tour, sa fiche disait « cœur 0 » même s'il attendait ailleurs. Déplacé vers un autre cœur, son rang était compté avec la mauvaise horloge ; sa priorité, ses cœurs permis et la réparation après une faute regardaient aussi dans la mauvaise file. *Corrigé :* la file écrit elle-même son numéro dans la fiche.
+
+**ExoShield et réseau**
+
+- [x] **SEC-88 · MAJOR · Exécuté — ExoShield analysait le même fichier à chaque fin d'un programme fils** qui l'avait ouvert, même si rien n'y avait été écrit : plus de 60 % du processeur pendant une boucle de `fork`. *Corrigé :* un contenu déjà lu n'est relu que s'il a changé, ou quand le dernier qui pouvait y écrire s'en va.
+- [x] **NET-29 · MINOR · Mesuré — `network_server` regardait toutes ses places à chaque paquet, même vides, et envoyait deux fois de suite pour rien.** *Corrigé,* et les paquets internes passent de 16 à 64 Kio.
+
+**Encore ouvert :** un flux TCP
+dans la machine est deux fois plus lent que sous Linux. Les vitesses d'un vrai disque ne sont pas mesurées.
+
 ---
 
 ## 7. Documentation
@@ -630,7 +698,7 @@ attaques sont `VAR-51` (vies des programmes), `VAR-52` (mémoire), `VAR-53` (mes
 
 ## 8. Questions à trancher
 
-1. **Que doit faire ExoPhoenix après une vraie faute ?** Tranché le 22 décembre 2026 : **tuer la tâche fautive et continuer**. Fait. Démarrer réellement Kernel B (PHX-05) viendra ensuite.
+1. **Que doit faire ExoPhoenix après une vraie faute ?** Tranché le 22 décembre 2026 : **tuer la tâche fautive et continuer**. Fait. Le 28 décembre 2026 : le travail est abandonné et la tâche continue (PHX-11) ; en dernier recours, une copie intacte du noyau prend sa place (PHX-16).
 2. **F10 :** sans réseau d'abord, ou avec une carte PCIe précise ?
 3. **Faut-il ordonnancer les tâches sur les autres cœurs ?** Tranché le 24 décembre 2026 : **oui** (CPU-01).
 
@@ -650,4 +718,4 @@ attaques sont `VAR-51` (vies des programmes), `VAR-52` (mémoire), `VAR-53` (mes
 
 1. **PRV-06** : relancer TLC et publier la sortie.
 2. **PRV-01 à PRV-04** : nuancer l'introduction, refaire les mesures sur le code actuel.
-3. PHX-05, PHX-07, PHX-08, puis démo réseau externe, VT-d et F10.
+3. PHX-08, garder les programmes quand le noyau est remplacé, puis démo réseau externe et F10.

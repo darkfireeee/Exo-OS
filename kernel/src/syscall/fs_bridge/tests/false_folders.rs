@@ -1,7 +1,6 @@
 //! Only the entry of the parent says that something is a folder: a file that holds a list of names is a file.
 
 use crate::fs::exofs::core::{BlobId, ObjectId};
-use crate::fs::exofs::path::path_component::validate_component;
 use crate::fs::exofs::path::path_index::PathIndex;
 use crate::fs::exofs::syscall::attributes;
 use crate::fs::exofs::syscall::object_fd::open_flags;
@@ -24,8 +23,7 @@ fn put(path: &[u8], content: &[u8]) {
 /// A list of names with one name, `door`, that leads to the content of `target`.
 fn false_list(target: &[u8], kind: u8) -> Vec<u8> {
     let mut list = PathIndex::new(ObjectId([0; 32]));
-    let name = validate_component(b"door").unwrap();
-    list.insert(&name, ObjectId(BlobId::from_bytes_blake3(target).0), kind).unwrap();
+    list.insert(b"door", ObjectId(BlobId::from_bytes_blake3(target).0), kind).unwrap();
     list.serialize().unwrap()
 }
 

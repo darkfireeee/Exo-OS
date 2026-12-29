@@ -87,9 +87,8 @@ fn wait_crypto_phoenix_ack(
                 if crate::scheduler::timer::clock::monotonic_ns() >= deadline {
                     return Err(WakeError::Late);
                 }
-                unsafe {
-                    let _ = crate::scheduler::core::switch::cooperative_reschedule();
-                }
+                // SAFETY: called from a system call, without any lock.
+                unsafe { super::wait_a_moment() };
             }
             Err(_) => return Err(WakeError::Refused),
         }
@@ -244,7 +243,7 @@ fn ask_to_forget(server: u32, timeout_ns: u64, wake: &mut Option<Wake>) -> Resul
             // Programs may fill the mailbox on purpose.
             Err(IpcError::WouldBlock) if crate::scheduler::timer::clock::monotonic_ns() < deadline => {
                 // SAFETY: called from a system call, without any lock.
-                unsafe { crate::scheduler::core::switch::cooperative_reschedule() };
+                unsafe { super::wait_a_moment() };
             }
             Err(_) => break Err(WakeError::NotSent),
         }

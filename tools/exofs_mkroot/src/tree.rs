@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs;
 use std::path::Path;
-use super::disk::{blake3_hash, push_u16, push_u32, push_u64};
+use super::disk::blake3_hash;
 use super::options::InputFile;
 
 const PATH_INDEX_MAGIC: u32 = 0x5049_4458;
@@ -204,22 +204,22 @@ fn serialize_path_index(
         .ok_or("path index size overflow")?;
     out.try_reserve(total)?;
 
-    push_u32(&mut out, PATH_INDEX_MAGIC);
-    push_u16(&mut out, PATH_INDEX_VERSION);
-    push_u16(&mut out, 0);
+    out.extend_from_slice(&PATH_INDEX_MAGIC.to_le_bytes());
+    out.extend_from_slice(&PATH_INDEX_VERSION.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&parent_oid_for_dir(dir_path));
-    push_u32(&mut out, entries.len() as u32);
+    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
     out.extend_from_slice(&[0u8; 32]);
     out.extend_from_slice(&[0u8; 32]);
-    push_u32(&mut out, PATH_INDEX_SPLIT_THRESHOLD);
-    push_u32(&mut out, 0);
+    out.extend_from_slice(&PATH_INDEX_SPLIT_THRESHOLD.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&[0u8; 32]);
 
     for (name, kind) in entries {
         validate_component(name.as_bytes())?;
-        push_u64(&mut out, fnv1a_hash(name.as_bytes()));
+        out.extend_from_slice(&fnv1a_hash(name.as_bytes()).to_le_bytes());
         out.extend_from_slice(&blake3_hash(child_path(dir_path, name).as_bytes()));
-        push_u16(&mut out, name.len() as u16);
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
         out.push(kind.path_index_kind());
         out.push(0);
         out.extend_from_slice(name.as_bytes());

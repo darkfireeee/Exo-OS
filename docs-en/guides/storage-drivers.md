@@ -1,6 +1,6 @@
 # Storage Drivers & Partition Parsing
 
-Disks are driven by the kernel: they hold the drivers, the last lines of the log before a fault, and what ExoPhoenix needs while the servers are down. The adapters are in `kernel/src/fs/exofs_hal/`; they all give **4096-byte blocks** through the `BlockDevice` trait (`read_block`, `write_block`, `flush`, `block_size`, `total_blocks`).
+Disks are driven by the kernel: they hold the drivers, the last lines of the log before a fault, and what ExoPhoenix needs while the servers are down. The adapters are in `kernel/src/fs/exofs_hal/`; they all give **4096-byte blocks** through the `BlockDevice` trait (`read_blocks`, `write_blocks`, `flush`, `block_size`, `total_blocks`), up to 64 in one request.
 
 | Adapter | Disks | Notes |
 | :--- | :--- | :--- |

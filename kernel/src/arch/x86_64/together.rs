@@ -52,7 +52,8 @@ pub fn may_change(space: &UserAddressSpace) -> bool {
 
 /// Gives the current program the page of `address`, that it needs now. `false`: somebody has to look at it alone.
 ///
-/// Only for a new page full of zeros, and for the copy of a page shared since a `fork`.
+/// Only for a new page, full of zeros or of what the file of the program has there, and for the copy of a page shared since
+/// a `fork`.
 pub fn give_page(space: &UserAddressSpace, address: u64, is_write: bool) -> bool {
     let page = VirtAddr::new(address & !(PAGE_SIZE as u64 - 1));
     let root = space.pml4_phys();
@@ -61,7 +62,9 @@ pub fn give_page(space: &UserAddressSpace, address: u64, is_write: bool) -> bool
     let pages = UserFaultAllocator::new(space, true);
     let entry = PageTableEntry::from_raw(pages.read_pte_raw(page));
     // SAFETY: areas only go away while the program has a single thread that runs, or alone.
-    let is_new = entry.raw() == 0 && unsafe { (*area).backing } == VmaBacking::Anonymous;
+    let backing = unsafe { (*area).backing };
+    // The file of a program is in memory as long as the program runs, and never changes.
+    let is_new = entry.raw() == 0 && matches!(backing, VmaBacking::Anonymous | VmaBacking::File);
     let is_copy = entry.is_present() && entry.is_cow() && is_write && tlb::runs_only_here(root);
     // Given meanwhile to another thread. There is nothing to do, not even for the other processors: this one forgets a
     // translation that has just failed.

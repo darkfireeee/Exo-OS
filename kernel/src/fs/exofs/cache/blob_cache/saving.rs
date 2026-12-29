@@ -2,142 +2,102 @@
 
 use alloc::vec::Vec;
 
+use super::cache::{cost, stuck_pages, BlobCache, BlobCacheInner};
+use super::entry::Frozen;
 use crate::fs::exofs::core::{BlobId, ExofsError, ExofsResult};
+use crate::fs::exofs::store::Unsaved;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
+impl Frozen {
+    pub fn id(&self) -> BlobId {
+        self.id
+    }
+}
 
-#[cfg(test)]
-use crate::fs::exofs::test_support::TestUnwrapExt;
-use super::cache::BlobCache;
-use super::snapshot::BlobSnapshot;
+impl BlobCacheInner {
+    /// Counts again, from the contents themselves, all that is told of them together: a fault of the kernel, or damaged code, may
+    /// have left it in the middle of a change. What has to be saved is still marked in each of them.
+    fn count_again(&mut self) {
+        let mut unsaved = alloc::collections::BTreeSet::new();
+        (self.held, self.stuck, self.cost) = (0, 0, 0);
+        for (id, entry) in &mut self.map {
+            entry.count_again();
+            self.held += entry.held();
+            self.stuck += stuck_pages(id, entry);
+            self.cost += cost(id, entry);
+            if entry.dirty && !id.is_volatile() {
+                unsaved.insert(*id);
+            }
+        }
+        // The former one may be anything: it is not even taken apart.
+        core::mem::forget(core::mem::replace(&mut self.unsaved, unsaved));
+    }
+}
 
 impl BlobCache {
-    /// Marks an entry as dirty (unsynchronized).
-    pub fn mark_dirty(&self, id: &BlobId) -> ExofsResult<()> {
-        let mut inner = self.inner.lock();
-        match inner.map.get_mut(id) {
-            Some(e) => {
-                if !e.dirty {
-                    e.dirty = true;
-                }
-                Ok(())
-            }
-            None => Err(ExofsError::ObjectNotFound),
-        }
-    }
-
-    /// Returns IDs of all entries that still have to be saved.
-    #[cfg(test)]
-    pub fn dirty_ids(&self) -> Vec<BlobId> {
-        let inner = self.inner.lock();
-        inner
-            .map
-            .iter()
-            .filter(|(k, e)| e.dirty && !k.is_volatile())
-            .map(|(k, _)| *k)
-            .collect()
-    }
-
-    /// Blocks that the next save needs, without those of `except`.
-    pub fn unsaved_blocks(&self, block_size: u64, except: &BlobId) -> u64 {
-        let inner = self.inner.lock();
-        let unsaved = inner.map.iter().filter(|(k, e)| e.dirty && !k.is_volatile() && *k != except);
-        unsaved.map(|(_, e)| (e.len() as u64).div_ceil(block_size)).sum()
-    }
-
-    /// Same, blob by blob, with room for one more.
-    pub fn unsaved_sizes(&self, block_size: u64, except: &BlobId) -> ExofsResult<Vec<u64>> {
-        let inner = self.inner.lock();
-        let unsaved = || inner.map.iter().filter(|(k, e)| e.dirty && !k.is_volatile() && *k != except);
-        let mut sizes = Vec::new();
-        sizes.try_reserve_exact(unsaved().count() + 1).map_err(|_| ExofsError::NoMemory)?;
-        sizes.extend(unsaved().map(|(_, e)| (e.len() as u64).div_ceil(block_size)));
-        Ok(sizes)
-    }
-
-    /// True if at least one entry still has to be saved.
+    /// True if at least one content still has to be saved.
     pub fn has_dirty(&self) -> bool {
-        let inner = self.inner.lock();
-        inner.map.iter().any(|(k, e)| e.dirty && !k.is_volatile())
+        !self.lock().unsaved.is_empty()
+    }
+
+    /// What the next save writes.
+    pub fn unsaved(&self) -> Unsaved {
+        let inner = self.lock();
+        Unsaved { contents: inner.unsaved.len() as u64, blocks: inner.cost }
     }
 
     /// Freezes everything that still has to be saved, at one single instant.
     ///
     /// A user operation that changes two blobs (a rename changes two directories)
-    /// is therefore seen in the order it was done, never backwards.
-    ///
-    /// `register` runs under the cache lock, just before the content is frozen.
-    /// It must not use the cache.
-    pub fn snapshot_dirty<R>(
-        &self,
-        register: impl FnOnce(&[BlobId]) -> ExofsResult<R>,
-    ) -> ExofsResult<(Vec<BlobSnapshot>, R)> {
-        let inner = self.inner.lock();
-        let dirty = || inner.map.iter().filter(|(k, e)| e.dirty && !k.is_volatile());
-        let count = dirty().count();
-        let mut ids = Vec::new();
+    /// is therefore seen in the order it was done, never backwards. `also` belongs to the same instant.
+    pub fn freeze_dirty<T>(&self, also: impl FnOnce() -> ExofsResult<T>) -> ExofsResult<(Vec<Frozen>, T)> {
+        let inner = &mut *self.lock();
         let mut out = Vec::new();
-        ids.try_reserve_exact(count).map_err(|_| ExofsError::NoMemory)?;
-        out.try_reserve_exact(count).map_err(|_| ExofsError::NoMemory)?;
-        ids.extend(dirty().map(|(k, _)| *k));
-        let registered = register(&ids)?;
-        for (id, entry) in dirty() {
-            out.push(BlobSnapshot::of(*id, entry)?);
+        out.try_reserve_exact(inner.unsaved.len()).map_err(|_| ExofsError::NoMemory)?;
+        // The list stays where it is: a fault of the kernel in the middle must not lose it.
+        for id in &inner.unsaved {
+            if let Some(entry) = inner.map.get_mut(id) {
+                out.push(entry.freeze(*id)?);
+            }
         }
-        Ok((out, registered))
+        Ok((out, also()?))
     }
 
-    /// Marks an entry as clean if its content is still the one that was saved.
-    ///
-    /// Returns `false` if the blob changed (or left the cache) in the meantime:
-    /// its newer content still has to be saved.
-    pub fn mark_clean_if(&self, id: &BlobId, version: u64) -> bool {
-        let mut inner = self.inner.lock();
-        match inner.map.get_mut(id) {
-            Some(e) if e.version == version => {
-                e.dirty = false;
-                true
-            }
-            _ => false,
+    /// The disk has what was frozen. What has changed meanwhile still has to be saved.
+    pub fn is_saved(&self, frozen: &Frozen) {
+        // It may have been removed since.
+        let _ = self.change(&frozen.id, |entry| {
+            entry.is_saved(frozen);
+            Ok(())
+        });
+    }
+
+    /// A change that was cut is taken back, and what is told of all the contents together is counted again.
+    #[cold]
+    pub(super) fn make_whole(&self, inner: &mut BlobCacheInner) {
+        let is_taken_back = inner.take_back_names().is_ok();
+        inner.count_again();
+        if is_taken_back {
+            self.inner.is_sound_again();
         }
     }
 
-    /// Marks an entry as clean, whatever its content. Only valid when nobody else
-    /// can modify the blob; otherwise use `mark_clean_if`.
-    pub fn mark_clean(&self, id: &BlobId) -> ExofsResult<()> {
-        let mut inner = self.inner.lock();
-        match inner.map.get_mut(id) {
-            Some(e) => {
-                e.dirty = false;
-                Ok(())
-            }
-            None => Err(ExofsError::ObjectNotFound),
-        }
+    /// For who doubts what is here, after a fault of the kernel.
+    pub fn count_again(&self) {
+        self.make_whole(&mut self.inner.lock());
+    }
+
+    pub fn was_cut(&self) -> bool {
+        self.inner.was_cut()
     }
 
     /// Returns true if entry is present and dirty.
     pub fn is_dirty(&self, id: &BlobId) -> bool {
-        self.inner
-            .lock()
-            .map
-            .get(id)
-            .map(|entry| entry.dirty)
-            .unwrap_or(false)
+        self.lock().unsaved.contains(id)
     }
 
-    /// Returns data of all dirty entries for disk write.
-    ///
-    /// The caller is responsible for calling `mark_clean()` after successful write.
+    /// Returns IDs of all entries that still have to be saved.
     #[cfg(test)]
-    pub fn collect_dirty(&self) -> Vec<(BlobId, Box<[u8]>)> {
-        let inner = self.inner.lock();
-        inner
-            .map
-            .iter()
-            .filter(|(_, e)| e.dirty)
-            .filter_map(|(id, e)| e.to_vec().ok().map(|data| (*id, data.into_boxed_slice())))
-            .collect()
+    pub fn dirty_ids(&self) -> Vec<BlobId> {
+        self.lock().unsaved.iter().copied().collect()
     }
 }

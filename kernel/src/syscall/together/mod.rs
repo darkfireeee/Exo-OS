@@ -6,16 +6,36 @@
 //! and the call starts again alone.
 
 mod files;
+mod fork;
 mod memory;
 mod messages;
+mod names;
 mod net;
 
+pub use files::close_at_the_end;
+
 use crate::arch::x86_64::smp::kernel_lock::share;
+use crate::arch::x86_64::syscall::SyscallFrame;
 use crate::syscall::numbers::*;
+
+/// Same as [`try_together`] for `fork`, that needs the registers of the program.
+#[inline]
+pub fn try_fork(frame: &SyscallFrame) -> Option<i64> {
+    if !fork::is_plain(frame.rax, frame.rdi) {
+        return None;
+    }
+    let _together = share();
+    fork::call(frame)
+}
 
 /// The answer of a call, or `None` if it has to be made alone. Interrupts must be off, as in any system call.
 #[inline]
-pub fn try_together(nr: u64, args: [u64; 6]) -> Option<i64> {
+pub fn try_together(nr: u64, args: [u64; 6], begin: impl FnOnce()) -> Option<i64> {
+    let share = || {
+        let together = share();
+        begin();
+        together
+    };
     // Decided before the kernel is entered: the calls that are not in the list wait for their turn only once.
     match nr {
         SYS_MMAP if memory::is_ordinary_mmap(&args) => {
@@ -42,9 +62,19 @@ pub fn try_together(nr: u64, args: [u64; 6]) -> Option<i64> {
             let _together = share();
             net::call(nr, args)
         }
-        SYS_WRITE if files::is_ordinary(nr, &args) => {
+        SYS_WRITE | SYS_PWRITE64 if files::is_ordinary(nr, &args) => {
             let _together = share();
-            files::write(args)
+            files::write(nr, args)
+        }
+        SYS_OPEN | SYS_OPENAT | SYS_STAT | SYS_LSTAT | SYS_FSTAT | SYS_NEWFSTATAT | SYS_ACCESS | SYS_FACCESSAT
+            if names::only_reads(nr, &args) =>
+        {
+            let _together = share();
+            names::call(nr, args)
+        }
+        SYS_CLOSE => {
+            let _together = share();
+            files::close(args[0])
         }
         _ => None,
     }

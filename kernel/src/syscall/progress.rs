@@ -1,0 +1,119 @@
+//! How far the current system call is, for the calls that change something in one step.
+//!
+//! If the kernel meets a fault in the middle (`exophoenix/recovery.rs`), nothing says by itself whether bytes have already left
+//! a pipe, or whether a name has already gone. A call that tells it here can be made again, or gets the right result: its
+//! program never knows.
+//!
+//! [`moved`] or [`done`] comes right after the one step that makes the change real, and [`changing`] before a step that is more
+//! than one instruction.
+
+use crate::arch::x86_64::syscall::SyscallFrame;
+
+/// The call was only looked at so far: its number, and whether it is allowed. `syscall_entry_asm` starts with it.
+const NOT_BEGUN: u64 = u64::MAX;
+const DONE: u64 = u64::MAX - 1;
+const UNSURE: u64 = u64::MAX - 2;
+/// In the middle of the one step that makes the change real.
+const CHANGING: u64 = u64::MAX - 3;
+/// Nobody tells how far it is.
+const UNKNOWN: u64 = 0;
+
+/// What is known of a call that was given up.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Far {
+    /// It did not tell.
+    #[default]
+    Unknown,
+    /// It has said that nobody could tell.
+    Unsure,
+    /// It has changed nothing yet.
+    Nowhere,
+    /// So many bytes have changed side.
+    Moved(u64),
+    /// What was asked for is done, and its result is 0.
+    Done,
+}
+
+/// Where the current call keeps it: one of the above, or the number of bytes plus one.
+fn place() -> Option<&'static mut u64> {
+    if cfg!(test) {
+        return None;
+    }
+    // SAFETY: the current thread is alive.
+    let is_program = unsafe { crate::scheduler::core::switch::current_thread_raw().as_ref() }.is_some_and(|thread| !thread.is_kthread() && !thread.is_idle());
+    let frame = crate::arch::x86_64::exceptions::landing::current_call();
+    // SAFETY: a thread that has a program is in a system call here: its registers are at the top of its stack, and this one is
+    // used by nothing else until the call is over.
+    is_program.then(|| unsafe { &mut *core::ptr::addr_of_mut!((*frame).kept_r11) })
+}
+
+/// This call tells each change that it makes from now on. None so far.
+#[inline]
+pub fn begin() {
+    if let Some(place) = place() {
+        *place = 1;
+    }
+}
+
+/// What the current call does from now on is not told.
+#[inline]
+pub fn untold() {
+    if let Some(place) = place() {
+        *place = UNKNOWN;
+    }
+}
+
+/// The current call changes several things one after the other: from now on it can neither be made again, nor be said done.
+#[inline]
+pub fn unsure() {
+    if let Some(place) = place() {
+        *place = UNSURE;
+    }
+}
+
+/// The step that makes the change real begins here, and ends with [`done`]. In between, the call can neither be made again nor be
+/// said done.
+#[inline]
+pub fn changing() {
+    if let Some(place) = place().filter(|place| **place == 1) {
+        *place = CHANGING;
+    }
+}
+
+/// The call begins, or goes another way, that may not tell.
+#[inline]
+pub fn forget(frame: &mut SyscallFrame) {
+    if frame.keeps_all == 0 {
+        frame.kept_r11 = UNKNOWN;
+    }
+}
+
+/// `count` more bytes have changed side.
+#[inline]
+pub fn moved(count: usize) {
+    if let Some(place) = place().filter(|place| !matches!(**place, UNKNOWN | UNSURE | CHANGING | DONE | NOT_BEGUN)) {
+        *place += count as u64;
+    }
+}
+
+/// What the program has asked for is done. What is left would not be missed.
+#[inline]
+pub fn done() {
+    if let Some(place) = place().filter(|place| !matches!(**place, UNKNOWN | UNSURE | NOT_BEGUN)) {
+        *place = DONE;
+    }
+}
+
+/// How far a call that was given up is.
+pub fn of(frame: &SyscallFrame) -> Far {
+    if frame.keeps_all != 0 {
+        return Far::Unknown;
+    }
+    match frame.kept_r11 {
+        UNKNOWN => Far::Unknown,
+        UNSURE | CHANGING => Far::Unsure,
+        NOT_BEGUN | 1 => Far::Nowhere,
+        DONE => Far::Done,
+        moved => Far::Moved(moved - 1),
+    }
+}

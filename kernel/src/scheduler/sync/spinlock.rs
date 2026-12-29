@@ -15,17 +15,38 @@
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::scheduler::core::preempt::PreemptGuard;
+use crate::scheduler::sync::held;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // SpinLock<T> — simple spinlock
 // ─────────────────────────────────────────────────────────────────────────────
 
+#[repr(C)]
+struct Head {
+    /// 0, or the entry of the one that has it (`held.rs`).
+    holder: AtomicU64,
+    was_cut: AtomicBool,
+}
+
 pub struct SpinLock<T> {
-    locked: AtomicBool,
+    head: Head,
     data: UnsafeCell<T>,
+}
+
+/// # Safety
+/// `lock` is the `head` of a `SpinLock`.
+pub(super) unsafe fn give_back(lock: *const (), entry: u64) -> bool {
+    // SAFETY: caller's contract.
+    let head = unsafe { &*lock.cast::<Head>() };
+    let has_it = head.holder.load(Ordering::Relaxed) == entry;
+    if has_it {
+        head.was_cut.store(true, Ordering::Relaxed);
+        head.holder.store(0, Ordering::Release);
+    }
+    has_it
 }
 
 unsafe impl<T: Send> Send for SpinLock<T> {}
@@ -40,49 +61,56 @@ impl<T: Default> Default for SpinLock<T> {
 impl<T> SpinLock<T> {
     pub const fn new(value: T) -> Self {
         Self {
-            locked: AtomicBool::new(false),
+            head: Head { holder: AtomicU64::new(0), was_cut: AtomicBool::new(false) },
             data: UnsafeCell::new(value),
         }
+    }
+
+    #[inline(always)]
+    fn address(&self) -> *const () {
+        core::ptr::from_ref(&self.head).cast()
+    }
+
+    /// Whoever had it was stopped by a fault of the kernel, maybe in the middle of a change. True until
+    /// [`Self::is_sound_again`].
+    pub fn was_cut(&self) -> bool {
+        self.head.was_cut.load(Ordering::Relaxed)
+    }
+
+    /// What it protects was made again.
+    pub fn is_sound_again(&self) {
+        self.head.was_cut.store(false, Ordering::Relaxed);
+    }
+
+    /// As after a fault of the kernel while somebody had it.
+    #[cfg(test)]
+    pub fn cut(&self) {
+        self.head.was_cut.store(true, Ordering::Relaxed);
     }
 
     /// Acquires lock (busy spin).
     pub fn lock(&self) -> SpinLockGuard<'_, T> {
         let preempt = PreemptGuard::new();
-        loop {
-            // Optimistic check (non-serializing) before LOCK CMPXCHG.
-            if !self.locked.load(Ordering::Relaxed)
-                && self
-                    .locked
-                    .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-                    .is_ok()
-            {
-                break;
-            }
-            core::hint::spin_loop();
-        }
-        SpinLockGuard {
-            lock: self,
-            _preempt: preempt,
-            _pd: PhantomData,
-        }
+        let entry = held::want(self.address(), give_back);
+        spin::take_word(self.address(), &self.head.holder, entry, Some(&self.head.was_cut));
+        SpinLockGuard { lock: self, _preempt: preempt, _pd: PhantomData }
     }
 
     /// Non-blocking attempt. Returns `None` if lock is already held.
     pub fn try_lock(&self) -> Option<SpinLockGuard<'_, T>> {
         let preempt = PreemptGuard::new();
-        self.locked
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .ok()
-            .map(|_| SpinLockGuard {
-                lock: self,
-                _preempt: preempt,
-                _pd: PhantomData,
-            })
+        let entry = held::want(self.address(), give_back);
+        if self.head.holder.compare_exchange(0, entry, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            held::no_longer(self.address());
+            return None;
+        }
+        Some(SpinLockGuard { lock: self, _preempt: preempt, _pd: PhantomData })
     }
 
     /// Unlocks without guard (internal).
     unsafe fn unlock(&self) {
-        self.locked.store(false, Ordering::Release);
+        self.head.holder.store(0, Ordering::Release);
+        held::no_longer(self.address());
     }
 }
 

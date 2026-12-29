@@ -8,12 +8,12 @@ Exo-OS implements a defense-in-depth security model combining verified boot, har
 > |---|---|---|---|
 > | **ExoShield v1.0 (kernel)** | `kernel/src/security/exo*.rs` | Ring 0 (boot & runtime) | Hardware invariants (IOMMU, PKS), temporal capabilities, chained P0 ledger, NMI watchdog |
 > | **`exo_shield` server** | `servers/exo_shield/` | Logical Stratum 1 (DPL 3), IPC endpoint `10` | Remembers who is refused things, confines the programs that look for a hole, and tells people |
-> | **ExoPhoenix** | `kernel/src/exophoenix/`, `libs/exo-phoenix-ssr/` | Ring 0 dual-kernel (A/B) | Fault tolerance, SSR v7 handoff, Golden RAM Mirror, physical self-healing, resurrection |
+> | **ExoPhoenix** | `kernel/src/exophoenix/`, `libs/exo-phoenix-ssr/` | Ring 0, one kernel | Fault tolerance, SSR v7 handoff, Golden RAM Mirror, physical self-healing, resurrection |
 
 See also:
 - [File Tokens — A Program Has What It Was Given](./file-tokens.md)
 - [ExoShield — Kernel v1.0 & Server v1](./exoshield.md)
-- [ExoPhoenix — Dual-Kernel Fault Tolerance & Resurrection](./exophoenix.md)
+- [ExoPhoenix — Fault Tolerance & Resurrection](./exophoenix.md)
 
 ---
 
@@ -80,7 +80,7 @@ kernel/src/security/
 ├── exokairos.rs          # How long the tokens of the services last
 ├── exoledger.rs          # BLAKE3-chained tamper-evident audit log (immutable P0 zone)
 ├── exoargos.rs           # Fixed-point PMC anomaly snapshot hook on context switch
-└── exonmi.rs             # Progressive 3-strike APIC NMI watchdog
+└── exonmi.rs             # Watchdog driven by a timer of the board (HPET, NMI)
 ```
 
 ### Boot Initialization Order (`lifecycle.rs::security_init`)
@@ -94,9 +94,8 @@ Security initialization is orchestrated by `security_init(entropy)` in strict or
 5. `mitigations_init()` — configures the global stack canary. The kernel has had its random address since its first instructions (`arch/x86_64/boot/high_half.rs`).
 6. `exoledger::exo_ledger_init()` — initializes the BLAKE3-chained audit ledger in SSR.
 7. `exoargos::exoargos_init()` — initializes PMC monitoring and installs `exoargos_context_switch_snapshot` on context switch out.
-8. `exonmi::exonmi_init()` — initializes the progressive NMI watchdog.
-9. `exocage::enable_cet_for_thread()` — enables per-thread CET on the current TCB if global CET is active (never, today).
-10. `exoseal::exoseal_boot_complete()` — restores operational PKS domains and publishes `SECURITY_READY`.
+8. `exocage::enable_cet_for_thread()` — enables per-thread CET on the current TCB if global CET is active (never, today).
+9. `exoseal::exoseal_boot_complete()` — restores operational PKS domains and publishes `SECURITY_READY`.
 11. `warn_if_not_production_hardened()` — emits a boot warning if any of the three production hardening flags is inactive.
 
 ### Production Hardening Status (`ProductionSecurityStatus`)

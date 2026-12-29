@@ -1,6 +1,6 @@
 //! The switch itself, from the freeze to the first program that runs again.
 
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arch::x86_64::cpu::tsc;
 use crate::exophoenix::{golden_mirror, ssr, PhoenixState, PHOENIX_STATE};
@@ -16,7 +16,7 @@ use super::{PHOENIX_CYCLE_COUNTER, PHOENIX_FALLBACK_EPOCH};
 #[cfg(test)]
 use super::IOMMU_DRAIN_CONFIRMED;
 use super::devices::{
-    mask_all_msi_msix, reset_irq_watchdogs_after_restore, stage_hard_revoke_iommu,
+    reset_irq_watchdogs_after_restore, stage_hard_revoke_iommu,
     stage_soft_revoke_iommu,
 };
 #[cfg(not(test))]
@@ -29,7 +29,7 @@ use super::flags::{
 use super::freeze::post_switch_smp_coherency;
 use super::freeze::{
     reset_freeze_acks_for_targets, send_freeze_ipi_broadcast_except_self,
-    send_init_ipi_to_resistant_cores, wait_freeze_ack_and_drain_timeout_corr33,
+    wait_freeze_ack_and_drain_timeout_corr33,
 };
 use super::keys::{
     PHOENIX_FORCE_CRYPTO_TIMEOUT_NS, RAW_NOWAIT, phoenix_wake_entropy, phoenix_wake_reply_endpoint,
@@ -141,9 +141,8 @@ fn request_init_cold_respawn_phoenix() -> Result<u32, &'static str> {
                 if crate::scheduler::timer::clock::monotonic_ns() >= deadline {
                     break Err("cold_respawn_timeout");
                 }
-                unsafe {
-                    let _ = crate::scheduler::core::switch::cooperative_reschedule();
-                }
+                // SAFETY: called from a system call, without any lock.
+                unsafe { super::wait_a_moment() };
             }
             Err(_) => break Err("cold_respawn_recv_failed"),
         }
@@ -177,6 +176,56 @@ impl Drop for Strate0IrqGuard {
         unsafe {
             crate::arch::x86_64::restore_if_enabled(self.rflags);
         }
+    }
+}
+
+/// The thread that makes a switch, as long as others may be stopped by it. 0: none.
+static WHO: AtomicU64 = AtomicU64::new(0);
+
+/// Whatever ends a switch, a fault included, everybody goes on ([`end_what_was_cut`]).
+struct Underway;
+
+impl Underway {
+    fn begin() -> Self {
+        // SAFETY: Ring 0, in a system call: only a number here.
+        WHO.store(unsafe { crate::arch::x86_64::smp::percpu::read_current_tcb() }, Ordering::Release);
+        Self
+    }
+}
+
+impl Drop for Underway {
+    fn drop(&mut self) {
+        let who = WHO.load(Ordering::Acquire);
+        end_what_was_cut(who);
+    }
+}
+
+/// Ends the switch that `thread` was making, if there is one: the others were stopped, and the devices and the memory of the
+/// kernel were cut off. For whoever gives up what this thread was doing after a fault, and for a switch that fails.
+pub fn end_what_was_cut(thread: u64) {
+    if thread == 0 || WHO.compare_exchange(thread, 0, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let state = PHOENIX_STATE.load(Ordering::Acquire);
+    if state != PhoenixState::Normal as u8 {
+        give_back_the_machine();
+        #[cfg(not(test))]
+        set_handoff_flag_release(HANDOFF_NORMAL);
+        PHOENIX_STATE.store(PhoenixState::Normal as u8, Ordering::Release);
+    }
+}
+
+/// The others run again, with the memory of the kernel and the devices as before.
+fn give_back_the_machine() {
+    #[cfg(not(test))]
+    {
+        set_handoff_flag_release(HANDOFF_B_ACTIVE);
+        post_switch_smp_coherency(current_slot());
+    }
+    reset_irq_watchdogs_after_restore();
+    // SAFETY: Ring 0: only gives back what the kernel uses all the time.
+    unsafe {
+        crate::security::exoveil::pks_restore_for_normal_ops();
     }
 }
 
@@ -230,6 +279,7 @@ pub fn force_phoenix_switch_cycle_with_mode(
     #[cfg(all(target_arch = "x86_64", not(test)))]
     let strate0_irq_guard = Strate0IrqGuard::enter();
 
+    let underway = Underway::begin();
     // t0: Serialized switch start (`lfence; rdtsc`)
     record.t0_freeze_req = tsc::read_tsc_begin();
     PHOENIX_STATE.store(PhoenixState::IsolationSoft as u8, Ordering::Release);
@@ -251,15 +301,8 @@ pub fn force_phoenix_switch_cycle_with_mode(
             send_freeze_ipi_broadcast_except_self();
             stage_soft_revoke_iommu();
             if !wait_freeze_ack_and_drain_timeout_corr33(self_slot) {
+                // Whoever does not even hear an NMI does not run at all: stopped with its virtual machine, or broken.
                 record.flags |= PHOENIX_FLAG_DEGRADED_FREEZE_TIMEOUT;
-                #[cfg(feature = "phoenix-fault-injection")]
-                let controlled_stall = super::super::fault_inject::take_controlled_ap_stall_occurred();
-                #[cfg(not(feature = "phoenix-fault-injection"))]
-                let controlled_stall = false;
-                if !controlled_stall {
-                    mask_all_msi_msix();
-                    send_init_ipi_to_resistant_cores(self_slot);
-                }
             }
         } else {
             stage_soft_revoke_iommu();
@@ -294,14 +337,7 @@ pub fn force_phoenix_switch_cycle_with_mode(
     record.t2_iommu_and_forge = tsc::read_tsc_end().0;
 
     // Kernel B active handoff + SMP KPTI/TLB coherency + monotonic time-base & IRQ watchdog reset
-    #[cfg(not(test))]
-    set_handoff_flag_release(HANDOFF_B_ACTIVE);
-    #[cfg(not(test))]
-    post_switch_smp_coherency(self_slot);
-    reset_irq_watchdogs_after_restore();
-    unsafe {
-        crate::security::exoveil::pks_restore_for_normal_ops();
-    }
+    give_back_the_machine();
     PHOENIX_STATE.store(PhoenixState::Restore as u8, Ordering::Release);
 
     // t3: Kernel B / restored Ring 0 operational (`delta_s0_us` ends here)
@@ -356,6 +392,7 @@ pub fn force_phoenix_switch_cycle_with_mode(
     #[cfg(not(test))]
     set_handoff_flag_release(HANDOFF_NORMAL);
     PHOENIX_STATE.store(PhoenixState::Normal as u8, Ordering::Release);
+    drop(underway);
 
     // t6: Strate 2 async reconvergence signaled
     record.t6_strate2_ready = tsc::read_tsc_end().0;

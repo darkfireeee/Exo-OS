@@ -3,11 +3,12 @@
 
 use alloc::vec::Vec;
 use core::mem::{align_of, size_of};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
 
 use crate::memory::core::{phys_to_virt, PhysAddr, VirtAddr};
 use crate::memory::virt::UserAddressSpace;
+use crate::scheduler::sync::held;
 use crate::process::core::pid::Pid;
 use crate::process::core::registry::PROCESS_REGISTRY;
 use crate::syscall::validation::{user_piece, USER_ADDR_MAX};
@@ -15,7 +16,8 @@ use exo_abi::errno::{EFAULT, EINTR, EMSGSIZE, ENETDOWN};
 
 /// Only one program at a time uses a window. The others sleep.
 pub struct WindowLock {
-    is_locked: AtomicBool,
+    /// 0, or the entry of the one that has it (`scheduler/sync/held.rs`).
+    holder: AtomicU64,
     generation: AtomicU64,
     waiters: Mutex<Vec<u64>>,
 }
@@ -24,16 +26,17 @@ pub struct WindowGuard<'a>(&'a WindowLock);
 
 impl WindowLock {
     pub const fn new() -> Self {
-        Self { is_locked: AtomicBool::new(false), generation: AtomicU64::new(0), waiters: Mutex::new(Vec::new()) }
+        Self { holder: AtomicU64::new(0), generation: AtomicU64::new(0), waiters: Mutex::new(Vec::new()) }
     }
 
     /// `EINTR` if a signal comes first. No spinlock is held while a program copies or a server works.
     pub fn lock(&self) -> Result<WindowGuard<'_>, i64> {
         loop {
-            if self.is_locked.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-                crate::scheduler::sync::held::lock_acquired();
+            let entry = held::want(core::ptr::from_ref(self).cast(), give_back);
+            if self.holder.compare_exchange(0, entry, Ordering::Acquire, Ordering::Relaxed).is_ok() {
                 return Ok(WindowGuard(self));
             }
+            held::no_longer(core::ptr::from_ref(self).cast());
             crate::arch::x86_64::smp::kernel_lock::be_alone();
             let observed = self.generation.load(Ordering::Acquire);
             let tcb = crate::scheduler::core::switch::current_thread_raw() as u64;
@@ -45,7 +48,7 @@ impl WindowLock {
             }
             {
                 let mut waiters = self.waiters.lock();
-                if !self.is_locked.load(Ordering::Acquire) || self.generation.load(Ordering::Acquire) != observed {
+                if self.holder.load(Ordering::Acquire) == 0 || self.generation.load(Ordering::Acquire) != observed {
                     continue;
                 }
                 if !waiters.contains(&tcb) && waiters.try_reserve(1).is_ok() {
@@ -53,7 +56,7 @@ impl WindowLock {
                 }
             }
             let slept = crate::scheduler::timer::sleep::sleep_ns_if(10_000_000, || {
-                self.is_locked.load(Ordering::Acquire) && self.generation.load(Ordering::Acquire) == observed
+                self.holder.load(Ordering::Acquire) != 0 && self.generation.load(Ordering::Acquire) == observed
             });
             self.waiters.lock().retain(|waiter| *waiter != tcb);
             if !slept {
@@ -61,17 +64,33 @@ impl WindowLock {
             }
         }
     }
+
+    fn unlock(&self) {
+        self.holder.store(0, Ordering::Release);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        let waiters = core::mem::take(&mut *self.waiters.lock());
+        for tcb in waiters {
+            crate::scheduler::timer::sleep::wake_sleeping_tcb(tcb);
+        }
+    }
+}
+
+/// # Safety
+/// `lock` is a `WindowLock`, and `entry` that of a work that is given up.
+unsafe fn give_back(lock: *const (), entry: u64) -> bool {
+    // SAFETY: caller's contract.
+    let lock = unsafe { &*lock.cast::<WindowLock>() };
+    let is_there = lock.holder.load(Ordering::Acquire) == entry;
+    if is_there {
+        lock.unlock();
+    }
+    is_there
 }
 
 impl Drop for WindowGuard<'_> {
     fn drop(&mut self) {
-        self.0.is_locked.store(false, Ordering::Release);
-        crate::scheduler::sync::held::lock_released();
-        self.0.generation.fetch_add(1, Ordering::AcqRel);
-        let waiters = core::mem::take(&mut *self.0.waiters.lock());
-        for tcb in waiters {
-            crate::scheduler::timer::sleep::wake_sleeping_tcb(tcb);
-        }
+        self.0.unlock();
+        held::no_longer(core::ptr::from_ref(self.0).cast());
     }
 }
 

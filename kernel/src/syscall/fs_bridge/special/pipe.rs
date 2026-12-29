@@ -35,6 +35,7 @@ pub fn read_pipe_to_user(
     if count == 0 {
         return Ok(0);
     }
+    crate::syscall::progress::begin();
     loop {
         let gen = io_wait_gen();
         let size = byte_queue::read_to_user(&blob_id, buf_ptr, count, true)?;
@@ -68,6 +69,7 @@ pub fn write_pipe_bytes(
     nonblock: bool,
     pid: u32,
 ) -> Result<i64, FsBridgeError> {
+    crate::syscall::progress::begin();
     loop {
         let gen = io_wait_gen();
         if OBJECT_TABLE.readable_count_for(&blob_id) == 0 {
@@ -111,12 +113,11 @@ pub fn fs_pipe2(fds_ptr: u64, flags: u32, pid: u32) -> Result<i64, FsBridgeError
 /// Opens both ends of a new pipe. If it fails, no end is left open.
 fn open_pipe(blob_id: BlobId, fds_ptr: u64, flags: u32, pid: u32) -> Result<i64, FsBridgeError> {
     let read_fd = OBJECT_TABLE
-        .open(blob_id, open_flags::O_RDONLY, 0, 0, pid as u64)
+        .open(blob_id, open_flags::O_RDONLY, 0, pid as u64)
         .map_err(exofs_to_bridge_error)?;
     let write_fd = match OBJECT_TABLE.open(
         blob_id,
         open_flags::O_WRONLY | open_flags::O_APPEND,
-        0,
         0,
         pid as u64,
     ) {

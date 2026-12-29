@@ -1,7 +1,7 @@
 /// test_standard.rs — Complete standard ExoFS tests
 ///
 /// Covers: BlobCache, Superblock, object lifecycle, paths, FDs,
-/// readdir, append, truncate, errors, persistence, epoch.
+/// readdir, append, truncate, errors, persistence.
 ///
 /// Each test is self-contained: reset_state() at start + end.
 extern crate alloc;
@@ -41,154 +41,13 @@ fn payload(seed: u8, len: usize) -> Vec<u8> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// SECTION 1 — BlobCache
-// ─────────────────────────────────────────────────────────────────────────────
-
-#[test]
-fn cache_insert_and_get_roundtrip() {
-    let c = BlobCache::new_const();
-    let data = payload(0xAA, 256);
-    ok(c.insert(blob(1), data.clone()));
-    let got = match c.get(&blob(1)) {
-        Some(blob) => blob,
-        None => panic!("blob doit etre present"),
-    };
-    assert_eq!(&*got, data.as_slice());
-}
-
-#[test]
-fn cache_get_absent_returns_none() {
-    let c = BlobCache::new_const();
-    assert!(c.get(&blob(99)).is_none());
-    assert_eq!(c.misses(), 1);
-}
-
-#[test]
-fn cache_hit_counter_increments() {
-    let c = BlobCache::new_const();
-    ok(c.insert(blob(2), payload(0x11, 64)));
-    c.get(&blob(2));
-    c.get(&blob(2));
-    assert_eq!(c.hits(), 2);
-}
-
-#[test]
-fn cache_invalidate_removes_entry() {
-    let c = BlobCache::new_const();
-    ok(c.insert(blob(3), payload(0x22, 64)));
-    c.invalidate(&blob(3));
-    assert!(c.get(&blob(3)).is_none());
-    assert_eq!(c.used_bytes(), 0);
-}
-
-#[test]
-fn cache_mark_dirty_absent_returns_err() {
-    let c = BlobCache::new_const();
-    assert!(matches!(
-        c.mark_dirty(&blob(50)),
-        Err(ExofsError::ObjectNotFound)
-    ));
-}
-
-#[test]
-fn cache_flush_all_clean_succeeds() {
-    let c = BlobCache::new_const();
-    ok(c.insert(blob(4), payload(0x33, 32)));
-    // no dirty -> flush_all must succeed
-    ok(c.flush_all());
-    assert_eq!(c.n_entries(), 0);
-    assert_eq!(c.used_bytes(), 0);
-}
-
-#[test]
-fn cache_flush_all_with_dirty_returns_err() {
-    let c = BlobCache::new_const();
-    ok(c.insert(blob(5), payload(0x44, 32)));
-    ok(c.mark_dirty(&blob(5)));
-    let err = c.flush_all().expect_err("doit échouer avec dirty");
-    assert!(matches!(err, ExofsError::DirtyDataLoss(1)));
-    // data preserved
-    assert_eq!(c.n_entries(), 1);
-}
-
-#[test]
-fn cache_collect_dirty_returns_all_pending_writes() {
-    let c = BlobCache::new_const();
-    let d1 = payload(0xAB, 64);
-    let d2 = payload(0xCD, 128);
-    ok(c.insert(blob(10), d1.clone()));
-    ok(c.insert(blob(11), d2.clone()));
-    ok(c.mark_dirty(&blob(10)));
-    // blob(11) remains clean
-
-    let dirty = c.collect_dirty();
-    assert_eq!(dirty.len(), 1);
-    let (id, data) = &dirty[0];
-    assert_eq!(*id, blob(10));
-    assert_eq!(&**data, d1.as_slice());
-}
-
-#[test]
-fn cache_mark_clean_after_writeback() {
-    let c = BlobCache::new_const();
-    ok(c.insert(blob(6), payload(0x55, 64)));
-    ok(c.mark_dirty(&blob(6)));
-    assert_eq!(c.dirty_ids().len(), 1);
-    ok(c.mark_clean(&blob(6)));
-    assert_eq!(c.dirty_ids().len(), 0);
-    // now flush_all succeeds
-    ok(c.flush_all());
-}
-
-#[test]
-fn cache_used_bytes_tracks_precisely() {
-    let c = BlobCache::new_const();
-    ok(c.insert(blob(7), payload(0x66, 100)));
-    assert_eq!(c.used_bytes(), 100);
-    ok(c.insert(blob(8), payload(0x77, 200)));
-    assert_eq!(c.used_bytes(), 300);
-    c.invalidate(&blob(7));
-    assert_eq!(c.used_bytes(), 200);
-}
-
-#[test]
-fn cache_overwrite_updates_size_correctly() {
-    let c = BlobCache::new_const();
-    ok(c.insert(blob(9), payload(0x88, 100)));
-    assert_eq!(c.used_bytes(), 100);
-    // rewrite with larger payload
-    ok(c.insert(blob(9), payload(0x99, 400)));
-    assert_eq!(c.used_bytes(), 400);
-}
-
-#[test]
-fn cache_hit_ratio_pct_correct() {
-    let c = BlobCache::new_const();
-    ok(c.insert(blob(20), payload(0xAA, 16)));
-    c.get(&blob(20)); // hit
-    c.get(&blob(20)); // hit
-    c.get(&blob(21)); // miss
-                      // 2 hits / 3 total = 66%
-    assert_eq!(c.hit_ratio_pct(), 66);
-}
-
-#[test]
-fn cache_flush_all_force_drops_dirty_without_error() {
-    let c = BlobCache::new_const();
-    ok(c.insert(blob(30), payload(0xBB, 64)));
-    ok(c.mark_dirty(&blob(30)));
-    c.flush_all_force(); // does not panic, does not return an error
-    assert_eq!(c.n_entries(), 0);
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
 // SECTION 4 — FD Table
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[test]
 fn fd_open_close_lifecycle() {
     let b = blob(0x01);
-    let fd = ok(OBJECT_TABLE.open(b, open_flags::O_RDWR, 0, 0, 0));
+    let fd = ok(OBJECT_TABLE.open(b, open_flags::O_RDWR, 0, 0));
     assert!(OBJECT_TABLE.get(fd).is_ok());
     assert!(OBJECT_TABLE.close(fd));
     assert!(
@@ -201,7 +60,7 @@ fn fd_open_close_lifecycle() {
 #[test]
 fn fd_double_close_returns_false() {
     let b = blob(0x02);
-    let fd = ok(OBJECT_TABLE.open(b, open_flags::O_RDONLY, 0, 0, 0));
+    let fd = ok(OBJECT_TABLE.open(b, open_flags::O_RDONLY, 0, 0));
     assert!(OBJECT_TABLE.close(fd));
     assert!(!OBJECT_TABLE.close(fd), "double close doit retourner false");
     OBJECT_TABLE.reset_all();
@@ -210,7 +69,7 @@ fn fd_double_close_returns_false() {
 #[test]
 fn fd_dup_shares_blob_id() {
     let b = blob(0x03);
-    let fd = ok(OBJECT_TABLE.open(b, open_flags::O_RDWR, 1024, 0, 42));
+    let fd = ok(OBJECT_TABLE.open(b, open_flags::O_RDWR, 1024, 42));
     let dup = ok(OBJECT_TABLE.dup(fd));
     assert_ne!(fd, dup, "dup doit retourner un fd différent");
     let orig = ok(OBJECT_TABLE.get(fd));
@@ -224,7 +83,7 @@ fn fd_dup_shares_blob_id() {
 #[test]
 fn fd_dup_shares_cursor() {
     let b = blob(0x04);
-    let fd = ok(OBJECT_TABLE.open(b, open_flags::O_RDWR, 4096, 0, 0));
+    let fd = ok(OBJECT_TABLE.open(b, open_flags::O_RDWR, 4096, 0));
     let dup = ok(OBJECT_TABLE.dup(fd));
     ok(OBJECT_TABLE.set_cursor(fd, 512));
     let e1 = ok(OBJECT_TABLE.get(fd));
@@ -239,7 +98,7 @@ fn fd_dup_shares_cursor() {
 #[test]
 fn fd_rdonly_rejects_write_flag() {
     let b = blob(0x05);
-    let fd = ok(OBJECT_TABLE.open(b, open_flags::O_RDONLY, 0, 0, 0));
+    let fd = ok(OBJECT_TABLE.open(b, open_flags::O_RDONLY, 0, 0));
     let entry = ok(OBJECT_TABLE.get(fd));
     assert!(
         !entry.can_write(),
@@ -547,7 +406,7 @@ fn persistence_reload_after_cache_eviction() {
 
     // Clear cache completely (simulate reboot)
     save();
-    BLOB_CACHE.flush_all_force();
+    BLOB_CACHE.forget_everything();
     OBJECT_TABLE.reset_all();
 
     // Read back from disk
@@ -574,7 +433,7 @@ fn persistence_multiple_writes_survive_cache_flush() {
     close_fd(fd);
 
     save();
-    BLOB_CACHE.flush_all_force();
+    BLOB_CACHE.forget_everything();
     OBJECT_TABLE.reset_all();
 
     let fd2 = open_rdwr(path);

@@ -35,10 +35,7 @@ pub fn make_room(harmless_locks: u32) {
 
 #[cold]
 fn let_everybody_in(harmless_locks: u32) {
-    let thread = current_thread_raw();
-    let has_others = |thread: &super::ThreadControlBlock| thread.held_locks() != harmless_locks;
-    // SAFETY: the current thread is alive.
-    if PreemptGuard::depth() != 0 || !held::tracking_enabled() || unsafe { thread.as_ref() }.is_none_or(has_others) {
+    if PreemptGuard::depth() != 0 || !held::tracking_enabled() || current_thread_raw().is_null() || held::count() != harmless_locks {
         return;
     }
     if crate::arch::x86_64::read_rflags() & (1 << 9) != 0 {

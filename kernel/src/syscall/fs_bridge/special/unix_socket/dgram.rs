@@ -247,11 +247,7 @@ pub fn fs_unix_sendto(
     } else {
         len
     };
-    let input = if len == 0 {
-        Vec::new()
-    } else {
-        read_user_bytes(buf_ptr, len)?
-    };
+    let input = read_user_bytes(buf_ptr, len)?;
 
     if socket_is_dgram(entry.blob_id) {
         if socket_is_write_shutdown(entry.blob_id) {

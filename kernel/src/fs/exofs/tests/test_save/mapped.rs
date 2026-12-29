@@ -3,8 +3,8 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use super::super::test_catalog_v2_crash::{simulate_reboot, teardown};
-use crate::fs::exofs::syscall::object_store;
+use super::super::crash::{simulate_reboot, teardown};
+use crate::fs::exofs::store;
 use crate::syscall::fs_bridge::{fs_close, fs_ftruncate, fs_read, fs_sync, fs_unlink};
 use super::support::{
     BS, PID, blob_of, bytes, commit, first_block_of, forget_saved_content, open_rw, read, start,
@@ -21,7 +21,7 @@ fn a_shared_mapping_keeps_the_blob_of_a_removed_file_reserved() {
     let _page = map_shared_page("/m", 0);
     fs_unlink(b"/m", PID).expect("unlink");
     commit();
-    assert!(object_store::lookup_mapping(&mapped).expect("lookup").is_none());
+    assert!(!store::has(&mapped).expect("disk"));
     // Its pages are written back into the blob on every read: not to be reused.
     write_file("/m", &bytes(2, 100));
     assert_ne!(blob_of("/m"), mapped);
@@ -150,7 +150,8 @@ fn an_unreadable_mapped_file_does_not_stop_the_others() {
 fn an_unchanged_shared_mapping_costs_nothing() {
     let dev = start();
     write_file("/m", &bytes(1, 300));
-    commit();
+    // With the first point of the store, that is due.
+    write_back();
     let _page = map_shared_page("/m", 0);
     let mut out = [0u8; 300];
     let fd = open_rw("/m");

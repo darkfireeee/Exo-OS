@@ -531,15 +531,20 @@ fn a_bomb_of_one_user_leaves_room() -> Answer {
         if !become_user(BOMBER) {
             return 1;
         }
-        // The children only sleep: nobody ends before the order.
-        while let Ok(pid) = child(|| {
-            while shared.word(3).load(Ordering::Acquire) == 0 {
-                millis(500);
+        // The children only sleep: nobody ends before the order. On a slow computer, it comes before all are there: those that
+        // it would go on to start would end at once.
+        let is_over = || shared.word(3).load(Ordering::Acquire) != 0;
+        while !is_over() {
+            let started = child(|| {
+                while !is_over() {
+                    millis(500);
+                }
+                0
+            });
+            if started.is_err() {
+                break;
             }
-            0
-        }) {
             shared.word(4).fetch_add(1, Ordering::Relaxed);
-            let _ = pid;
         }
         shared.word(5).store(1, Ordering::Release);
         while shared.word(3).load(Ordering::Acquire) == 0 {

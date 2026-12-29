@@ -49,7 +49,7 @@ use crate::arch::x86_64::{
     tss,
 };
 use crate::scheduler::fpu;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use current::{CONTEXT_SWITCH_OUT_HOOK, LAST_VRUNTIME_TSC};
 
 #[cfg(all(target_arch = "x86_64", debug_assertions))]
@@ -112,6 +112,12 @@ extern "C" {
 pub unsafe fn context_switch(prev: &mut ThreadControlBlock, next: &mut ThreadControlBlock) {
     #[cfg(target_arch = "x86_64")]
     crate::arch::x86_64::smp::kernel_lock::must_be_alone();
+    if crate::exophoenix::heritage::is_at_work() {
+        // Nobody runs any more: what this kernel was writing would wait for ever.
+        crate::exophoenix::spare::take_over();
+    }
+    let cpu_idx = percpu::current_cpu_id() as usize;
+    UNDER_WAY[cpu_idx].begin(prev, next);
     // It gives its place now: asked for before it fell asleep, it would give it once more as soon as it is back.
     let _ = prev.take_need_resched();
     let features = cpu_features_or_none();
@@ -184,6 +190,9 @@ pub unsafe fn context_switch(prev: &mut ThreadControlBlock, next: &mut ThreadCon
     // SAFETY: rdmsr in Ring 0 on valid and supported MSRs (x86_64 required).
     prev.fs_base = unsafe { msr::read_msr(MSR_FS_BASE) };
     prev.user_gs_base = unsafe { msr::read_msr(MSR_KERNEL_GS_BASE) };
+    prev.held_end = percpu::held_end();
+    prev.landing = percpu::landing();
+    UNDER_WAY[cpu_idx].is_saved.store(true, Ordering::Release);
 
     let hook = CONTEXT_SWITCH_OUT_HOOK.load(Ordering::Acquire);
     if hook != 0 {
@@ -220,12 +229,11 @@ pub unsafe fn context_switch(prev: &mut ThreadControlBlock, next: &mut ThreadCon
         own => own,
     };
     if new_cr3 != 0 {
-        crate::memory::virt::address_space::note_root(percpu::current_cpu_id() as usize, new_cr3);
+        crate::memory::virt::address_space::note_root(cpu_idx, new_cr3);
     }
 
     // Account for actual time spent in Running by `prev`.
     let now_tsc = tsc::read_tsc();
-    let cpu_idx = percpu::current_cpu_id() as usize;
     if cpu_idx < MAX_CPUS {
         // SAFETY: cpu_idx < MAX_CPUS bounds access to static per-CPU array;
         // each core writes only its own slot (no cross-CPU mutable sharing), so
@@ -239,6 +247,112 @@ pub unsafe fn context_switch(prev: &mut ThreadControlBlock, next: &mut ThreadCon
         account_running_vruntime(cpu_idx, prev);
     }
 
+    // SAFETY: caller's contract.
+    unsafe { make_current(next, cpu_idx, has_pks, has_cet_ss) };
+
+    // SAFETY: prev.kstack_ptr and next.kstack_ptr point to valid kernel stacks,
+    // allocated at boot and never freed during thread lifetime.
+    // context_switch_asm guarantees complete save of ABI callee-saved registers.
+    if next.is_kthread() {
+        idle_sched_trace(b"context_switch: ->kthread\n");
+    }
+
+    UNDER_WAY[cpu_idx].end();
+    context_switch_asm(&mut prev.kstack_ptr as *mut u64, next.kstack_ptr, new_cr3);
+}
+
+/// A change of thread that has begun: a fault in the middle of it is neither that of the one that leaves, nor of the other.
+struct UnderWay {
+    /// 0: none.
+    prev: AtomicUsize,
+    next: AtomicUsize,
+    /// What the processor had of `prev` is in its record.
+    is_saved: AtomicBool,
+}
+
+static UNDER_WAY: [UnderWay; MAX_CPUS] =
+    [const { UnderWay { prev: AtomicUsize::new(0), next: AtomicUsize::new(0), is_saved: AtomicBool::new(false) } }; MAX_CPUS];
+
+impl UnderWay {
+    fn begin(&self, prev: &mut ThreadControlBlock, next: &mut ThreadControlBlock) {
+        self.is_saved.store(false, Ordering::Relaxed);
+        self.next.store(core::ptr::from_mut(next) as usize, Ordering::Relaxed);
+        self.prev.store(core::ptr::from_mut(prev) as usize, Ordering::Release);
+    }
+
+    fn end(&self) {
+        self.prev.store(0, Ordering::Release);
+    }
+}
+
+/// If the processor was changing thread, gives it back to the one that was about to leave: `Some(true)` if it was already
+/// that of the other one. That one is `Runnable` again, and in no queue: whoever calls this makes them again
+/// ([`make_again`]).
+///
+/// # Safety
+/// After a fault on this processor, alone in the kernel, with its interrupts off.
+///
+/// [`make_again`]: super::runqueue::make_again
+pub unsafe fn undo_switch() -> Option<bool> {
+    let cpu_idx = percpu::current_cpu_id() as usize;
+    let change = &UNDER_WAY[cpu_idx];
+    let (prev, next) = (change.prev.load(Ordering::Acquire), change.next.load(Ordering::Relaxed));
+    if prev == 0 {
+        return None;
+    }
+    // SAFETY: both were alive when the change began, and nothing has run since.
+    let (prev, next) = unsafe { (&mut *(prev as *mut ThreadControlBlock), &mut *(next as *mut ThreadControlBlock)) };
+    let features = cpu_features_or_none();
+    let is_saved = change.is_saved.load(Ordering::Acquire);
+    if next.state() == TaskState::Running {
+        next.set_state(TaskState::Runnable);
+    }
+    next.set_fpu_loaded(false);
+    // SAFETY: caller's contract. What the processor has of `prev` is still there if it was not saved.
+    unsafe {
+        if !prev.fpu_loaded() && !prev.is_kthread() && prev.fpu_state_ptr != 0 {
+            fpu::lazy::cr0_clear_ts();
+            fpu::save_restore::xrstor_for(prev);
+        }
+        if is_saved {
+            make_current(prev, cpu_idx, features.is_some_and(|cpu| cpu.has_pks()), features.is_some_and(|cpu| cpu.has_cet_ss()));
+        }
+    }
+    prev.set_state(TaskState::Running);
+    let root = match prev.cr3_phys {
+        0 => crate::memory::virt::address_space::KERNEL_AS.pml4_phys().as_u64(),
+        own => own,
+    };
+    crate::memory::virt::address_space::note_root(cpu_idx, root);
+    change.end();
+    Some(is_saved)
+}
+
+/// The current thread runs, whatever it was about to wait for.
+///
+/// # Safety
+/// `thread` is the one that runs here. No queue is locked, and the queues are made again next.
+pub unsafe fn stay(thread: &mut ThreadControlBlock) {
+    thread.set_state(TaskState::Running);
+    thread.clear_queued();
+    // SAFETY: caller's contract.
+    unsafe { super::runqueue::run_queue(CpuId(percpu::current_cpu_id())) }.current = Some(core::ptr::NonNull::from(thread));
+}
+
+/// Runs a thread of the kernel from its beginning, on its own stack that starts at `stack_top`.
+///
+/// # Safety
+/// It is the current thread, and nothing that is on this stack is needed any more. `entry` never returns.
+pub unsafe fn start_again(stack_top: u64, entry: u64, argument: u64) -> ! {
+    // SAFETY: caller's contract. As `kthread_trampoline`.
+    unsafe { crate::arch::x86_64::leave_for(stack_top, entry, argument) }
+}
+
+/// Tells this processor that `next` is the one that runs here: its stack, its registers, its program.
+///
+/// # Safety
+/// `next` is alive, and its stack is about to be used, or is in use.
+unsafe fn make_current(next: &mut ThreadControlBlock, cpu_idx: usize, has_pks: bool, has_cet_ss: bool) {
     // Publish `next` BEFORE ASM jump.
     //
     // A never-scheduled thread does not return to instruction following
@@ -286,6 +400,11 @@ pub unsafe fn context_switch(prev: &mut ThreadControlBlock, next: &mut ThreadCon
     // Publish only after FS then user-GS, conforming to ContextSwitch.tla.
     core::sync::atomic::fence(Ordering::SeqCst);
     percpu::set_current_tcb(next as *mut ThreadControlBlock);
+    // SAFETY: those of `next`, that runs here from now on.
+    unsafe {
+        percpu::set_held_end(next.held_end);
+        percpu::set_landing(next.landing);
+    }
 
     if cpu_idx < MAX_CPUS {
         // SAFETY: cpu_idx < MAX_CPUS; exclusive access to current core's per-CPU
@@ -298,13 +417,4 @@ pub unsafe fn context_switch(prev: &mut ThreadControlBlock, next: &mut ThreadCon
         CURRENT_THREAD_PER_CPU[cpu_idx]
             .store(next as *mut ThreadControlBlock as usize, Ordering::Release);
     }
-
-    // SAFETY: prev.kstack_ptr and next.kstack_ptr point to valid kernel stacks,
-    // allocated at boot and never freed during thread lifetime.
-    // context_switch_asm guarantees complete save of ABI callee-saved registers.
-    if next.is_kthread() {
-        idle_sched_trace(b"context_switch: ->kthread\n");
-    }
-
-    context_switch_asm(&mut prev.kstack_ptr as *mut u64, next.kstack_ptr, new_cr3);
 }

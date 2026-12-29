@@ -9,7 +9,7 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
-use crate::fs::exofs::syscall::epoch_commit::commit_and_wait;
+use crate::fs::exofs::syscall::saving::save_and_wait;
 use crate::process::lifecycle::create::{create_kthread, KthreadParams};
 use crate::scheduler::core::task::Priority;
 use crate::scheduler::timer::{monotonic_ns, realtime_ns, sleep_ns};
@@ -71,7 +71,7 @@ fn push_number(text: &mut Vec<u8>, mut number: u64) {
 fn write_out(before: &[u8], after: &[u8]) -> bool {
     let (messages, to) = since(WRITTEN.load(Ordering::Acquire));
     let text = [before, &messages, after].concat();
-    if journal_file::append(&text, MAX_FILE).is_err() || commit_and_wait().is_err() {
+    if journal_file::append(&text, MAX_FILE).is_err() || save_and_wait().is_err() {
         return false;
     }
     WRITTEN.store(to, Ordering::Release);

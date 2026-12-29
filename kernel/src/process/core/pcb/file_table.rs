@@ -33,6 +33,20 @@ pub fn close_all_files(pid: u32, files: &SpinLock<OpenFileTable>) {
         if let Some(close) = CLOSE_HANDLE_HOOK.get() {
             close(pid, taken.handle);
         }
+        crate::scheduler::core::switch::make_room(0);
+    }
+}
+
+/// Closes those that a new program does not get. One at a time: if a fault of the kernel cuts this, it is made again, and what
+/// was closed stays so.
+pub fn close_files_for_exec(pid: u32, files: &SpinLock<OpenFileTable>) {
+    let mut next = 0;
+    loop {
+        let Some(taken) = files.lock().take_one_for_exec(&mut next) else { return };
+        if let Some(close) = CLOSE_HANDLE_HOOK.get() {
+            close(pid, taken.handle);
+        }
+        crate::scheduler::core::switch::make_room(0);
     }
 }
 
@@ -205,30 +219,17 @@ impl OpenFileTable {
         true
     }
 
-    /// Closes all fds marked O_CLOEXEC (called during execve).
-    #[allow(clippy::result_unit_err)]
-    pub fn close_on_exec(&mut self) -> Result<Vec<u64>, ()> {
+    /// Takes out of the table the first descriptor marked O_CLOEXEC from `*next` on, that then follows it.
+    // Not inline: the benches of the faults stop there, where the table is locked.
+    #[inline(never)]
+    fn take_one_for_exec(&mut self, next: &mut usize) -> Option<FileDescriptor> {
         const O_CLOEXEC: u32 = 0x80000;
-        let mut closed_handles = Vec::new();
-        let close_count = self
-            .descriptors
-            .iter()
-            .filter(|slot| slot.as_ref().is_some_and(|fd| fd.flags & O_CLOEXEC != 0))
-            .count();
-        closed_handles
-            .try_reserve_exact(close_count)
-            .map_err(|_| ())?;
-        for slot in &mut self.descriptors {
-            if let Some(fd_entry) = slot {
-                if fd_entry.flags & O_CLOEXEC != 0 {
-                    closed_handles.push(fd_entry.handle);
-                    *slot = None;
-                    self.close_count.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        }
+        let ends = |slot: &Option<FileDescriptor>| slot.as_ref().is_some_and(|fd| fd.flags & O_CLOEXEC != 0);
+        let at = *next + self.descriptors.get(*next..)?.iter().position(ends)?;
+        *next = at + 1;
+        self.close_count.fetch_add(1, Ordering::Relaxed);
         self.next_hint = 3;
-        Ok(closed_handles)
+        self.descriptors[at].take()
     }
 
     /// Takes any descriptor out of the table.
@@ -273,5 +274,31 @@ impl OpenFileTable {
     /// Number of currently open fds.
     pub fn open_fd_count(&self) -> usize {
         self.descriptors.iter().filter(|s| s.is_some()).count()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Cut anywhere and made again, the end is the same: the others stay, each of those goes once.
+    #[test]
+    fn a_new_program_gets_the_files_that_it_should() {
+        const O_CLOEXEC: u32 = 0x80000;
+        for cut in 0..5 {
+            let mut files = OpenFileTable::try_new(64).unwrap();
+            let fds: Vec<_> = (0..9u64).map(|handle| files.install(handle, if handle % 2 == 0 { O_CLOEXEC } else { 0 })).collect();
+            let mut gone = Vec::new();
+            let mut next = 0;
+            gone.extend((0..cut).filter_map(|_| files.take_one_for_exec(&mut next)).map(|fd| fd.handle));
+            next = 0;
+            while let Some(fd) = files.take_one_for_exec(&mut next) {
+                gone.push(fd.handle);
+            }
+            assert_eq!(gone, [0, 2, 4, 6, 8], "{cut}");
+            for (handle, &fd) in fds.iter().enumerate() {
+                assert_eq!(files.get(fd).is_some(), handle % 2 == 1);
+            }
+        }
     }
 }

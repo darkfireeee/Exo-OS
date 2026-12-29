@@ -198,8 +198,10 @@ fn monotonic_ns() -> u64 {
 fn yield_to_peer() {
     crate::arch::x86_64::smp::kernel_lock::be_alone();
     // SAFETY: no lock is held here.
-    unsafe {
-        let _ = crate::scheduler::core::switch::cooperative_reschedule();
+    let has_switched = unsafe { crate::scheduler::core::switch::cooperative_reschedule() };
+    if !has_switched {
+        // Nobody else is ready here: to ask again and again would only stop the clock of this processor.
+        crate::scheduler::timer::sleep_ns(100_000);
     }
 }
 

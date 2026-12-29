@@ -4,7 +4,7 @@ use super::support::{
 };
 use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
 use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
-use crate::fs::exofs::syscall::object_store;
+use crate::fs::exofs::syscall::saving::save_changes;
 use crate::syscall::fs_bridge::DIRENT64_HEADER_SIZE as HEADER_SIZE;
 use std::string::String;
 use std::vec::Vec;
@@ -64,7 +64,8 @@ fn syscall_pipeline_reloads_from_disk_after_cache_flush() {
     assert_eq!(write_at(fd, &payload, 0), payload.len());
     close_fd(fd);
 
-    let _ = BLOB_CACHE.flush_all();
+    save_changes().unwrap();
+    BLOB_CACHE.forget_everything();
     OBJECT_TABLE.reset_all();
 
     let reopened = open_rdwr(path);
@@ -91,7 +92,8 @@ fn cold_append_preserves_existing_content() {
     assert_eq!(write_at(fd, &prefix, 0), prefix.len());
     close_fd(fd);
 
-    let _ = BLOB_CACHE.flush_all();
+    save_changes().unwrap();
+    BLOB_CACHE.forget_everything();
     OBJECT_TABLE.reset_all();
 
     let reopened = open_rdwr(path);
@@ -99,7 +101,8 @@ fn cold_append_preserves_existing_content() {
     assert_eq!(write_at(reopened, &suffix, append_offset), suffix.len());
     close_fd(reopened);
 
-    let _ = BLOB_CACHE.flush_all();
+    save_changes().unwrap();
+    BLOB_CACHE.forget_everything();
     OBJECT_TABLE.reset_all();
 
     let mut expected = prefix.clone();
@@ -110,7 +113,8 @@ fn cold_append_preserves_existing_content() {
     assert_eq!(appended, expected);
     close_fd(appended_fd);
 
-    let _ = BLOB_CACHE.flush_all();
+    save_changes().unwrap();
+    BLOB_CACHE.forget_everything();
     OBJECT_TABLE.reset_all();
 
     let final_fd = open_path(path, open_flags::O_RDWR | open_flags::O_TRUNC);
@@ -122,7 +126,8 @@ fn cold_append_preserves_existing_content() {
     assert_eq!(write_at(rewritten_fd, &expected, 0), expected.len());
     close_fd(rewritten_fd);
 
-    let _ = BLOB_CACHE.flush_all();
+    save_changes().unwrap();
+    BLOB_CACHE.forget_everything();
     OBJECT_TABLE.reset_all();
 
     let verify_fd = open_rdwr(path);
@@ -146,7 +151,8 @@ fn open_by_path_accepts_canonical_aliases_and_reloads_persisted_content() {
     assert_eq!(write_at(fd, &payload, 0), payload.len());
     close_fd(fd);
 
-    let _ = BLOB_CACHE.flush_all();
+    save_changes().unwrap();
+    BLOB_CACHE.forget_everything();
     OBJECT_TABLE.reset_all();
 
     let reopened = open_rdwr(canonical_path);
@@ -173,12 +179,8 @@ fn readdir_reads_path_index_from_disk_after_cache_flush() {
     let flags = open_flags::O_CREAT | open_flags::O_WRONLY;
     let file = fs_open(b"/tier4/alpha.txt", flags, 0o644, PID).unwrap() as u32;
     fs_close(file, PID).unwrap();
-    for blob in BLOB_CACHE.list_keys().unwrap() {
-        let data = BLOB_CACHE.get(&blob).unwrap();
-        assert!(object_store::persist_blob_data_if_disk(blob, &data, true).unwrap());
-    }
-
-    BLOB_CACHE.flush_all_force();
+    save_changes().unwrap();
+    BLOB_CACHE.forget_everything();
     OBJECT_TABLE.reset_all();
 
     let fd = fs_open(b"/tier4", open_flags::O_RDONLY, 0, PID).unwrap() as u32;

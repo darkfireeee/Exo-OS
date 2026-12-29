@@ -18,6 +18,9 @@
 
 #[cfg(target_arch = "x86_64")]
 use crate::arch::x86_64::gdt::{GDT_USER_CS64, GDT_USER_DS};
+use crate::arch::x86_64::smp::kernel_lock;
+use crate::memory::core::PhysAddr;
+use crate::memory::virt::address_space::tlb;
 use crate::process::core::pcb::{process_flags, ProcessControlBlock, ProcessState};
 use crate::process::core::pid::{Pid, Tid, PID_ALLOCATOR, TID_ALLOCATOR};
 use crate::process::core::registry::PROCESS_REGISTRY;
@@ -130,6 +133,30 @@ pub enum ForkError {
     UnsupportedFlag,
 }
 
+/// What a `fork` has left when a fault of the kernel has stopped it.
+pub enum Half {
+    /// Nobody can see anything of it: it can be made again.
+    Nothing,
+    /// The child runs already.
+    Child(Pid),
+}
+
+/// After a fault of the kernel in the middle of a `fork`. A child that has never run goes away.
+///
+/// The processor must be alone in the kernel.
+pub fn undo(parent: &ProcessThread) -> Half {
+    let child = Pid(parent.being_made.swap(0, Ordering::AcqRel));
+    let Some(pcb) = PROCESS_REGISTRY.find_by_pid(child).filter(|pcb| child.0 != 0 && pcb.ppid() == parent.pid) else { return Half::Nothing };
+    // SAFETY: a process of the registry has its first thread for as long as it is there.
+    if unsafe { pcb.main_thread_ptr().as_ref() }.is_some_and(|thread| thread.sched_tcb.is_queued() || thread.sched_tcb.switch_count != 0) {
+        return Half::Child(child);
+    }
+    pcb.ppid.store(Pid::NOBODY.0, Ordering::Release);
+    pcb.set_state(ProcessState::Zombie);
+    crate::process::lifecycle::reap::thread_has_ended(child, Tid::INVALID, false);
+    Half::Nothing
+}
+
 fn rollback_child_allocations(cloned_as: &ClonedAddressSpace, pid_raw: u32, tid_raw: u32) {
     rollback_child_process_resources(cloned_as, pid_raw);
     TID_ALLOCATOR.free(tid_raw);
@@ -137,7 +164,7 @@ fn rollback_child_allocations(cloned_as: &ClonedAddressSpace, pid_raw: u32, tid_
 
 fn rollback_child_process_resources(cloned_as: &ClonedAddressSpace, pid_raw: u32) {
     if let Some(cloner) = ADDR_SPACE_CLONER.get() {
-        cloner.leave_addr_space(cloned_as.addr_space_ptr, &|| ());
+        cloner.leave_addr_space(cloned_as.addr_space_ptr, None);
     }
     PID_ALLOCATOR.free(pid_raw);
 }
@@ -163,9 +190,23 @@ fn clone_parent_address_space(
     parent_cr3: u64,
     parent_space_ptr: usize,
 ) -> Result<ClonedAddressSpace, ForkError> {
-    cloner
-        .clone_cow(parent_cr3, parent_space_ptr)
-        .map_err(|_| ForkError::AddressSpaceCloneFailed)
+    // RULE PROC-08: Flush parent TLB BEFORE return (pages turned read-only CoW).
+    let copy = || {
+        let copy = cloner.clone_cow(parent_cr3, parent_space_ptr);
+        cloner.flush_tlb_after_fork(parent_cr3);
+        copy.map_err(|_| ForkError::AddressSpaceCloneFailed)
+    };
+    // SAFETY: the memory of the process that calls: alive.
+    let parent = unsafe { (parent_space_ptr as *const crate::memory::virt::UserAddressSpace).as_ref() };
+    // The others only have to stay out if one of them runs a thread of this program: it would have to forget its
+    // translations in the middle, and may need a page. The lock is for those that look at the memory of others. A task
+    // that sleeps with it goes on, or has gone on, once this one is alone.
+    let Some(parent) = parent.filter(|_| tlb::runs_only_here(PhysAddr::new(parent_cr3))) else { return copy() };
+    let shared = kernel_lock::with_others(|| parent.lock_pt_briefly().map(|_tables| copy()));
+    shared.unwrap_or_else(|| {
+        kernel_lock::be_alone();
+        copy()
+    })
 }
 
 /// The number that the flushes of the other processors use.
@@ -384,6 +425,8 @@ pub struct ForkResult {
 
 /// Performs a POSIX fork(): duplicates current process.
 ///
+/// Others may do the same at that time: see `syscall/together/fork.rs`.
+///
 /// # RULE PROC-08
 /// Parent TLB is flushed BEFORE return to invalidate PTEs that
 /// have just been marked read-only (CoW).
@@ -451,11 +494,7 @@ pub fn do_fork(ctx: &ForkContext<'_>) -> Result<ForkResult, ForkError> {
     #[cfg(all(target_arch = "x86_64", debug_assertions, exo_kernel_trace))]
     fork_debug_parent(b"fork_dbg: after_child_as_pid", parent, parent_pcb);
 
-    // RULE PROC-08: Flush parent TLB BEFORE return (pages turned read-only CoW).
-    if !shares_address_space {
-        cloner.flush_tlb_after_fork(parent_cr3);
-    }
-    fork_trace(b"fork: tlb\n");
+    fork_trace(b"fork: tlb\n"); // Forgotten with the copy.
     #[cfg(all(target_arch = "x86_64", debug_assertions, exo_kernel_trace))]
     fork_debug_parent(b"fork_dbg: after_tlb", parent, parent_pcb);
 
@@ -548,29 +587,16 @@ pub fn do_fork(ctx: &ForkContext<'_>) -> Result<ForkResult, ForkError> {
         fork_trace(b"fork: files locked\n");
         let fd_limit = f.open_fd_count().max(1024);
         fork_trace(b"fork: fd count\n");
-        let cloned_files = if !ctx.flags.has(ForkFlags::CLONE_FILES) {
-            match f.try_clone_for_fork() {
-                Some(files) => {
-                    fork_trace(b"fork: files cloned\n");
-                    Some(files)
-                }
-                None => {
-                    // SAFETY: child_thread_ptr comes from Box::into_raw and is not published.
-                    unsafe {
-                        drop(Box::from_raw(child_thread_ptr));
-                    }
-                    rollback_child_allocations(
-                        &cloned_as,
-                        child_pid_raw,
-                        child_tid_raw);
-                    return Err(ForkError::OutOfMemory);
-                }
-            }
-        } else {
-            None
-        };
-        (fd_limit, cloned_files)
+        (fd_limit, (!ctx.flags.has(ForkFlags::CLONE_FILES)).then(|| f.try_clone_for_fork()))
     };
+    if matches!(cloned_files, Some(None)) {
+        // SAFETY: child_thread_ptr comes from Box::into_raw and is not published.
+        unsafe { drop(Box::from_raw(child_thread_ptr)) };
+        rollback_child_allocations(&cloned_as, child_pid_raw, child_tid_raw);
+        return Err(ForkError::OutOfMemory);
+    }
+    let cloned_files = cloned_files.flatten();
+    fork_trace(b"fork: files cloned\n");
     #[cfg(all(target_arch = "x86_64", debug_assertions, exo_kernel_trace))]
     fork_debug_parent(b"fork_dbg: after_files", parent, parent_pcb);
 
@@ -655,6 +681,7 @@ pub fn do_fork(ctx: &ForkContext<'_>) -> Result<ForkResult, ForkError> {
     fork_debug_parent(b"fork_dbg: after_child_setup", parent, parent_pcb);
 
     parent_pcb.flags.fetch_or(process_flags::HAS_MADE_CHILDREN, Ordering::Release);
+    parent.being_made.store(child_pid.0, Ordering::Release);
     // 5. Insert child into registry.
     // NOTE: If insert fails, child_pcb drop calls `cleanup_all_threads()`
     // which already frees `child_thread_ptr` and `child_tid_raw`.

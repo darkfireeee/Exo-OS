@@ -36,7 +36,7 @@ fn object_fd_dup_keeps_shared_cursor_and_blob_identity() {
     let table = fresh_fd_table();
     let blob = make_blob(0x33);
 
-    let fd = ok(table.open(blob, open_flags::O_RDWR, 4096, 12, 99));
+    let fd = ok(table.open(blob, open_flags::O_RDWR, 4096, 99));
     let dup = ok(table.dup(fd));
 
     ok(table.set_cursor(fd, 512));

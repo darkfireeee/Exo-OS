@@ -1,555 +1,164 @@
-//! path_index.rs — ExoFS on-disk directory index (flat B-tree sorted by hash).
+//! path_index.rs — The list of the names of a folder, as it is on the disk.
 //!
-//! The [`PathIndex`] is the structure that maps directory entry names
-//! to their [`ObjectId`]. Each ExoFS directory owns exactly one PathIndex
-//! stored as the payload in its object.
-//!
-//! ## On-disk format
 //! ```text
-//! [PathIndexHeader : 148 bytes]
-//! [PathIndexEntry  :  44 bytes] × entry_count
-//! [name_len bytes of name for each entry, without separator]
+//! header (148 bytes)
+//! for each name: 44 bytes, then the name itself
 //! ```
 //!
-//! ## Applied spec rules
-//! - **HDR-03** : magic verified FIRST before any other field.
-//! - **ARITH-02** : `checked_add` / `checked_mul` on all offsets.
-//! - **OOM-02** : `try_reserve(1)` before each `Vec::push`.
+//! A folder in use is changed in place (`cache/blob_cache/folder.rs`): the entry of a name that is gone stays in memory,
+//! marked [`REMOVED`], until there are many of them. What is written on the disk has none.
 
-extern crate alloc;
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-
-use core::mem::size_of;
+use core::hash::Hasher;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use super::path_component::{siphash_keyed, validate_component, PathComponent, NAME_MAX};
-use super::path_index_tree::PathIndexTree;
+use siphasher::sip::SipHasher24;
+
 use crate::fs::exofs::core::{ExofsError, ExofsResult, ObjectId};
+use crate::scheduler::sync::spinlock::SpinLock;
 
-// ── Constants ────────────────────────────────────────────────────────────────
+const MAGIC: [u8; 4] = 0x5049_4458u32.to_le_bytes();
+const VERSION: [u8; 2] = 1u16.to_le_bytes();
+pub(crate) const HEADER: usize = 148;
+/// Where the header has the identifier of the parent folder, and how many names there are.
+const PARENT_AT: usize = 8;
+pub(crate) const COUNT_AT: usize = 40;
+/// How many names a folder should have at most, for kernels that never were. Nobody reads it.
+const SPLIT_AT: usize = 108;
+const SPLIT: u32 = 192;
 
-/// On-disk magic of PathIndex: `b"PIDX"`.
-pub const PATH_INDEX_MAGIC: u32 = 0x50494458;
-/// Current format version.
-pub const PATH_INDEX_VERSION: u16 = 1;
-/// Split threshold: if entry_count exceeds this value, split is recommended.
-pub const PATH_INDEX_SPLIT_THRESHOLD: u32 = 192;
+/// What is before each name: a number that nobody reads, the identifier, the length of the name, its kind, and a zero.
+pub(crate) const ENTRY: usize = 44;
+pub(crate) const OBJECT_AT: usize = 8;
+const LENGTH_AT: usize = 40;
+pub(crate) const KIND_AT: usize = 42;
 
-// Global SipHash mount key (PATH-01 / S-12)
-static MOUNT_KEY_READY: AtomicBool = AtomicBool::new(false);
-static MOUNT_KEY_INIT_LOCK: AtomicBool = AtomicBool::new(false);
-static MOUNT_KEY_LO: AtomicU64 = AtomicU64::new(0);
-static MOUNT_KEY_HI: AtomicU64 = AtomicU64::new(0);
+/// Kind of an entry whose name is gone.
+pub(crate) const REMOVED: u8 = 0xFF;
 
-/// Initializes the SipHash mount key from CSPRNG if necessary.
-pub fn ensure_mount_key_initialized() {
-    if MOUNT_KEY_READY.load(Ordering::Acquire) {
-        return;
+/// Longest name, in bytes.
+pub const NAME_MAX: usize = 255;
+
+/// Refuses what cannot be the name of a file: empty, too long, with a `/` or a zero, or not UTF-8.
+pub fn check_name(name: &[u8]) -> ExofsResult<()> {
+    if name.len() > NAME_MAX {
+        return Err(ExofsError::PathTooLong);
     }
+    if name.is_empty() || name.iter().any(|&byte| byte == b'/' || byte == 0) || core::str::from_utf8(name).is_err() {
+        return Err(ExofsError::InvalidPathComponent);
+    }
+    Ok(())
+}
 
-    while MOUNT_KEY_INIT_LOCK
-        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        if MOUNT_KEY_READY.load(Ordering::Acquire) {
-            return;
+// ── Hash of the names ─────────────────────────────────────────────────────────
+
+static KEY_IS_READY: AtomicBool = AtomicBool::new(false);
+static KEY: [AtomicU64; 2] = [AtomicU64::new(0xA5), AtomicU64::new(0xC3)];
+
+/// Another key at each start: nobody can choose names that all fall in the same place.
+fn key() -> [u64; 2] {
+    if !KEY_IS_READY.load(Ordering::Acquire) {
+        static BUSY: SpinLock<()> = SpinLock::new(());
+        let _busy = BUSY.lock();
+        if !KEY_IS_READY.load(Ordering::Acquire) {
+            #[cfg(target_os = "none")]
+            for half in &KEY {
+                let mut bytes = [0u8; 8];
+                crate::security::rng_fill(&mut bytes);
+                half.store(u64::from_le_bytes(bytes), Ordering::Relaxed);
+            }
+            KEY_IS_READY.store(true, Ordering::Release);
         }
-        core::hint::spin_loop();
     }
-
-    if MOUNT_KEY_READY.load(Ordering::Acquire) {
-        MOUNT_KEY_INIT_LOCK.store(false, Ordering::Release);
-        return;
-    }
-
-    #[cfg(target_os = "none")]
-    let mut key = {
-        let mut key = [0u8; 16];
-        crate::security::rng_fill(&mut key);
-        key
-    };
-    #[cfg(not(target_os = "none"))]
-    let mut key = [0u8; 16];
-
-    if key == [0u8; 16] {
-        key[0] = 0xA5;
-        key[7] = 0x5A;
-        key[15] = 0xC3;
-    }
-
-    let mut lo_b = [0u8; 8];
-    let mut hi_b = [0u8; 8];
-    lo_b.copy_from_slice(&key[0..8]);
-    hi_b.copy_from_slice(&key[8..16]);
-    let lo = u64::from_le_bytes(lo_b);
-    let hi = u64::from_le_bytes(hi_b);
-
-    MOUNT_KEY_LO.store(lo, Ordering::Release);
-    MOUNT_KEY_HI.store(hi, Ordering::Release);
-    MOUNT_KEY_READY.store(true, Ordering::Release);
-    MOUNT_KEY_INIT_LOCK.store(false, Ordering::Release);
+    [KEY[0].load(Ordering::Relaxed), KEY[1].load(Ordering::Relaxed)]
 }
 
-/// Returns the active mount key (initialized on demand).
-pub fn mount_secret_key() -> [u8; 16] {
-    ensure_mount_key_initialized();
-    let lo = MOUNT_KEY_LO.load(Ordering::Acquire).to_le_bytes();
-    let hi = MOUNT_KEY_HI.load(Ordering::Acquire).to_le_bytes();
-    let mut key = [0u8; 16];
-    key[0..8].copy_from_slice(&lo);
-    key[8..16].copy_from_slice(&hi);
-    if key == [0u8; 16] {
-        key[0] = 0xA5;
-        key[7] = 0x5A;
-        key[15] = 0xC3;
-    }
-    key
+/// SipHash-2-4. The same as long as the machine runs.
+pub(crate) fn hash_of(name: &[u8]) -> u64 {
+    let [first, second] = key();
+    let mut hasher = SipHasher24::new_with_keys(first, second);
+    hasher.write(name);
+    hasher.finish()
 }
 
-// ── PathIndexHeader ────────────────────────────────────────────────────────────
+// ── The bytes ─────────────────────────────────────────────────────────────────
 
-/// On-disk header of a PathIndex (148 bytes, `repr(C, packed)`).
-///
-/// **HDR-03** : `magic` is the first field and MUST be verified before any access.
-/// **ONDISK-03** : no `AtomicU64` here.
-#[repr(C, packed)]
+/// What an entry says, without its name, which follows it.
 #[derive(Clone, Copy)]
-pub struct PathIndexHeader {
-    /// Magic `PATH_INDEX_MAGIC` — checked FIRST (HDR-03).
-    pub magic: u32,
-    /// Format version (currently 1).
-    pub version: u16,
-    /// Reserved flags.
-    pub flags: u16,
-    /// Parent directory OID (zero for root).
-    pub parent_oid: [u8; 32],
-    /// Number of entries in this index.
-    pub entry_count: u32,
-    /// OID of the "low" child index after split (zero if not split).
-    pub split_low_oid: [u8; 32],
-    /// OID of the "high" child index after split (zero if not split).
-    pub split_high_oid: [u8; 32],
-    /// Configured split threshold.
-    pub split_threshold: u32,
-    /// Alignment padding.
-    pub _pad: [u8; 4],
-    /// Blake3 checksum of the preceding 116 bytes.
-    pub checksum: [u8; 32],
-}
-
-const _: () = assert!(size_of::<PathIndexHeader>() == 148);
-
-impl PathIndexHeader {
-    /// Creates an initialized header for a new PathIndex.
-    pub fn new(parent_oid: [u8; 32]) -> Self {
-        PathIndexHeader {
-            magic: PATH_INDEX_MAGIC,
-            version: PATH_INDEX_VERSION,
-            flags: 0,
-            parent_oid,
-            entry_count: 0,
-            split_low_oid: [0u8; 32],
-            split_high_oid: [0u8; 32],
-            split_threshold: PATH_INDEX_SPLIT_THRESHOLD,
-            _pad: [0u8; 4],
-            checksum: [0u8; 32],
-        }
-    }
-
-    /// Checks magic (HDR-03).
-    #[inline]
-    pub fn check_magic(&self) -> ExofsResult<()> {
-        // SAFETY: packed struct — copy access to avoid UB on references.
-        let magic = self.magic;
-        if magic != PATH_INDEX_MAGIC {
-            Err(ExofsError::InvalidMagic)
-        } else {
-            Ok(())
-        }
-    }
-
-    /// Checks magic + version.
-    pub fn validate(&self) -> ExofsResult<()> {
-        self.check_magic()?;
-        if self.version != PATH_INDEX_VERSION {
-            return Err(ExofsError::CorruptedStructure);
-        }
-        Ok(())
-    }
-}
-
-// ── PathIndexEntry ─────────────────────────────────────────────────────────────
-
-/// On-disk entry in a PathIndex (44 bytes, `repr(C, packed)`).
-/// Followed immediately by `name_len` name bytes.
-#[repr(C, packed)]
-#[derive(Clone, Copy, Debug)]
-pub struct PathIndexEntry {
-    /// FNV-1a hash of name.
-    pub hash: u64,
-    /// OID of the object named by this entry.
-    pub object_id: [u8; 32],
-    /// Name length in bytes.
-    pub name_len: u16,
-    /// Kind (0 = Dir, 1 = File, 2 = Symlink, see ObjectKind).
+pub(crate) struct Entry {
+    pub object: ObjectId,
     pub kind: u8,
-    /// Padding.
-    pub _pad: u8,
+    pub name_len: usize,
 }
 
-const _: () = assert!(size_of::<PathIndexEntry>() == 44);
-
-impl PathIndexEntry {
-    /// Total on-disk size = header 44 + name_len bytes.
-    #[inline]
-    pub fn on_disk_size(&self) -> usize {
-        // ARITH-02
-        (size_of::<PathIndexEntry>())
-            .checked_add(self.name_len as usize)
-            .unwrap_or(usize::MAX)
+impl Entry {
+    pub fn read(bytes: &[u8; ENTRY]) -> Self {
+        let mut object = [0u8; 32];
+        object.copy_from_slice(&bytes[OBJECT_AT..LENGTH_AT]);
+        let name_len = usize::from(u16::from_le_bytes([bytes[LENGTH_AT], bytes[LENGTH_AT + 1]]));
+        Self { object: ObjectId(object), kind: bytes[KIND_AT], name_len }
     }
-}
 
-// ── InMemoryEntry ─────────────────────────────────────────────────────────────
+    pub fn bytes(name: &[u8], object: &ObjectId, kind: u8) -> [u8; ENTRY] {
+        let mut out = [0u8; ENTRY];
+        out[..OBJECT_AT].copy_from_slice(&hash_of(name).to_le_bytes());
+        out[OBJECT_AT..LENGTH_AT].copy_from_slice(&object.0);
+        out[LENGTH_AT..KIND_AT].copy_from_slice(&(name.len() as u16).to_le_bytes());
+        out[KIND_AT] = kind;
+        out
+    }
 
-/// In-memory representation of a PathIndex entry.
-#[derive(Clone, Debug)]
-pub struct InMemoryEntry {
-    pub hash: u64,
-    pub oid: ObjectId,
-    pub kind: u8,
-    pub name: [u8; NAME_MAX + 1],
-    pub name_len: u16,
-}
-
-impl InMemoryEntry {
-    pub fn name_bytes(&self) -> &[u8] {
-        &self.name[..self.name_len as usize]
+    /// With its name.
+    pub fn size(&self) -> usize {
+        ENTRY + self.name_len
     }
 }
 
-// ── PathIndex ─────────────────────────────────────────────────────────────────
-
-/// In-memory directory index, deserialized from on-disk data.
-///
-/// Contains a [`PathIndexTree`] for fast lookups and a `Vec<InMemoryEntry>`
-/// for ordered serialization.
-pub struct PathIndex {
-    /// Parent directory OID.
-    pub parent_oid: ObjectId,
-    /// In-memory hash-table for O(1) lookups.
-    tree: PathIndexTree,
-    /// Entries sorted by hash for serialization.
-    entries: Vec<InMemoryEntry>,
-    /// Dirty flag: `true` if unserialized mutations exist.
-    pub dirty: bool,
-    /// Configured split threshold.
-    pub split_threshold: u32,
-    /// SipHash-2-4 secret key (PATH-01 / S-12).
-    /// Generated from security::crypto::rng at mount time. Never [0u8; 16] in production.
-    mount_key: [u8; 16],
-}
-
-impl PathIndex {
-    /// Creates an empty index with SipHash key provided at mount (PATH-01 / S-12).
-    pub fn new_with_key(parent_oid: ObjectId, mount_key: [u8; 16]) -> Self {
-        PathIndex {
-            parent_oid,
-            tree: PathIndexTree::new_with_key(mount_key),
-            entries: Vec::new(),
-            dirty: false,
-            split_threshold: PATH_INDEX_SPLIT_THRESHOLD,
-            mount_key,
-        }
-    }
-
-    /// Creates an empty index with null key (WARNING: tests only — PATH-02).
-    pub fn new(parent_oid: ObjectId) -> Self {
-        Self::new_with_key(parent_oid, mount_secret_key())
-    }
-
-    /// Number of entries in the index.
-    #[cfg(test)]
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.tree.len()
-    }
-    /// `true` if no entries.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.tree.is_empty()
-    }
-
-    // ── Deserialization ───────────────────────────────────────────────────────
-
-    /// Deserializes a PathIndex from raw bytes.
-    ///
-    /// **HDR-03** : magic checked first.
-    ///
-    /// # Errors
-    /// - [`ExofsError::InvalidMagic`]       if magic is incorrect.
-    /// - [`ExofsError::CorruptedStructure`] if too short / inconsistent.
-    /// - [`ExofsError::NoMemory`]           if allocation fails.
-    pub fn from_bytes(data: &[u8]) -> ExofsResult<Self> {
-        // ── 1. Minimum size check ─────────────────────────────────────────────
-        if data.len() < size_of::<PathIndexHeader>() {
-            return Err(ExofsError::CorruptedStructure);
-        }
-
-        // ── 2. Read header (copy to avoid UB on packed) ───────────────────────
-        let hdr = read_header(data)?;
-
-        // ── 3. HDR-03 : magic FIRST ──────────────────────────────────────────
-        hdr.check_magic()?;
-        hdr.validate()?;
-
-        let entry_count = hdr.entry_count as usize;
-        let parent_oid = ObjectId(hdr.parent_oid);
-        let split_thr = hdr.split_threshold;
-
-        // ── 4. Read entries ───────────────────────────────────────────────────
-        let mut entries: Vec<InMemoryEntry> = Vec::new();
-        let active_key = mount_secret_key();
-        let mut tree = PathIndexTree::new_with_key(active_key);
-
-        let mut offset = size_of::<PathIndexHeader>();
-        for i in 0..entry_count {
-            let entry_end = offset
-                .checked_add(size_of::<PathIndexEntry>())
-                .ok_or(ExofsError::OffsetOverflow)?;
-            if entry_end > data.len() {
-                return Err(ExofsError::CorruptedStructure);
-            }
-            let raw_entry = read_entry(&data[offset..entry_end])?;
-            let name_end = entry_end
-                .checked_add(raw_entry.name_len as usize)
-                .ok_or(ExofsError::OffsetOverflow)?;
-            if name_end > data.len() {
-                return Err(ExofsError::CorruptedStructure);
-            }
-            let name_bytes = &data[entry_end..name_end];
-            let comp =
-                validate_component(name_bytes).map_err(|_| ExofsError::CorruptedStructure)?;
-
-            let oid = ObjectId(raw_entry.object_id);
-
-            // Insert into hash table if fixed capacity allows.
-            // Beyond that, we keep the entry in `entries` and lookup falls
-            // back to a bounded linear scan to preserve large directories.
-            match tree.insert(&comp, oid.clone(), raw_entry.kind) {
-                Ok(()) | Err(ExofsError::NoSpace) => {}
-                Err(_) => return Err(ExofsError::CorruptedStructure),
-            }
-
-            // Build InMemoryEntry.
-            let mut name_arr = [0u8; NAME_MAX + 1];
-            name_arr[..name_bytes.len()].copy_from_slice(name_bytes);
-            let ime = InMemoryEntry {
-                hash: raw_entry.hash,
-                oid,
-                kind: raw_entry.kind,
-                name: name_arr,
-                name_len: raw_entry.name_len,
-            };
-            entries.try_reserve(1).map_err(|_| ExofsError::NoMemory)?;
-            entries.push(ime);
-
-            offset = name_end;
-            let _ = i; // suppress unused warning
-        }
-
-        // ── 5. Verify entry_count consistency ────────────────────────────────
-        if entries.len() != entry_count {
-            return Err(ExofsError::CorruptedStructure);
-        }
-
-        Ok(PathIndex {
-            parent_oid,
-            tree,
-            entries,
-            dirty: false,
-            split_threshold: split_thr,
-            mount_key: active_key,
-        })
-    }
-
-    // ── Serialization ─────────────────────────────────────────────────────────
-
-    /// Serializes the index to bytes for on-disk writing.
-    ///
-    /// Sorts entries by hash before serialization to guarantee order.
-    ///
-    /// # OOM-02 / ARITH-02
-    pub fn serialize(&self) -> ExofsResult<Vec<u8>> {
-        // Calculate total size.
-        let mut total = size_of::<PathIndexHeader>();
-        for e in &self.entries {
-            total = total
-                .checked_add(size_of::<PathIndexEntry>())
-                .ok_or(ExofsError::OffsetOverflow)?
-                .checked_add(e.name_len as usize)
-                .ok_or(ExofsError::OffsetOverflow)?;
-        }
-
-        let mut buf: Vec<u8> = Vec::new();
-        buf.try_reserve(total).map_err(|_| ExofsError::NoMemory)?;
-
-        // Write header.
-        let hdr = self.make_header();
-        buf.extend_from_slice(&bytes_of_header(&hdr));
-
-        // Sort by hash before writing.
-        let mut sorted: Vec<&InMemoryEntry> = self.entries.iter().collect();
-        sorted.sort_unstable_by_key(|e| e.hash);
-
-        for e in sorted {
-            let raw = PathIndexEntry {
-                hash: e.hash,
-                object_id: e.oid.0,
-                name_len: e.name_len,
-                kind: e.kind,
-                _pad: 0,
-            };
-            buf.extend_from_slice(&bytes_of_entry(&raw));
-            buf.extend_from_slice(e.name_bytes());
-        }
-
-        Ok(buf)
-    }
-
-    // ── Operations ────────────────────────────────────────────────────────────
-
-    /// Looks up an entry by component.
-    pub fn lookup(&self, comp: &PathComponent) -> Option<(ObjectId, u8)> {
-        if let Some(entry) = self.tree.find(comp) {
-            return Some((entry.oid.clone(), entry.kind));
-        }
-
-        self.entries
-            .iter()
-            .find(|entry| entry.name_bytes() == comp.as_bytes())
-            .map(|entry| (entry.oid.clone(), entry.kind))
-    }
-
-    /// Inserts a new entry.
-    ///
-    /// # Errors
-    /// - [`ExofsError::ObjectAlreadyExists`] if name exists.
-    /// - [`ExofsError::NoSpace`] if index is full.
-    /// - [`ExofsError::NoMemory`] if allocation fails.
-    pub fn insert(&mut self, comp: &PathComponent, oid: ObjectId, kind: u8) -> ExofsResult<()> {
-        if self.lookup(comp).is_some() {
-            return Err(ExofsError::ObjectAlreadyExists);
-        }
-
-        match self.tree.insert(comp, oid.clone(), kind) {
-            Ok(()) | Err(ExofsError::NoSpace) => {}
-            Err(err) => return Err(err),
-        }
-
-        let hash = siphash_keyed(&self.mount_key, comp.as_bytes());
-        let mut name_arr = [0u8; NAME_MAX + 1];
-        name_arr[..comp.len()].copy_from_slice(comp.as_bytes());
-        let ime = InMemoryEntry {
-            hash,
-            oid,
-            kind,
-            name: name_arr,
-            name_len: comp.len() as u16,
-        };
-        self.entries.try_reserve(1).map_err(|_| {
-            // Rollback tree.
-            let _ = self.tree.remove(comp);
-            ExofsError::NoMemory
-        })?;
-        self.entries.push(ime);
-        self.dirty = true;
-        Ok(())
-    }
-
-    /// Removes an entry.
-    ///
-    /// # Errors
-    /// - [`ExofsError::ObjectNotFound`] if name does not exist.
-    pub fn remove(&mut self, comp: &PathComponent) -> ExofsResult<()> {
-        let tree_result = self.tree.remove(comp);
-        let name = comp.as_bytes();
-        if let Some(pos) = self.entries.iter().position(|e| e.name_bytes() == name) {
-            self.entries.swap_remove(pos);
-            self.dirty = true;
-            return Ok(());
-        }
-
-        match tree_result {
-            Ok(()) => {
-                self.dirty = true;
-                Ok(())
-            }
-            Err(err) => Err(err),
-        }
-    }
-
-    /// `true` if index needs to be split.
-    #[cfg(test)]
-    #[inline]
-    pub fn needs_split(&self) -> bool {
-        self.entries.len() as u32 >= self.split_threshold
-    }
-
-    /// Returns reference to in-memory entries (for split/merge).
-    pub fn entries(&self) -> &[InMemoryEntry] {
-        &self.entries
-    }
-
-    // ── Private helpers ────────────────────────────────────────────────────────
-
-    fn make_header(&self) -> PathIndexHeader {
-        let mut hdr = PathIndexHeader::new(self.parent_oid.0);
-        hdr.entry_count = self.entries.len() as u32;
-        hdr.split_threshold = self.split_threshold;
-        hdr
-    }
-}
-
-// ── Raw access ────────────────────────────────────────────────────────────────
-
-/// True if `prefix` (at least the first 6 bytes of a blob) starts a directory list.
+/// True if `prefix` (at least the first 6 bytes of a blob) starts a list of names.
 pub fn is_directory_list(prefix: &[u8]) -> bool {
-    prefix.len() >= 6
-        && prefix[..4] == PATH_INDEX_MAGIC.to_le_bytes()
-        && prefix[4..6] == PATH_INDEX_VERSION.to_le_bytes()
+    prefix.len() >= 6 && prefix[..4] == MAGIC && prefix[4..6] == VERSION
 }
 
-/// Finds one name in a serialized directory list, without building the index.
-pub fn find_raw_entry(data: &[u8], name: &[u8]) -> ExofsResult<Option<(ObjectId, u8)>> {
-    let mut found = None;
-    for_each_raw_name(data, |entry_name, object, kind| {
-        if entry_name == name {
-            found = Some((object, kind));
+/// How many names the header of a list says there are, if this is one.
+pub(crate) fn count_in(header: &[u8]) -> Option<u32> {
+    let count = header.get(COUNT_AT..HEADER)?;
+    is_directory_list(header).then(|| u32::from_le_bytes([count[0], count[1], count[2], count[3]]))
+}
+
+fn entry_at(list: &[u8], at: usize) -> Option<Entry> {
+    list.get(at..)?.first_chunk().map(Entry::read)
+}
+
+/// Calls `f(name, object id, kind)` for each name of a list.
+pub(crate) fn for_each_raw_name(list: &[u8], mut f: impl FnMut(&[u8], ObjectId, u8)) -> ExofsResult<()> {
+    let count = count_in(list).ok_or(ExofsError::InvalidMagic)?;
+    let mut at = HEADER;
+    let mut names = 0;
+    while at < list.len() {
+        let entry = entry_at(list, at).ok_or(ExofsError::CorruptedStructure)?;
+        let name = list.get(at + ENTRY..at + entry.size()).ok_or(ExofsError::CorruptedStructure)?;
+        if entry.kind != REMOVED {
+            names += 1;
+            f(name, entry.object, entry.kind);
         }
-    })?;
-    Ok(found)
+        at += entry.size();
+    }
+    if names == count { Ok(()) } else { Err(ExofsError::CorruptedStructure) }
 }
 
-/// Calls `f(object id, kind)` for each entry of a serialized directory list, without
-/// building the index.
-pub fn for_each_raw_entry(data: &[u8], mut f: impl FnMut(ObjectId, u8)) -> ExofsResult<()> {
-    for_each_raw_name(data, |_, object, kind| f(object, kind))
-}
-
-/// Finds the names that a damaged directory list still has: `is_known` tells the identifiers of what
+/// Finds the names that a damaged list still has: `is_known` tells the identifiers of what
 /// exists. An identifier has 32 bytes: one that is known is not there by chance.
-pub fn salvage_names(data: &[u8], is_known: impl Fn(&ObjectId) -> bool) -> Vec<(&[u8], ObjectId, u8)> {
+pub fn salvage_names(list: &[u8], is_known: impl Fn(&ObjectId) -> bool) -> Vec<(&[u8], ObjectId, u8)> {
     let mut names = Vec::new();
-    let mut at = size_of::<PathIndexHeader>();
-    while let Ok(entry) = read_entry(data.get(at..).unwrap_or_default()) {
-        let start = at + size_of::<PathIndexEntry>();
-        let name = data.get(start..start + usize::from(entry.name_len));
-        let object = ObjectId(entry.object_id);
-        match name.filter(|name| validate_component(name).is_ok() && is_known(&object)) {
+    let mut at = HEADER;
+    while let Some(entry) = entry_at(list, at) {
+        let name = list.get(at + ENTRY..at + entry.size());
+        match name.filter(|name| check_name(name).is_ok() && is_known(&entry.object)) {
             Some(name) if names.try_reserve(1).is_ok() => {
-                names.push((name, object, entry.kind));
-                at = start + name.len();
+                names.push((name, entry.object, entry.kind));
+                at += entry.size();
             }
             // The length of this entry may be wrong: the next one can start anywhere.
             _ => at += 1,
@@ -558,178 +167,129 @@ pub fn salvage_names(data: &[u8], is_known: impl Fn(&ObjectId) -> bool) -> Vec<(
     names
 }
 
-/// Same validity rules as `PathIndex::from_bytes`.
-pub(crate) fn for_each_raw_name(data: &[u8], mut f: impl FnMut(&[u8], ObjectId, u8)) -> ExofsResult<()> {
-    let header = read_header(data)?;
-    header.validate()?;
-    let mut offset = size_of::<PathIndexHeader>();
-    let entry_count = header.entry_count;
-    for _ in 0..entry_count {
-        let entry = read_entry(data.get(offset..).ok_or(ExofsError::CorruptedStructure)?)?;
-        let name = offset + size_of::<PathIndexEntry>();
-        offset = offset
-            .checked_add(entry.on_disk_size())
-            .filter(|&end| end <= data.len())
-            .ok_or(ExofsError::CorruptedStructure)?;
-        f(&data[name..offset], ObjectId(entry.object_id), entry.kind);
+// ── A list that is being made ─────────────────────────────────────────────────
+
+/// A whole list of names, for what makes one: a new folder, or the repair of a damaged one.
+pub struct PathIndex {
+    parent: ObjectId,
+    names: BTreeMap<Box<[u8]>, (ObjectId, u8)>,
+}
+
+impl PathIndex {
+    pub const fn new(parent: ObjectId) -> Self {
+        Self { parent, names: BTreeMap::new() }
     }
-    Ok(())
-}
 
-// ── Serialization helpers (without unsafe) ────────────────────────────────────
-
-fn read_header(data: &[u8]) -> ExofsResult<PathIndexHeader> {
-    if data.len() < size_of::<PathIndexHeader>() {
-        return Err(ExofsError::CorruptedStructure);
+    /// Refuses a damaged list.
+    pub fn from_bytes(list: &[u8]) -> ExofsResult<Self> {
+        let mut result = Ok(());
+        let mut parent = [0u8; 32];
+        if let Some(bytes) = list.get(PARENT_AT..COUNT_AT) {
+            parent.copy_from_slice(bytes);
+        }
+        let mut index = Self::new(ObjectId(parent));
+        for_each_raw_name(list, |name, object, kind| {
+            if result.is_ok() {
+                result = index.insert(name, object, kind);
+            }
+        })?;
+        result.map(|()| index).map_err(|_| ExofsError::CorruptedStructure)
     }
-    let mut hdr = PathIndexHeader::new([0u8; 32]);
-    // Byte-by-byte copy, without representation casts.
-    let src = &data[..size_of::<PathIndexHeader>()];
-    let magic = u32::from_le_bytes([src[0], src[1], src[2], src[3]]);
-    hdr.magic = magic;
-    hdr.version = u16::from_le_bytes([src[4], src[5]]);
-    hdr.flags = u16::from_le_bytes([src[6], src[7]]);
-    hdr.parent_oid.copy_from_slice(&src[8..40]);
-    hdr.entry_count = u32::from_le_bytes([src[40], src[41], src[42], src[43]]);
-    hdr.split_low_oid.copy_from_slice(&src[44..76]);
-    hdr.split_high_oid.copy_from_slice(&src[76..108]);
-    hdr.split_threshold = u32::from_le_bytes([src[108], src[109], src[110], src[111]]);
-    // _pad [112..116], checksum [116..148]
-    hdr.checksum.copy_from_slice(&src[116..148]);
-    Ok(hdr)
-}
 
-fn read_entry(data: &[u8]) -> ExofsResult<PathIndexEntry> {
-    if data.len() < size_of::<PathIndexEntry>() {
-        return Err(ExofsError::CorruptedStructure);
+    pub fn serialize(&self) -> ExofsResult<Vec<u8>> {
+        let size = self.names.keys().map(|name| ENTRY + name.len()).sum::<usize>() + HEADER;
+        let mut out = Vec::new();
+        out.try_reserve_exact(size).map_err(|_| ExofsError::NoMemory)?;
+        out.resize(HEADER, 0);
+        out[..4].copy_from_slice(&MAGIC);
+        out[4..6].copy_from_slice(&VERSION);
+        out[PARENT_AT..COUNT_AT].copy_from_slice(&self.parent.0);
+        out[COUNT_AT..COUNT_AT + 4].copy_from_slice(&(self.names.len() as u32).to_le_bytes());
+        out[SPLIT_AT..SPLIT_AT + 4].copy_from_slice(&SPLIT.to_le_bytes());
+        for (name, (object, kind)) in &self.names {
+            out.extend_from_slice(&Entry::bytes(name, object, *kind));
+            out.extend_from_slice(name);
+        }
+        Ok(out)
     }
-    let hash = u64::from_le_bytes([
-        data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7],
-    ]);
-    let mut object_id = [0u8; 32];
-    object_id.copy_from_slice(&data[8..40]);
-    let name_len = u16::from_le_bytes([data[40], data[41]]);
-    let kind = data[42];
-    Ok(PathIndexEntry {
-        hash,
-        object_id,
-        name_len,
-        kind,
-        _pad: 0,
-    })
+
+    pub fn lookup(&self, name: &[u8]) -> Option<(ObjectId, u8)> {
+        self.names.get(name).copied()
+    }
+
+    /// Refuses a name that is there already.
+    pub fn insert(&mut self, name: &[u8], object: ObjectId, kind: u8) -> ExofsResult<()> {
+        check_name(name)?;
+        if self.names.contains_key(name) {
+            return Err(ExofsError::ObjectAlreadyExists);
+        }
+        self.names.insert(name.into(), (object, kind));
+        Ok(())
+    }
+
+    pub fn entries(&self) -> impl Iterator<Item = (&[u8], ObjectId, u8)> {
+        self.names.iter().map(|(name, &(object, kind))| (&name[..], object, kind))
+    }
 }
 
-fn bytes_of_header(hdr: &PathIndexHeader) -> Vec<u8> {
-    let mut out = Vec::with_capacity(148);
-    out.extend_from_slice(&hdr.magic.to_le_bytes());
-    out.extend_from_slice(&hdr.version.to_le_bytes());
-    out.extend_from_slice(&hdr.flags.to_le_bytes());
-    out.extend_from_slice(&hdr.parent_oid);
-    out.extend_from_slice(&hdr.entry_count.to_le_bytes());
-    out.extend_from_slice(&hdr.split_low_oid);
-    out.extend_from_slice(&hdr.split_high_oid);
-    out.extend_from_slice(&hdr.split_threshold.to_le_bytes());
-    out.extend_from_slice(&hdr._pad);
-    out.extend_from_slice(&hdr.checksum);
-    out
-}
-
-fn bytes_of_entry(e: &PathIndexEntry) -> [u8; 44] {
-    let mut out = [0u8; 44];
-    out[0..8].copy_from_slice(&e.hash.to_le_bytes());
-    out[8..40].copy_from_slice(&e.object_id);
-    out[40..42].copy_from_slice(&e.name_len.to_le_bytes());
-    out[42] = e.kind;
-    out[43] = 0;
-    out
-}
-
-// ── Tests ─────────────────────────────────────────────────────────────────────
-
-#[cfg(test)]
-use crate::fs::exofs::test_support::TestUnwrapExt;
 #[cfg(test)]
 mod tests {
-    use super::super::path_component::validate_component;
     use super::*;
 
-    fn fake_oid(b: u8) -> ObjectId {
-        let mut a = [0u8; 32];
-        a[0] = b;
-        ObjectId(a)
+    fn object(number: u8) -> ObjectId {
+        ObjectId([number; 32])
     }
 
     #[test]
-    fn test_new_empty() {
-        let idx = PathIndex::new(fake_oid(0));
-        assert!(idx.is_empty());
-    }
-
-    #[test]
-    fn test_insert_lookup() {
-        let mut idx = PathIndex::new(fake_oid(0));
-        let c = validate_component(b"hello").test_unwrap();
-        idx.insert(&c, fake_oid(1), 0).test_unwrap();
-        assert_eq!(idx.len(), 1);
-        let (oid, kind) = idx.lookup(&c).test_unwrap();
-        assert_eq!(oid.0[0], 1);
-        assert_eq!(kind, 0);
-    }
-
-    #[test]
-    fn test_remove() {
-        let mut idx = PathIndex::new(fake_oid(0));
-        let c = validate_component(b"bye").test_unwrap();
-        idx.insert(&c, fake_oid(2), 1).test_unwrap();
-        idx.remove(&c).test_unwrap();
-        assert!(idx.lookup(&c).is_none());
-    }
-
-    #[test]
-    fn test_serialize_roundtrip() {
-        let mut idx = PathIndex::new(fake_oid(0));
-        for i in 0u8..5 {
-            let name = [b'a' + i];
-            idx.insert(&validate_component(&name).test_unwrap(), fake_oid(i), i % 2)
-                .test_unwrap();
+    fn what_a_name_can_be() {
+        for name in [&b"hello"[..], b".", "é".as_bytes(), &[b'a'; NAME_MAX]] {
+            assert_eq!(check_name(name), Ok(()));
         }
-        let bytes = idx.serialize().test_unwrap();
-        let idx2 = PathIndex::from_bytes(&bytes).test_unwrap();
-        assert_eq!(idx2.len(), 5);
-        for i in 0u8..5 {
-            let c = validate_component(&[b'a' + i]).test_unwrap();
-            assert!(idx2.lookup(&c).is_some());
+        for name in [&b""[..], b"a/b", b"a\0b", b"/", b"\xFF\xFE"] {
+            assert_eq!(check_name(name), Err(ExofsError::InvalidPathComponent));
         }
+        assert_eq!(check_name(&[b'a'; NAME_MAX + 1]), Err(ExofsError::PathTooLong));
     }
 
     #[test]
-    fn test_bad_magic() {
-        let mut bytes = vec![0u8; 148];
-        assert!(matches!(
-            PathIndex::from_bytes(&bytes),
-            Err(ExofsError::InvalidMagic)
-        ));
-        // Put valid magic.
-        bytes[0..4].copy_from_slice(&PATH_INDEX_MAGIC.to_le_bytes());
-        bytes[4..6].copy_from_slice(&(99u16).to_le_bytes()); // wrong version
-        assert!(matches!(
-            PathIndex::from_bytes(&bytes),
-            Err(ExofsError::CorruptedStructure)
-        ));
+    fn a_list_is_read_as_it_was_written() {
+        let mut index = PathIndex::new(object(9));
+        for i in 0..5 {
+            index.insert(&[b'a' + i], object(i), i % 2).unwrap();
+        }
+        assert_eq!(index.insert(b"a", object(1), 0), Err(ExofsError::ObjectAlreadyExists));
+        let bytes = index.serialize().unwrap();
+        let read = PathIndex::from_bytes(&bytes).unwrap();
+        assert_eq!(read.entries().count(), 5);
+        assert_eq!((read.lookup(b"c"), read.lookup(b"z")), (Some((object(2), 0)), None));
+        assert_eq!(read.serialize().unwrap(), bytes);
     }
 
     #[test]
-    fn test_needs_split() {
-        let mut idx = PathIndex::new(fake_oid(0));
-        idx.split_threshold = 3;
-        for i in 0u8..3 {
-            idx.insert(
-                &validate_component(&[b'a' + i]).test_unwrap(),
-                fake_oid(i),
-                0,
-            )
-            .test_unwrap();
-        }
-        assert!(idx.needs_split());
+    fn a_damaged_list_is_refused() {
+        let mut index = PathIndex::new(object(0));
+        index.insert(b"name", object(1), 1).unwrap();
+        let good = index.serialize().unwrap();
+        let read = |change: &dyn Fn(&mut Vec<u8>)| {
+            let mut bytes = good.clone();
+            change(&mut bytes);
+            PathIndex::from_bytes(&bytes).map(|index| index.entries().count())
+        };
+        assert_eq!(read(&|_| ()), Ok(1));
+        assert_eq!(read(&|list| list[0] ^= 1), Err(ExofsError::InvalidMagic));
+        assert_eq!(read(&|list| list[4] = 99), Err(ExofsError::InvalidMagic));
+        assert_eq!(read(&|list| list.truncate(HEADER - 1)), Err(ExofsError::InvalidMagic));
+        assert_eq!(read(&|list| list[COUNT_AT] = 2), Err(ExofsError::CorruptedStructure));
+        assert_eq!(read(&|list| list.truncate(HEADER + ENTRY - 1)), Err(ExofsError::CorruptedStructure));
+        assert_eq!(read(&|list| list[HEADER + LENGTH_AT] = 5), Err(ExofsError::CorruptedStructure));
+        assert_eq!(read(&|list| list[HEADER + ENTRY] = b'/'), Err(ExofsError::CorruptedStructure));
+        // An entry of a name that is gone counts for nothing.
+        assert_eq!(read(&|list| (list[HEADER + KIND_AT], list[COUNT_AT]) = (REMOVED, 0)), Ok(0));
+    }
+
+    #[test]
+    fn a_hash_is_the_same_until_the_machine_stops() {
+        assert_eq!(hash_of(b"hello"), hash_of(b"hello"));
+        assert_ne!(hash_of(b"hello"), hash_of(b"world"));
     }
 }

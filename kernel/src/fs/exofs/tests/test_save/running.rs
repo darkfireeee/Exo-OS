@@ -1,8 +1,8 @@
 //! Programs that run while their file changes.
 
-use super::super::test_catalog_v2_crash::teardown;
+use super::super::crash::teardown;
 use crate::fs::exofs::syscall::object_fd::open_flags;
-use crate::fs::exofs::syscall::object_store;
+use crate::fs::exofs::store;
 use crate::syscall::fs_bridge::{fs_close, fs_link, fs_open, fs_truncate, fs_unlink, FsBridgeError};
 use super::support::{
     BS, PID, blob_of, bytes, commit, mkdir, open_rw, program_image, read, rename, start, write_fd,
@@ -19,7 +19,7 @@ fn a_running_program_keeps_its_blocks_once_removed() {
     fs_unlink(b"/prog", PID).expect("unlink");
     commit();
     commit();
-    assert_eq!(object_store::load_blob_data_if_available(&blob).expect("read"), Some(bytes(1, 3 * BS)));
+    assert_eq!(store::saved_content(&blob).expect("read"), Some(bytes(1, 3 * BS)));
     teardown();
 }
 
@@ -52,7 +52,7 @@ fn a_new_version_of_a_running_program_is_the_one_started_next() {
     commit();
     for (program, image) in [(first, bytes(1, 9000)), (second, bytes(2, 5000)), (third, expected)] {
         assert_eq!(program_image(&program), image);
-        let on_disk = object_store::load_blob_data_if_available(&program.blob_id).expect("disk read");
+        let on_disk = store::saved_content(&program.blob_id).expect("disk read");
         assert_eq!(on_disk, Some(image));
     }
     teardown();

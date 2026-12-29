@@ -99,6 +99,11 @@ fn days_from_civil(year: i64, month: u64, day: u64) -> i64 {
     era * 146_097 + doe as i64 - 719_468
 }
 
+/// The date (year, month, day) of a number of seconds since 1970, and the seconds of this day.
+pub fn date_of(seconds: u64) -> ((u64, u64, u64), u64) {
+    (civil_from_days(seconds / 86_400), seconds % 86_400)
+}
+
 /// The other way: year, month, day.
 fn civil_from_days(days: u64) -> (u64, u64, u64) {
     let z = days + 719_468;

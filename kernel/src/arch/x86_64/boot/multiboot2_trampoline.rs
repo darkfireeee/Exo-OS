@@ -215,6 +215,11 @@ extern "C" {
     fn _start_uefi();
 }
 
+/// Where a loader that is in 64-bit mode starts the kernel.
+pub fn uefi_entry() -> u64 {
+    _start_uefi as *const () as u64
+}
+
 /// Ensures the linker pulls this compilation unit (and its `.multiboot2`,
 /// `.text.boot`, and `.boot_stack` sections) from `libexo_os_kernel.rlib`.
 #[inline(never)]

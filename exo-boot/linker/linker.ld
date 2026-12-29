@@ -106,6 +106,13 @@ SECTIONS
     . = ALIGN(4K);
     __bss_start = .;
     _bss_start = .;
+    /* The spare kernel (kernel/src/exophoenix/spare.rs): what it has stays when it takes the place of this one. */
+    .spare (NOLOAD) :
+    {
+        *(.bss.spare)
+    }
+    . = ALIGN(4K);
+    __empty_start = .;
     .bss :
     {
         *(COMMON)
@@ -148,4 +155,5 @@ SECTIONS
 
 ASSERT(__kernel_end <= 0x08000000, "ERROR: the kernel exceeds KERNEL_IMAGE_MAX_SIZE (128 MiB)");
 ASSERT(SIZEOF(.rela.dyn) == 0, "ERROR: a pointer that .relr.dyn cannot name: it is not aligned, or refers to nothing in the kernel");
+ASSERT(__data_end <= 0x00900000, "ERROR: .text + .rodata + .data exceed what the spare kernel has room for (IMAGE in spare.rs)");
 ASSERT(__data_end <= 0x01000000, "ERROR: .text + .rodata + .data exceed SSR_PHYS_BASE (0x01000000)");

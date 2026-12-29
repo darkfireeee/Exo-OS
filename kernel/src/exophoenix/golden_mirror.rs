@@ -20,10 +20,10 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use spin::Mutex;
 
-use crate::exophoenix::forge;
-use crate::fs::exofs::cache::BLOB_CACHE;
-use crate::fs::exofs::syscall::object_store;
-use crate::security::crypto::blake3::blake3_hash;
+use crate::exophoenix::{forge, vote};
+use crate::fs::exofs::syscall::blob_load;
+use crate::exophoenix::stall_watch;
+use crate::security::crypto::blake3::{blake3_hash, Blake3Hasher};
 
 /// Maximum memory budget for the Golden RAM Mirror (Strates 0 & 1 only): 8 MiB.
 pub const GOLDEN_MIRROR_MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -216,28 +216,12 @@ pub struct HealReport {
     pub verified_bytes: usize,
 }
 
-/// Loads a Strate 1 ELF binary from `BLOB_CACHE` or ExoFS object store without holding
+/// Loads a Strate 1 ELF binary from ExoFS without holding
 /// `GOLDEN_MIRROR`. Called ONLY during `init_golden_mirror()` with IRQs enabled (never under `cli`).
 fn fetch_strate1_elf_bytes(path: &str) -> Option<Vec<u8>> {
     let (blob_id, _) =
         crate::syscall::fs_bridge::path_ops::resolution::path_entry(path.as_bytes()).ok()?;
-    if let Some(arc_bytes) = BLOB_CACHE.get(&blob_id) {
-        let mut copy = Vec::new();
-        if copy.try_reserve_exact(arc_bytes.len()).is_ok() {
-            copy.extend_from_slice(&arc_bytes);
-            return Some(copy);
-        }
-    }
-    if let Ok(Some(disk_bytes)) = object_store::load_blob_data_if_available(&blob_id) {
-        if !disk_bytes.is_empty() {
-            let mut copy = Vec::new();
-            if copy.try_reserve_exact(disk_bytes.len()).is_ok() {
-                copy.extend_from_slice(&disk_bytes);
-                return Some(copy);
-            }
-        }
-    }
-    None
+    blob_load::content(&blob_id).ok().flatten().filter(|bytes| !bytes.is_empty())
 }
 
 /// Initializes the Golden RAM Mirror from the ENTIRE live Kernel A `.text` + `.rodata`
@@ -265,7 +249,7 @@ pub fn init_golden_mirror() {
                 let mut copy = Vec::new();
                 if copy.try_reserve_exact(text_len).is_ok() {
                     copy.extend_from_slice(live_text);
-                    guard.kernel_a_text_hash = blake3_hash(&copy);
+                    guard.kernel_a_text_hash = long_hash(&copy);
                     total = total.saturating_add(copy.len());
                     guard.kernel_a_text_mirror = copy;
                 }
@@ -279,12 +263,18 @@ pub fn init_golden_mirror() {
                 let mut copy = Vec::new();
                 if copy.try_reserve_exact(rodata_len).is_ok() {
                     copy.extend_from_slice(live_rodata);
-                    guard.kernel_a_rodata_hash = blake3_hash(&copy);
+                    guard.kernel_a_rodata_hash = long_hash(&copy);
                     total = total.saturating_add(copy.len());
                     guard.kernel_a_rodata_mirror = copy;
                 }
             }
 
+            // SAFETY: linker-delimited, resident sections, that nothing has run long enough to damage. The copies are never
+            // given back.
+            unsafe {
+                vote::watch(0, text_ptr, &guard.kernel_a_text_mirror);
+                vote::watch(1, rodata_ptr, &guard.kernel_a_rodata_mirror);
+            }
             guard.total_bytes = total;
             guard.initialized = true;
             MIRROR_BYTES_USED.store(total, Ordering::Release);
@@ -293,7 +283,7 @@ pub fn init_golden_mirror() {
         }
     }
 
-    // Phase 2: Populate any missing Strate 1 full ELF binaries from ExoFS / BLOB_CACHE
+    // Phase 2: Populate any missing Strate 1 full ELF binaries from ExoFS
     // WITHOUT holding GOLDEN_MIRROR lock during ExoFS I/O.
     let missing_paths: [bool; STRATE1_MIRROR_COUNT] = {
         let guard = GOLDEN_MIRROR.lock();
@@ -317,7 +307,7 @@ pub fn init_golden_mirror() {
         let Some(elf_bytes) = fetch_strate1_elf_bytes(path) else {
             continue;
         };
-        let digest = blake3_hash(&elf_bytes);
+        let digest = long_hash(&elf_bytes);
         let mut guard = GOLDEN_MIRROR.lock();
         if guard.strate1_entries.iter().any(|e| e.path == path) {
             continue;
@@ -375,6 +365,20 @@ pub fn verify_strate0_and_strate1_mirror() -> Result<MirrorVerifyReport, &'stati
     verify_mirror_locked(&guard)
 }
 
+/// The hash of a whole section or program: some megabytes, with the interrupts off during a switch.
+fn long_hash(bytes: &[u8]) -> [u8; 32] {
+    /// A few milliseconds, even in an emulator.
+    const PIECE: usize = 64 << 10;
+    let mut hasher = Blake3Hasher::new();
+    for piece in bytes.chunks(PIECE) {
+        hasher.update(piece);
+        stall_watch::still_working();
+    }
+    let mut hash = [0; 32];
+    hasher.finalize(&mut hash);
+    hash
+}
+
 fn verify_mirror_locked(guard: &GoldenMirrorState) -> Result<MirrorVerifyReport, &'static str> {
     let mut verified_bytes = 0usize;
     let mut strate1_verified = 0u32;
@@ -384,7 +388,7 @@ fn verify_mirror_locked(guard: &GoldenMirrorState) -> Result<MirrorVerifyReport,
     if guard.kernel_a_text_mirror.is_empty() {
         return Err("golden_mirror_text_empty");
     }
-    if blake3_hash(&guard.kernel_a_text_mirror) == guard.kernel_a_text_hash {
+    if long_hash(&guard.kernel_a_text_mirror) == guard.kernel_a_text_hash {
         verified_bytes = verified_bytes.saturating_add(guard.kernel_a_text_mirror.len());
     } else if forge::kernel_a_image_provisioned() && forge::verify_seeded_kernel_a_image().is_ok() {
         cold_fallback = true;
@@ -395,7 +399,7 @@ fn verify_mirror_locked(guard: &GoldenMirrorState) -> Result<MirrorVerifyReport,
 
     // 2. Verify full RO Kernel A `.rodata` mirror in RAM.
     if !guard.kernel_a_rodata_mirror.is_empty() {
-        if blake3_hash(&guard.kernel_a_rodata_mirror) == guard.kernel_a_rodata_hash {
+        if long_hash(&guard.kernel_a_rodata_mirror) == guard.kernel_a_rodata_hash {
             verified_bytes = verified_bytes.saturating_add(guard.kernel_a_rodata_mirror.len());
         } else {
             return Err("golden_mirror_kernel_a_rodata_ro_corrupted");
@@ -404,7 +408,7 @@ fn verify_mirror_locked(guard: &GoldenMirrorState) -> Result<MirrorVerifyReport,
 
     // 3. Verify all mirrored Strate 1 `#![no_std]` full ELF binaries in RAM (zero disk I/O).
     for entry in &guard.strate1_entries {
-        if blake3_hash(&entry.bytes) == entry.expected_blake3 {
+        if long_hash(&entry.bytes) == entry.expected_blake3 {
             verified_bytes = verified_bytes.saturating_add(entry.bytes.len());
             strate1_verified = strate1_verified.saturating_add(1);
         } else {
@@ -443,6 +447,9 @@ unsafe fn heal_section_bytes(dst: *mut u8, mirror: &[u8]) -> (usize, u32) {
 
     with_cr0_wp_disabled(|| {
         for (i, &clean_byte) in mirror.iter().enumerate() {
+            if i % (64 << 10) == 0 {
+                stall_watch::still_working();
+            }
             let live_byte = core::ptr::read_volatile(dst.add(i));
             if live_byte != clean_byte {
                 core::ptr::write_volatile(dst.add(i), clean_byte);
@@ -475,12 +482,12 @@ unsafe fn heal_section(
         return Err("kernel_section_len_mismatch");
     }
     // SAFETY: guaranteed by the caller; the borrow ends before the section is rewritten.
-    let live_hash = || blake3_hash(unsafe { core::slice::from_raw_parts(ptr as *const u8, len) });
+    let live_hash = || long_hash(unsafe { core::slice::from_raw_parts(ptr as *const u8, len) });
     if live_hash() == *expected {
         return Ok(None);
     }
     // A damaged reference would overwrite sound code: refuse before writing anything.
-    if blake3_hash(mirror) != *expected {
+    if long_hash(mirror) != *expected {
         return Err("golden_mirror_section_corrupted");
     }
     // SAFETY: CPL0 restoration from the read-only mirror under CR0.WP=0 + cli.
@@ -562,32 +569,6 @@ pub fn heal_kernel_a_from_mirror() -> Result<HealReport, &'static str> {
     })
 }
 
-/// Repairs live `.text` and `.rodata` after a Ring 0 fault. Returns the number of bytes rewritten.
-///
-/// Most faults are plain bugs, so the live sections are first compared with the mirror, which is
-/// far cheaper than hashing. The full BLAKE3 check runs only when they differ. An error means the
-/// kernel code is damaged and cannot be repaired.
-///
-/// Never seals the mirror: the live sections cannot be trusted at this point.
-pub fn repair_after_fault() -> Result<usize, &'static str> {
-    {
-        // A switch running on another CPU holds this lock and repairs the sections itself.
-        let Some(guard) = GOLDEN_MIRROR.try_lock() else {
-            return Ok(0);
-        };
-        let intact = |(ptr, len): (*mut u8, usize), mirror: &[u8]| {
-            // SAFETY: linker-delimited, resident and identity-mapped kernel section.
-            mirror.is_empty() || unsafe { core::slice::from_raw_parts(ptr as *const u8, len) } == mirror
-        };
-        if intact(live_text_region(), &guard.kernel_a_text_mirror)
-            && intact(live_rodata_region(), &guard.kernel_a_rodata_mirror)
-        {
-            return Ok(0);
-        }
-    }
-    heal_kernel_a_from_mirror().map(|report| report.bytes_healed)
-}
-
 /// Fault-injection helper (strictly gated by `phoenix-fault-injection` or host unit tests):
 /// temporarily clears `CR0.WP`, flips 1 byte in Kernel A `.text` sentinel, and restores `CR0.WP`.
 #[cfg(any(test, feature = "phoenix-fault-injection"))]
@@ -621,7 +602,7 @@ mod tests {
     fn repair_after_fault_leaves_intact_sections_alone() {
         let _serial = TEST_SERIAL.lock();
         init_golden_mirror();
-        assert_eq!(repair_after_fault(), Ok(0));
+        assert_eq!(vote::repair(), Some(0));
     }
 
     #[test]
@@ -629,7 +610,17 @@ mod tests {
         let _serial = TEST_SERIAL.lock();
         init_golden_mirror();
         inject_sentinel_text_bitflip(TEXT_SENTINEL_CORRUPT_OFFSET).expect("inject bitflip");
-        assert_eq!(repair_after_fault(), Ok(1));
+        assert_eq!(vote::repair(), Some(1));
+        assert!(sentinel_is_intact());
+    }
+
+    #[test]
+    fn damaged_code_is_found_before_it_runs() {
+        let _serial = TEST_SERIAL.lock();
+        init_golden_mirror();
+        inject_sentinel_text_bitflip(TEXT_SENTINEL_CORRUPT_OFFSET).expect("inject bitflip");
+        assert!(!sentinel_is_intact());
+        (0..(HOST_TEXT_LEN + HOST_RODATA_LEN).div_ceil(4096) + 1).for_each(|_| vote::look_at_some_pages());
         assert!(sentinel_is_intact());
     }
 

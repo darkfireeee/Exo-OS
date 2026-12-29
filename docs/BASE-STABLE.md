@@ -32,8 +32,10 @@ rejoue un seul.
 | `images` | Les trois images : normale (`pure`), conformité (`compat`), injection de fautes |
 | `qemu` | Le système en marche : voir ci-dessous |
 
-Dernière vérification complète : 25 décembre 2026, commit `354e6b85`, 77 contrôles sur 77, 2 521 tests unitaires
-([rapport](avancement/nuit_2026-12-24/README.md)). GitHub lance les mêmes bancs à chaque envoi.
+Dernière vérification complète : 28 décembre 2026, 83 contrôles, 1 893 tests unitaires. 80 ont passé du premier coup sur
+`a465f2bb`. Les trois autres (`storage-ide`, `phoenix-gi05`, `phoenix-uptr`) ont passé une fois rejoués : les deux premiers après
+les corrections PHX-32 à PHX-34 (`fda8dc03`), le troisième au calme, parce que le banc manquait de temps. GitHub lance les mêmes bancs à chaque
+envoi, sauf `link`.
 
 Si QEMU lui-même plante, le contrôle est rejoué une fois, et le rapport le dit (`second try`).
 
@@ -46,7 +48,8 @@ Tout est mesuré sous QEMU (émulation TCG). **Rien n'est vérifié sur une vrai
 | ExoFS | Un enregistrement passe en entier ou pas du tout, même coupé ; gros fichiers ; noms conservés ; un disque plein est annoncé pendant l'écriture | `storage*` |
 | Clés USB | FAT et exFAT, relus par Linux ; une clé arrachée n'abîme que le fichier en cours | `usb-sticks` |
 | Disques | Racine sur VirtIO, NVMe, SATA ou IDE ; un disque d'un autre système n'est jamais modifié ; une panne est signalée ; un disque abîmé est réparé, sauf le contenu perdu | `storage-*` |
-| ExoPhoenix | Le noyau survit à une faute et tue la tâche fautive, ou s'arrête en disant pourquoi | `phoenix-*` |
+| ExoPhoenix | Après une faute du noyau, presque toujours, personne ne perd rien : l'appel est refait ou le programme est prévenu. Si rien ne peut plus réparer le noyau, une copie intacte prend sa place ; les fichiers restent, les programmes repartent de zéro | `phoenix-*`, `replace` |
+| Anciennes versions | Chaque heure et chaque jour, le disque garde ce que sont les fichiers. Personne ne peut l'effacer avant sa date, même avec tous les droits | `versions` |
 | Réseau | Les octets TCP vont d'un programme à la pile sans message, par une mémoire qu'aucun programme ne voit (VAR-41) ; politique signée appliquée, TLS 1.3 client et serveur ; survit à un correspondant qui ne respecte rien, et transmet tout ce qui est envoyé, même avec des pertes | `network`, `link` |
 | Ensemble | Le réseau et sa politique reviennent après une bascule ExoPhoenix ou la mort d'un processus réseau | `network` |
 | Date | Réglée par trois serveurs authentifiés ; ni un menteur ni un intermédiaire ne la change | `time` |

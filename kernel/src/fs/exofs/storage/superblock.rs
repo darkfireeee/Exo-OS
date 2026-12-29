@@ -1,21 +1,16 @@
-//! superblock.rs — ExoFS Superblock: on-disk structure + in-memory management
+//! superblock.rs — What the tool that makes a disk writes at its start: whose disk this is, and its closed key if it is
+//! encrypted. The kernel reads it, and never changes it: where the contents are is in the `store`.
 //!
 //! Spec rules:
 //!   ONDISK-03 : AtomicXxx FORBIDDEN in #[repr(C)] structs
 //!   HDR-03    : verify magic + checksum BEFORE accessing any fields
-//!   BACKUP-01 : 3 mirrors written on every commit
-//!   BACKUP-02 : recovery selects the mirror with the highest epoch_current
-//!   WRITE-02  : verify bytes_written after each disk write
-//!   ARITH-02  : checked_add before any offset calculation
 
 extern crate alloc;
 
-#[cfg(test)]
-use crate::fs::exofs::core::DiskOffset;
 use crate::fs::exofs::core::blob_id::blake3_hash;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 #[cfg(test)]
-use crate::fs::exofs::storage::layout::{BLOCK_SIZE, HEAP_START_OFFSET};
+use crate::fs::exofs::store::BLOCK as BLOCK_SIZE;
 
 // ─────────────────────────────────────────────────────────────
 // Constants
@@ -34,14 +29,6 @@ pub const FORMAT_VERSION_MINOR: u16 = 0;
 /// Size of the on-disk superblock structure: 512 bytes (1/8 of BLOCK_SIZE).
 pub const SUPERBLOCK_DISK_SIZE: usize = 512;
 
-/// Number of superblock mirrors (BACKUP-01)
-#[cfg(test)]
-pub const SB_MIRROR_COUNT: usize = 3;
-
-/// Primary mirror offset (block 0)
-#[cfg(test)]
-pub const SB_PRIMARY_OFFSET: u64 = 0;
-
 /// Secondary mirror offset (block 3 = 12 KB)
 #[cfg(test)]
 pub const SB_SECONDARY_OFFSET: u64 = 3 * BLOCK_SIZE as u64;
@@ -50,8 +37,9 @@ pub const SB_SECONDARY_OFFSET: u64 = 3 * BLOCK_SIZE as u64;
 #[cfg(test)]
 pub const SB_TERTIARY_RELATIVE: u64 = BLOCK_SIZE as u64; // relative to end
 
-/// Minimum supported disk size (16 MiB)
-pub const MIN_DISK_SIZE: u64 = 16 * 1024 * 1024;
+/// Where the contents started.
+#[cfg(test)]
+const HEAP_START_OFFSET: usize = 1 << 20;
 
 /// Maximum volume name length
 pub const VOLUME_NAME_LEN: usize = 64;
@@ -124,9 +112,9 @@ pub struct ExoSuperblockDisk {
     pub blob_count: u64,
     /// Approximate free bytes
     pub free_bytes: u64,
-    /// Current epoch (incremented on each commit)
+    /// Of the first versions, that counted their saves here. Only read by them.
     pub epoch_current: u64,
-    /// Epoch of the last fsck
+    /// The same, of their last check.
     pub last_fsck_epoch: u64,
     /// Timestamp of the last commit
     pub last_commit_time: u64,
@@ -261,34 +249,6 @@ impl ExoSuperblockDisk {
 }
 
 // ─────────────────────────────────────────────────────────────
-// SuperblockManager — in-memory management with mirrors
-// ─────────────────────────────────────────────────────────────
-
-/// State of the SuperblockManager
-#[cfg(test)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SbManagerState {
-    Uninitialized,
-    Mounted,
-    Dirty,
-    Shutdown,
-}
-
-// ─────────────────────────────────────────────────────────────
-// Utilities
-// ─────────────────────────────────────────────────────────────
-
-/// Computes the 3 mirror offsets for a given disk size
-#[cfg(test)]
-pub fn superblock_mirror_offsets(disk_size: u64) -> [DiskOffset; SB_MIRROR_COUNT] {
-    [
-        DiskOffset(SB_PRIMARY_OFFSET),
-        DiskOffset(SB_SECONDARY_OFFSET),
-        DiskOffset(disk_size.saturating_sub(SB_TERTIARY_RELATIVE)),
-    ]
-}
-
-// ─────────────────────────────────────────────────────────────
 // Unit tests
 // ─────────────────────────────────────────────────────────────
 
@@ -297,13 +257,8 @@ use crate::fs::exofs::test_support::TestUnwrapExt;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::vec;
 
     const TEST_DISK: u64 = 32 * 1024 * 1024; // 32 MiB
-
-    fn make_disk(size: usize) -> Vec<u8> {
-        vec![0u8; size]
-    }
 
     #[test]
     fn superblock_disk_size() {

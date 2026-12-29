@@ -20,13 +20,15 @@
 // ═══════════════════════════════════════════════════════════════════════════════
 
 mod access;
+mod again;
 mod fair;
 mod queue;
 mod real_time;
 #[cfg(test)]
 mod tests;
 
-pub use access::{RunQueueGuard, init_percpu, max_threads, run_queue};
+pub use access::{RunQueueGuard, init_percpu, max_threads, most_waiting_elsewhere, run_queue, waiting};
+pub use again::{find_the_lost, make_again};
 pub use fair::{CFS_MIN_GRANULARITY_US, CFS_TARGET_LATENCY_MS};
 pub use queue::PerCpuRunQueue;
 pub use real_time::RT_LEVELS;

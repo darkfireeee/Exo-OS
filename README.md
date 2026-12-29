@@ -22,7 +22,7 @@
 
 **Principle: Proof before Product · Code = Only Truth.**
 
-Exo-OS (`v0.2.0 "Strata"`) is a **reproducible `x86_64` research platform** centered on **ExoPhoenix** (dual-kernel Ring 0 fault survival and bounded service restart) and **hardware-enforced confinement**. It does **not** position itself as a general-purpose desktop replacement for Windows/Linux or a certified sovereign/government OS; a confined network appliance is deferred until external demo reproducibility (Phase 2) and first bare-metal boot qualification `F10` (Phase 3) are completed.
+Exo-OS (`v0.2.0 "Strata"`) is a **reproducible `x86_64` research platform** centered on **ExoPhoenix** (survival of Ring 0 faults, repair of the kernel code and bounded service restart; when nothing else is left, an untouched copy of the kernel takes its place) and **hardware-enforced confinement**. It does **not** position itself as a general-purpose desktop replacement for Windows/Linux or a certified sovereign/government OS; a confined network appliance is deferred until external demo reproducibility (Phase 2) and first bare-metal boot qualification `F10` (Phase 3) are completed.
 
 ---
 
@@ -32,7 +32,7 @@ Exo-OS (`v0.2.0 "Strata"`) is a **reproducible `x86_64` research platform** cent
 | :--- | :--- | :--- |
 | **Kernel Model & Size** | **Hybrid Rust `#![no_std]` kernel** — `168,849` non-blank/non-comment lines across `741` non-test `.rs` files (`174,022` across `764` total `.rs` files in `kernel/src/`; release ELF `~29.5 MiB`) | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) |
 | **Privilege Model** | System servers live in **logical Stratum 1** and execute in hardware **DPL 3 / Ring 3** (`GDT_USER_CS64` / `GDT_USER_DS`), isolated by capabilities and a **100-route** default-deny IPC allowlist | [`docs/SECURITY_MODEL.md`](docs/SECURITY_MODEL.md) |
-| **ExoPhoenix Timings (QEMU/KVM)** | Nominal switch **`~10–12 ms`**, post-fault `COLD_RESPAWN` **`74–169 ms`**, loopback TCP reconvergence **`~354 ms`**; uncached `4.10 MiB` BLAKE3 check has **bounded** cost (not `O(1)`). Bare-metal `F10` is **pending** | [`docs/EXOPHOENIX_BENCHMARK.md`](docs/EXOPHOENIX_BENCHMARK.md) |
+| **ExoPhoenix Timings (QEMU/KVM)** | Nominal switch **`~10–12 ms`** (asked for by a command: the kernel stops its processors, checks and repairs its own code, and goes on), post-fault `COLD_RESPAWN` **`74–169 ms`**, loopback TCP reconvergence **`~354 ms`**; uncached `4.10 MiB` BLAKE3 check has **bounded** cost (not `O(1)`). Bare-metal `F10` is **pending** | [`docs/EXOPHOENIX_BENCHMARK.md`](docs/EXOPHOENIX_BENCHMARK.md) |
 | **Network Recovery** | Documented fast reconvergence (stateless UDP + client TCP reconnect); in-SSR TCP survival rejected (`TcpStateStore` `386 KiB` > `64 KiB` SSR) | [`docs/EXOPHOENIX_BENCHMARK.md`](docs/EXOPHOENIX_BENCHMARK.md) |
 | **Cryptography** | Verified boot of the kernel via Ed25519 (`verify_strict`) + SHA-512 (`exo-verity`), on the UEFI image only; X.509 **TLS 1.3** client and server in applications (`exo-tls-client`, rustls on RustCrypto), measured under QEMU only, without mTLS nor a production certificate path | [`docs/SECURITY_MODEL.md`](docs/SECURITY_MODEL.md), [`docs-en/networking/tls.md`](docs-en/networking/tls.md) |
 | **Abstract Models** | **12 core TLA+ modules** (+ composition/stress variants, `565,076,967` Monte Carlo states, `0` violations) — **not** a formal proof of the Rust binary (`0` Coq `.v` files) | [`CLAIMS.md`](CLAIMS.md) · [`docs/Exo-OS-TLA+/`](docs/Exo-OS-TLA+/) |

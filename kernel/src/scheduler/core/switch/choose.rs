@@ -228,9 +228,7 @@ pub fn let_interrupts_in(harmless_locks: u32) {
         {
             return;
         }
-        let tcb = current_thread_raw();
-        // SAFETY: a non-null `current_thread_raw` is the live TCB of the running task.
-        if tcb.is_null() || unsafe { (*tcb).held_locks() } != harmless_locks {
+        if current_thread_raw().is_null() || held::count() != harmless_locks {
             return;
         }
         let now = crate::scheduler::timer::clock::monotonic_ns();

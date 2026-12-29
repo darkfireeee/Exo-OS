@@ -62,6 +62,8 @@ struct Image {
     data: (u64, u64),
     payloads: (u64, u64),
     bss: (u64, u64),
+    /// Inside of `bss`: the copy of the kernel.
+    spare: (u64, u64),
 }
 
 const PRESENT: u64 = 1;
@@ -76,7 +78,7 @@ impl Image {
         let holds = |(start, end): (u64, u64)| (start..end).contains(&phys);
         let rights = if holds(self.text) {
             0
-        } else if holds((self.start, self.text.0)) || holds(self.constants) || holds(self.payloads) {
+        } else if holds((self.start, self.text.0)) || holds(self.constants) || holds(self.payloads) || holds(self.spare) {
             NO_EXECUTE
         } else if holds(self.data) || holds(self.bss) {
             NO_EXECUTE | WRITABLE
@@ -93,7 +95,7 @@ impl Image {
 }
 
 #[cfg(target_os = "none")]
-pub use machine::{constants, leave_low_addresses, random, rise};
+pub use machine::{bounds, constants, leave_low_addresses, random, rise};
 
 #[cfg(target_os = "none")]
 mod machine {
@@ -120,6 +122,7 @@ mod machine {
         static __boot_payloads_start: u8;
         static __boot_payloads_end: u8;
         static __bss_start: u8;
+        static __empty_start: u8;
         static __kernel_end: u8;
         static __relr_start: u64;
         static __relr_end: u64;
@@ -128,6 +131,7 @@ mod machine {
     /// Bounds of the image, before [`rise`]: addresses are still physical.
     fn image() -> Image {
         let up = |address: u64| address.next_multiple_of(4096);
+        let spare = crate::exophoenix::spare::untouched();
         Image {
             start: KERNEL_LOAD_PHYS_ADDR,
             text: (&raw const __text_start as u64, up(&raw const __text_end as u64)),
@@ -135,6 +139,7 @@ mod machine {
             data: (&raw const __data_start as u64, up(&raw const __data_end as u64)),
             payloads: (&raw const __boot_payloads_start as u64, up(&raw const __boot_payloads_end as u64)),
             bss: (&raw const __bss_start as u64, up(&raw const __kernel_end as u64)),
+            spare: (spare.start, spare.end),
         }
     }
 
@@ -159,6 +164,8 @@ mod machine {
     /// # Safety
     /// Called once, by `_start64`, before anything else, at the addresses where the kernel was linked.
     pub unsafe extern "C" fn rise(magic: u32, info: u64) -> u64 {
+        // SAFETY: caller's contract: nothing of the image has changed yet.
+        unsafe { crate::exophoenix::spare::keep(magic, info, KERNEL_LOAD_PHYS_ADDR, &raw const __data_end as u64) };
         let (image, slide) = (image(), slide_for(random(magic, info)));
         // SAFETY: one processor, and nobody else ever has these tables.
         let (root, level_3, level_2, level_1) =
@@ -191,12 +198,24 @@ mod machine {
         slide
     }
 
+    /// Where the image starts in physical memory, and what is empty when the kernel starts.
+    pub struct Bounds {
+        pub start: u64,
+        pub empty: core::ops::Range<u64>,
+    }
+
+    /// To be called after [`rise`].
+    pub fn bounds() -> Bounds {
+        let slide = crate::memory::core::layout::kernel_slide();
+        Bounds { start: KERNEL_LOAD_PHYS_ADDR, empty: &raw const __empty_start as u64 - slide..&raw const __kernel_end as u64 - slide }
+    }
+
     /// Tells whether a page of physical memory holds code or constants of the kernel.
     pub fn constants() -> impl Fn(u64) -> bool {
         let slide = crate::memory::core::layout::kernel_slide();
         let mut image = image();
         // The bounds have moved with the kernel. The first one is a number.
-        for (start, end) in [&mut image.text, &mut image.constants, &mut image.data, &mut image.payloads, &mut image.bss] {
+        for (start, end) in [&mut image.text, &mut image.constants, &mut image.data, &mut image.payloads, &mut image.bss, &mut image.spare] {
             *start -= slide;
             *end -= slide;
         }
@@ -257,6 +276,7 @@ mod tests {
             data: (0x21_0000, 0x22_0000),
             payloads: (0x101_0000, 0x102_0000),
             bss: (0x102_0000, 0x200_0000),
+            spare: (0x103_0000, 0x104_0000),
         };
         let rights = |phys: u64| (image.entry(phys) & PRESENT != 0, image.entry(phys) & WRITABLE != 0, image.entry(phys) & NO_EXECUTE == 0);
         assert_eq!(rights(0x10_0000), (true, false, false));
@@ -265,16 +285,17 @@ mod tests {
         assert_eq!(rights(0x21_0000), (true, true, false));
         assert_eq!(rights(0x101_0000), (true, false, false));
         assert_eq!(rights(0x1FF_F000), (true, true, false));
+        assert_eq!((rights(0x102_F000), rights(0x103_F000), rights(0x104_0000)), ((true, true, false), (true, false, false), (true, true, false)));
         // Below the kernel, in the region shared by ExoPhoenix, and after the end: nothing.
         for hole in [0, 0xF_F000, 0x22_0000, 0x100_0000, 0x200_0000] {
             assert_eq!(image.entry(hole), 0, "{hole:#x}");
         }
         assert_eq!(image.entry(0x10_3000) & 0x000F_FFFF_FFFF_F000, 0x10_3000);
         // What the map of the whole memory must not let anybody write to: neither the holes, that are memory as any other.
-        let constants: alloc::vec::Vec<u64> = [0, 0x10_0000, 0x10_2000, 0x20_F000, 0x21_0000, 0x22_0000, 0x100_0000, 0x101_F000, 0x102_0000, 0x200_0000]
+        let constants: alloc::vec::Vec<u64> = [0, 0x10_0000, 0x10_2000, 0x20_F000, 0x21_0000, 0x22_0000, 0x100_0000, 0x101_F000, 0x102_0000, 0x103_0000, 0x200_0000]
             .into_iter()
             .filter(|&phys| image.is_constant(phys))
             .collect();
-        assert_eq!(constants, [0x10_0000, 0x10_2000, 0x20_F000, 0x101_F000]);
+        assert_eq!(constants, [0x10_0000, 0x10_2000, 0x20_F000, 0x101_F000, 0x103_0000]);
     }
 }

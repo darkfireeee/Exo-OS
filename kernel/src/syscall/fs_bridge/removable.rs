@@ -11,9 +11,10 @@ use core::mem::size_of;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use super::fd::{close_object_handle_with_cleanup, fd_table_flags, install_process_fd, process_has_fd_table};
-use super::path_ops::{check_fs_mutation_access, resolve_path_with_symlinks};
+use super::path_ops::{add_name, check_fs_mutation_access, resolve_path_with_symlinks};
 use super::special::{is_pseudo_blob, next_pseudo_blob};
 use super::types::{
+    only_alone,
     blocks_for_size, dirent_type_from_kind, errno_to_fs_error, exofs_to_bridge_error, inode_from_blob_id, statfs_snapshot,
     FsBridgeError, LinuxStat, LinuxStatFs, LinuxTimespec, DIRENT64_HEADER_SIZE, O_CLOEXEC, PATH_INDEX_KIND_DIR,
     PATH_INDEX_KIND_FILE, PSEUDO_REMOVABLE_TAG, STAT_BLOCK_SIZE, S_IFDIR, S_IFMT, S_IFREG,
@@ -157,6 +158,7 @@ const GONE: FsBridgeError = FsBridgeError::Errno(ENODEV as i16);
 
 impl Talk {
     fn with(number: u64) -> Result<Self, FsBridgeError> {
+        only_alone()?;
         let guard = WINDOW.lock().map_err(errno_to_fs_error)?;
         let volume = VOLUMES.lock().iter().flatten().find(|volume| volume.number == number).copied();
         Ok(Self { volume: volume.ok_or(GONE)?, _window: guard })
@@ -293,7 +295,7 @@ pub(super) fn open(place: Place, flags: u32, pid: u32) -> Result<i64, FsBridgeEr
         open.try_reserve(1).map_err(|_| FsBridgeError::NoMemory)?;
         open.push((blob, place, is_directory));
     }
-    let handle = match OBJECT_TABLE.open(blob, kept, 0, 0, pid as u64) {
+    let handle = match OBJECT_TABLE.open(blob, kept, 0, pid as u64) {
         Ok(handle) => handle,
         Err(error) => {
             closed(&blob);
@@ -577,21 +579,14 @@ pub(super) fn sync(place: &Place) -> Result<i64, FsBridgeError> {
 }
 
 /// Writes an entry of `getdents64` at `to`. `None`: it does not fit in `room`.
-pub(super) fn put_name(to: u64, room: usize, name: &[u8], kind: u8, number: u64, next: u64) -> Result<Option<usize>, FsBridgeError> {
-    let size = (DIRENT64_HEADER_SIZE + name.len() + 1).next_multiple_of(8);
-    if size > room {
+fn put_name(to: u64, room: usize, name: &[u8], kind: u8, number: u64, next: u64) -> Result<Option<usize>, FsBridgeError> {
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(DIRENT64_HEADER_SIZE + name.len() + 8).map_err(|_| FsBridgeError::NoMemory)?;
+    if !add_name(&mut bytes, room, number, next, dirent_type_from_kind(kind), name) {
         return Ok(None);
     }
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(size).map_err(|_| FsBridgeError::NoMemory)?;
-    bytes.extend_from_slice(&number.to_le_bytes());
-    bytes.extend_from_slice(&next.to_le_bytes());
-    bytes.extend_from_slice(&(size as u16).to_le_bytes());
-    bytes.push(dirent_type_from_kind(kind));
-    bytes.extend_from_slice(name);
-    bytes.resize(size, 0);
-    copy_to_user(to as *mut u8, bytes.as_ptr(), size).map_err(|_| FsBridgeError::Fault)?;
-    Ok(Some(size))
+    copy_to_user(to as *mut u8, bytes.as_ptr(), bytes.len()).map_err(|_| FsBridgeError::Fault)?;
+    Ok(Some(bytes.len()))
 }
 
 pub(super) fn list(place: &Place, handle: u32, entry: &ObjectFdEntry, to: u64, room: usize) -> Result<i64, FsBridgeError> {

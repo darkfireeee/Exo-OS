@@ -309,9 +309,8 @@ pub extern "C" fn phoenix_inject_crypto_aead_nonce_verify() -> i64 {
                     if crate::scheduler::timer::clock::monotonic_ns() >= deadline {
                         break Err(EIO);
                     }
-                    unsafe {
-                        let _ = crate::scheduler::core::switch::cooperative_reschedule();
-                    }
+                    // SAFETY: called from a system call, without any lock.
+                    unsafe { handoff::wait_a_moment() };
                 }
                 Err(_) => break Err(EIO),
             }
@@ -419,7 +418,7 @@ pub extern "C" fn phoenix_inject_crypto_aead_nonce_verify() -> i64 {
             break false;
         }
         // SAFETY: called from a system call, without any lock.
-        unsafe { crate::scheduler::core::switch::cooperative_reschedule() };
+        unsafe { handoff::wait_a_moment() };
     };
     if !(is_late && late_key_rejected && is_late_again && is_new) {
         return EIO;

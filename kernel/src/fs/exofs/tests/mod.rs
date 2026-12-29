@@ -1,12 +1,9 @@
+pub mod crash;
 pub mod integration;
 pub mod support;
-pub mod test_bootstrap;
-pub mod test_catalog_safety;
-pub mod test_catalog_v2_crash;
-pub mod test_epoch_restore;
-pub mod test_heap_bound;
 pub mod test_held;
 pub mod test_mount_size;
+pub mod test_old_disks;
 pub mod test_save;
 pub mod test_standard;
 pub mod test_stress;

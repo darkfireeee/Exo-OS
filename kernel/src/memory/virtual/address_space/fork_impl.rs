@@ -9,6 +9,7 @@
 //   3. Copies userspace pages and marks them CoW
 //   4. Provides release primitives for error paths
 
+use crate::arch::x86_64::smp::kernel_lock;
 use crate::memory::core::{Frame, PhysAddr, VirtAddr};
 use crate::memory::physical::frame::descriptor::{FrameFlags, FRAME_DESCRIPTORS};
 use crate::memory::virt::page_table::PageTableWalker;
@@ -68,8 +69,9 @@ pub trait AddressSpaceCloner: Send + Sync {
     /// Flushes TLB of an address space after CoW marking.
     fn flush_tlb_after_fork(&self, cr3: u64);
 
-    /// A process leaves its address space. The last one frees it, and calls `pause` between two pieces of it.
-    fn leave_addr_space(&self, addr_space_ptr: usize, pause: &dyn Fn());
+    /// A process leaves its address space. The last one frees it, and calls `pause` between two pieces of it: `None` if
+    /// nobody else may come in the kernel meanwhile.
+    fn leave_addr_space(&self, addr_space_ptr: usize, pause: Option<&dyn Fn()>);
 }
 
 pub struct KernelAddressSpaceCloner;
@@ -166,7 +168,7 @@ impl AddressSpaceCloner for KernelAddressSpaceCloner {
         unsafe { shootdown_user(PhysAddr::new(parent_cr3), TlbFlushType::All) };
     }
 
-    fn leave_addr_space(&self, addr_space_ptr: usize, pause: &dyn Fn()) {
+    fn leave_addr_space(&self, addr_space_ptr: usize, pause: Option<&dyn Fn()>) {
         if addr_space_ptr == 0 {
             return;
         }
@@ -179,10 +181,13 @@ impl AddressSpaceCloner for KernelAddressSpaceCloner {
         };
         // Nobody can find it any more. Whoever has found it before may still copy.
         addr_space.wait_remote_unpinned();
-        unsafe {
-            free_userspace_tables(addr_space.pml4_phys(), pause);
+        // SAFETY: no processor has these tables any more. Their pages are only here, or are counted one by one.
+        let free = |pause: &dyn Fn()| unsafe { free_userspace_tables(addr_space.pml4_phys(), pause) };
+        match pause {
+            Some(pause) => kernel_lock::with_others(|| free(pause)),
+            None => free(&|| ()),
         }
-        addr_space.forget_areas(pause);
+        addr_space.forget_areas(pause.unwrap_or(&|| ()));
     }
 }
 
@@ -196,7 +201,9 @@ unsafe fn clone_userspace_tables(
     let src_pml4 = phys_to_table_ref(src_pml4_phys);
     let dst_pml4 = phys_to_table_mut(dst_pml4_phys);
 
-    for l4_idx in 0..256 {
+    let mut next = 0;
+    while let Some(l4_idx) = src_pml4.next_used(next..256) {
+        next = l4_idx + 1;
         let src_entry = src_pml4[l4_idx];
         if !src_entry.is_present() || !src_entry.is_user() {
             continue;
@@ -220,7 +227,9 @@ unsafe fn clone_pdpt(
     let src_pdpt = phys_to_table_mut(src_pdpt_phys);
     let dst_pdpt = phys_to_table_mut(dst_pdpt_phys);
 
-    for l3_idx in 0..512 {
+    let mut next = 0;
+    while let Some(l3_idx) = src_pdpt.next_used(next..512) {
+        next = l3_idx + 1;
         let src_entry = src_pdpt[l3_idx];
         if !src_entry.is_present() || !src_entry.is_user() {
             continue;
@@ -255,7 +264,9 @@ unsafe fn clone_pd(
     let src_pd = phys_to_table_mut(src_pd_phys);
     let dst_pd = phys_to_table_mut(dst_pd_phys);
 
-    for l2_idx in 0..512 {
+    let mut next = 0;
+    while let Some(l2_idx) = src_pd.next_used(next..512) {
+        next = l2_idx + 1;
         let src_entry = src_pd[l2_idx];
         if !src_entry.is_present() || !src_entry.is_user() {
             continue;
@@ -287,7 +298,9 @@ unsafe fn clone_pt(src_pt_phys: PhysAddr, dst_pt_phys: PhysAddr) -> Result<(), A
     let src_pt = phys_to_table_mut(src_pt_phys);
     let dst_pt = phys_to_table_mut(dst_pt_phys);
 
-    for l1_idx in 0..512 {
+    let mut next = 0;
+    while let Some(l1_idx) = src_pt.next_used(next..512) {
+        next = l1_idx + 1;
         let src_entry = src_pt[l1_idx];
         if src_entry.is_present() || src_entry.is_prot_none() {
             if !src_entry.is_user() {
@@ -372,53 +385,22 @@ fn repoint_table_entry(src_entry: PageTableEntry, new_phys: PhysAddr) -> PageTab
     PageTableEntry::from_raw(new_phys.as_u64() | (src_entry.raw() & ENTRY_FLAG_MASK))
 }
 
-/// Frees the user pages of a dead process, and calls `pause` between two pieces of them. The top table stays: it may
-/// be the current one, and the parent frees it with the descriptor when it collects the exit status.
+/// Frees the user pages of a dead process with their tables, and calls `pause` between two pieces of them. The top table
+/// stays: it may be the current one, and the parent frees it with the descriptor when it collects the exit status.
 ///
 /// # Safety
 /// No thread of the process will run in user mode again, and nobody else reads these tables.
 pub unsafe fn release_user_pages(root_pml4_phys: PhysAddr, pause: &dyn Fn()) {
-    let flush = || shootdown_user(root_pml4_phys, TlbFlushType::All);
     let pml4 = phys_to_table_mut(root_pml4_phys);
-    // The kernel runs at the bottom of the lower half: its first entry has to stay, and only
-    // the user pages next to the kernel go.
-    if pml4[0].is_present() && !pml4[0].is_huge() {
-        release_user_leaves(pml4[0].phys_addr(), 3, &|| {
-            flush();
-            pause();
-        });
-        flush();
-    }
-    for l4_idx in 1..256 {
+    let mut next = 0;
+    // The kernel has nothing in this half.
+    while let Some(l4_idx) = pml4.next_used(next..256) {
+        next = l4_idx + 1;
         let entry = pml4[l4_idx];
         if entry.is_present() && !entry.is_huge() && entry.is_user() {
             pml4[l4_idx] = PageTableEntry::from_raw(0);
-            flush();
+            shootdown_user(root_pml4_phys, TlbFlushType::All);
             free_pdpt_tree(entry.phys_addr(), pause);
-        }
-    }
-}
-
-/// Frees the user pages below a table, and keeps the tables.
-unsafe fn release_user_leaves(table_phys: PhysAddr, level: usize, pause: &dyn Fn()) {
-    let table = phys_to_table_mut(table_phys);
-    for idx in 0..512 {
-        let entry = table[idx];
-        if !entry.is_present() && !(level == 1 && entry.is_prot_none()) {
-            continue;
-        }
-        if level > 1 && !entry.is_huge() {
-            release_user_leaves(entry.phys_addr(), level - 1, pause);
-            if level == 2 {
-                pause();
-            }
-        } else if entry.is_user() {
-            table[idx] = PageTableEntry::from_raw(0);
-            if level == 1 {
-                release_leaf_frame(entry);
-            } else {
-                release_huge_frame(entry, 9 * (level - 1));
-            }
         }
     }
 }
@@ -432,7 +414,9 @@ pub unsafe fn count_own_pages(root_pml4_phys: PhysAddr) -> u64 {
     unsafe fn count(table_phys: PhysAddr, level: u32) -> u64 {
         let table = phys_to_table_ref(table_phys);
         let mut pages = 1;
-        for idx in 0..512 {
+        let mut next = 0;
+        while let Some(idx) = table.next_used(next..512) {
+            next = idx + 1;
             let entry = table[idx];
             if !entry.is_present() && !(level == 1 && entry.is_prot_none()) {
                 continue;
@@ -452,7 +436,9 @@ pub unsafe fn count_own_pages(root_pml4_phys: PhysAddr) -> u64 {
 
 unsafe fn free_userspace_tables(root_pml4_phys: PhysAddr, pause: &dyn Fn()) {
     let pml4 = phys_to_table_ref(root_pml4_phys);
-    for l4_idx in 0..256 {
+    let mut next = 0;
+    while let Some(l4_idx) = pml4.next_used(next..256) {
+        next = l4_idx + 1;
         let entry = pml4[l4_idx];
         if entry.is_present() && !entry.is_huge() {
             free_pdpt_tree(entry.phys_addr(), pause);
@@ -463,7 +449,9 @@ unsafe fn free_userspace_tables(root_pml4_phys: PhysAddr, pause: &dyn Fn()) {
 
 unsafe fn free_pdpt_tree(pdpt_phys: PhysAddr, pause: &dyn Fn()) {
     let pdpt = phys_to_table_ref(pdpt_phys);
-    for l3_idx in 0..512 {
+    let mut next = 0;
+    while let Some(l3_idx) = pdpt.next_used(next..512) {
+        next = l3_idx + 1;
         let entry = pdpt[l3_idx];
         if !entry.is_present() {
             continue;
@@ -481,7 +469,9 @@ unsafe fn free_pdpt_tree(pdpt_phys: PhysAddr, pause: &dyn Fn()) {
 
 unsafe fn free_pd_tree(pd_phys: PhysAddr, pause: &dyn Fn()) {
     let pd = phys_to_table_ref(pd_phys);
-    for l2_idx in 0..512 {
+    let mut next = 0;
+    while let Some(l2_idx) = pd.next_used(next..512) {
+        next = l2_idx + 1;
         let entry = pd[l2_idx];
         if !entry.is_present() {
             continue;
@@ -500,7 +490,9 @@ unsafe fn free_pd_tree(pd_phys: PhysAddr, pause: &dyn Fn()) {
 
 unsafe fn free_pt_tree(pt_phys: PhysAddr) {
     let pt = phys_to_table_ref(pt_phys);
-    for l1_idx in 0..512 {
+    let mut next = 0;
+    while let Some(l1_idx) = pt.next_used(next..512) {
+        next = l1_idx + 1;
         let entry = pt[l1_idx];
         if !entry.is_present() && !entry.is_prot_none() {
             continue;

@@ -1,7 +1,9 @@
 #![allow(unused_imports, dead_code, clippy::missing_safety_doc)]
 use super::frame::*;
 use core::sync::atomic::Ordering;
+use crate::arch::x86_64::smp::kernel_lock::{kernel_lock_enter, kernel_lock_leave};
 use crate::arch::x86_64::smp::percpu::InterruptScope;
+use crate::scheduler::timer::tick;
 
 /// # Safety
 /// `frame` must be a valid pointer to an ExceptionFrame allocated by the ASM stub.
@@ -46,41 +48,50 @@ define_generic_irq_handler!(do_irq_13, 45);
 define_generic_irq_handler!(do_irq_14, 46);
 define_generic_irq_handler!(do_irq_15, 47);
 
+/// For the handlers whose stub does not take the kernel, and that have taken it themselves.
+///
+/// Interrupts must be off, and stay so until the interrupted code goes on.
+#[inline]
+pub fn leave_if_entered(has_entered: bool) {
+    if has_entered {
+        kernel_lock_leave();
+    }
+}
+
 /// Timer IRQ handler (vector 32, APIC timer)
+///
+/// The kernel is only taken if something is left to do: with many processors, their ticks would keep each other waiting.
 #[no_mangle]
 pub unsafe extern "C" fn do_irq_timer(frame: *mut ExceptionFrame) {
     // SAFETY: identical to do_divide_error — valid pointer passed by ASM stub.
     let frame = unsafe { &mut *frame };
     let scope = InterruptScope::enter();
+    crate::arch::x86_64::smp::percpu::check_current();
 
     // 1. APIC EOI — acknowledged first to minimize APIC latency.
     // SAFETY: LAPIC initialized before timer IRQs are enabled.
     crate::arch::x86_64::apic::eoi();
 
-    if crate::arch::x86_64::apic::local_apic::lapic_timer_owner()
-        == crate::arch::x86_64::apic::local_apic::LapicTimerOwner::ExoNmiWatchdog
-    {
-        crate::security::exonmi::tick();
-        return;
-    }
-
     let cpu_id = current_cpu_id_checked();
 
     crate::arch::x86_64::apic::local_apic::rearm_scheduler_timer_tick();
 
-    // 2. Scheduler tick: advances CPU quanta and decides preemption.
-    let tcb_ptr = current_tcb_raw_checked();
-    // SAFETY: scheduler_tick is thread-safe; implicit cli in IRQ handler.
-    unsafe {
-        scheduler_tick(cpu_id, tcb_ptr as *mut u8);
+    // 2. The time of the thread that runs here, and whether more has to be done.
+    let current = current_tcb_raw_checked() as *const crate::scheduler::core::task::ThreadControlBlock;
+    // SAFETY: interrupts are off, and the current thread is alive.
+    let rest = unsafe { tick::own_tick(cpu_id, current) };
+    let mut has_entered = false;
+    if !rest.is_empty() {
+        has_entered = kernel_lock_enter();
+        // SAFETY: as above. The processor is alone in the kernel: it was already, or has just entered it. One that shares
+        // it has its interrupts off.
+        unsafe { tick::rest_of_tick(cpu_id, rest) };
     }
     drop(scope);
     crate::exophoenix::stall_watch::on_tick(cpu_id, frame);
 
     // 3. If returning to Ring 3: check preemption + signals.
-    if frame.from_userspace() {
-        exception_return_to_user(frame);
-    }
+    leave_if_entered(return_to_user_from_interrupt(frame, has_entered));
 }
 
 /// Spurious IRQ handler (vector 0xFF)
@@ -113,16 +124,18 @@ pub unsafe extern "C" fn do_ipi_wakeup(_frame: *mut ExceptionFrame) {
 /// Called exclusively from the interrupt ASM stub.
 #[no_mangle]
 pub unsafe extern "C" fn do_ipi_reschedule(frame: *mut ExceptionFrame) {
-    let _ = frame;
-    let _scope = InterruptScope::enter();
+    // SAFETY: identical to do_divide_error — valid pointer passed by ASM stub.
+    let frame = unsafe { &mut *frame };
+    let scope = InterruptScope::enter();
+    // Local APIC EOI — acknowledge IPI before interrupt return.
+    // SAFETY: LAPIC initialized prior to any SMP IPI.
+    crate::arch::x86_64::apic::eoi();
+    drop(scope);
 
     // The sender has set NEED_RESCHED on the thread that ran here: the way back to user mode, or the end of `hlt`, sees
     // it. If another thread runs since, the switch is done: to ask this one as well would take from it the processor
     // that it has just been given.
-
-    // Local APIC EOI — acknowledge IPI before interrupt return.
-    // SAFETY: LAPIC initialized prior to any SMP IPI.
-    crate::arch::x86_64::apic::eoi();
+    leave_if_entered(return_to_user_from_interrupt(frame, false));
 }
 
 /// TLB shootdown IPI

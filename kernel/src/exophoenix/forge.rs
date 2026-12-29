@@ -8,12 +8,6 @@
 //!
 //! Covered errors: G3, G9, S-N1
 
-use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
-use crate::fs::exofs::core::types::BlobId;
-use crate::memory::core::{BUDDY_MAX_ORDER, PAGE_SIZE};
-use alloc::sync::Arc;
-use alloc::vec::Vec;
-use spin::Mutex;
 
 // ── MARKERS FOR GPT-5.3-CODEX ─────────────────────────────────────────
 // Lines marked with [ADAPT] require substitution of actual codebase API
@@ -43,8 +37,6 @@ static A_MERKLE_ROOT: [u8; 32] =
 // the second Kernel B pass (placed in `.boot_payloads` after SSR 0x0100_0000..0x0101_0000).
 include!(concat!(env!("OUT_DIR"), "/kernel_a_image_embed.rs"));
 
-const MAX_EAGER_KERNEL_A_BLOB_BYTES: usize = (1usize << BUDDY_MAX_ORDER) * PAGE_SIZE - PAGE_SIZE;
-
 #[cfg(exophoenix_resurrection_test)]
 fn phoenix_test_log(s: &str) {
     for &b in s.as_bytes() {
@@ -71,67 +63,6 @@ pub fn kernel_a_hash_is_zero() -> bool {
 #[inline(always)]
 pub fn kernel_a_image_provisioned() -> bool {
     !kernel_a_hash_is_zero() && !A_CLEAN_IMAGE.is_empty()
-}
-
-/// Provisions the embedded clean Kernel A image into the ExoFS cache.
-///
-/// The forge then loads exclusively by BlobId(A_IMAGE_HASH), which maintains
-/// the same contract as reconstruction from ExoFS while eliminating
-/// the degraded "zero hash" mode.
-pub fn seed_kernel_a_image_blob() -> Result<(), ForgeError> {
-    if !kernel_a_image_provisioned() {
-        return Err(ForgeError::ExoFsLoadFailed);
-    }
-
-    // Kernel A's image is already embedded statically in memory (clean RODATA).
-    // load_a_image_from_exofs() directly falls back to it in zero-copy.
-    // Avoids 3000 page allocations and unnecessary heap saturation at boot.
-    if kernel_a_image_provisioned() {
-        return Ok(());
-    }
-
-    if A_CLEAN_IMAGE.len() > MAX_EAGER_KERNEL_A_BLOB_BYTES {
-        return Ok(());
-    }
-
-    let blob_id = BlobId(A_IMAGE_HASH);
-    if BLOB_CACHE.contains(&blob_id) {
-        return Ok(());
-    }
-
-    let mut data = Vec::new();
-    data.try_reserve_exact(A_CLEAN_IMAGE.len())
-        .map_err(|_| ForgeError::ExoFsLoadFailed)?;
-    data.extend_from_slice(A_CLEAN_IMAGE);
-    BLOB_CACHE
-        .insert(blob_id, data)
-        .map_err(|_| ForgeError::ExoFsLoadFailed)
-}
-
-// ── Step 1: Load image of A from ExoFS ───────────────────────────
-
-static A_IMAGE_BUF: Mutex<Option<Arc<[u8]>>> = Mutex::new(None);
-
-fn load_a_image_from_exofs() -> Result<&'static [u8], ForgeError> {
-    let mut guard = A_IMAGE_BUF.lock();
-    if guard.is_none() {
-        let blob_id = BlobId(A_IMAGE_HASH);
-        if let Some(image) = BLOB_CACHE.get(&blob_id) {
-            *guard = Some(image);
-        } else if kernel_a_image_provisioned() {
-            return Ok(A_CLEAN_IMAGE);
-        } else {
-            return Err(ForgeError::ExoFsLoadFailed);
-        }
-    }
-    let slice = guard
-        .as_ref()
-        .map(|buf| buf.as_ref())
-        .ok_or(ForgeError::ExoFsLoadFailed)?;
-    let ptr = slice as *const [u8];
-    // SAFETY: A_IMAGE_BUF retains the image until kernel termination and this code
-    // does not replace the buffer after initialization.
-    Ok(unsafe { &*ptr })
 }
 
 // ── Step 2: Parse ELF — safe Rust only ───────────────────────────
@@ -335,15 +266,10 @@ fn validate_elf_layout(elf: &ElfImage<'_>) -> Result<(), ForgeError> {
 }
 
 /// Lightweight verification used by resurrection test: image present
-/// in ExoFS, ELF parseable, minimal healthy layout, compliant Merkle.
+/// in the kernel, ELF parseable, minimal healthy layout, compliant Merkle.
 pub fn verify_seeded_kernel_a_image() -> Result<(), ForgeError> {
     phoenix_test_log("[ExoPhoenix] Forge: image contract present\n");
-    let image = if kernel_a_image_provisioned() {
-        A_CLEAN_IMAGE
-    } else {
-        seed_kernel_a_image_blob()?;
-        load_a_image_from_exofs()?
-    };
+    let image = if kernel_a_image_provisioned() { A_CLEAN_IMAGE } else { return Err(ForgeError::ExoFsLoadFailed) };
     phoenix_test_log("[ExoPhoenix] Forge: parse ELF\n");
     let elf = parse_elf_safe(image)?;
     phoenix_test_log("[ExoPhoenix] Forge: validate layout\n");

@@ -27,7 +27,7 @@ pub use kernel::{
     phoenix_inject_strate1_cold_kill,
 };
 pub use stall::phoenix_inject_ap_stall_freeze;
-pub(crate) use stall::{consume_ap_stall_for_slot, take_controlled_ap_stall_occurred};
+pub(crate) use stall::{consume_ap_stall_for_slot, is_a_processor_stalled};
 pub use stress::{
     phoenix_inject_crypto_aead_nonce_verify, phoenix_inject_exoveil_and_p0_stress,
     phoenix_inject_irq_storm_and_masked_since,

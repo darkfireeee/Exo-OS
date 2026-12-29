@@ -72,6 +72,14 @@ pub fn broadcast_ipi_panic() {
     broadcast_ipi_except_self(VEC_IPI_PANIC);
 }
 
+/// Stops all the other processors, wherever they are: they wait for a start, as when the machine was turned on.
+pub fn stop_the_others() {
+    let me = super::super::smp::percpu::current_cpu_id();
+    for cpu in (0..super::super::smp::init::smp_cpu_count()).filter(|&cpu| cpu != me) {
+        send_init_ipi(super::super::smp::percpu::per_cpu(cpu as usize).lapic_id as u8);
+    }
+}
+
 /// Sends INIT IPI to an AP (SMP startup sequence)
 ///
 /// Delegated to `local_apic::send_init_ipi()`.

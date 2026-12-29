@@ -3,9 +3,9 @@
 use alloc::format;
 
 use super::super::support::OrderedOp;
-use super::super::test_catalog_v2_crash::{run_crash_matrix, simulate_reboot, teardown};
+use super::super::crash::{run_crash_matrix, simulate_reboot, teardown};
 use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
-use crate::fs::exofs::syscall::epoch_commit::{commit_current_epoch, current_epoch};
+use crate::fs::exofs::syscall::saving::save_changes;
 use crate::fs::exofs::syscall::object_fd::open_flags;
 use crate::syscall::fs_bridge::{fs_fsync, fs_open, fs_unlink, fs_write};
 use super::support::{
@@ -25,9 +25,7 @@ fn a_save_of_1500_files_succeeds() {
     for i in 0..1500u32 {
         write_file(&format!("/d/f{i}"), &i.to_le_bytes());
     }
-    let epoch = current_epoch();
-    commit_current_epoch().expect("large commit");
-    assert!(current_epoch() > epoch);
+    save_changes().expect("large commit");
     assert!(BLOB_CACHE.dirty_ids().is_empty());
     let image = dev.snapshot_storage();
     dev.restore_storage(&image);

@@ -56,11 +56,10 @@ fn alloc_object_id() -> token::ObjectId {
 
 /// Takes the tokens that `is_lost` designates back from everybody.
 fn revoke_all(is_lost: impl Fn(&ServiceCapMeta) -> bool) {
-    for index in 0..SERVICE_CAP_META_CAPACITY {
-        let meta = SERVICE_CAP_META.lock()[index];
-        if !meta.is_free() && is_lost(&meta) {
-            forget(meta.object_id);
-        }
+    // Most of the time, there is none.
+    let next = || SERVICE_CAP_META.lock().iter().find(|meta| !meta.is_free() && is_lost(meta)).map(|meta| meta.object_id);
+    while let Some(lost) = next() {
+        forget(lost);
     }
 }
 

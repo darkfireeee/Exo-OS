@@ -1,6 +1,7 @@
 #![allow(unused_imports, dead_code, clippy::missing_safety_doc)]
 use super::frame::*;
 use core::sync::atomic::Ordering;
+use crate::exophoenix::recovery::Fault;
 
 #[no_mangle]
 pub unsafe extern "C" fn do_divide_error(frame: *mut ExceptionFrame) {
@@ -41,10 +42,17 @@ pub unsafe extern "C" fn do_nmi(frame: *mut ExceptionFrame) {
     // SAFETY: `frame` is provided by the NMI interrupt stub on IST2, points
     // to a valid ExceptionFrame constructed by CPU on entry to handler.
     let frame = unsafe { &mut *frame };
+    super::landing::close_the_memory_of_programs(frame);
+    if crate::exophoenix::spare::handle_nmi() {
+        return;
+    }
     let _scope = crate::arch::x86_64::smp::percpu::InterruptScope::enter();
 
+    let has_stopped = crate::exophoenix::interrupts::answer_by_nmi();
     if crate::exophoenix::resurrection::handle_nmi(frame)
         || crate::exophoenix::stall_watch::handle_nmi(frame)
+        || crate::security::exonmi::handle_nmi(frame)
+        || has_stopped
     {
         return;
     }
@@ -163,6 +171,17 @@ pub unsafe extern "C" fn do_double_fault(frame: *mut ExceptionFrame) {
         crate::arch::x86_64::cpu::topology::current_cpu_id().0 as u64,
     );
     df_debug_write(b"\n");
+
+    // The stack of the thread was full, or its register had a wrong address. It is as good as new from its top: nothing of
+    // what the kernel had there goes on.
+    // SAFETY: interrupts are off. This handler has its own stack, that nothing needs once it is left.
+    let reason = unsafe {
+        let landing = super::landing::Landing::current().and_then(|own| own.former());
+        let landing = super::landing::Landing::in_a_program(landing);
+        let fault = frame.as_ref().map_or(Fault::new("#DF kernel", 0), |frame| Fault::at("#DF kernel", frame));
+        crate::exophoenix::recovery::give_up(fault, landing)
+    };
+    crate::exophoenix::task_kill::report_halt("#DF kernel", 0, reason);
 
     // NO-ALLOC RULE: this function cannot perform any allocation
     // It can only halt the CPU

@@ -42,12 +42,12 @@ RELEASE_KERNEL = REPO / "target/x86_64-unknown-none/release/exo-os-kernel"
 # ExoPhoenix fault injection on the unmodified image: (case, CPUs, seconds observed, ends well).
 # `False`: the machine cannot go on and must stop by itself, saying why.
 PHOENIX = [
-    ("switch", 4, 3, True), ("ud2", 1, 3, True), ("ud2", 4, 3, True), ("pf", 4, 3, True),
+    ("switch", 4, 3, True), ("switch-cut", 4, 3, True), ("switch-deaf", 4, 3, True), ("ud2", 1, 3, True), ("ud2", 4, 3, True), ("pf", 4, 3, True),
     ("panic", 4, 3, True), ("server", 4, 12, True), ("text", 4, 3, True), ("uptr", 4, 3, True),
     ("counters", 4, 2, True), ("heal", 4, 2, True), ("heal-cold", 4, 2, True),
     ("deadlock", 2, 16, True), ("loop", 1, 16, True),
-    ("deadlock-lock", 4, 16, False), ("loop-lock", 4, 16, False), ("lock", 4, 14, False),
-    ("irq", 4, 14, False), ("mirror", 4, 14, False),
+    ("deadlock-lock", 4, 16, True), ("loop-lock", 4, 16, True), ("lock", 4, 3, True),
+    ("irq", 4, 3, True), ("mirror", 4, 14, False),
 ]
 
 
@@ -149,6 +149,8 @@ def checks() -> list[Check]:
         bench("load", "run_load_check.py", "--iso", COMPAT, "--disk", COMPAT_DISK, alone=True),
         bench("verified-boot", "run_verified_boot.py", "--jobs", 1, "--timeout", 200, "--kernel", PURE_KERNEL),
         bench("signed-iso", "run_signed_iso_check.py", "--iso", SIGNED, "--seed", OUT / "throwaway.seed"),
+        bench("replace", "run_replace_check.py", "--iso", PURE, "--disk", PURE_ROOT, "--kernel", PURE_KERNEL),
+        bench("versions", "run_versions_check.py", "--iso", COMPAT, "--disk", COMPAT_DISK, timeout=3600),
         bench("storage", "run_storage_check.py", "--iso", PURE, "--rootfs", "target/rootfs-pure-staging", "--jobs", 2),
         *(bench(f"storage-{bus}", "run_storage_check.py", "--iso", PURE, "--rootfs", "target/rootfs-pure-staging",
                 "--jobs", 2, "--bus", bus, "--cuts", 6 if bus != "ide" else 0) for bus in ("nvme", "sata", "ide")),
@@ -171,7 +173,7 @@ def checks() -> list[Check]:
           for suite in ("faults", "smp-cold", "gi05")),
         *(bench(f"phoenix-{case}-{smp}cpu", "run_phoenix_pure_injection.py", "--case", case, "--smp", smp, "--observe",
                 seconds, "--iso", PURE, "--disk", PURE_DISK, "--kernel", PURE_KERNEL, timeout=600,
-                expect="VERDICT: SURVIVED" if survives else "EXPECTED HALT: explicit reason given")
+                expect="VERDICT: SURVIVED" if survives else "EXPECTED REPLACEMENT: explicit reason given, and a new kernel")
           for case, smp, seconds, survives in PHOENIX),
     ]
     return audits + host + images + qemu

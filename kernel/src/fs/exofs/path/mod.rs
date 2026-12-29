@@ -1,6 +1,4 @@
-//! path/mod.rs — ExoFS path resolution module (wiring facade).
+//! path/mod.rs — Names: the lists of the folders, and the links.
 
-pub mod path_component;
 pub mod path_index;
-pub mod path_index_tree;
 pub mod symlink;

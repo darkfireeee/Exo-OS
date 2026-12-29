@@ -46,17 +46,16 @@ pub enum ExofsError {
     ObjectNotFound,
     /// BlobId not found in registry.
     BlobNotFound,
+    /// Some pages of this blob have to be read from the disk first. Never told to a program: see `blob_load`.
+    PagesAbsent,
     /// Object already exists (duplicate).
     ObjectAlreadyExists,
-    /// Incompatible object kind for the requested operation.
-    WrongObjectKind,
 
     // ── Paths ────────────────────────────────────────────────────────────────
     /// Invalid path component (too long, forbidden character).
     InvalidPathComponent,
     /// Path too long (> PATH_MAX).
     PathTooLong,
-    /// Symlink depth exceeded (> SYMLINK_MAX_DEPTH).
 
     // ── Security / Capabilities ──────────────────────────────────────────────
     /// Invalid or revoked CapToken.
@@ -64,9 +63,7 @@ pub enum ExofsError {
     /// Capability quota exceeded.
     QuotaExceeded,
 
-    /// Epoch full (> EPOCH_MAX_OBJECTS).
-    EpochFull,
-    /// Commit conflict (EPOCH_COMMIT_LOCK held).
+    /// Somebody else is saving.
     CommitInProgress,
 
 
@@ -74,18 +71,13 @@ pub enum ExofsError {
     InvalidArgument,
     /// Unexpected internal error (kernel bug).
     InternalError,
-    /// Attempt to flush cache while N dirty entries have not been
-    /// written to disk — use `collect_dirty()` + `mark_clean()` first.
-    DirtyDataLoss(usize),
 
     // ── Mount / Boot ─────────────────────────────────────────────────────────
     /// ExoFS is already initialized (duplicate call to exofs_init).
     AlreadyMounted,
-    /// Boot recovery sequence failed (no recoverable epoch).
+    /// Boot recovery sequence failed (nothing on the disk can be read).
     RecoveryFailed,
 
-    /// Corrupted filesystem (critical level).
-    CorruptFilesystem,
     /// Invalid magic number (generic variant).
     BadMagic,
 
@@ -117,20 +109,15 @@ impl fmt::Display for ExofsError {
             Self::CorruptedStructure => write!(f, "exofs: corrupted structure"),
             Self::ObjectNotFound => write!(f, "exofs: object not found"),
             Self::BlobNotFound => write!(f, "exofs: blob not found"),
+            Self::PagesAbsent => write!(f, "exofs: pages not in memory"),
             Self::ObjectAlreadyExists => write!(f, "exofs: object already exists"),
-            Self::WrongObjectKind => write!(f, "exofs: wrong object kind"),
             Self::InvalidPathComponent => write!(f, "exofs: invalid path component"),
             Self::PathTooLong => write!(f, "exofs: path too long"),
             Self::PermissionDenied => write!(f, "exofs: permission denied"),
             Self::QuotaExceeded => write!(f, "exofs: quota exceeded"),
-            Self::EpochFull => write!(f, "exofs: epoch full"),
             Self::CommitInProgress => write!(f, "exofs: commit in progress"),
             Self::InvalidArgument => write!(f, "exofs: invalid argument"),
             Self::InternalError => write!(f, "exofs: internal error"),
-            Self::DirtyDataLoss(n) => write!(
-                f,
-                "exofs: flush_all() would lose {n} dirty blobs — flush to disk first"
-            ),
             Self::AlreadyMounted => write!(f, "exofs: already mounted"),
             Self::RecoveryFailed => write!(f, "exofs: recovery failed"),
             _ => write!(f, "exofs: error"),
@@ -140,18 +127,3 @@ impl fmt::Display for ExofsError {
 
 /// Standard result type for all ExoFS functions.
 pub type ExofsResult<T> = Result<T, ExofsError>;
-
-// ─────────────────────────────────────────────────────────────────────────────
-// ExofsErrorContext — error augmented with context information
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Convenience macro to create an `ExofsErrorContext` with the current line.
-#[macro_export]
-macro_rules! exofs_err {
-    ($e:expr) => {
-        $crate::fs::exofs::core::error::ExofsErrorContext::simple($e, line!())
-    };
-    ($e:expr, $extra:expr) => {
-        $crate::fs::exofs::core::error::ExofsErrorContext::new($e, line!(), $extra as u64)
-    };
-}

@@ -6,13 +6,13 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::super::support::OrderedOp;
-use super::super::test_catalog_v2_crash::{assert_store_accounting, simulate_reboot, teardown};
+use super::super::crash::{assert_store_accounting, simulate_reboot, teardown};
 use crate::fs::exofs::core::BlobId;
-use crate::fs::exofs::path::path_component::validate_component;
-use crate::fs::exofs::syscall::object_store;
+use crate::fs::exofs::path::path_index::check_name;
+use crate::fs::exofs::store;
 use crate::syscall::fs_bridge::{fs_link, fs_rmdir, fs_unlink};
 use super::support::{
-    BS, HEAP_END, PID, blob_of, bytes, check_blocks_after_boot, commit, mapped_blobs, mkdir, rename,
+    BS, PID, blob_of, bytes, check_blocks_after_boot, commit, mapped_blobs, mkdir, rename,
     start, tree, write_file,
 };
 
@@ -159,7 +159,7 @@ fn random_history(seed: u64, rounds: usize) {
         dev.clear_ordered_log();
         commit();
         let ops = dev.take_ordered_log();
-        assert_store_accounting(HEAP_END, false);
+        assert_store_accounting();
         let end = dev.snapshot_storage();
         let target = model.tree();
         let mut img = image;
@@ -183,10 +183,11 @@ fn random_history(seed: u64, rounds: usize) {
         check_blocks_after_boot();
         saved = target;
     }
-    // Nothing is lost: what is on disk is what the tree needs, plus the epoch blobs.
+    // Nothing is lost: what is on disk is what the tree needs.
     let files: BTreeSet<BlobId> = model.names.keys().map(|p| blob_of(p)).collect();
-    let extra = mapped_blobs() - files.iter().filter(|b| object_store::lookup_mapping(b).unwrap().is_some()).count();
-    assert!(extra <= 1 + 6, "seed {seed}: {extra} blobs on disk that nothing names");
+    let extra = mapped_blobs() - files.iter().filter(|b| store::has(b).expect("disk")).count();
+    // The root has no name.
+    assert_eq!(extra, 1, "seed {seed}: contents on the disk that nothing names");
     teardown();
 }
 
@@ -199,5 +200,5 @@ fn random_histories_survive_every_cut() {
 
 #[test]
 fn component_names_used_by_the_model_are_valid() {
-    assert!(validate_component(b"n0").is_ok());
+    assert!(check_name(b"n0").is_ok());
 }

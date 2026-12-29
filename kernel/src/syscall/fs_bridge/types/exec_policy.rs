@@ -1,30 +1,16 @@
 //! Which contents may be run: those of the system, and those that nobody has written since.
 
-use alloc::vec::Vec;
-use core::mem::size_of;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use alloc::collections::BTreeMap;
 use spin::Mutex;
 
-use crate::security::capability::files;
-use crate::fs::exofs::cache::BLOB_CACHE;
-use crate::fs::exofs::core::{BlobId, ExofsError, ObjectId};
-use crate::fs::exofs::syscall::object_fd::OBJECT_TABLE;
-use crate::ipc::core::types::IpcError;
-use crate::syscall::validation::{copy_from_user, read_user_typed};
-
+use crate::fs::exofs::core::BlobId;
 
 /// S2: Per-blob execution trust & mount policy metadata for `mmap(PROT_EXEC)`.
 pub const BLOB_EXEC_TRUSTED_SYSTEM: u8 = 1 << 0;
 pub const BLOB_EXEC_NOEXEC_MOUNT: u8 = 1 << 1;
 pub const BLOB_EXEC_WRITTEN_RUNTIME: u8 = 1 << 2;
 
-#[derive(Clone, Copy)]
-pub struct BlobExecPolicyRecord {
-    pub blob_id: BlobId,
-    pub flags: u8,
-}
-
-pub static BLOB_EXEC_POLICY: Mutex<Vec<BlobExecPolicyRecord>> = Mutex::new(Vec::new());
+pub static BLOB_EXEC_POLICY: Mutex<BTreeMap<BlobId, u8>> = Mutex::new(BTreeMap::new());
 
 pub fn is_noexec_mount_path(path: &[u8]) -> bool {
     path == b"/tmp"
@@ -57,30 +43,14 @@ pub fn is_trusted_system_exec_path(path: &[u8]) -> bool {
 
 pub fn update_blob_exec_policy(blob_id: BlobId, set_bits: u8, clear_bits: u8) {
     let mut table = BLOB_EXEC_POLICY.lock();
-    if let Some(rec) = table.iter_mut().find(|r| r.blob_id == blob_id) {
-        rec.flags = (rec.flags | set_bits) & !clear_bits;
-        return;
-    }
-    if table.try_reserve(1).is_ok() {
-        table.push(BlobExecPolicyRecord {
-            blob_id,
-            flags: set_bits & !clear_bits,
-        });
-    }
+    let flags = table.entry(blob_id).or_insert(0);
+    *flags = (*flags | set_bits) & !clear_bits;
 }
 
 pub fn blob_exec_policy_flags(blob_id: &BlobId) -> u8 {
-    BLOB_EXEC_POLICY
-        .lock()
-        .iter()
-        .find(|r| r.blob_id == *blob_id)
-        .map(|r| r.flags)
-        .unwrap_or(0)
+    BLOB_EXEC_POLICY.lock().get(blob_id).copied().unwrap_or(0)
 }
 
 pub fn remove_blob_exec_policy(blob_id: &BlobId) {
-    let mut table = BLOB_EXEC_POLICY.lock();
-    if let Some(pos) = table.iter().position(|r| r.blob_id == *blob_id) {
-        table.swap_remove(pos);
-    }
+    BLOB_EXEC_POLICY.lock().remove(blob_id);
 }

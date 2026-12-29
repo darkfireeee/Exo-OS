@@ -60,6 +60,14 @@ pub fn register_tid_hook(hook: FutexTidHook) {
     FUTEX_TID_HOOK.store(hook as *mut (), Ordering::Release);
 }
 
+/// # Safety
+/// `waiter` is that of the current thread, that will not come back to its wait.
+unsafe fn forget_waiter(waiter: *const (), _entry: u64) -> bool {
+    // SAFETY: caller's contract.
+    unsafe { futex_cancel(waiter.cast::<FutexWaiter>().cast_mut()) };
+    false
+}
+
 fn get_sleep_hook() -> Option<FutexSleepHook> {
     let ptr = FUTEX_SLEEP_HOOK.load(Ordering::Acquire);
     if ptr.is_null() {
@@ -142,6 +150,8 @@ pub fn sys_futex_with_timeout(
             let tid = get_tid_hook().map(|f| f()).unwrap_or(0);
             let wake_fn = get_wake_hook().unwrap_or(nop_wake_sys);
             let mut waiter = FutexWaiter::new(key_addr, val, tid, wake_fn);
+            // If what this thread does is given up, its place goes with its stack.
+            let _known = crate::scheduler::sync::held::HeldLock::new(core::ptr::from_ref(&waiter).cast(), forget_waiter);
 
             let result = unsafe {
                 futex_wait_in_space_bitset(

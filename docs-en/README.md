@@ -1,6 +1,6 @@
 # Exo-OS Documentation
 
-Welcome to the English technical documentation for **Exo-OS** (`v0.2.0 "Strata"`), a capability-based, dual-kernel fault-tolerant **hybrid Rust kernel** (`168,849` non-blank/non-comment lines across `741` non-test `.rs` files in `kernel/src/`; `174,022` across `764` total `.rs` files; `~29.5 MiB` release binary) for `x86_64`.
+Welcome to the English technical documentation for **Exo-OS** (`v0.2.0 "Strata"`), a capability-based, fault-tolerant **hybrid Rust kernel** (`168,849` non-blank/non-comment lines across `741` non-test `.rs` files in `kernel/src/`; `174,022` across `764` total `.rs` files; `~29.5 MiB` release binary) for `x86_64`.
 
 > [!NOTE]
 > All documentation in `docs-en/` is verified against the actual source code (`Cargo.toml`, `libs/Cargo.toml`, `Makefile`, `kernel/`, `drivers/`, `servers/`, `libs/`, and `library/std/`). Verifiable evidence lives in [`../CLAIMS.md`](../CLAIMS.md), vulnerability reporting in [`../SECURITY.md`](../SECURITY.md), and the four canonical top-level guides in [`../docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md), [`../docs/SECURITY_MODEL.md`](../docs/SECURITY_MODEL.md), [`../docs/EXOPHOENIX_BENCHMARK.md`](../docs/EXOPHOENIX_BENCHMARK.md), and [`../docs/HARDWARE_COMPATIBILITY.md`](../docs/HARDWARE_COMPATIBILITY.md). Historical French design drafts are preserved in [`../docs/archive/`](../docs/archive/).
@@ -34,7 +34,7 @@ Welcome to the English technical documentation for **Exo-OS** (`v0.2.0 "Strata"`
 - [Security Overview](security/overview.md) — Capability model, Zero-Trust `pledge`/`unveil`, ExoSeal, ExoCage, and ExoKairos.
 - [File tokens](security/file-tokens.md) — A program has the files that it was given, and asks a person for the others.
 - [ExoShield](security/exoshield.md) — Kernel ExoShield v1.0 & logical Stratum 1 (DPL 3) the `exo_shield` server.
-- [ExoPhoenix](security/exophoenix.md) — Dual-kernel fault tolerance, Stage0 IOMMU blocking, SSR layout, and resurrection flow.
+- [ExoPhoenix](security/exophoenix.md) — Fault tolerance (one kernel, that repairs itself), Stage0 IOMMU blocking, SSR layout, and resurrection flow.
 
 ### Stratum 1 Servers (`servers/`, Hardware DPL 3)
 - [`memory_server`](servers/memory-server.md) — Endpoint `5`: Per-PID memory quotas, strict W^X private regions, ACL-gated SHM, and dead-PID reclamation.

@@ -11,7 +11,7 @@ use crate::memory::virt::vma::FilePage;
 use crate::fs::exofs::cache::BLOB_CACHE;
 use crate::fs::exofs::core::{BlobId, ExofsError};
 use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
-use crate::fs::exofs::syscall::{blob_load, blob_names, object_store};
+use crate::fs::exofs::syscall::{blob_load, blob_names};
 use crate::syscall::validation::{copy_from_user, copy_to_user, read_user_typed, write_user_typed};
 use super::super::{FsBridgeError, Ordering, exofs_to_bridge_error};
 use super::blobs::{blob_len, read_with_memory};
@@ -240,7 +240,11 @@ pub fn get_or_alloc_shared_blob_frame(
     let offset = (page_idx as usize).saturating_mul(4096);
     let (mut table, content) = loop {
         // Before the lock is taken, since it may take long.
-        let exists = blob_load::load_into_cache(&blob_id).map_err(|_| MmapError::AllocFailed)?;
+        let first = blob_load::read_at(&blob_id, offset, 4096);
+        let exists = match first {
+            Err(ExofsError::BlobNotFound) => false,
+            first => first.map(|_| true).map_err(|_| MmapError::AllocFailed)?,
+        };
         let mut table = SHARED_BLOB_FRAMES.lock();
         if let Some(entry) = table.0.get_mut(&(blob_id, page_idx)) {
             if mapper_pid != 0 && entry.first_mapper_pid != 0 && entry.first_mapper_pid != mapper_pid {
@@ -256,7 +260,7 @@ pub fn get_or_alloc_shared_blob_frame(
         match BLOB_CACHE.read_at(&blob_id, offset, 4096) {
             Ok(content) => break (table, content),
             // Left the cache just after it was loaded: again.
-            Err(ExofsError::BlobNotFound) if exists => {}
+            Err(ExofsError::BlobNotFound | ExofsError::PagesAbsent) if exists => {}
             Err(ExofsError::BlobNotFound) => break (table, Vec::new()),
             Err(_) => return Err(MmapError::AllocFailed),
         }

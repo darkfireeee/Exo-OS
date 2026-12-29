@@ -37,7 +37,8 @@ use crate::process::core::tcb::{ProcessThread, ThreadAddress};
 use crate::process::lifecycle::exec::ElfLoadResult;
 use crate::scheduler::core::preempt::{PreemptGuard, MAX_CPUS};
 use crate::scheduler::core::runqueue::run_queue;
-use crate::scheduler::core::task::{CpuId, Priority, SchedPolicy, TaskState, ThreadId};
+use crate::scheduler::core::task::{CpuId, Priority, SchedPolicy, TaskState, ThreadControlBlock, ThreadId};
+use crate::scheduler::sync::spinlock::SpinLock;
 use crate::scheduler::smp::placement::FIRST;
 
 #[cfg(all(target_arch = "x86_64", debug_assertions, exo_kernel_trace))]
@@ -264,6 +265,30 @@ pub struct KthreadParams {
     pub priority: Priority,
 }
 
+/// At the top of the stack of a kthread: its entry, and its argument.
+const START_SIZE: u64 = 16;
+
+/// Those that were made: they are never freed.
+static KTHREADS: SpinLock<Kthreads> = SpinLock::new(Kthreads([None; 32]));
+
+struct Kthreads([Option<NonNull<ThreadControlBlock>>; 32]);
+
+// SAFETY: threads that stay for ever, of which only what is atomic is used from elsewhere.
+unsafe impl Send for Kthreads {}
+
+/// How a kthread was started: where its stack begins, its entry and its argument.
+pub fn start_of(thread: &ThreadControlBlock) -> Option<(u64, [u64; 2])> {
+    let top = thread.kstack_top() - START_SIZE;
+    // SAFETY: written by `create_kthread`, and nothing else uses it.
+    (thread.is_kthread() && !thread.is_idle()).then(|| (top, unsafe { (top as *const [u64; 2]).read() }))
+}
+
+/// Gives each kthread to `f`.
+pub fn for_each_kthread(f: &mut dyn FnMut(NonNull<ThreadControlBlock>)) {
+    let all = KTHREADS.lock().0;
+    all.into_iter().flatten().for_each(f);
+}
+
 /// Creates a kernel thread (kthread) and enqueues it into the run queue.
 ///
 /// kthreads:
@@ -310,7 +335,9 @@ pub fn create_kthread(params: &KthreadParams) -> Result<Tid, CreateError> {
         // NOTE: context_switch_asm uses a 72-byte frame WITH MXCSR+FCW.
         //       switch_to_new_thread uses a 56-byte frame WITHOUT MXCSR+FCW.
         //       create_kthread() must use the switch_to_new_thread format (first activation).
-        let stack_top = (*thread_ptr).kernel_stack.top_addr();
+        // Kept above all the rest: see `start_of`.
+        let stack_top = (*thread_ptr).kernel_stack.top_addr() - START_SIZE;
+        (stack_top as *mut [u64; 2]).write([params.entry as usize as u64, params.arg as u64]);
         const FRAME: u64 = 7 * 8; // 56 bytes — switch_to_new_thread format
         let kernel_rsp = stack_top - FRAME;
         let frame = kernel_rsp as *mut u64;
@@ -337,6 +364,9 @@ pub fn create_kthread(params: &KthreadParams) -> Result<Tid, CreateError> {
         // SAFETY: valid cpu, valid thread_ptr.
         unsafe {
             let tcb_ptr = NonNull::new_unchecked((*thread_ptr).tcb_ptr());
+            if let Some(place) = KTHREADS.lock().0.iter_mut().find(|place| place.is_none()) {
+                *place = Some(tcb_ptr);
+            }
             run_queue(CpuId(params.target_cpu)).enqueue(tcb_ptr);
         }
     }

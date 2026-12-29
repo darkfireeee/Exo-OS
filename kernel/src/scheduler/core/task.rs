@@ -223,7 +223,7 @@ pub const SCHED_SERVER_BIT: u64 = 1 << 16;
 //   [18] _pad0:        [u8; 6]
 //   [24] sched_state:  AtomicU64  flags|signal|state (direct PID at [92])
 //   [32] vruntime:     AtomicU64  CFS vruntime (ns)
-//   [40] _free40:      u64
+//   [40] held_end:     u64        end of its list of locks, while it does not run (sync/held.rs)
 //   [48] cpu_affinity: AtomicU64  CPU affinity bitmask
 //   [56] cr3_phys:     u64        address space CR3  <- switch_asm.s HARDCODED OFFSET
 //
@@ -234,7 +234,9 @@ pub const SCHED_SERVER_BIT: u64 = 1 << 16;
 //   [88]  pkrs:        u32        PKRS
 //   [92]  pid:         ProcessId  direct PID (compat process/signal)
 //   [96]  signal_mask: AtomicU64  blocked signals bitmask
-//   [104] _free104:    [u64; 3]
+//   [104] landing:     u64        where to go back if its work is given up, while it does not run
+//   [112] faults:      u64        of the kernel, while it worked for this thread: how many in a row, and when (recovery.rs)
+//   [120] held_list:   u64        start of its list of locks (sync/held.rs)
 //
 // Cache-lines 3-4 [128..256] — cold
 //   [128] run_time_acc:  AtomicU64  time on a processor (ns), until its last switch
@@ -267,7 +269,7 @@ pub struct ThreadControlBlock {
     _pad0: [u8; 6],              // [18]
     pub sched_state: AtomicU64,  // [24]
     pub vruntime: AtomicU64,     // [32]
-    _free40: u64,                // [40]
+    pub held_end: u64,           // [40]
     pub cpu_affinity: AtomicU64, // [48]
     pub cr3_phys: u64,           // [56]  switch_asm.s HARDCODED
     // ═══ Cache-line 2 [64..128] ══════════════════════════════════════════════
@@ -277,7 +279,9 @@ pub struct ThreadControlBlock {
     pub pkrs: u32,              // [88]
     pub pid: ProcessId,         // [92]  direct field (compat)
     pub signal_mask: AtomicU64, // [96]
-    _free104: [u64; 3],         // [104]
+    pub landing: u64,           // [104]
+    pub faults: u64,            // [112]
+    pub held_list: u64,         // [120] where the list of its locks starts
     // ═══ Cache-lines 3-4 [128..256] ══════════════════════════════════════════
     pub run_time_acc: AtomicU64,        // [128]
     pub switch_count: u64,              // [136]
@@ -338,7 +342,6 @@ const _: () = assert!(
 // 2. shadow_stack_token subfield (_cold_reserve[0..7]) = TCB offset 144
 // 3. cet_flags subfield          (_cold_reserve[8])    = TCB offset 152
 // 4. threat_score_u8 subfield    (_cold_reserve[9])    = TCB offset 153
-// 4b. held_locks subfield        (_cold_reserve[12..15])= TCB offset 156 (sync/held.rs)
 // 5. pt_buffer_phys subfield     (_cold_reserve[16..23])= TCB offset 160
 // 6. Hardcoded TCB offsets remain unchanged
 
@@ -436,7 +439,7 @@ impl ThreadControlBlock {
             _pad0: [0u8; 6],
             sched_state: AtomicU64::new(TaskState::Runnable as u64),
             vruntime: AtomicU64::new(0),
-            _free40: 0,
+            held_end: 0,
             cpu_affinity: AtomicU64::new(!0u64),
             cr3_phys,
             cpu_id: AtomicU64::new(0),
@@ -445,7 +448,9 @@ impl ThreadControlBlock {
             pkrs: 0,
             pid,
             signal_mask: AtomicU64::new(0),
-            _free104: [0; 3],
+            landing: 0,
+            faults: 0,
+            held_list: 0,
             run_time_acc: AtomicU64::new(0),
             switch_count: 0,
             _cold_reserve: cold_reserve,

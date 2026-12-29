@@ -25,7 +25,7 @@ fn fresh_table() -> &'static ObjectFdTable {
 #[test]
 fn test_open_close_basic() {
     let t = fresh_table();
-    let fd = ok(t.open(make_blob(1), open_flags::O_RDWR, 0, 0, 0));
+    let fd = ok(t.open(make_blob(1), open_flags::O_RDWR, 0, 0));
     assert!(fd >= FD_RESERVED);
     assert!(t.close(fd));
 }
@@ -33,7 +33,7 @@ fn test_open_close_basic() {
 #[test]
 fn test_open_not_found_after_close() {
     let t = fresh_table();
-    let fd = ok(t.open(make_blob(2), open_flags::O_RDONLY, 0, 0, 0));
+    let fd = ok(t.open(make_blob(2), open_flags::O_RDONLY, 0, 0));
     t.close(fd);
     assert!(t.get(fd).is_err());
 }
@@ -42,7 +42,7 @@ fn test_open_not_found_after_close() {
 fn test_blob_id_of() {
     let t = fresh_table();
     let blob = make_blob(3);
-    let fd = ok(t.open(blob, open_flags::O_RDONLY, 0, 0, 0));
+    let fd = ok(t.open(blob, open_flags::O_RDONLY, 0, 0));
     assert_eq!(ok(t.blob_id_of(fd)).0, blob.0);
     t.close(fd);
 }
@@ -51,8 +51,8 @@ fn test_blob_id_of() {
 fn test_open_count() {
     let t = fresh_table();
     assert_eq!(t.open_count(), 0);
-    let fd1 = ok(t.open(make_blob(4), open_flags::O_RDWR, 0, 0, 0));
-    let fd2 = ok(t.open(make_blob(5), open_flags::O_RDWR, 0, 0, 0));
+    let fd1 = ok(t.open(make_blob(4), open_flags::O_RDWR, 0, 0));
+    let fd2 = ok(t.open(make_blob(5), open_flags::O_RDWR, 0, 0));
     assert_eq!(t.open_count(), 2);
     t.close(fd1);
     assert_eq!(t.open_count(), 1);
@@ -63,7 +63,7 @@ fn test_open_count() {
 #[test]
 fn test_set_cursor() {
     let t = fresh_table();
-    let fd = ok(t.open(make_blob(6), open_flags::O_RDWR, 1024, 1, 0));
+    let fd = ok(t.open(make_blob(6), open_flags::O_RDWR, 1024, 0));
     ok(t.set_cursor(fd, 512));
     assert_eq!(ok(t.get(fd)).cursor, 512);
     t.close(fd);
@@ -72,7 +72,7 @@ fn test_set_cursor() {
 #[test]
 fn test_advance_cursor() {
     let t = fresh_table();
-    let fd = ok(t.open(make_blob(7), open_flags::O_RDWR, 4096, 1, 0));
+    let fd = ok(t.open(make_blob(7), open_flags::O_RDWR, 4096, 0));
     ok(t.advance_cursor(fd, 100));
     assert_eq!(ok(t.get(fd)).cursor, 100);
     ok(t.advance_cursor(fd, 200));
@@ -84,7 +84,7 @@ fn test_advance_cursor() {
 #[test]
 fn a_place_is_only_corrected_where_it_was_left() {
     let t = fresh_table();
-    let fd = ok(t.open(make_blob(7), open_flags::O_RDWR, 4096, 1, 0));
+    let fd = ok(t.open(make_blob(7), open_flags::O_RDWR, 4096, 0));
     ok(t.set_cursor(fd, 4096));
     ok(t.move_cursor(fd, 4096, 100));
     assert_eq!(ok(t.get(fd)).cursor, 100);
@@ -97,7 +97,7 @@ fn a_place_is_only_corrected_where_it_was_left() {
 #[test]
 fn test_check_readable_rdonly() {
     let t = fresh_table();
-    let fd = ok(t.open(make_blob(8), open_flags::O_RDONLY, 0, 0, 0));
+    let fd = ok(t.open(make_blob(8), open_flags::O_RDONLY, 0, 0));
     assert!(t.check_readable(fd).is_ok());
     assert!(t.check_writable(fd).is_err());
     t.close(fd);
@@ -106,7 +106,7 @@ fn test_check_readable_rdonly() {
 #[test]
 fn test_check_writable_wronly() {
     let t = fresh_table();
-    let fd = ok(t.open(make_blob(9), open_flags::O_WRONLY, 0, 0, 0));
+    let fd = ok(t.open(make_blob(9), open_flags::O_WRONLY, 0, 0));
     assert!(t.check_writable(fd).is_ok());
     assert!(t.check_readable(fd).is_err());
     t.close(fd);
@@ -115,7 +115,7 @@ fn test_check_writable_wronly() {
 #[test]
 fn test_invalid_flags_rejected() {
     let t = fresh_table();
-    let r = t.open(make_blob(10), 0xDEAD_BEEF, 0, 0, 0);
+    let r = t.open(make_blob(10), 0xDEAD_BEEF, 0, 0);
     assert!(r.is_err());
 }
 
@@ -135,7 +135,7 @@ fn test_get_invalid_fd_returns_err() {
 #[test]
 fn test_dup_creates_distinct_fd_with_shared_cursor() {
     let t = fresh_table();
-    let fd = ok(t.open(make_blob(11), open_flags::O_RDWR, 0, 0, 0));
+    let fd = ok(t.open(make_blob(11), open_flags::O_RDWR, 0, 0));
     let dup_fd = ok(t.dup(fd));
     assert_ne!(fd, dup_fd);
     ok(t.set_cursor(fd, 123));
@@ -150,7 +150,7 @@ fn test_dup_creates_distinct_fd_with_shared_cursor() {
 #[test]
 fn test_set_status_flags_updates_shared_description() {
     let t = fresh_table();
-    let fd = ok(t.open(make_blob(16), open_flags::O_RDWR, 0, 0, 0));
+    let fd = ok(t.open(make_blob(16), open_flags::O_RDWR, 0, 0));
     let dup_fd = ok(t.dup(fd));
     let updated = ok(t.set_status_flags(dup_fd, open_flags::O_APPEND));
     assert_ne!(updated & open_flags::O_APPEND, 0);
@@ -165,7 +165,7 @@ fn test_dup_promotion_stress() {
 
     let mut seed = 0u32;
     while seed < 128 {
-        let fd = t.open(make_blob(seed as u8), open_flags::O_RDWR, 0, 0, 0);
+        let fd = t.open(make_blob(seed as u8), open_flags::O_RDWR, 0, 0);
         let fd = ok(fd);
         let mut fds = [0u32; 8];
         fds[0] = fd;
@@ -199,7 +199,7 @@ fn test_dup_promotion_stress() {
 #[test]
 fn test_reset_all() {
     let t = fresh_table();
-    let fd = ok(t.open(make_blob(13), open_flags::O_RDWR, 0, 0, 0));
+    let fd = ok(t.open(make_blob(13), open_flags::O_RDWR, 0, 0));
     assert_eq!(t.open_count(), 1);
     t.reset_all();
     assert_eq!(t.open_count(), 0);
@@ -209,7 +209,7 @@ fn test_reset_all() {
 #[test]
 fn test_set_size() {
     let t = fresh_table();
-    let fd = ok(t.open(make_blob(14), open_flags::O_RDWR, 0, 0, 0));
+    let fd = ok(t.open(make_blob(14), open_flags::O_RDWR, 0, 0));
     ok(t.set_size(fd, 8192));
     assert_eq!(ok(t.get(fd)).size, 8192);
     t.close(fd);
@@ -229,7 +229,7 @@ fn test_open_flags_can_read_write() {
 fn test_scm_rights_owner_transfer_and_close_promotion() {
     let t = fresh_table();
     let blob = make_blob(21);
-    let sender_fd = ok(t.open(blob, open_flags::O_RDWR, 4096, 1, 20));
+    let sender_fd = ok(t.open(blob, open_flags::O_RDWR, 4096, 20));
     let staged_fd = ok(t.dup_checked_for_owner(sender_fd, 0));
     assert_eq!(ok(t.get(staged_fd)).owner_uid, 0);
 
@@ -279,7 +279,7 @@ fn no_descriptor_is_out_of_sight() {
             }
             _ => {
                 let blob = random as u8 % 5;
-                let fd = ok(table.open_slot(make_blob(blob), open_flags::O_RDWR, 0, 0, 7, asker));
+                let fd = ok(table.open_slot(make_blob(blob), open_flags::O_RDWR, 0, 7, asker));
                 ok(table.change(fd, |entry| entry.cursor = turn));
                 model.push((fd, blob, turn));
             }
@@ -308,10 +308,10 @@ fn the_table_has_an_end() {
     let mut table = alloc::boxed::Box::new(table_inner::ObjectFdTableInner::new());
     let asker = Asker::of(0);
     let blob = |i: usize| BlobId(*blake3::hash(&i.to_le_bytes()).as_bytes());
-    let all: alloc::vec::Vec<u32> = (0..entry::MAX_FDS).map_while(|i| table.open_slot(blob(i), open_flags::O_RDONLY, 0, 0, 7, asker).ok()).collect();
+    let all: alloc::vec::Vec<u32> = (0..entry::MAX_FDS).map_while(|i| table.open_slot(blob(i), open_flags::O_RDONLY, 0, 7, asker).ok()).collect();
     assert_eq!(all.len(), entry::MAX_FDS);
-    assert!(table.open_slot(blob(0), open_flags::O_RDONLY, 0, 0, 7, asker).is_err());
+    assert!(table.open_slot(blob(0), open_flags::O_RDONLY, 0, 7, asker).is_err());
     assert!(table.close_slot(all[500]));
-    assert_eq!(table.open_slot(blob(1), open_flags::O_RDONLY, 0, 0, 7, asker).ok(), Some(all[500]));
+    assert_eq!(table.open_slot(blob(1), open_flags::O_RDONLY, 0, 7, asker).ok(), Some(all[500]));
     assert!(table.get_entry(u32::MAX).is_err() && table.get_entry(entry::MAX_FDS as u32 + entry::FD_RESERVED).is_err());
 }

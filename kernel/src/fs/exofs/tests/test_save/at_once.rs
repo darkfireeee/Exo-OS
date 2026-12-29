@@ -6,9 +6,9 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::super::test_catalog_v2_crash::{simulate_reboot, teardown};
+use super::super::crash::{simulate_reboot, teardown};
 use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
-use crate::fs::exofs::syscall::object_store;
+use crate::fs::exofs::store;
 use crate::syscall::fs_bridge::path_ops::resolution::path_entry;
 use crate::syscall::fs_bridge::{
     fs_close, fs_ftruncate, fs_mkdir, fs_read, fs_unlink, FsBridgeError,
@@ -107,7 +107,7 @@ fn a_file_changed_and_saved_while_another_program_loads_it_keeps_the_change() {
         forget_saved_content();
     });
     fs_close(open_rw("/shared"), PID).expect("close");
-    assert_eq!(BLOB_CACHE.get(&blob).map(|d| d.to_vec()), Some(bytes(4, 100)));
+    assert_eq!(blob_content(&blob), Some(bytes(4, 100)));
     teardown();
 }
 
@@ -127,7 +127,7 @@ fn a_file_saved_elsewhere_while_it_is_read_is_never_mixed() {
         }
         commit();
     });
-    let data = object_store::load_blob_data_if_available(&blob).expect("disk read");
+    let data = store::saved_content(&blob).expect("disk read");
     assert_eq!(data, Some(bytes(4, 3 * BS)));
     teardown();
 }

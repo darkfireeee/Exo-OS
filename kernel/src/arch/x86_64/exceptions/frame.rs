@@ -1,6 +1,9 @@
 #![allow(unused_imports, dead_code)]
 use core::sync::atomic::{AtomicU64, Ordering};
 use crate::arch::x86_64::read_cr2;
+use crate::arch::x86_64::smp::kernel_lock::kernel_lock_enter;
+use super::landing::Landing;
+use crate::exophoenix::recovery::Fault;
 
 // ── C ABI Bridges to Scheduler (RULE FPU-02 + RULE IPI-01 DOC3) ─────────
 //
@@ -15,9 +18,6 @@ extern "C" {
     /// Clears CR0.TS and restores FPU context via xrstor.
     /// `tcb_ptr` = GS:[0x20] (current_tcb). If null → simple clts.
     pub fn sched_fpu_handle_nm(tcb_ptr: *mut u8);
-    /// Scheduler timer tick: advances quanta, decides preemption.
-    /// `cpu_id` = GS:[0x10], `current` = GS:[0x20].
-    pub fn scheduler_tick(cpu_id: u32, current: *mut u8);
     /// Bridge arch/ → process/: signal delivery upon Ring 3 exception return.
     /// `tcb_ptr` = GS:[0x20], `excframe` = current &mut ExceptionFrame.
     pub fn proc_signal_on_exception_return(tcb_ptr: *mut u8, excframe: *mut u8);
@@ -103,10 +103,7 @@ pub fn exception_return_to_user_inner(frame: &mut ExceptionFrame, allow_resched:
             frame as *mut ExceptionFrame as *mut u8,
         );
     }
-    // The last look before `iretq`, that would fault in the kernel with the registers of the program.
-    if frame.from_userspace() && !crate::arch::x86_64::syscall::is_user_return_addr(frame.rip) {
-        frame.rip = 0;
-    }
+    check_return_address(frame);
 
     if allow_resched {
         // Timer/IPI IRQs only assert NEED_RESCHED. Ring 3 return is the
@@ -118,6 +115,33 @@ pub fn exception_return_to_user_inner(frame: &mut ExceptionFrame, allow_resched:
             let _ = crate::scheduler::core::switch::schedule_current_if_needed();
         }
     }
+}
+
+/// The last look before `iretq`, that would fault in the kernel with the registers of the program.
+#[inline]
+pub fn check_return_address(frame: &mut ExceptionFrame) {
+    if frame.from_userspace() && !crate::arch::x86_64::syscall::is_user_return_addr(frame.rip) {
+        frame.rip = 0;
+    }
+}
+
+/// Goes back to a program from an interrupt that has not taken the kernel: it is only taken if another thread must run here,
+/// or if a signal waits. Returns what [`leave_if_entered`] wants.
+///
+/// [`leave_if_entered`]: super::irq::leave_if_entered
+#[inline]
+pub fn return_to_user_from_interrupt(frame: &mut ExceptionFrame, mut has_entered: bool) -> bool {
+    if frame.from_userspace() {
+        // SAFETY: the current thread is alive.
+        let current = unsafe { (current_tcb_raw_checked() as *const crate::scheduler::core::task::ThreadControlBlock).as_ref() };
+        if current.is_some_and(|thread| thread.need_resched() || thread.has_signal_pending()) {
+            has_entered |= kernel_lock_enter();
+            exception_return_to_user(frame);
+        } else {
+            check_return_address(frame);
+        }
+    }
+    has_entered
 }
 
 /// Normal return from a Ring 3 exception.
@@ -153,6 +177,7 @@ pub fn queue_signal_for_current(sig: crate::process::signal::Signal, address: u6
     // by scheduler for this CPU, alive during handler.
     let tcb = unsafe { &*(tcb_raw as *const crate::scheduler::core::task::ThreadControlBlock) };
     let pid = crate::process::core::pid::Pid(tcb.pid.0);
+    crate::exophoenix::vote::something_has_failed();
     crate::process::signal::delivery::force_signal(pid, tcb.tid, sig, address);
 }
 
@@ -323,13 +348,16 @@ pub fn debug_read_cr3() -> u64 {
 
 /// Ring 0 fault that a task can cause on its own (bad instruction, bad access).
 ///
-/// Kills the faulting task when it is safe to do so. Faults that mean the kernel itself can no
+/// What the kernel did is given up, and the rest goes on (`exophoenix/recovery.rs`). Faults that mean the kernel itself can no
 /// longer be trusted (#CP, #TS, #DB, #VE) call `kernel_panic_exception` directly.
 #[cold]
 #[inline(never)]
-pub fn kernel_fault_exception(msg: &str, frame: &mut ExceptionFrame) {
+pub fn kernel_fault_exception(msg: &'static str, frame: &mut ExceptionFrame) {
     if !crate::exophoenix::resurrection::recovery_armed() {
-        crate::exophoenix::task_kill::kill_faulting_task(msg, frame.rip);
+        // SAFETY: interrupts are off in a handler. The one of this fault has its `Landing`, and the one before is that of the
+        // work that is given up.
+        let reason = unsafe { crate::exophoenix::recovery::give_up(Fault::at(msg, frame), Landing::current().and_then(|own| own.former())) };
+        crate::exophoenix::task_kill::report_halt(msg, frame.rip, reason);
     }
     kernel_panic_exception(msg, frame);
 }
@@ -369,6 +397,7 @@ pub fn kernel_panic_exception(msg: &str, frame: &mut ExceptionFrame) {
     );
     crate::arch::x86_64::terminal::debug_write(b"\n");
 
+    crate::exophoenix::spare::take_over();
     // Broadcast panic IPI to all APs to stop them.
     // SAFETY: unrecoverable situation; broadcast_ipi_panic() does not allocate.
     crate::arch::x86_64::apic::ipi::broadcast_ipi_panic();

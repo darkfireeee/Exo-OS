@@ -14,114 +14,73 @@
 // ═══════════════════════════════════════════════════════════════════════════════
 
 use core::marker::PhantomData;
-use core::sync::atomic::{AtomicI32, Ordering};
+
+#[cfg(not(test))]
+use crate::arch::x86_64::smp::percpu;
+
+/// Maximum number of supported CPUs.
+/// CORR-27: must be >= SSR_MAX_CORES_LAYOUT (256) — mandatory Phase 0.
+pub const MAX_CPUS: usize = 256;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Per-CPU preemption counter
 //
-// Stored here as a per-CPU static simulated by an aligned array.
-// In production on a real kernel, this would be a field in the per-CPU data
-// structure, accessed via GS:offset. A static array approximation is used
-// for a maximum of MAX_CPUS CPUs.
+// `gs:[0x30]`: 0 if the thread may give its place, else how many guards are alive. Only its own processor
+// changes it, and an interrupt leaves it as it was: one instruction without `lock` is enough.
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Maximum number of supported CPUs.
-/// CORR-27: must be >= SSR_MAX_CORES_LAYOUT (256) — mandatory Phase 0.
-/// WAS: 64 — FIXED: 256
-pub const MAX_CPUS: usize = 256;
-
-/// Per-CPU preemption counters — one counter per logical CPU.
-///
-/// Value 0: preemptible.
-/// Value > 0: non-preemptible (nesting depth).
-/// Value < 0: BUG — enable/disable imbalance (detected in debug).
-#[repr(C, align(64))]
-struct PreemptCounter(AtomicI32, [u8; 60]); // cache line padding
-
-static PREEMPT_COUNT: [PreemptCounter; MAX_CPUS] =
-    [const { PreemptCounter(AtomicI32::new(0), [0u8; 60]) }; MAX_CPUS];
-
-
-/// Returns current CPU ID.
-/// In a real x86_64 kernel, GS:percpu_cpu_id would be read.
-/// Here an external function provided by arch/ is called.
-#[inline(always)]
-fn current_cpu_id() -> usize {
-    // SAFETY: read of a per-CPU variable via kernel ABI.
-    // The value is always in [0, MAX_CPUS).
-    #[cfg(test)]
-    {
-        0
-    }
-    #[cfg(all(target_arch = "x86_64", not(test)))]
-    {
-        // Read cpu_id field in per-CPU data (GS:0).
-        // In the absence of complete mechanism, return 0.
-        extern "C" {
-            fn arch_current_cpu() -> u32;
-        }
-        // SAFETY: arch_current_cpu() is defined in arch/x86_64 and always
-        // returns a value in [0, MAX_CPUS).
-        let id = unsafe { arch_current_cpu() } as usize;
-        id.min(MAX_CPUS - 1)
-    }
-    #[cfg(all(not(target_arch = "x86_64"), not(test)))]
-    {
-        0
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Low-level internal API (PRIVATE)
-// ─────────────────────────────────────────────────────────────────────────────
+#[cfg(test)]
+std::thread_local!(static DEPTH: ::core::cell::Cell<i32> = const { ::core::cell::Cell::new(0) });
 
 /// Disables preemption for the current CPU (increments counter).
 /// PRIVATE — use PreemptGuard.
 #[inline(always)]
 fn preempt_disable_raw() {
-    let cpu = current_cpu_id();
-    let prev = PREEMPT_COUNT[cpu].0.fetch_add(1, Ordering::Acquire);
-    publish_preempt_shadow(prev.saturating_add(1));
-    // Positive overflow detection > 64 -> sign of a nesting bug.
-    debug_assert!(
-        prev < 64,
-        "preempt_disable: compteur > 64, bug d'imbrication probable"
-    );
+    #[cfg(test)]
+    DEPTH.set(DEPTH.get() + 1);
+    #[cfg(not(test))]
+    percpu::raise_preempt_depth();
 }
 
 /// Re-enables preemption for the current CPU (decrements counter).
 /// PRIVATE — use PreemptGuard::drop.
 #[inline(always)]
 fn preempt_enable_raw() {
-    let cpu = current_cpu_id();
-    let prev = PREEMPT_COUNT[cpu].0.fetch_sub(1, Ordering::Release);
-    publish_preempt_shadow(prev.saturating_sub(1));
-    debug_assert!(
-        prev > 0,
-        "preempt_enable: compteur était <= 0 — déséquilibre disable/enable FATAL"
-    );
+    #[cfg(test)]
+    DEPTH.set(DEPTH.get() - 1);
+    #[cfg(not(test))]
+    percpu::lower_preempt_depth();
+    debug_assert!(depth() >= 0, "preempt_enable: déséquilibre disable/enable");
 }
 
 #[inline(always)]
-fn publish_preempt_shadow(depth: i32) {
-    #[cfg(all(target_arch = "x86_64", not(test)))]
-    unsafe {
-        extern "C" {
-            fn arch_set_preempt_count_shadow(depth: i32);
-        }
-        arch_set_preempt_count_shadow(depth);
-    }
-    #[cfg(any(not(target_arch = "x86_64"), test))]
+fn depth() -> i32 {
+    #[cfg(test)]
     {
-        let _ = depth;
+        DEPTH.get()
     }
+    #[cfg(not(test))]
+    {
+        percpu::preempt_depth()
+    }
+}
+
+/// Puts back what it was when the work that is given up began: its guards will never be dropped.
+///
+/// # Safety
+/// Nothing of this work will run any more.
+pub unsafe fn set_depth(depth: i32) {
+    #[cfg(test)]
+    DEPTH.set(depth);
+    #[cfg(not(test))]
+    // SAFETY: caller's contract.
+    unsafe { percpu::set_preempt_depth(depth) };
 }
 
 /// Returns `true` if preemption is disabled on the current CPU.
 #[inline(always)]
 pub fn is_preempt_disabled() -> bool {
-    let cpu = current_cpu_id();
-    PREEMPT_COUNT[cpu].0.load(Ordering::Relaxed) > 0
+    depth() > 0
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -175,8 +134,7 @@ impl PreemptGuard {
     /// Returns current nesting depth (debug).
     #[inline(always)]
     pub fn depth() -> i32 {
-        let cpu = current_cpu_id();
-        PREEMPT_COUNT[cpu].0.load(Ordering::Relaxed)
+        depth()
     }
 }
 
@@ -255,18 +213,6 @@ impl Drop for IrqGuard {
         unsafe {
             crate::arch::x86_64::restore_if_enabled(self.rflags);
         }
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Initialization
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Initializes per-CPU preemption counters for all CPUs.
-/// Called from scheduler initialization sequence (step 1).
-pub fn init() {
-    for i in 0..MAX_CPUS {
-        PREEMPT_COUNT[i].0.store(0, Ordering::SeqCst);
     }
 }
 

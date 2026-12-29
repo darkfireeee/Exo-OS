@@ -133,7 +133,7 @@ In addition, `Makefile` packages `exo-fat-server`, `exo-ext-server`, `exo-e1000-
 
 ## ExoPhoenix Shared Status Region (SSR)
 
-Defined in `libs/exo_types/src/ssr_layout.rs`, the SSR is a **64 KiB** (`0x1_0000`) physical region at `0x0100_0000` shared between Kernel A and Kernel B:
+Defined in `libs/exo_types/src/ssr_layout.rs`, the SSR is a **64 KiB** (`0x1_0000`) physical region at `0x0100_0000` where the kernel keeps what has to survive a switch (its layout was made for two kernels, Kernel A and Kernel B; only one runs):
 
 - `SSR_MAGIC`: `0x4558_5048` (`"EXPH"`), major version `7`, minor version `0`.
 - `SSR_MAX_CORES_LAYOUT`: `256` cores.

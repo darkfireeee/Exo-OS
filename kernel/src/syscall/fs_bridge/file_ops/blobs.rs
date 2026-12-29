@@ -8,7 +8,8 @@ use spin::Mutex;
 use crate::fs::exofs::cache::BLOB_CACHE;
 use crate::fs::exofs::core::{BlobId, ExofsError};
 use crate::fs::exofs::syscall::object_fd::{open_flags, OBJECT_TABLE};
-use crate::fs::exofs::syscall::{blob_load, blob_names, object_store};
+use crate::fs::exofs::store;
+use crate::fs::exofs::syscall::{blob_load, blob_names};
 use crate::scheduler::core::switch::make_room;
 use crate::syscall::validation::{copy_from_user, copy_to_user, read_user_typed, write_user_typed};
 use super::super::{
@@ -26,7 +27,8 @@ pub fn blob_len(blob_id: &BlobId) -> crate::fs::exofs::core::ExofsResult<usize> 
     if let Some(len) = BLOB_CACHE.len(blob_id) {
         return Ok(len);
     }
-    Ok(object_store::persisted_size(blob_id)?.map_or(0, |len| len as usize))
+    let store = store::mounted()?;
+    Ok(store.and_then(|store| store.content(blob_id)).map_or(0, |(len, _)| len as usize))
 }
 
 #[inline]
@@ -103,35 +105,22 @@ pub fn read_with_memory(blob_id: &BlobId, offset: usize, count: usize) -> Result
     Ok(bytes)
 }
 
-/// Copies up to `count` bytes of a blob to a program, in steps: a large read does not need
-/// one buffer of the same size. Returns the length copied, less than `count` at the end of
-/// the blob. Calls `pause` between two steps: the file may change meanwhile.
+/// Copies up to `count` bytes of a blob to a program, from the pages of the cache themselves. Returns the length copied,
+/// less than `count` at the end of the blob. Calls `pause` now and then: the file may change meanwhile.
 pub(crate) fn copy_blob_to_user(
     blob_id: &BlobId,
     offset: usize,
     dst: u64,
     count: usize,
-    pause: &dyn Fn(),
+    pause: blob_load::Pause,
 ) -> Result<usize, FsBridgeError> {
-    const STEP: usize = 1024 * 1024;
-    // `read_at` says it if there is none.
-    let _is_there = blob_load::load_with_pauses(blob_id, pause).map_err(exofs_to_bridge_error)?;
-    let mut done = 0usize;
-    while done < count {
-        let at = offset.checked_add(done).ok_or(FsBridgeError::Invalid)?;
-        let step = (count - done).min(STEP);
-        let data = blob_load::read_at(blob_id, at, step).map_err(exofs_to_bridge_error)?;
-        if !data.is_empty() {
-            copy_to_user((dst + done as u64) as *mut u8, data.as_ptr(), data.len())
-                .map_err(|_| FsBridgeError::Fault)?;
-        }
-        done += data.len();
-        if data.len() < step {
-            break;
-        }
-        pause();
-    }
-    Ok(done)
+    let mut is_taken = true;
+    let mut take = |at: usize, bytes: &[u8]| {
+        is_taken = copy_to_user((dst + at as u64) as *mut u8, bytes.as_ptr(), bytes.len()).is_ok();
+        is_taken
+    };
+    let copied = blob_load::read_each(blob_id, offset, count, pause, &mut take);
+    if is_taken { copied.map_err(exofs_to_bridge_error) } else { Err(FsBridgeError::Fault) }
 }
 
 #[inline]
@@ -154,7 +143,7 @@ pub fn read_blob_at(
     }
 
     sync_shared_frames_to_blob(&blob_id)?;
-    copy_blob_to_user(&blob_id, offset as usize, buf_ptr, count, &|| make_room(0)).map(|n| n as i64)
+    copy_blob_to_user(&blob_id, offset as usize, buf_ptr, count, Some(&|| make_room(0))).map(|n| n as i64)
 }
 
 #[inline]

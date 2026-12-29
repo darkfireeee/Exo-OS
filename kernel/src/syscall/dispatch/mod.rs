@@ -41,8 +41,8 @@ use crate::syscall::compat::linux::translate_linux_nr;
 use crate::syscall::fast_path::{try_fast_path, try_without_lock};
 use crate::syscall::numbers::{is_valid_syscall, ENOSYS};
 use crate::syscall::table::get_handler;
-use crate::syscall::together::try_together;
-use finish::finish;
+use crate::syscall::together::{try_fork, try_together};
+use finish::{finish, finish_fork};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Main dispatch entry point
@@ -63,6 +63,10 @@ use finish::finish;
 /// at the end, unless a signal or another program waits.
 #[no_mangle]
 pub fn dispatch(frame: &mut SyscallFrame) {
+    // A program holds nothing: whatever a fault has left there ends here.
+    // SAFETY: this processor comes from a program, so nothing of the kernel is under way on it.
+    unsafe { crate::scheduler::core::preempt::set_depth(0) };
+
     // ── [0] Start instrumentation ──────────────────────────────────────────
     stats::inc_total();
 
@@ -112,15 +116,23 @@ pub fn dispatch(frame: &mut SyscallFrame) {
         }
     }
 
+    // They only look. What comes after them may change something before it tells how far it is.
     if let Some(result) = try_without_lock(nr, arg1, arg2) {
         stats::inc_fast_path();
         frame.rax = result as u64;
         finish(frame, nr);
         return;
     }
-    if let Some(result) = try_together(nr, [arg1, arg2, arg3, arg4, arg5, arg6]) {
+    if let Some(result) = try_together(nr, [arg1, arg2, arg3, arg4, arg5, arg6], || crate::syscall::progress::forget(frame)) {
         frame.rax = result as u64;
         finish(frame, nr);
+        return;
+    }
+    // What it was about to do was not done.
+    crate::syscall::progress::forget(frame);
+    if let Some(result) = try_fork(frame) {
+        frame.rax = result as u64;
+        finish_fork(frame);
         return;
     }
     kernel_lock_enter();

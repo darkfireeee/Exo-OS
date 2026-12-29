@@ -13,6 +13,7 @@ pub mod exceptions;
 pub mod framebuffer_early;
 pub mod gdt;
 pub mod idt;
+pub mod image_words;
 pub mod irq;
 mod irqs_off;
 pub mod memory_iface;
@@ -67,6 +68,34 @@ pub fn halt_cpu() -> ! {
     }
 }
 
+/// What the idle loop and those before it may use of their stack.
+const IDLE_STACK: u64 = 512;
+
+/// Starts the idle loop of this processor again.
+///
+/// # Safety
+/// The idle thread is the current one, and what it did is given up.
+pub unsafe fn restart_idle() -> ! {
+    let stack = smp::percpu::per_cpu(smp::percpu::current_cpu_id() as usize).idle_rsp & !0xF;
+    // SAFETY: caller's contract: nothing below is in use. The address that `call` pushes is never used.
+    unsafe { core::arch::asm!("mov rsp, {}", "call {}", "ud2", in(reg) stack, sym run_scheduler_idle_from_asm, options(noreturn)) }
+}
+
+extern "C" fn run_scheduler_idle_from_asm() -> ! {
+    run_scheduler_idle()
+}
+
+/// Goes on at `entry`, with this stack and this argument, and with interrupts.
+///
+/// # Safety
+/// Nothing that is on the current stack is needed any more, nor on the new one. `entry` never returns.
+pub unsafe fn leave_for(stack_top: u64, entry: u64, argument: u64) -> ! {
+    // SAFETY: caller's contract.
+    unsafe {
+        core::arch::asm!("mov rsp, {}", "sti", "jmp {}", in(reg) stack_top, in(reg) entry, in("rdi") argument, options(noreturn));
+    }
+}
+
 /// End-of-boot idle loop with active scheduler and IRQs.
 ///
 /// To be used after `kernel_init()`: the boot idle TCB is published, run
@@ -74,26 +103,46 @@ pub fn halt_cpu() -> ! {
 /// the CPU. Unlike `halt_cpu()`, this loop keeps interrupts
 /// active and attempts explicit scheduling before each `hlt`.
 pub fn run_scheduler_idle() -> ! {
+    // Where it starts again, if what it does is given up after a fault.
+    // SAFETY: Ring 0, and the area of this processor is its own.
+    unsafe {
+        let here: u64;
+        core::arch::asm!("mov {}, rsp", out(reg) here, options(nomem, nostack, preserves_flags));
+        smp::percpu::per_cpu_mut(smp::percpu::current_cpu_id() as usize).idle_rsp = here - IDLE_STACK;
+    }
     loop {
         // With interrupts off, nothing can be made ready between the search and `hlt`: `sti` only
         // takes effect once `hlt` has started, so the interrupt that tells about it ends `hlt`.
         disable_interrupts();
-        smp::kernel_lock::kernel_lock_enter();
-        // SAFETY: the calling processor has its idle task, its queue, its IDT and its LAPIC.
-        unsafe {
-            let here = crate::scheduler::core::task::CpuId(smp::percpu::current_cpu_id());
-            while crate::scheduler::core::switch::schedule_idle_cpu_once(here)
-                || crate::scheduler::smp::placement::take_from_the_busiest(1)
-            {
-                interrupt_window();
+        crate::exophoenix::recovery::look_after_the_threads();
+        let here = crate::scheduler::core::task::CpuId(smp::percpu::current_cpu_id());
+        // The clock wakes this processor again and again: it leaves the kernel to the others if nobody waits anywhere.
+        if someone_waits(here) {
+            smp::kernel_lock::kernel_lock_enter();
+            // SAFETY: the calling processor has its idle task, its queue, its IDT and its LAPIC.
+            unsafe {
+                while crate::scheduler::core::switch::schedule_idle_cpu_once(here)
+                    || crate::scheduler::smp::placement::take_from_the_busiest(1)
+                {
+                    interrupt_window();
+                }
             }
+            smp::kernel_lock::kernel_lock_leave();
         }
-        smp::kernel_lock::kernel_lock_leave();
         // SAFETY: idle task: nothing is held, and any interrupt may come.
         unsafe {
             core::arch::asm!("sti", "hlt", options(nomem, nostack));
         }
     }
+}
+
+/// True if a thread waits for this processor, or for another one that has too many.
+fn someone_waits(here: crate::scheduler::core::task::CpuId) -> bool {
+    use crate::scheduler::core::runqueue::{most_waiting_elsewhere, waiting};
+    // SAFETY: Ring 0. The task of a processor that has nothing to do is there for good.
+    let idle = unsafe { (smp::percpu::read_current_tcb() as *const crate::scheduler::core::task::ThreadControlBlock).as_ref() };
+    let is_asked = idle.is_none_or(|idle| idle.need_resched());
+    is_asked || waiting(here) != 0 || most_waiting_elsewhere(here) != 0
 }
 
 /// Short spin-loop delay (in approximate nanoseconds)

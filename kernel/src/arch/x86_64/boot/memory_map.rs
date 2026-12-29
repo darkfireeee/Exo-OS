@@ -20,7 +20,7 @@
 //   6. memory_iface::init_memory_integration() — IPI TLB sender
 
 use crate::arch::x86_64::boot::multiboot2::{MmapEntry, Multiboot2Info};
-use crate::exophoenix::ssr;
+use crate::exophoenix::{heritage, ssr};
 use crate::memory::core::AllocError;
 use crate::memory::core::{AllocFlags, Frame, PageFlags, PhysAddr, ZoneType, HUGE_PAGE_SIZE, PAGE_SIZE, ZONE_DMA32_END};
 use crate::memory::physical::allocator::{
@@ -352,8 +352,23 @@ unsafe fn init_from_regions(regions: impl Iterator<Item = (u64, u64, MemoryRegio
         }
     }
     BUDDY.mark_initialized();
+    // What the kernel before has left (`exophoenix/heritage/`), if this one has taken its place. The pages that this function has
+    // used are those that the kernel before had used here: they were never anybody else's.
+    let is_free = |page: u64| {
+        let is_memory = map.iter().any(|r| r.is_usable() && r.base <= page && page + PAGE <= r.end().min(ram_end));
+        let was_used = BOOTSTRAP_BITMAP.tracked_is_free(Frame::containing(PhysAddr::new(page))) == Some(false);
+        is_memory && !was_used && !taken(Some(place)).any(|(from, to)| from < page + PAGE && page < to)
+    };
+    let has_a_letter = heritage::memory::keep(&is_free, &mut |page| BUDDY.is_only_kept(Frame::containing(PhysAddr::new(page))));
     // SAFETY: the zones are ready, and this memory is free.
-    each_free(ram_end, Some(place), &mut |start, end| unsafe { init_phase2b_buddy_free_region(PhysAddr::new(start), PhysAddr::new(end)) });
+    let give = |start, end| unsafe { init_phase2b_buddy_free_region(PhysAddr::new(start), PhysAddr::new(end)) };
+    each_free(ram_end, Some(place), &mut |start, end| {
+        if has_a_letter {
+            heritage::memory::each_other(start, end, &mut |start, end| give(start, end));
+        } else {
+            give(start, end);
+        }
+    });
     assert!(BUDDY.total_free_frames() > 0, "no free memory");
 
     init_phase3_slub();
@@ -471,6 +486,9 @@ struct ExoBootInfo {
     disk_key: [u8; 32],        // offset 6472
 }
 
+/// Bytes of what exo-boot tells.
+pub const EXOBOOT_INFO_SIZE: usize = core::mem::size_of::<ExoBootInfo>();
+
 /// The random numbers that exo-boot has collected, for the place of the kernel.
 ///
 /// # Safety
@@ -489,6 +507,9 @@ pub unsafe fn take_exoboot_random(boot_info_phys: u64) {
     // SAFETY: caller's contract.
     let entropy = unsafe { &mut (*(boot_info_phys as *mut ExoBootInfo)).entropy };
     crate::security::crypto::rng_mix(entropy);
+    let mut next = [0; 64];
+    crate::security::crypto::rng_fill(&mut next);
+    crate::exophoenix::spare::renew_random(&next, core::mem::offset_of!(ExoBootInfo, entropy));
     // SAFETY: a valid reference.
     unsafe { core::ptr::write_volatile(entropy, [0; 64]) };
 }

@@ -228,6 +228,10 @@ def main() -> int:
                 relay.mode, relay.forged = "forge", 0
             vm.boot()
             ok = vm.wait(b"no answer", 60)
+            # Each of the three has been asked, and has lied. On a slow computer, this takes longer than the first refusal.
+            limit = time.time() + 60
+            while time.time() < limit and not all(relay.forged > 0 for relay in relays.values()):
+                time.sleep(0.5)
             time.sleep(10)
             check("only lies: the clock does not move", ok and b"clock set" not in vm.log() and clock_of(vm) - time.time() > 4 * YEAR, says(vm))
             check("lies have been sent", all(relay.forged > 0 for relay in relays.values()))

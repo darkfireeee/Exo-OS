@@ -3,7 +3,7 @@
 //! The values live in `exofs::syscall::attributes`, which keeps them on the disk. Whoever may do what is only decided
 //! here, for the POSIX calls and for those of ExoFS.
 
-use super::path_ops::{check_fs_mutation_access, path_entry, split_parent_and_leaf};
+use super::path_ops::{check_fs_mutation_access, former, path_entry};
 use super::{caller_has_root_creds, is_pseudo_blob, remove_blob_exec_policy, FsBridgeError, LinuxTimespec, PSEUDO_MEMFD_TAG, S_IFMT, S_IFREG, S_IFSOCK};
 use crate::fs::exofs::core::BlobId;
 use crate::fs::exofs::syscall::attributes::{self, Attributes, FileTime};
@@ -19,7 +19,7 @@ const TYPE_AND_RIGHTS: u32 = 0o177_777;
 pub const OF_THE_SYSTEM: u32 = 0o755;
 
 fn rights_of(blob: &BlobId) -> Attributes {
-    let mut rights = attributes::get(blob).unwrap_or_default();
+    let mut rights = attributes::get(blob).or_else(|| former::rights_of_the_list(blob)).unwrap_or_default();
     if rights.mode == 0 {
         rights.mode = OF_THE_SYSTEM;
     }
@@ -161,7 +161,7 @@ pub fn set_up_new_file(blob: BlobId, mode: u32, pid: u32, path: &[u8]) {
         _ => 0,
     };
     let now = FileTime::now();
-    attributes::update(blob, |a| *a = Attributes { mode, uid, gid, label, accessed: now, modified: now });
+    attributes::update(blob, |a| *a = Attributes { mode, uid, gid, label, accessed: now, modified: now, more_names: 0 });
 }
 
 pub fn upsert_mode(blob: BlobId, mode: u32) {
@@ -181,13 +181,15 @@ pub fn stored_mode(blob: &BlobId) -> Option<u32> {
 }
 
 /// Only `init` gives a file to somebody: its levels follow its new owner.
-pub fn set_owner(blob: BlobId, uid: u32, gid: u32) {
+pub fn set_owner(blob: BlobId, uid: u32, gid: u32) -> Result<(), FsBridgeError> {
+    former::check_is_now(&blob)?;
     // -1: do not change it.
     attributes::update(blob, |a| {
         a.label = 0;
         a.uid = if uid == u32::MAX { a.uid } else { uid };
         a.gid = if gid == u32::MAX { a.gid } else { gid };
     });
+    Ok(())
 }
 
 pub fn upsert_times(blob: BlobId, accessed: Option<LinuxTimespec>, modified: Option<LinuxTimespec>) {
@@ -211,11 +213,17 @@ pub fn forget_rights(blob: &BlobId) {
 
 /// Refuses to open an existing file this way to those who may not.
 pub fn check_open(blob: &BlobId, read: bool, write: bool, pid: u32) -> Result<(), FsBridgeError> {
+    if write {
+        former::check_is_now(blob)?;
+    }
     if may_open(blob, read, write, pid) { Ok(()) } else { Err(refuse(pid)) }
 }
 
 /// True if `pid` may use an existing file this way.
 pub fn may_open(blob: &BlobId, read: bool, write: bool, pid: u32) -> bool {
+    if write && former::is_former(blob) {
+        return false;
+    }
     let wanted = if read { attributes::READ } else { 0 } | if write { attributes::WRITE } else { 0 };
     Caller::of(pid).may(&rights_of(blob), wanted)
 }
@@ -260,22 +268,21 @@ impl Walker {
     }
 }
 
-/// Refuses a change of the name `path` (normalized, without symbolic links) to those who may not change the list of
-/// its directory. `removed`: the file or directory that loses this name.
-pub fn check_name_change(path: &[u8], removed: Option<&BlobId>, pid: u32) -> Result<(), FsBridgeError> {
-    check_right_on_names(path, removed, pid)?;
+/// Refuses a change of the name `path` (normalized, without symbolic links), that is in `folder`, to those who may not
+/// change the list of this folder. `removed`: the file or directory that loses this name.
+pub fn check_name_change(path: &[u8], folder: &BlobId, removed: Option<&BlobId>, pid: u32) -> Result<(), FsBridgeError> {
+    check_right_on_names(path, folder, removed, pid)?;
     files::check(pid, path, removed, if removed.is_some() { files::CHANGE } else { files::MAKE })
 }
 
-fn check_right_on_names(path: &[u8], removed: Option<&BlobId>, pid: u32) -> Result<(), FsBridgeError> {
+fn check_right_on_names(path: &[u8], folder: &BlobId, removed: Option<&BlobId>, pid: u32) -> Result<(), FsBridgeError> {
+    former::check_is_now(folder)?;
     check_fs_mutation_access(path, pid)?;
     let caller = Caller::of(pid);
     if caller.is_root || places::may_change(pid, path) {
         return Ok(());
     }
-    let (parent, _) = split_parent_and_leaf(path)?;
-    let (directory, _) = path_entry(&parent)?;
-    let rights = rights_of(&directory);
+    let rights = rights_of(folder);
     // As in `/tmp`: everybody adds names, and only removes those of their own files.
     let is_shared = rights.mode & attributes::STICKY != 0 && rights.uid != caller.uid;
     let is_theirs = |blob: &BlobId| rights_of(blob).uid == caller.uid;
@@ -296,6 +303,7 @@ pub fn share_temporary_directories() {
 
 /// Refuses a change of the content of the file `path` (normalized, without symbolic links).
 pub fn check_content_change(path: &[u8], blob: &BlobId, pid: u32) -> Result<(), FsBridgeError> {
+    former::check_is_now(blob)?;
     check_fs_mutation_access(path, pid)?;
     if places::may_change(pid, path) {
         return Ok(());
@@ -307,7 +315,7 @@ pub fn check_content_change(path: &[u8], blob: &BlobId, pid: u32) -> Result<(), 
 /// True if `pid` may change the rights or the dates of a file: its owner, and `init`.
 pub fn may_change_rights(blob: &BlobId, pid: u32) -> bool {
     let caller = Caller::of(pid);
-    caller.is_root || rights_of(blob).uid == caller.uid
+    !former::is_former(blob) && (caller.is_root || rights_of(blob).uid == caller.uid)
 }
 
 /// A file that programs of people may change.

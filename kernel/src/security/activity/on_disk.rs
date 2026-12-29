@@ -16,7 +16,8 @@ use super::stories::{self, Story};
 use crate::process::core::pcb::PROCESS_NAME_LEN as NAME;
 use crate::fs::exofs::cache::BLOB_CACHE;
 use crate::fs::exofs::core::types::BlobId;
-use crate::fs::exofs::syscall::{attributes, blob_names, object_store};
+use crate::fs::exofs::store;
+use crate::fs::exofs::syscall::{attributes, blob_names};
 use crate::scheduler::sync::spinlock::SpinLock;
 use crate::syscall::fs_bridge::removable::is_on_a_stick;
 
@@ -42,7 +43,7 @@ pub(super) fn there_is_something_to_save() {
     IS_WORTH_IT.store(true, Ordering::Release);
 }
 
-fn list_blob() -> BlobId {
+pub(crate) fn list_blob() -> BlobId {
     // Not a path: no file can have this identifier.
     BlobId::from_bytes_blake3(b"exofs:held")
 }
@@ -92,13 +93,9 @@ fn decode(content: &[u8]) -> Option<(Vec<u8>, Option<attributes::Attributes>, Ve
 }
 
 fn has_room_for(size: u64) -> bool {
-    match object_store::room_for(&BlobId::ZERO) {
-        Ok(Some(room)) => {
-            let taken = room.reserve + BLOB_CACHE.unsaved_blocks(room.block_size, &BlobId::ZERO) + size / room.block_size + 1;
-            room.unused.saturating_sub(taken) > room.total / PART_LEFT
-        }
-        _ => false,
-    }
+    let Ok(Some(store)) = store::mounted() else { return false };
+    let room = store.room();
+    room.for_files(BLOB_CACHE.unsaved()).saturating_sub(size / store::BLOCK as u64 + 1) > room.total / PART_LEFT
 }
 
 fn is_worth_a_copy(before: &Before, is_held: bool) -> bool {
@@ -230,9 +227,18 @@ fn parse(list: &[u8]) -> Vec<Told> {
     all
 }
 
+/// The copies that a list of a disk leads to.
+pub(crate) fn copies_in(list: Option<Vec<u8>>) -> Vec<BlobId> {
+    let mut copies: Vec<BlobId> = parse(&list.unwrap_or_default()).iter().flat_map(|told| told.files.iter().map(|([copy, ..], _)| *copy)).collect();
+    if !copies.is_empty() {
+        copies.push(list_blob());
+    }
+    copies
+}
+
 /// Called at boot, once the names and the rights are there.
 pub(crate) fn restore() {
-    let Ok(Some(list)) = object_store::load_blob_data_if_available(&list_blob()) else { return };
+    let Ok(Some(list)) = store::saved_content(&list_blob()) else { return };
     let mut number = FIRST_NUMBER;
     for told in parse(&list) {
         if !told.was_held && told.damage < FEW {
@@ -241,7 +247,7 @@ pub(crate) fn restore() {
         }
         let mut files = Vec::new();
         for ([copy, former, theirs], is_newer) in told.files {
-            let content = object_store::load_blob_data_if_available(&copy);
+            let content = store::saved_content(&copy);
             let Some((path, rights, bytes)) = content.ok().flatten().and_then(|content| decode(&content)) else { continue };
             if files.try_reserve(1).is_ok() {
                 files.push(Before::from_disk(path, former, rights, bytes, (theirs != BlobId::ZERO).then_some(theirs), is_newer, copy));

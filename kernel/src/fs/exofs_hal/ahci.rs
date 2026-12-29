@@ -4,7 +4,7 @@
 //! taken as hostile: sizes are checked, waits are bounded, and a read that moved fewer bytes
 //! than asked is an error, not old memory.
 
-use crate::drivers::disk_io::{block_of, wait_until, DiskHal, DmaPage, BLOCK, MS};
+use crate::drivers::disk_io::{is_one_block, parts, wait_until, Buffer, DiskHal, DmaPage, BLOCK, MS};
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use crate::fs::exofs::recovery::boot_recovery::BlockDevice;
 use alloc::vec::Vec;
@@ -118,7 +118,7 @@ pub struct Ahci<H: DiskHal> {
     commands: DmaPage,
     received: DmaPage,
     table: DmaPage,
-    data: DmaPage,
+    data: Buffer,
     /// log2 of the sectors in a block.
     sector_shift: u32,
     blocks: u64,
@@ -130,8 +130,9 @@ impl<H: DiskHal> Ahci<H> {
     /// `port` comes from [`start_controller`].
     pub fn open(hal: H, port: u32) -> Result<Self, AhciError> {
         let page = || hal.dma_page().ok_or(AhciError::NoMemory);
-        let mut disk =
-            Self { port, commands: page()?, received: page()?, table: page()?, data: page()?, sector_shift: 0, blocks: 0, is_stuck: false, hal };
+        let (commands, received, table) = (page()?, page()?, page()?);
+        let data = Buffer::new(&hal).ok_or(AhciError::NoMemory)?;
+        let mut disk = Self { port, commands, received, table, data, sector_shift: 0, blocks: 0, is_stuck: false, hal };
         if let Err(error) = disk.restart(SPIN_UP_LIMIT).and_then(|()| disk.identify()) {
             disk.stop();
             return Err(error);
@@ -184,9 +185,9 @@ impl<H: DiskHal> Ahci<H> {
         if self.read(SIG) == SIGNATURE_ATAPI {
             return Err(AhciError::Unsupported);
         }
-        self.data.clear();
+        self.data.first().clear();
         self.run(ATA_IDENTIFY, 0, 0, 512, IO_LIMIT)?;
-        let word = |i: usize| self.data.read32(i / 2 * 4) >> (i % 2 * 16) & 0xFFFF;
+        let word = |i: usize| self.data.first().read32(i / 2 * 4) >> (i % 2 * 16) & 0xFFFF;
         let (not_ata, address_48) = (word(0) >> 15 != 0, word(83) >> 14 == 1 && word(83) >> 10 & 1 != 0);
         // Bits 15:14 = 01 mark a valid word.
         let bytes = match word(106) {
@@ -197,7 +198,7 @@ impl<H: DiskHal> Ahci<H> {
             return Err(AhciError::Unsupported);
         }
         self.sector_shift = 12 - bytes.trailing_zeros();
-        let sectors = self.data.read64(200) & 0xFFFF_FFFF_FFFF;
+        let sectors = self.data.first().read64(200) & 0xFFFF_FFFF_FFFF;
         self.blocks = sectors >> self.sector_shift;
         Ok(())
     }
@@ -218,10 +219,14 @@ impl<H: DiskHal> Ahci<H> {
         for (i, word) in fis.iter().enumerate() {
             self.table.write32(i * 4, *word);
         }
-        let descriptors = u32::from(bytes != 0);
-        self.table.write64(DESCRIPTOR, self.data.phys());
-        self.table.write32(DESCRIPTOR + 8, 0);
-        self.table.write32(DESCRIPTOR + 12, bytes.saturating_sub(1));
+        // One descriptor for each page.
+        let descriptors = bytes.div_ceil(BLOCK as u32);
+        for (i, page) in self.data.pages(descriptors as usize).iter().enumerate() {
+            let at = DESCRIPTOR + i * 16;
+            self.table.write64(at, page.phys());
+            self.table.write32(at + 8, 0);
+            self.table.write32(at + 12, (bytes - i as u32 * BLOCK as u32).min(BLOCK as u32) - 1);
+        }
         let write = if command == ATA_WRITE { WRITE } else { 0 };
         self.commands.write32(0, FIS_WORDS | write | descriptors << 16);
         self.commands.write32(4, 0);
@@ -244,15 +249,16 @@ impl<H: DiskHal> Ahci<H> {
         Ok(())
     }
 
-    /// Runs an I/O command, with the bytes of a write. After an error, the port is started again and
+    /// Runs an I/O command on `count` blocks, with the bytes of a write. After an error, the port is started again and
     /// the command is tried once more.
-    fn io(&mut self, command: u8, block: u64, content: Option<&[u8; BLOCK]>) -> ExofsResult<()> {
-        if command != ATA_FLUSH && block >= self.blocks {
+    fn io(&mut self, command: u8, block: u64, count: usize, content: Option<&[u8]>) -> ExofsResult<()> {
+        let is_inside = block < self.blocks && count as u64 <= self.blocks - block && (1..=self.data.blocks()).contains(&count);
+        if command != ATA_FLUSH && !is_inside {
             return Err(ExofsError::OffsetOverflow);
         }
         let (sector, sectors, bytes) = match command {
             ATA_FLUSH => (0, 0, 0),
-            _ => (block << self.sector_shift, 1 << self.sector_shift, BLOCK as u32),
+            _ => (block << self.sector_shift, (count as u32) << self.sector_shift, (count * BLOCK) as u32),
         };
         for limit in [IO_LIMIT, RETRY_LIMIT] {
             // The time of the first try has been spent by the call that has found it stuck.
@@ -276,16 +282,27 @@ pub struct AhciDisk<H: DiskHal>(pub Mutex<Ahci<H>>);
 
 impl<H: DiskHal> BlockDevice for AhciDisk<H> {
     fn read_block(&self, lba: u64, buf: &mut [u8]) -> ExofsResult<()> {
-        let buf = block_of(buf)?;
-        let mut disk = self.0.lock();
-        disk.io(ATA_READ, lba, None)?;
-        disk.data.copy_to(buf);
-        Ok(())
+        is_one_block(buf)?;
+        self.read_blocks(lba, buf)
     }
 
     fn write_block(&self, lba: u64, buf: &[u8]) -> ExofsResult<()> {
-        let buf: &[u8; BLOCK] = buf.try_into().map_err(|_| ExofsError::InvalidSize)?;
-        self.0.lock().io(ATA_WRITE, lba, Some(buf))
+        is_one_block(buf)?;
+        self.write_blocks(lba, buf)
+    }
+
+    fn read_blocks(&self, lba: u64, out: &mut [u8]) -> ExofsResult<()> {
+        let mut disk = self.0.lock();
+        for (lba, part) in parts(lba, out.len(), disk.data.blocks())? {
+            disk.io(ATA_READ, lba, part.len() / BLOCK, None)?;
+            disk.data.copy_to(&mut out[part]);
+        }
+        Ok(())
+    }
+
+    fn write_blocks(&self, lba: u64, bytes: &[u8]) -> ExofsResult<()> {
+        let mut disk = self.0.lock();
+        parts(lba, bytes.len(), disk.data.blocks())?.try_for_each(|(lba, part)| disk.io(ATA_WRITE, lba, part.len() / BLOCK, Some(&bytes[part])))
     }
 
     fn block_size(&self) -> u32 {
@@ -297,6 +314,6 @@ impl<H: DiskHal> BlockDevice for AhciDisk<H> {
     }
 
     fn flush(&self) -> ExofsResult<()> {
-        self.0.lock().io(ATA_FLUSH, 0, None)
+        self.0.lock().io(ATA_FLUSH, 0, 0, None)
     }
 }

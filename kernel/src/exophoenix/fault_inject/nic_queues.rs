@@ -68,6 +68,7 @@ impl NicProbeHw {
                         if core::ptr::read_volatile((cva + 0x14) as *const u8) == 0 {
                             break;
                         }
+                        crate::exophoenix::stall_watch::still_working();
                         core::hint::spin_loop();
                     }
                 }
@@ -94,6 +95,7 @@ impl NicProbeHw {
                 if core::ptr::read_volatile((cva + 0x14) as *const u8) == 0 {
                     break;
                 }
+                crate::exophoenix::stall_watch::still_working();
                 core::hint::spin_loop();
             }
             core::ptr::write_volatile((cva + 0x14) as *mut u8, 1); // ACKNOWLEDGE
@@ -256,6 +258,7 @@ impl NicProbeHw {
             if done {
                 return true;
             }
+            crate::exophoenix::stall_watch::still_working();
             core::hint::spin_loop();
         }
         false

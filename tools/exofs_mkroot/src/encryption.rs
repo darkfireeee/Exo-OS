@@ -17,7 +17,7 @@ pub(super) fn new_volume_key(password: &[u8]) -> Result<([u8; 32], ClosedKey), B
     Ok((key, closed))
 }
 
-fn random_bytes<const N: usize>() -> Result<[u8; N], Box<dyn Error>> {
+pub(super) fn random_bytes<const N: usize>() -> Result<[u8; N], Box<dyn Error>> {
     use std::io::Read;
     let mut bytes = [0u8; N];
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;

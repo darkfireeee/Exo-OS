@@ -34,7 +34,7 @@ pub fn open_device(path: &[u8], flags: u32, pid: u32) -> Option<Result<i64, FsBr
     let blob = pseudo_blob_id(PSEUDO_DEVICE_TAG, device_at(path)?);
     let access = flags & (open_flags::O_RDONLY | open_flags::O_WRONLY | open_flags::O_RDWR);
     Some((|| {
-        let handle = OBJECT_TABLE.open(blob, access, 0, 0, pid.into()).map_err(exofs_to_bridge_error)?;
+        let handle = OBJECT_TABLE.open(blob, access, 0, pid.into()).map_err(exofs_to_bridge_error)?;
         install_process_fd(pid, handle.into(), fd_table_flags(flags, access)).map(i64::from).ok_or_else(|| {
             let _ = OBJECT_TABLE.close(handle);
             FsBridgeError::NoMemory

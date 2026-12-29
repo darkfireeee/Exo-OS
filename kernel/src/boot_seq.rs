@@ -113,7 +113,6 @@ pub unsafe fn kernel_init(cpu_count: usize) {
 
     // ── Phase 7: FS ─────────────────────────────────────────────────────────
     let mounted = crate::fs::exofs::exofs_init();
-    let exofs_ready = mounted.is_ok();
     if let Err(crate::fs::exofs::core::ExofsError::PermissionDenied) = mounted {
         crate::arch::x86_64::terminal::debug_write(
             b"[ExoFS] the root disk is encrypted, and exo-boot has not given its key: it is left alone\n",
@@ -121,9 +120,6 @@ pub unsafe fn kernel_init(cpu_count: usize) {
     }
 
     debug_e9_byte(b'R');
-    if exofs_ready {
-        let _ = crate::exophoenix::forge::seed_kernel_a_image_blob();
-    }
     debug_e9_byte(b'T');
 
     // CORRECTION P0-02: register ELF loader after exofs_init
@@ -161,7 +157,7 @@ fn debug_e9_str(s: &[u8]) {
 
 #[cfg(all(target_os = "none", not(kani)))]
 #[inline]
-fn debug_e9_usize(mut n: usize) {
+pub(crate) fn debug_e9_usize(mut n: usize) {
     let mut buf = [0u8; 20];
     let mut len = 0usize;
     if n == 0 {
@@ -211,7 +207,9 @@ fn kernel_panic(info: &core::panic::PanicInfo) -> ! {
         debug_e9_str(b"<location inconnue>");
     }
     debug_e9_byte(b'\n');
-    crate::exophoenix::task_kill::kill_faulting_task("panic Rust", rip_here);
+    // SAFETY: interrupts are off, and the code that has panicked never goes on.
+    let reason = unsafe { crate::exophoenix::recovery::give_up(crate::exophoenix::recovery::Fault::new("panic Rust", rip_here), crate::arch::x86_64::exceptions::landing::Landing::current()) };
+    crate::exophoenix::task_kill::report_halt("panic Rust", rip_here, reason);
     crate::exophoenix::stall_watch::stop();
     if crate::exophoenix::ssr::validate_layout_v7().is_ok() {
         let cr2 = crate::arch::x86_64::read_cr2();
@@ -224,12 +222,11 @@ fn kernel_panic(info: &core::panic::PanicInfo) -> ! {
 #[cfg(all(target_os = "none", not(kani)))]
 #[alloc_error_handler]
 fn alloc_error_handler(layout: core::alloc::Layout) -> ! {
-    disable_interrupts();
-    crate::exophoenix::stall_watch::stop();
     debug_e9_str(b"\n*** ALLOC ERROR size=");
     debug_e9_usize(layout.size());
     debug_e9_str(b" align=");
     debug_e9_usize(layout.align());
     debug_e9_byte(b'\n');
-    halt_cpu()
+    // As any other failure of the kernel: what it was doing is given up.
+    panic!("no memory for the kernel")
 }

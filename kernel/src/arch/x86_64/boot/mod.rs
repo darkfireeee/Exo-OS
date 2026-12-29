@@ -11,6 +11,7 @@
 //! 4. `smp::boot_aps`: boot APs
 //! 5. Call `kernel_main()`
 
+pub mod change_over;
 pub mod early_init;
 pub mod high_half;
 pub mod memory_map;

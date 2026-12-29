@@ -33,7 +33,9 @@ fn no_thread_is_lost_when_all_of_them_are_ready() {
             assert!(!queue.enqueue(thread), "queued twice");
         }
         assert_eq!(queue.nr_running_usize(), threads.len());
+        assert!(threads.iter().step_by(97).all(|&thread| queue.has(thread)));
         assert!(queue.remove(threads[500]) && !queue.remove(threads[500]));
+        assert!(!queue.has(threads[500]) && queue.has(threads[501]));
         // SAFETY: leaked above.
         let queued = |t: &NonNull<ThreadControlBlock>| unsafe { t.as_ref() }.is_queued();
         for _ in 1..threads.len() {
@@ -75,6 +77,25 @@ fn a_child_of_an_old_program_does_not_wait_for_the_others_to_get_as_old() {
     let child = thread_that_has_run(0);
     assert!(queue.enqueue_new(child.into(), Some(parent)));
     assert!(time_of(child) > time_of(parent));
+}
+
+/// Its record says in which queue a thread waits, before its first turn too: this is where it is looked for, and the clock of
+/// this processor is the one that its turn is counted from if it goes to another one.
+#[test]
+fn a_thread_that_waits_knows_where() {
+    use super::super::task::Priority;
+    for (policy, priority) in [(SchedPolicy::Normal, Priority::NORMAL_DEFAULT), (SchedPolicy::RoundRobin, Priority(9))] {
+        let mut queue = PerCpuRunQueue::new(CpuId(3));
+        let [new, other] = [(); 2].map(|()| {
+            let mut thread = Box::new(test_thread());
+            (thread.policy, thread.priority) = (policy, priority);
+            thread.set_state(TaskState::Runnable);
+            &*Box::leak(thread)
+        });
+        assert_eq!(new.current_cpu(), CpuId(0));
+        assert!(queue.enqueue_new(new.into(), None) && queue.enqueue(other.into()));
+        assert_eq!((new.current_cpu(), other.current_cpu()), (CpuId(3), CpuId(3)), "{policy:?}");
+    }
 }
 
 #[test]

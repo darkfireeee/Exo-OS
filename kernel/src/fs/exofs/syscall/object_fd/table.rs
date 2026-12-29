@@ -2,12 +2,13 @@
 //!
 //! Extracted from `exofs/syscall/object_fd/mod.rs` so `mod.rs` remains a pure wiring facade.
 
+use crate::scheduler::sync::held;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::AtomicU64;
 
 use super::entry::{current_owner_pid, owner_matches, ObjectFdEntry};
 use super::flags as open_flags;
-use super::table_inner::ObjectFdTableInner;
+use super::table_inner::{ObjectFdTableInner, Users};
 use crate::fs::exofs::core::types::BlobId;
 use crate::fs::exofs::core::{ExofsError, ExofsResult};
 use crate::security::shares::Asker;
@@ -29,19 +30,11 @@ impl ObjectFdTable {
     }
 
     fn acquire(&self) {
-        crate::scheduler::sync::held::lock_acquired();
-        while self
-            .lock
-            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            core::hint::spin_loop();
-        }
+        held::take_word(&self.lock);
     }
 
     fn release(&self) {
-        self.lock.store(0, Ordering::Release);
-        crate::scheduler::sync::held::lock_released();
+        held::give_word(&self.lock);
     }
 
     pub fn open(
@@ -49,7 +42,6 @@ impl ObjectFdTable {
         blob_id: BlobId,
         flags: u32,
         size: u64,
-        epoch_id: u64,
         owner_uid: u64,
     ) -> ExofsResult<u32> {
         if !open_flags::validate(flags) {
@@ -63,7 +55,7 @@ impl ObjectFdTable {
         let asker = Asker::of(effective_owner as u32);
         self.acquire();
         // SAFETY: nothing else uses the table until `release`.
-        let opened = unsafe { &mut *self.inner.get() }.open_slot(blob_id, flags, size, epoch_id, effective_owner, asker);
+        let opened = unsafe { &mut *self.inner.get() }.open_slot(blob_id, flags, size, effective_owner, asker);
         self.release();
         opened
     }
@@ -315,23 +307,23 @@ impl ObjectFdTable {
     }
 
     pub fn open_count_for(&self, id: &BlobId) -> usize {
-        self.count(id, |_| true)
+        self.users_of(id).all as usize
     }
 
     pub fn is_open_to_write(&self, id: &BlobId) -> bool {
-        self.count(id, ObjectFdEntry::can_write) != 0
+        self.users_of(id).writers != 0
     }
 
     pub fn readable_count_for(&self, id: &BlobId) -> usize {
-        self.count(id, ObjectFdEntry::can_read)
+        self.users_of(id).readers as usize
     }
 
-    fn count(&self, id: &BlobId, is_counted: impl Fn(&ObjectFdEntry) -> bool) -> usize {
+    fn users_of(&self, id: &BlobId) -> Users {
         self.acquire();
         // SAFETY: nothing else uses the table until `release`.
-        let count = unsafe { &*self.inner.get() }.of(id).filter(|entry| is_counted(entry)).count();
+        let users = unsafe { &*self.inner.get() }.users_of(id);
         self.release();
-        count
+        users
     }
 
     #[cfg(test)]

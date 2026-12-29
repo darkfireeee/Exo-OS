@@ -12,7 +12,9 @@ use std::env;
 use runner::{run_case, run_helper, run_self_check, run_supervisor};
 
 mod advice;
+mod at_once;
 mod connections;
+mod backwards;
 mod balance;
 mod cores;
 mod crowd;
@@ -39,6 +41,7 @@ mod shared_files;
 mod stopped;
 mod short_calls;
 mod side_doors;
+mod spoiler;
 mod standing;
 mod streams;
 mod threads;
