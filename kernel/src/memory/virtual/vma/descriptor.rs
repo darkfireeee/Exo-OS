@@ -98,6 +98,11 @@ pub trait FilePages: Send + Sync {
         FilePage::PastTheEnd
     }
 
+    /// The content that everybody who maps it sees (its `BlobId`), and whether what is written here goes to it.
+    fn shared_content(&self) -> Option<([u8; 32], bool)> {
+        None
+    }
+
     /// Pages that this mapping makes the machine keep.
     fn held_pages(&self) -> u64 {
         0

@@ -37,6 +37,20 @@ impl SigInfo {
         Self { signo: sig.into(), code, sender_pid, sender_uid, ..Self::NONE }
     }
 
+    /// In plain words, for the kernel that comes after this one.
+    pub fn words(&self) -> [u64; 6] {
+        let &Self { signo, code, sender_pid, sender_uid, status, address } = self;
+        [signo.into(), code.cast_unsigned().into(), sender_pid.into(), sender_uid.into(), status.cast_unsigned().into(), address]
+    }
+
+    pub fn from_words(words: [u64; 6]) -> Self {
+        let [signo, code, sender_pid, sender_uid, status, address] = words;
+        Self {
+            signo: signo as u32, code: (code as u32).cast_signed(), sender_pid: sender_pid as u32, sender_uid: sender_uid as u32,
+            status: (status as u32).cast_signed(), address,
+        }
+    }
+
     /// From the kernel itself.
     pub fn kernel(sig: u8) -> Self {
         Self { signo: sig.into(), code: Self::SI_KERNEL, ..Self::NONE }
@@ -123,6 +137,14 @@ impl SigQueue {
         Some(info)
     }
 
+    /// Those that wait, for the kernel that comes after this one. The queue stays as it is.
+    pub fn to_be_kept(&self) -> alloc::vec::Vec<[u64; 6]> {
+        let waiting = self.waiting.lock();
+        let pending = self.pending();
+        let standard = waiting.standard.iter().zip(0..).filter(|&(_, bit)| pending >> bit & 1 != 0).map(|(info, _)| info);
+        standard.chain(waiting.real_time.iter().take(waiting.count)).map(SigInfo::words).collect()
+    }
+
     /// Forgets those of `mask`.
     pub fn forget(&self, mask: u64) {
         while self.dequeue(!mask).is_some() {}
@@ -135,6 +157,25 @@ mod tests {
 
     fn numbers(queue: &SigQueue, mask: u64) -> std::vec::Vec<u32> {
         core::iter::from_fn(|| queue.dequeue(mask)).map(|info| info.signo).collect()
+    }
+
+    #[test]
+    fn another_queue_can_have_the_same_signals() {
+        let queue = SigQueue::new();
+        for (sender, sig) in [(5, 40), (6, 10), (7, 40), (8, 34), (9, 10)] {
+            queue.enqueue(SigInfo { status: -3, address: u64::MAX - 1, ..SigInfo::from_program(sig, SigInfo::SI_TKILL, sender, 1000) });
+        }
+        let next = SigQueue::new();
+        queue.to_be_kept().into_iter().for_each(|words| assert!(next.enqueue(SigInfo::from_words(words))));
+        assert_eq!(next.pending(), queue.pending());
+        loop {
+            let (left, right) = (queue.dequeue(0), next.dequeue(0));
+            assert_eq!(left, right);
+            if left.is_none() {
+                break;
+            }
+        }
+        assert!(SigQueue::new().to_be_kept().is_empty());
     }
 
     #[test]

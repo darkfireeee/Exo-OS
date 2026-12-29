@@ -403,5 +403,6 @@ pub fn fs_lseek(fd: u32, offset: i64, whence: u32, pid: u32) -> Result<i64, FsBr
     OBJECT_TABLE
         .set_cursor(obj_fd, new_pos as u64)
         .map_err(exofs_to_bridge_error)?;
+    crate::syscall::progress::gives(new_pos as u64);
     Ok(new_pos)
 }

@@ -14,10 +14,12 @@
 mod again;
 mod files;
 mod letter;
+mod maker;
 pub mod memory;
 mod place;
 mod programs;
 mod record;
+mod start;
 pub mod stopped;
 mod tables;
 #[cfg(test)]
@@ -28,6 +30,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use super::spare;
 use crate::arch::x86_64::cpu::tsc;
 use crate::arch::x86_64::smp::{init::smp_cpu_count, kernel_lock, percpu};
+use crate::arch::x86_64::terminal::debug_write;
 use crate::scheduler::{core::preempt, sync::held};
 
 pub use again::{go_on, make_programs};
@@ -46,6 +49,13 @@ const FILES: u32 = 4;
 const PROGRAMS: u32 = 5;
 const IS_OVER: u32 = 6;
 
+/// Those that have come to their end, with all that they had to write: the bit of its number for each.
+static DONE: AtomicU32 = AtomicU32::new(0);
+
+fn is_done(step: u32) -> bool {
+    DONE.load(Ordering::Relaxed) & 1 << step != 0
+}
+
 /// When the step under way has last shown that it goes on (TSC).
 static LAST_SIGN: AtomicU64 = AtomicU64::new(0);
 const TOO_LONG_MS: u64 = 2_000;
@@ -63,7 +73,6 @@ pub fn is_stuck() -> bool {
 
 /// What this kernel was writing is given up: a fault at `rip`, or somebody who would never come.
 pub fn say_that_it_is_cut(why: &str, rip: u64) {
-    use crate::arch::x86_64::terminal::debug_write;
     let step = ["rien", "les verrous", "les fichiers en mémoire", "les anciennes copies", "les fichiers", "les programmes"].get(STEP.load(Ordering::Relaxed) as usize);
     debug_write("\n[ExoPhoenix] le noyau qui part n'a pas pu écrire ".as_bytes());
     debug_write(step.unwrap_or(&"rien").as_bytes());
@@ -95,16 +104,28 @@ pub unsafe fn write() {
             held::give_back_since(0);
             preempt::set_depth(0);
         }
-        match step {
+        let is_whole = match step {
+            LOCKS => {
+                // SAFETY: caller's contract.
+                unsafe { give_back_all_locks() };
+                true
+            }
+            MAPPED => crate::syscall::fs_bridge::sync_all_shared_frames().is_ok(),
+            COPIES => {
+                let _has_changed = crate::security::activity::on_disk::before_a_save();
+                true
+            }
+            FILES => files::write().map(|letter| letter.map(spare::leave)).is_ok(),
+            // They would find older files than those that they have written.
+            PROGRAMS if !is_done(FILES) => {
+                debug_write("\n[ExoPhoenix] aucun programme n'est gardé : ce qu'ils ont écrit est perdu\n".as_bytes());
+                false
+            }
             // SAFETY: caller's contract.
-            LOCKS => unsafe { give_back_all_locks() },
-            MAPPED => drop(crate::syscall::fs_bridge::sync_all_shared_frames()),
-            COPIES => _ = crate::security::activity::on_disk::before_a_save(),
-            FILES => _ = files::write().map(spare::leave),
-            // SAFETY: caller's contract.
-            PROGRAMS => _ = unsafe { programs::write() }.map(spare::leave_programs),
-            _ => {}
-        }
+            PROGRAMS => unsafe { programs::write() }.map(spare::leave_programs).is_some(),
+            _ => true,
+        };
+        DONE.fetch_or(u32::from(is_whole) << step, Ordering::Relaxed);
     }
 }
 

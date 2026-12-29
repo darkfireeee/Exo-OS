@@ -50,7 +50,7 @@ pub struct UnixSocketMeta {
     pub letters: VecDeque<UnixDgramPacket>,
     /// The share of its creator, that its letters are counted in.
     pub account: Account,
-    _place: Charge,
+    pub(super) _place: Charge,
 }
 
 impl UnixSocketMeta {
@@ -101,7 +101,7 @@ impl Sockets {
         self.0.values().map(|socket| &**socket)
     }
 
-    fn insert(&mut self, socket: UnixSocketMeta) -> Result<(), FsBridgeError> {
+    pub(super) fn insert(&mut self, socket: UnixSocketMeta) -> Result<(), FsBridgeError> {
         let number = number_of(&socket.blob_id);
         self.0.insert(number, Box::try_new(socket).map_err(|_| FsBridgeError::NoMemory)?);
         Ok(())

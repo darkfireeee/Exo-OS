@@ -98,6 +98,12 @@ pub fn next_pseudo_blob(tag: u8) -> BlobId {
     pseudo_blob_id(tag, seq)
 }
 
+/// This one is taken: the kernel before this one has given it.
+pub fn is_taken(blob: &BlobId) {
+    let number = u64::from_le_bytes(core::array::from_fn(|i| blob.0[4 + i]));
+    NEXT_PSEUDO_ID.fetch_max(number.saturating_add(1), Ordering::Relaxed);
+}
+
 #[inline]
 pub fn is_pseudo_blob(blob_id: &BlobId, tag: u8) -> bool {
     let bytes = blob_id.as_bytes();

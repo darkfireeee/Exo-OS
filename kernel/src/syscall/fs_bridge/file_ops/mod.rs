@@ -21,6 +21,7 @@ pub use read_write::{
     fs_writev,
 };
 pub use shared::{
+    shown_again,
     SHARED_BLOB_FRAMES, SharedBlobPage, SharedFrames, cut_shared_frames,
     get_or_alloc_shared_blob_frame, sync_all_shared_frames, sync_blob_write_to_shared_frames,
     is_written_in_memory, sync_shared_frames_to_blob,

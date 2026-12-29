@@ -2,6 +2,7 @@
 
 pub mod ancillary_fds;
 pub mod dgram;
+pub mod kept;
 pub mod sockopt;
 pub mod state;
 pub mod stream;

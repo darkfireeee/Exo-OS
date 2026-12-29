@@ -7,7 +7,7 @@ use super::letter::{each_page, Reader, Writer};
 use super::place;
 use crate::arch::x86_64::terminal::debug_write;
 use crate::exophoenix::spare;
-use crate::fs::exofs::cache::blob_cache::BLOB_CACHE;
+use crate::fs::exofs::cache::blob_cache::{Frozen, BLOB_CACHE};
 use crate::fs::exofs::core::{BlobId, ExofsError};
 use crate::fs::exofs::store::{self, Change, Page, Save, Store};
 use crate::fs::exofs::syscall::attributes::{self, Attributes, FileTime};
@@ -91,24 +91,30 @@ fn read_attributes(text: &mut Reader) -> Option<Attributes> {
     Some(Attributes { mode, uid, gid, label: label as u16, accessed, modified, more_names: more_names as i32 })
 }
 
-/// Writes all that the next save would. The address of the letter, `None` if there is nothing to leave.
+/// Writes all that the next save would. The address of the letter, `Ok(None)` if there is nothing to leave, and an error if there is
+/// something that is lost.
 // Not inline: the bench brings a fault there.
 #[inline(never)]
-pub(super) fn write() -> Option<u64> {
+pub(super) fn write() -> Result<Option<u64>, ()> {
     if spare::left() != 0 {
         // This kernel has not even come to the disk: the letter of the one before is still for the next one.
-        return None;
+        return Ok(None);
     }
-    let sequence = store::sequence()?;
-    let (contents, rights) = BLOB_CACHE.freeze_dirty(attributes::take_changed).ok()?;
+    let (contents, rights) = BLOB_CACHE.freeze_dirty(attributes::take_changed).map_err(|_| ())?;
     // Their pages belong to the next kernel.
     let contents = ManuallyDrop::new(contents);
     if contents.is_empty() && rights.is_empty() {
-        return None;
+        return Ok(None);
     }
+    letter_of(&contents, &rights).map(Some).ok_or(())
+}
+
+/// `None` if there is no disk to save them on, or no memory.
+fn letter_of(contents: &[Frozen], rights: &[(BlobId, Option<Attributes>)]) -> Option<u64> {
+    let sequence = store::sequence()?;
     let mut text = Writer::new()?;
     [DISK, sequence].into_iter().try_for_each(|word| text.put(word))?;
-    for content in contents.iter() {
+    for content in contents {
         text.put(CONTENT)?;
         put_blob(&mut text, &content.id())?;
         [content.len as u64, content.kept, content.pages.len() as u64].into_iter().try_for_each(|word| text.put(word))?;
@@ -122,7 +128,7 @@ pub(super) fn write() -> Option<u64> {
             [*number, at, seal].into_iter().try_for_each(|word| text.put(word))?;
         }
     }
-    for (blob, attributes) in &rights {
+    for (blob, attributes) in rights {
         text.put(if attributes.is_some() { RIGHTS } else { NO_RIGHTS })?;
         put_blob(&mut text, blob)?;
         attributes.as_ref().map_or(Some(()), |attributes| put_attributes(&mut text, attributes))?;

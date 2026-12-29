@@ -150,9 +150,19 @@ impl crate::memory::virt::vma::FilePages for PagesInUse {
         }
     }
 
+    fn shared_content(&self) -> Option<([u8; 32], bool)> {
+        Some((self.blob.0, self._writer.is_some()))
+    }
+
     fn held_pages(&self) -> u64 {
         self.count + self.later.lock().len() as u64
     }
+}
+
+/// What an area shows that already was there with the kernel before this one: its pages come from the file when they are touched.
+pub fn shown_again(blob: BlobId, is_writer: bool, mapper: u32) -> alloc::sync::Arc<dyn crate::memory::virt::vma::FilePages> {
+    let writer = is_writer.then(|| Writer::new(blob));
+    alloc::sync::Arc::new(PagesInUse { blob, first: 0, count: 0, later: Mutex::default(), mapper, _writer: writer })
 }
 
 /// Gives back the pages that no program shows any more. What was written in them is in the file first.

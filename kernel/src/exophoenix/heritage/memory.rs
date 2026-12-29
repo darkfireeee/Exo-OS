@@ -2,7 +2,7 @@
 
 use super::files::{walk, Item};
 use super::letter::each_page;
-use super::record::each_root;
+use super::record::{each_memory, Kept};
 use super::{place, tables};
 use crate::exophoenix::spare;
 
@@ -13,9 +13,15 @@ const PAGE: u64 = 4096;
 /// then on, [`each_other`] goes around them.
 pub fn keep(is_free: &dyn Fn(u64) -> bool) -> bool {
     let may_be = |page: u64| page.is_multiple_of(PAGE) && is_free(page);
+    let were_files_left = spare::left() != 0;
     let has_files = keep_files(&may_be);
     if spare::left_programs() == 0 {
         return has_files;
+    }
+    if were_files_left && !has_files {
+        // They would find older files than those that they have written.
+        spare::leave_programs(0);
+        return false;
     }
     if keep_programs(spare::left_programs(), &may_be) {
         return true;
@@ -35,7 +41,15 @@ fn keep_programs(first: u64, may_be: &dyn Fn(u64) -> bool) -> bool {
         is_right &= !place::is_kept(page);
         place::keep(page);
     });
-    is_whole && is_right && each_root(first, may_be, &mut |root| tables::keep(root, may_be))
+    is_whole && is_right && each_memory(first, may_be, &mut |memory| match memory {
+        Kept::Tables(root) => tables::keep(root, may_be),
+        Kept::Page(page) => {
+            // It has one use: no table leads to it.
+            let is_right = may_be(page) && !place::is_kept(page);
+            place::keep(page);
+            is_right
+        }
+    })
 }
 
 /// The letter of the files, and the pages of their contents.

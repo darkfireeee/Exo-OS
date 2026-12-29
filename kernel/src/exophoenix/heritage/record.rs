@@ -3,6 +3,7 @@
 use alloc::vec::Vec;
 
 use super::letter::{Reader, Writer};
+use crate::fs::exofs::core::BlobId;
 
 /// A record that is only made of words.
 ///
@@ -51,6 +52,8 @@ pub(super) struct Process {
     pub restrictions: [u64; 2],
     /// It only has the files that it was given: [`Program::given`].
     pub is_limited: u64,
+    /// A signal has stopped it.
+    pub is_stopped: u64,
     /// The top table of its memory. What programs have in it stays where it is.
     pub root: u64,
 }
@@ -68,6 +71,8 @@ pub(super) struct Thread {
     pub gs_base: u64,
     /// `ThreadAddress`.
     pub addresses: [u64; 6],
+    /// `ProcessThread::new_file`.
+    pub new_file: [u64; 4],
     pub name: [u64; 2],
     pub registers: Registers,
 }
@@ -103,6 +108,69 @@ pub(super) struct Area {
     pub end: u64,
     pub flags: u64,
     pub page_flags: u64,
+    /// What it shows: one of [`shows`].
+    pub shows: u64,
+    /// Where it starts in it.
+    pub from: u64,
+    /// The file, or the number of the object.
+    pub what: [u64; 4],
+}
+
+/// Where the pages of an area are.
+pub(super) mod shows {
+    /// In the tables of the program: they are its own.
+    pub const ITS_OWN: u64 = 0;
+    /// In a file, that others see as it does.
+    pub const FILE: u64 = 1;
+    /// The same, and what it writes there goes to the file.
+    pub const FILE_TO_WRITE: u64 = 2;
+    /// In an [`Object`](super::Object).
+    pub const OBJECT: u64 = 3;
+}
+
+/// Pages that several programs have, without any file.
+#[derive(Default)]
+pub(super) struct Object {
+    /// The areas name it so.
+    pub number: u64,
+    /// The number of each page that somebody has used, and where it is.
+    pub pages: Vec<[u64; 2]>,
+}
+
+/// A pipe, or one end of a connection between two programs, with what waits to be read there.
+#[derive(Default)]
+pub(super) struct Channel {
+    pub ends: Ends,
+    pub bytes: Vec<u64>,
+    /// `unix_socket::kept`. Nothing for a pipe.
+    pub socket: Vec<u64>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(super) struct Ends {
+    pub blob: [u64; 4],
+    pub peer: [u64; 4],
+    pub room: u64,
+    /// The user that the bytes are counted for.
+    pub user: u64,
+}
+
+/// A program that has ended, or that could not be kept: its parent will ask how.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(super) struct Ended {
+    pub pid: u64,
+    pub ppid: u64,
+    pub sid: u64,
+    pub pgid: u64,
+    /// `ProcessControlBlock::exit_code`.
+    pub code: u64,
+    pub user: u64,
+    pub time_ns: u64,
+    pub children_ns: u64,
+    /// Its parent knows already: it has not asked how yet.
+    pub is_told: u64,
 }
 
 #[repr(C)]
@@ -141,7 +209,13 @@ unsafe impl Words for File {}
 // SAFETY: as above.
 unsafe impl Words for Handler {}
 // SAFETY: as above.
+unsafe impl Words for Ends {}
+// SAFETY: as above.
+unsafe impl Words for Ended {}
+// SAFETY: as above.
 unsafe impl Words for u64 {}
+// SAFETY: as above.
+unsafe impl<const N: usize> Words for [u64; N] {}
 
 /// A program as a whole.
 #[derive(Default)]
@@ -153,21 +227,43 @@ pub(super) struct Program {
     pub handlers: Vec<Handler>,
     /// Its folder: how many bytes, then the bytes, eight at a time.
     pub folder: Vec<u64>,
-    /// The first one is the main one. With its floating point registers, as the processor stores them.
-    pub threads: Vec<(Thread, Vec<u64>)>,
+    /// The first one is the main one.
+    pub threads: Vec<ThreadAsAWhole>,
     pub areas: Vec<Area>,
     pub files: Vec<File>,
     /// `capability::files::to_be_kept`.
     pub given: Vec<u64>,
+    /// `alarms::to_be_kept`.
+    pub alarms: Vec<[u64; 5]>,
+}
+
+#[derive(Default)]
+pub(super) struct ThreadAsAWhole {
+    pub thread: Thread,
+    /// Its floating point registers, as the processor stores them.
+    pub floating: Vec<u64>,
+    /// Those that wait for it: `SigInfo::words`.
+    pub signals: Vec<[u64; 6]>,
+}
+
+/// One thing of the letter. What a program has is before it.
+pub(super) enum Part {
+    Object(Object),
+    Channel(Channel),
+    Program(Program),
+    Ended(Ended),
 }
 
 const PROGRAM: u64 = 0x5052_4F47;
+const OBJECT: u64 = 0x4F42_4A45;
+const CHANNEL: u64 = 0x4348_414E;
+const ENDED: u64 = 0x4445_4144;
 const END: u64 = 0x454E_4450;
 /// More than that is no list of this kernel.
 const MOST: u64 = 1 << 20;
 
 fn put_list<T: Words>(text: &mut Writer, list: &[T]) -> Option<()> {
-    text.put(list.len() as u64)?;
+    text.put(Some(list.len() as u64).filter(|&count| count <= MOST)?)?;
     list.iter().try_for_each(|item| item.put(text))
 }
 
@@ -191,32 +287,66 @@ impl Program {
         put_list(text, &self.handlers)?;
         put_list(text, &self.folder)?;
         text.put(self.threads.len() as u64)?;
-        for (thread, floating) in &self.threads {
+        for ThreadAsAWhole { thread, floating, signals } in &self.threads {
             thread.put(text)?;
             put_list(text, floating)?;
+            put_list(text, signals)?;
         }
         put_list(text, &self.areas)?;
         put_list(text, &self.files)?;
-        put_list(text, &self.given)
+        put_list(text, &self.given)?;
+        put_list(text, &self.alarms)
     }
 
-    /// `Some(None)` at the end of the letter, `None` if it cannot be believed.
-    pub fn read(text: &mut Reader) -> Option<Option<Self>> {
-        match text.next()? {
-            PROGRAM => {}
-            END => return Some(None),
-            _ => return None,
-        }
+    fn read(text: &mut Reader) -> Option<Self> {
         let process = Process::read(text)?;
         let (groups, limits, handlers, folder) = (read_list(text)?, read_list(text)?, read_list(text)?, read_list(text)?);
         let mut threads = Vec::new();
         for _ in 0..text.next().filter(|&count| count <= MOST)? {
-            let thread = (Thread::read(text)?, read_list(text)?);
+            let thread = ThreadAsAWhole { thread: Thread::read(text)?, floating: read_list(text)?, signals: read_list(text)? };
             threads.try_reserve(1).ok()?;
             threads.push(thread);
         }
-        let (areas, files, given) = (read_list(text)?, read_list(text)?, read_list(text)?);
-        Some(Some(Self { process, groups, limits, handlers, folder, threads, areas, files, given }))
+        let (areas, files, given, alarms) = (read_list(text)?, read_list(text)?, read_list(text)?, read_list(text)?);
+        Some(Self { process, groups, limits, handlers, folder, threads, areas, files, given, alarms })
+    }
+}
+
+impl Object {
+    pub fn put(&self, text: &mut Writer) -> Option<()> {
+        text.put(OBJECT)?;
+        text.put(self.number)?;
+        put_list(text, &self.pages)
+    }
+}
+
+impl Channel {
+    pub fn put(&self, text: &mut Writer) -> Option<()> {
+        text.put(CHANNEL)?;
+        self.ends.put(text)?;
+        put_list(text, &self.bytes)?;
+        put_list(text, &self.socket)
+    }
+}
+
+impl Ended {
+    pub fn put(&self, text: &mut Writer) -> Option<()> {
+        text.put(ENDED)?;
+        Words::put(self, text)
+    }
+}
+
+impl Part {
+    /// `Some(None)` at the end of the letter, `None` if it cannot be believed.
+    pub fn read(text: &mut Reader) -> Option<Option<Self>> {
+        Some(Some(match text.next()? {
+            OBJECT => Self::Object(Object { number: text.next()?, pages: read_list(text)? }),
+            CHANNEL => Self::Channel(Channel { ends: Ends::read(text)?, bytes: read_list(text)?, socket: read_list(text)? }),
+            PROGRAM => Self::Program(Program::read(text)?),
+            ENDED => Self::Ended(Ended::read(text)?),
+            END => return Some(None),
+            _ => return None,
+        }))
     }
 }
 
@@ -224,8 +354,17 @@ pub(super) fn put_end(text: &mut Writer) -> Option<()> {
     text.put(END)
 }
 
-/// Only the top tables of the programs, for a kernel that has no memory to give yet. `false` if the letter cannot be believed.
-pub(super) fn each_root(first: u64, may_be: &dyn Fn(u64) -> bool, see: &mut dyn FnMut(u64) -> bool) -> bool {
+/// Memory that a letter names.
+pub(super) enum Kept {
+    /// The top table of a program: with all that it leads to.
+    Tables(u64),
+    /// A page of an [`Object`].
+    Page(u64),
+}
+
+/// Only the memory of the programs, for a kernel that has none to give yet. `false` if the letter cannot be believed, or if `see`
+/// says so.
+pub(super) fn each_memory(first: u64, may_be: &dyn Fn(u64) -> bool, see: &mut dyn FnMut(Kept) -> bool) -> bool {
     fn skip(text: &mut Reader, words: usize) -> Option<()> {
         (0..words).try_for_each(|_| text.next().map(drop))
     }
@@ -240,6 +379,26 @@ pub(super) fn each_root(first: u64, may_be: &dyn Fn(u64) -> bool, see: &mut dyn 
     let mut read = || loop {
         match text.next()? {
             PROGRAM => {}
+            OBJECT => {
+                text.next()?;
+                for _ in 0..text.next().filter(|&count| count <= MOST)? {
+                    let [_, page] = <[u64; 2]>::read(&mut text)?;
+                    if !see(Kept::Page(page)) {
+                        return Some(false);
+                    }
+                }
+                continue;
+            }
+            CHANNEL => {
+                skip(&mut text, words::<Ends>())?;
+                skip_list(&mut text, 1)?;
+                skip_list(&mut text, 1)?;
+                continue;
+            }
+            ENDED => {
+                skip(&mut text, words::<Ended>())?;
+                continue;
+            }
             END => return Some(true),
             _ => return None,
         }
@@ -250,15 +409,25 @@ pub(super) fn each_root(first: u64, may_be: &dyn Fn(u64) -> bool, see: &mut dyn 
         for _ in 0..text.next().filter(|&count| count <= MOST)? {
             skip(&mut text, words::<Thread>())?;
             skip_list(&mut text, 1)?;
+            skip_list(&mut text, 6)?;
         }
         skip_list(&mut text, words::<Area>())?;
         skip_list(&mut text, words::<File>())?;
         skip_list(&mut text, 1)?;
-        if !see(process.root) {
+        skip_list(&mut text, 5)?;
+        if !see(Kept::Tables(process.root)) {
             return Some(false);
         }
     };
     read() == Some(true)
+}
+
+pub(super) fn words_of(blob: &BlobId) -> [u64; 4] {
+    core::array::from_fn(|i| u64::from_le_bytes(core::array::from_fn(|j| blob.0[8 * i + j])))
+}
+
+pub(super) fn blob_of(words: &[u64; 4]) -> BlobId {
+    BlobId(core::array::from_fn(|i| words[i / 8].to_le_bytes()[i % 8]))
 }
 
 /// Bytes in words, with how many there are.

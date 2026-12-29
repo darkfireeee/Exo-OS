@@ -45,6 +45,16 @@ impl SharedPages {
         }
     }
 
+    /// Pages that are those of nobody else yet, with their numbers.
+    pub fn from_pages(pages: impl Iterator<Item = (u64, Frame)>) -> Self {
+        Self(Mutex::new(pages.collect()))
+    }
+
+    /// Gives the number and the frame of each page that somebody has used.
+    pub fn each(&self, see: &mut dyn FnMut(u64, Frame)) {
+        self.0.lock().iter().for_each(|(&index, &frame)| see(index, frame));
+    }
+
     /// How many pages somebody has used.
     pub fn used(&self) -> u64 {
         self.0.lock().len() as u64

@@ -150,6 +150,26 @@ pub fn has_room(id: &BlobId, capacity: usize) -> bool {
     QUEUES.lock().get(id).map_or(true, |queue| queue.bytes.len() + ATOMIC <= capacity.min(queue.room))
 }
 
+/// The other end, the room, and the bytes that wait, for the kernel that comes after this one.
+pub fn to_be_kept(id: &BlobId) -> Option<(BlobId, usize, Vec<u8>)> {
+    let mut queues = QUEUES.lock();
+    let queue = queues.get(id).ok()?;
+    Some((queue.peer, queue.room, queue.bytes.iter().copied().collect()))
+}
+
+/// A queue that the kernel before this one had. `account`: who had written into it.
+pub fn take_back(id: &BlobId, (peer, room, bytes): (BlobId, usize, &[u8]), account: Account) -> Result<(), FsBridgeError> {
+    connect(id, peer, account)?;
+    let mut queues = QUEUES.lock();
+    let queue = queues.get(id)?;
+    queue.room = room;
+    queue.bytes.try_reserve_exact(bytes.len()).map_err(|_| FsBridgeError::NoMemory)?;
+    queue.bytes.extend(bytes);
+    // They were counted before: whoever has more than its share now only waits.
+    queue.account.take_anyway(Kind::WaitingBytes, bytes.len());
+    Ok(())
+}
+
 /// The queue holds `room` bytes at most from now on, and never less than one small message.
 pub fn set_room(id: &BlobId, room: usize) {
     if let Ok(queue) = QUEUES.lock().get(id) {
@@ -253,6 +273,28 @@ mod tests {
             assert_eq!(queues.get(&id).unwrap().bytes.len(), model.len());
         }
         assert!(refused > 100);
+    }
+
+    /// What waits is there again, in its order, and with the room that there was.
+    #[test]
+    fn the_next_kernel_has_the_same_bytes() {
+        let id = pseudo_blob_id(PSEUDO_PIPE_TAG, 0xFFFF_0001);
+        let peer = pseudo_blob_id(PSEUDO_SOCKET_TAG, 0xFFFF_0002);
+        connect(&id, peer, Account::default()).unwrap();
+        set_room(&id, 9000);
+        // Round the end of the buffer.
+        append(&id, &[7; 6000], 60_000).unwrap();
+        read_to_vec(&id, 5000, true).unwrap();
+        append(&id, &[8; 7000], 60_000).unwrap();
+        let (other, room, bytes) = to_be_kept(&id).unwrap();
+        assert!(other == peer && room == 9000 && bytes == [[7; 1000].as_slice(), &[8; 7000]].concat());
+        remove(&id);
+        assert!(to_be_kept(&id).is_none());
+        take_back(&id, (other, room, &bytes), Account::default()).unwrap();
+        assert!(super::peer(&id).ok() == Some(peer) && len(&id) == 8000);
+        assert!(matches!(append(&id, &[1; 2000], 60_000), Err(FsBridgeError::WouldBlock)));
+        assert_eq!(read_to_vec(&id, 60_000, true).unwrap(), bytes);
+        remove(&id);
     }
 
     /// The program gave a bad address: nothing is lost.

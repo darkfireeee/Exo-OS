@@ -18,7 +18,6 @@
 //   TCB offset 144 -> _cold_reserve[0..7]   : shadow_stack_token : u64
 //   TCB offset 152 -> _cold_reserve[8]      : cet_flags          : u8
 //   TCB offset 153 -> _cold_reserve[9]      : threat_score_u8    : u8
-//   TCB offset 160 -> _cold_reserve[16..23] : pt_buffer_phys     : u64
 //   TCB offset 231 -> _cold_reserve[87]     : last byte (88 bytes total)
 //   RULE: index 0 of _cold_reserve corresponds to TCB absolute offset 144.
 //
@@ -217,8 +216,6 @@ const OFF_SHADOW_STACK_TOKEN: usize = 0; // [144] u64
 const OFF_CET_FLAGS: usize = 8; // [152] u8
 /// Offset of threat_score_u8 in _cold_reserve (= [153] - [144] = 9).
 const OFF_THREAT_SCORE: usize = 9; // [153] u8
-/// Offset of pt_buffer_phys in _cold_reserve (= [160] - [144] = 16).
-const OFF_PT_BUFFER_PHYS: usize = 16; // [160] u64
 const HANDOFF_FREEZE_REQ: u64 = 1;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -356,10 +353,6 @@ pub unsafe fn enable_cet_for_thread(tcb: &mut ThreadControlBlock) -> Result<(), 
     tcb_write_cold_u8(tcb, OFF_CET_FLAGS, cet_flags);
     tcb_write_cold_u8(tcb, OFF_THREAT_SCORE, 0); // initial score = 0
 
-    // pt_buffer_phys initialised to zero — LBR/PT hardware tracing
-    // is not yet active for this thread. Will be populated by
-    // ExoArgos when LBR is configured (Phase 3.2+ per ExoShield spec).
-    tcb_write_cold_u64(tcb, OFF_PT_BUFFER_PHYS, 0);
 
     Ok(())
 }
@@ -395,7 +388,6 @@ pub unsafe fn disable_cet_for_thread(tcb: &mut ThreadControlBlock) {
     tcb_write_cold_u64(tcb, OFF_SHADOW_STACK_TOKEN, 0);
     tcb_write_cold_u8(tcb, OFF_CET_FLAGS, 0);
     tcb_write_cold_u8(tcb, OFF_THREAT_SCORE, 0);
-    tcb_write_cold_u64(tcb, OFF_PT_BUFFER_PHYS, 0);
 
 }
 

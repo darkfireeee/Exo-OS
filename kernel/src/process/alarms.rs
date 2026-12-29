@@ -108,9 +108,27 @@ pub fn missed(pid: u32, id: i32) -> Option<u32> {
     find(pid, id, |alarm| alarm.missed)
 }
 
-/// Whether something will come for this process later.
-pub fn has_some(pid: u32) -> bool {
-    ALARMS.lock().iter().any(|alarm| alarm.pid == pid)
+/// Those of this process, for the kernel that comes after this one: the clock goes on as it was.
+pub fn to_be_kept(pid: u32) -> Vec<[u64; 5]> {
+    let words = |a: &Alarm| [u64::from(a.id.cast_unsigned()), a.signal.into(), a.next, a.interval, a.missed.into()];
+    ALARMS.lock().iter().filter(|alarm| alarm.pid == pid).map(words).collect()
+}
+
+/// `false` if there is no memory for them.
+pub fn take_back(pid: u32, kept: &[[u64; 5]]) -> bool {
+    let mut alarms = ALARMS.lock();
+    if alarms.try_reserve(kept.len()).is_err() {
+        return false;
+    }
+    alarms.extend(kept.iter().map(|&[id, signal, next, interval, missed]| {
+        Alarm { pid, id: (id as u32).cast_signed(), signal: signal as u8, next, interval, missed: missed as u32 }
+    }));
+    drop(alarms);
+    let worker = WORKER.load(Ordering::Acquire);
+    if worker != 0 && !kept.is_empty() {
+        sleep::wake_sleeping_tcb(worker);
+    }
+    true
 }
 
 pub fn delete(pid: u32, id: i32) -> bool {

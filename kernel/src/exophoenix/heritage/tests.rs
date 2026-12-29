@@ -3,12 +3,18 @@
 use alloc::vec::Vec;
 
 use super::letter::{each_page, Reader, Writer};
-use super::record::{each_root, pack, put_end, unpack, Area, File, Handler, Program, Thread};
+use super::record::{
+    blob_of, each_memory, pack, put_end, unpack, words_of as words_of_blob, Area, Channel, Ended, Ends, File, Handler, Kept, Object, Part, Program, Thread,
+    ThreadAsAWhole,
+};
 use super::{files, memory, place, tables};
+use crate::fs::exofs::core::BlobId;
+
+const P: u64 = 4096;
 
 /// The letter of this kernel, as for one that would leave now.
 pub fn leave_files() -> Option<u64> {
-    files::write().inspect(|&letter| super::spare::leave(letter))
+    files::write().expect("nothing is lost").inspect(|&letter| super::spare::leave(letter))
 }
 
 /// The pages of the letter, then those that it names.
@@ -90,7 +96,6 @@ fn a_letter_that_was_changed_anywhere_is_not_believed() {
 
 #[test]
 fn what_is_kept_is_given_to_nobody() {
-    const P: u64 = 4096;
     // Addresses that no other test has.
     let base = 1 << 60;
     let kept = [0, 3, 4, 9].map(|page| base + page * P);
@@ -127,9 +132,11 @@ fn program(size: u64) -> Program {
     for _ in 0..size {
         let mut thread = Thread { tid: word(), ..Thread::default() };
         (thread.registers.rax, thread.registers.rflags) = (word(), word());
-        program.threads.push((thread, (0..size * 3).map(|_| word()).collect()));
+        let signals = (0..size % 4).map(|_| [word(), word(), word(), word(), word(), word()]).collect();
+        program.threads.push(ThreadAsAWhole { thread, floating: (0..size * 3).map(|_| word()).collect(), signals });
     }
-    program.areas = (0..size).map(|_| Area { start: word(), page_flags: word(), ..Area::default() }).collect();
+    program.areas = (0..size).map(|_| Area { start: word(), page_flags: word(), shows: word(), what: [word(), 0, 0, word()], ..Area::default() }).collect();
+    program.alarms = (0..size).map(|_| [word(), word(), word(), word(), word()]).collect();
     program.given = (0..size).map(|_| word()).collect();
     program.files = (0..size).map(|_| File { number: word(), blob: [word(), word(), word(), word()], ..File::default() }).collect();
     program
@@ -151,23 +158,72 @@ fn words_of(program: &Program) -> Vec<u64> {
     words
 }
 
+/// The next part, that has to be a program.
+fn next_program(text: &mut Reader) -> Program {
+    match Part::read(text) {
+        Some(Some(Part::Program(program))) => program,
+        _ => panic!("no program there"),
+    }
+}
+
+fn is_at_the_end(text: &mut Reader) -> bool {
+    matches!(Part::read(text), Some(None))
+}
+
 #[test]
 fn programs_are_read_as_they_were_written() {
     let programs: Vec<_> = [0, 1, 7, 40].map(program).into();
     let letter = letter_of(&programs);
     let mut text = Reader::new(letter, &|_| true).unwrap();
     for program in &programs {
-        assert_eq!(words_of(&Program::read(&mut text).unwrap().unwrap()), words_of(program));
+        assert_eq!(words_of(&next_program(&mut text)), words_of(program));
     }
-    assert!(Program::read(&mut text).unwrap().is_none());
-    let mut roots = Vec::new();
-    let see = &mut |root| {
-        roots.push(root);
+    assert!(is_at_the_end(&mut text));
+    throw_away(letter);
+}
+
+/// All kinds of parts, with what the kernel that starts first looks for: the memory that they name.
+#[test]
+fn what_programs_share_is_read_as_it_was_written() {
+    let programs = [3, 40].map(program);
+    let pages: Vec<[u64; 2]> = (0..700).map(|i| [i * 3, (i + 1) * P]).collect();
+    let (blob, peer) = (BlobId(core::array::from_fn(|i| i as u8 * 7)), BlobId([0xC5; 32]));
+    let ended = Ended { pid: 77, ppid: 3, code: 0x8000_0009, is_told: 1, ..Ended::default() };
+    let mut text = Writer::new().unwrap();
+    Object { number: 5, pages: pages.clone() }.put(&mut text).unwrap();
+    programs[0].put(&mut text).unwrap();
+    ended.put(&mut text).unwrap();
+    let ends = Ends { blob: words_of_blob(&blob), peer: words_of_blob(&peer), room: 9, user: 1000 };
+    Channel { ends, bytes: pack(&[1, 2, 3]), socket: Vec::from([4; 600]) }.put(&mut text).unwrap();
+    Channel::default().put(&mut text).unwrap();
+    programs[1].put(&mut text).unwrap();
+    put_end(&mut text).unwrap();
+    let letter = text.finish();
+
+    let mut text = Reader::new(letter, &|_| true).unwrap();
+    assert!(matches!(Part::read(&mut text), Some(Some(Part::Object(object))) if object.number == 5 && object.pages == pages));
+    assert_eq!(words_of(&next_program(&mut text)), words_of(&programs[0]));
+    assert!(matches!(Part::read(&mut text), Some(Some(Part::Ended(there))) if (there.pid, there.ppid, there.code, there.is_told) == (77, 3, 0x8000_0009, 1)));
+    let Some(Some(Part::Channel(channel))) = Part::read(&mut text) else { panic!("no channel there") };
+    assert!(blob_of(&channel.ends.blob) == blob && blob_of(&channel.ends.peer) == peer && (channel.ends.room, channel.ends.user) == (9, 1000));
+    assert!(unpack(&channel.bytes) == Some(Vec::from([1, 2, 3])) && channel.socket == [4; 600]);
+    assert!(matches!(Part::read(&mut text), Some(Some(Part::Channel(channel))) if channel.bytes.is_empty() && channel.socket.is_empty()));
+    assert_eq!(words_of(&next_program(&mut text)), words_of(&programs[1]));
+    assert!(is_at_the_end(&mut text));
+
+    let (mut roots, mut found) = (Vec::new(), Vec::new());
+    let see = &mut |memory| {
+        match memory {
+            Kept::Tables(root) => roots.push(root),
+            Kept::Page(page) => found.push(page),
+        }
         true
     };
-    assert!(each_root(letter, &|_| true, see));
-    assert_eq!(roots, programs.iter().map(|program| program.process.root).collect::<Vec<_>>());
-    assert!(!each_root(letter, &|_| true, &mut |root| root != programs[2].process.root));
+    assert!(each_memory(letter, &|_| true, see));
+    assert_eq!(roots, programs.each_ref().map(|program| program.process.root));
+    assert_eq!(found, pages.iter().map(|page| page[1]).collect::<Vec<_>>());
+    assert!(!each_memory(letter, &|_| true, &mut |memory| !matches!(memory, Kept::Tables(root) if root == programs[1].process.root)));
+    assert!(!each_memory(letter, &|_| true, &mut |memory| !matches!(memory, Kept::Page(page) if page == 600 * P)));
     throw_away(letter);
 }
 
@@ -186,9 +242,9 @@ fn one_that_there_was_no_room_for_leaves_nothing() {
         let letter = text.finish();
         let mut text = Reader::new(letter, &|_| true).unwrap();
         for wanted in [&first, &last] {
-            assert_eq!(words_of(&Program::read(&mut text).unwrap().unwrap()), words_of(wanted), "{before}");
+            assert_eq!(words_of(&next_program(&mut text)), words_of(wanted), "{before}");
         }
-        assert!(Program::read(&mut text).unwrap().is_none());
+        assert!(is_at_the_end(&mut text));
         throw_away(letter);
     }
 }
@@ -196,13 +252,26 @@ fn one_that_there_was_no_room_for_leaves_nothing() {
 #[test]
 fn a_letter_without_an_end_is_not_believed() {
     let letter = write(300);
-    assert!(Program::read(&mut Reader::new(letter, &|_| true).unwrap()).is_none());
-    assert!(!each_root(letter, &|_| true, &mut |_| true));
+    assert!(Part::read(&mut Reader::new(letter, &|_| true).unwrap()).is_none());
+    assert!(!each_memory(letter, &|_| true, &mut |_| true));
     throw_away(letter);
     let mut text = Writer::new().unwrap();
     program(2).put(&mut text).unwrap();
     let letter = text.finish();
-    assert!(!each_root(letter, &|_| true, &mut |_| true));
+    assert!(!each_memory(letter, &|_| true, &mut |_| true));
+    throw_away(letter);
+}
+
+/// A list that is longer than any that is believed is not written: the whole letter would be refused.
+#[test]
+fn a_list_without_end_is_not_written() {
+    let mut text = Writer::new().unwrap();
+    let mark = text.mark();
+    assert!(Object { number: 1, pages: Vec::from_iter((0..=1 << 20).map(|i| [i, P])) }.put(&mut text).is_none());
+    text.back_to(mark);
+    put_end(&mut text).unwrap();
+    let letter = text.finish();
+    assert!(is_at_the_end(&mut Reader::new(letter, &|_| true).unwrap()));
     throw_away(letter);
 }
 
@@ -287,4 +356,34 @@ fn tables_that_lead_to_what_belongs_to_another_are_refused() {
     set(b[2], 6, 0);
     assert!(are_kept(roots));
     a.into_iter().chain(b).chain([mine, his, shared]).for_each(place::give_back);
+}
+
+/// A page of an object is that of nobody else: neither of a program, to write in it as in its own, nor of another object.
+#[test]
+fn a_page_that_programs_share_has_no_other_use() {
+    let [mine, common, other] = [(); 3].map(|()| new_page());
+    let own = PRESENT | USER | WRITABLE;
+    let believes = |entry: u64, pages: &[u64]| {
+        let tables = tables_to(&[(mine, own), (entry, own)]);
+        let mut text = Writer::new().unwrap();
+        for (number, &page) in pages.iter().enumerate() {
+            Object { number: number as u64, pages: Vec::from([[7, page]]) }.put(&mut text).unwrap();
+        }
+        let mut program = program(1);
+        program.process.root = tables[0];
+        program.put(&mut text).unwrap();
+        put_end(&mut text).unwrap();
+        let letter = text.finish();
+        super::spare::leave_programs(letter);
+        let is_right = next_kernel_starts();
+        place::forget_all();
+        super::spare::leave_programs(0);
+        throw_away(letter);
+        tables.into_iter().for_each(place::give_back);
+        is_right
+    };
+    assert!(believes(other, &[common]));
+    assert!(!believes(common, &[common]));
+    assert!(!believes(other, &[common, common]));
+    [mine, common, other].into_iter().for_each(place::give_back);
 }
