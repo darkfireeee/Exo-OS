@@ -21,9 +21,8 @@ impl BlobPieces {
     pub(super) fn of(entry: &mut BlobEntry, offset: usize, count: usize) -> ExofsResult<Self> {
         let len = entry.len.saturating_sub(offset).min(count).min(Self::SIZE);
         let mut pages = [const { None }; Self::MOST];
-        for ((index, ..), page) in pieces(offset, len).zip(&mut pages) {
-            *page = entry.page(index)?.cloned();
-        }
+        let count = pieces(offset, len).count();
+        entry.pages_from((offset / BLOCK) as u64, &mut pages[..count])?;
         Ok(Self { pages, start: offset % BLOCK, len })
     }
 

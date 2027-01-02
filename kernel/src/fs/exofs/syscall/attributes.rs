@@ -126,11 +126,16 @@ fn change_record(blob: BlobId, change: impl FnOnce(&mut Attributes)) {
         return;
     }
     let mut table = TABLE.lock();
-    let is_new = !table.all.contains_key(&blob);
-    let attributes = table.all.get_or_default(blob);
-    let before = *attributes;
-    change(attributes);
-    let is_changed = is_new || *attributes != before;
+    let is_changed = if let Some(attributes) = table.all.get_mut(&blob) {
+        let before = *attributes;
+        change(attributes);
+        *attributes != before
+    } else {
+        let mut attributes = Attributes::default();
+        change(&mut attributes);
+        table.all.insert(blob, attributes);
+        true
+    };
     // What pipes and sockets are is never saved.
     if is_changed && table.last_changed != blob && !blob.is_volatile() {
         table.changed.insert(blob);

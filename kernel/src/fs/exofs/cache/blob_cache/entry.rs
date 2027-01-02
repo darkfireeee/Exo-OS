@@ -131,9 +131,14 @@ impl BlobEntry {
     }
 
     pub(super) fn set(&mut self, index: u64, page: Option<Page>, is_dirty: bool) {
-        let old = self.pages.insert(index, Slot { page, is_dirty, was_used: true });
         self.dirty_pages += u64::from(is_dirty);
-        self.dirty_pages -= u64::from(old.is_some_and(|old| old.is_dirty));
+        if let Some(slot) = self.pages.get_mut(&index) {
+            self.dirty_pages -= u64::from(slot.is_dirty);
+            (slot.is_dirty, slot.was_used) = (is_dirty, true);
+            slot.page = page;
+        } else {
+            self.pages.insert(index, Slot { page, is_dirty, was_used: true });
+        }
     }
 
     /// A page of a clean content, read from the disk. Nothing happens if it is here: it may be newer.
@@ -155,6 +160,26 @@ impl BlobEntry {
         }
     }
 
+    /// The pages from `first` on, as many as `out` can have: as [`Self::page`] for each, that are found one after the other.
+    pub(super) fn pages_from(&mut self, first: u64, out: &mut [Option<Page>]) -> ExofsResult<()> {
+        if let [page] = out {
+            *page = self.page(first)?.cloned();
+            return Ok(());
+        }
+        let mut there = self.pages.range_mut(first..).peekable();
+        for (index, page) in (first..).zip(out) {
+            match there.next_if(|(at, _)| **at == index) {
+                Some((_, slot)) => {
+                    slot.was_used = true;
+                    *page = slot.page.clone();
+                }
+                None if index < self.kept => return Err(ExofsError::PagesAbsent),
+                None => *page = None,
+            }
+        }
+        Ok(())
+    }
+
     /// Same, without telling that it was used. For who knows that it is here.
     pub(super) fn page_here(&self, index: u64) -> Option<&Page> {
         self.pages.get(&index)?.page.as_ref()
@@ -166,7 +191,15 @@ impl BlobEntry {
         const MOST: u64 = 64;
         const AHEAD: u64 = 32;
         let is_absent = |index: &u64| !self.pages.contains_key(index);
-        let start = (first..end.min(self.kept)).find(is_absent)?;
+        let end_here = end.min(self.kept);
+        let start = match end_here.saturating_sub(first) {
+            0 => return None,
+            1 => Some(first).filter(is_absent)?,
+            _ => {
+                let in_a_row = (first..end_here).zip(self.pages.range(first..)).take_while(|(index, (at, _))| index == *at).count() as u64;
+                Some(first + in_a_row).filter(|&start| start < end_here)?
+            }
+        };
         let is_next = start == 0 || !is_absent(&(start - 1));
         let wanted = (end - start).max(if is_next { AHEAD } else { 1 }).min(MOST);
         let count = (start..self.kept).take(wanted as usize).take_while(is_absent).count();
@@ -280,18 +313,24 @@ impl BlobEntry {
         for (index, from, size) in pieces(offset, bytes.len()) {
             let piece = cut(&mut done, size);
             let is_empty = are_zeros[(index - first) as usize];
-            let page = match new[(index - first) as usize].take() {
-                Some(new) => Some(new),
-                None => {
-                    let mut page = self.pages.get_mut(&index).and_then(|slot| slot.page.take()).filter(|_| size != BLOCK || !is_empty);
-                    if let Some(content) = page.as_mut().and_then(Page::alone) {
-                        content[from..from + size].copy_from_slice(piece);
-                    }
-                    page
-                }
+            let new = new[(index - first) as usize].take();
+            let Some(slot) = self.pages.get_mut(&index) else {
+                self.set(index, new.filter(|page| !is_empty || !is_zero(&page[..])), true);
+                continue;
             };
+            // The page stays where it is meanwhile: a fault of the kernel here must not leave zeros in its place, nor a page that
+            // nobody saves.
+            self.dirty_pages += u64::from(!slot.is_dirty);
+            (slot.is_dirty, slot.was_used) = (true, true);
+            if new.is_some() {
+                slot.page = new;
+            } else if let Some(content) = slot.page.as_mut().filter(|_| size != BLOCK || !is_empty).and_then(Page::alone) {
+                content[from..from + size].copy_from_slice(piece);
+            }
             // A page of zeros takes no room.
-            self.set(index, page.filter(|page| !is_empty || !is_zero(&page[..])), true);
+            if is_empty && (size == BLOCK || slot.page.as_ref().is_some_and(|page| is_zero(&page[..]))) {
+                slot.page = None;
+            }
         }
         self.len = self.len.max(offset + bytes.len());
         self.folder = None;
