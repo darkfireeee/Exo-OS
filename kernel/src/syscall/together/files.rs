@@ -93,8 +93,8 @@ pub fn read(nr: u64, [fd, buffer, count, offset, ..]: [u64; 6]) -> Option<i64> {
             Some(size)
         }
         KernelFdKind::Pipe(_) if nr == SYS_READ => answer(fs::read_pipe_to_user(blob, buffer, count, is_nonblocking)),
-        KernelFdKind::UnixSocket(_) if nr == SYS_READ && !fs::socket_is_dgram(blob) => {
-            answer(fs::socket_read_to_user(blob, buffer, count, true, is_nonblocking))
+        KernelFdKind::UnixSocket(_) if nr == SYS_READ && !fs::ways_of(&blob).is_dgram => {
+            answer(fs::stream_read_to_user(blob, buffer, count, true, is_nonblocking))
         }
         KernelFdKind::NetSocket(_) if nr == SYS_READ => {
             progress::untold();
@@ -234,14 +234,15 @@ pub fn write(nr: u64, [fd, buffer, count, offset, ..]: [u64; 6]) -> Option<i64> 
             let bytes = fs::read_user_bytes(buffer, count).ok()?;
             answer(fs::write_pipe_bytes(blob, &bytes, is_nonblocking, pid))
         }
-        KernelFdKind::UnixSocket(_) if !fs::socket_is_dgram(blob) => {
-            let peer = fs::socket_peer_blob(blob).ok()?;
+        KernelFdKind::UnixSocket(_) => {
+            let now = (fs::io_wait_gen(), fs::ways_of(&blob));
+            let peer = fs::socket_peer_blob(blob).ok().filter(|peer| *peer != BlobId([0; 32]))?;
             // As above.
-            if fs::socket_is_write_shutdown(blob) || fs::is_socket_closed(peer) {
+            if count == 0 || now.1.is_dgram || now.1.no_more_out || fs::is_socket_closed(peer) {
                 return None;
             }
             let bytes = fs::read_user_bytes(buffer, count).ok()?;
-            answer(fs::write_unix_socket_bytes(blob, &bytes, 0, is_nonblocking, pid))
+            answer(fs::stream_write(blob, peer, now, &bytes, false, is_nonblocking, pid))
         }
         KernelFdKind::NetSocket(_) => {
             progress::untold();

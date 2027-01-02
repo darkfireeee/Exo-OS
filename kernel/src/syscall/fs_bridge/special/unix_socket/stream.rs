@@ -13,7 +13,7 @@ use super::dgram::{dgram_read_to_user, dgram_send_to_blob};
 use super::state::{
     Patience,
     check_and_scope_abstract_unix_addr, check_may_talk, note_peer, is_abstract_unix_addr, parse_sockaddr_un_path,
-    process_uid_gid, register_unix_socket_meta, remove_unix_socket_meta, write_sockaddr_un,
+    process_uid_gid, register_unix_socket_meta, remove_unix_socket_meta, ways_of, write_sockaddr_un, Ways,
 };
 
 /// Read up to `count` bytes from socket `blob_id` into user `buf_ptr`, consuming only after copy succeeds.
@@ -24,9 +24,14 @@ pub fn socket_read_to_user(
     consume: bool,
     nonblock: bool,
 ) -> Result<i64, FsBridgeError> {
-    if socket_is_dgram(blob_id) {
+    if ways_of(&blob_id).is_dgram {
         return dgram_read_to_user(blob_id, buf_ptr, count, consume, nonblock, 0, 0, 0);
     }
+    stream_read_to_user(blob_id, buf_ptr, count, consume, nonblock)
+}
+
+/// The same for a socket that gives bytes, and no letters ([`ways_of`]).
+pub fn stream_read_to_user(blob_id: BlobId, buf_ptr: u64, count: usize, consume: bool, nonblock: bool) -> Result<i64, FsBridgeError> {
     if count == 0 {
         return Ok(0);
     }
@@ -40,9 +45,8 @@ pub fn socket_read_to_user(
     loop {
         let gen = io_wait_gen();
         let guard = SOCKET_PAYLOAD_LOCK.lock();
-        let size = byte_queue::read_to_user(&blob_id, buf_ptr, count, consume)?;
-        let peer = byte_queue::peer(&blob_id)?;
-        let is_over = (peer != BlobId([0u8; 32]) && is_socket_closed(peer)) || socket_is_read_shutdown(blob_id);
+        let (size, peer) = byte_queue::read_to_user(&blob_id, buf_ptr, count, consume)?;
+        let is_over = size == 0 && ((peer != BlobId([0u8; 32]) && is_socket_closed(peer)) || ways_of(&blob_id).no_more_in);
         drop(guard);
         if size != 0 {
             if consume && peer != BlobId([0u8; 32]) {
@@ -70,7 +74,9 @@ pub fn write_unix_socket_bytes(
     pid: u32,
 ) -> Result<i64, FsBridgeError> {
     let nosignal = (flags & 0x4000) != 0;
-    if socket_is_write_shutdown(self_blob) {
+    // What changes after this wakes this one.
+    let (gen, ways) = (io_wait_gen(), ways_of(&self_blob));
+    if ways.no_more_out {
         if !nosignal {
             let _ = crate::process::signal::delivery::send_signal_to_pid(
                 crate::process::core::pid::Pid(pid),
@@ -83,17 +89,30 @@ pub fn write_unix_socket_bytes(
     if peer == BlobId([0u8; 32]) {
         return Err(FsBridgeError::NotConnected);
     }
-    if socket_is_dgram(self_blob) {
+    if ways.is_dgram {
         return dgram_send_to_blob(self_blob, peer, input, nonblock, pid);
     }
     if input.is_empty() {
         return append_socket_payload(peer, &[]);
     }
+    stream_write(self_blob, peer, (gen, ways), input, nosignal, nonblock, pid)
+}
+
+/// The same once `peer` is known, for a socket that takes bytes. `(gen, ways)`: [`ways_of`] the socket, and [`io_wait_gen`] before it
+/// was asked.
+pub fn stream_write(
+    self_blob: BlobId,
+    peer: BlobId,
+    (mut gen, mut ways): (u64, Ways),
+    input: &[u8],
+    nosignal: bool,
+    nonblock: bool,
+    pid: u32,
+) -> Result<i64, FsBridgeError> {
     let mut patience = Patience::sending(self_blob);
     crate::syscall::progress::begin();
     loop {
-        let gen = io_wait_gen();
-        if socket_is_write_shutdown(self_blob) || is_socket_closed(peer) {
+        if ways.no_more_out {
             if !nosignal {
                 let _ = crate::process::signal::delivery::send_signal_to_pid(
                     crate::process::core::pid::Pid(pid),
@@ -115,6 +134,7 @@ pub fn write_unix_socket_bytes(
             }
             Err(FsBridgeError::WouldBlock) if !nonblock => {
                 patience.wait(Some(self_blob), gen)?;
+                (gen, ways) = (io_wait_gen(), ways_of(&self_blob));
             }
             Err(e) => return Err(e),
         }

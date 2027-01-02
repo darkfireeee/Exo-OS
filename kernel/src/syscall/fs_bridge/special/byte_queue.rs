@@ -81,22 +81,6 @@ impl Queues {
         Ok(())
     }
 
-    /// Lets `count` bytes change side in `step`, that does it in one write.
-    fn move_bytes(&mut self, id: &BlobId, count: usize, step: impl FnOnce(&mut Ring)) -> Result<(), FsBridgeError> {
-        let (so_far, number) = (progress::so_far(), number_of(id).ok_or(FsBridgeError::NotFound)?);
-        let queue = self.all.get_mut(&number).ok_or(FsBridgeError::NotFound)?;
-        let Some(so_far) = so_far else {
-            step(&mut queue.bytes);
-            return Ok(());
-        };
-        self.under_way = Some(UnderWay { thread: current_number(), number, come: queue.bytes.come(), out: queue.bytes.out(), so_far });
-        compiler_fence(Ordering::SeqCst);
-        progress::moves();
-        step(&mut queue.bytes);
-        progress::has_moved(so_far + count as u64);
-        Ok(())
-    }
-
     /// How many bytes the call of this thread has moved in all, that was stopped while it was moving some.
     fn moved_for(&self, thread: u64) -> Option<u64> {
         let step = self.under_way.filter(|step| step.thread == thread)?;
@@ -105,7 +89,8 @@ impl Queues {
     }
 
     fn append(&mut self, id: &BlobId, bytes: &[u8], capacity: usize) -> Result<usize, FsBridgeError> {
-        let Queue { bytes: queue, account, room, .. } = self.get(id)?;
+        let (number, under_way) = (number_of(id).ok_or(FsBridgeError::NotFound)?, &mut self.under_way);
+        let Queue { bytes: queue, account, room, .. } = self.all.get_mut(&number).ok_or(FsBridgeError::NotFound)?;
         if bytes.is_empty() {
             return Ok(0);
         }
@@ -126,7 +111,7 @@ impl Queues {
             account.give_back(Kind::WaitingBytes, size);
             return Err(FsBridgeError::NoMemory);
         }
-        self.move_bytes(id, size, |queue| queue.push(&bytes[..size]))?;
+        move_bytes(under_way, number, queue, size, |queue| queue.push(&bytes[..size]));
         Ok(size)
     }
 
@@ -136,16 +121,29 @@ impl Queues {
         most: usize,
         consume: bool,
         take: impl FnOnce(&[u8], &[u8]) -> Result<T, FsBridgeError>,
-    ) -> Result<T, FsBridgeError> {
-        let [first, second] = self.get(id)?.bytes.next(most);
+    ) -> Result<(T, BlobId), FsBridgeError> {
+        let (number, under_way) = (number_of(id).ok_or(FsBridgeError::NotFound)?, &mut self.under_way);
+        let Queue { bytes: queue, account, peer, .. } = self.all.get_mut(&number).ok_or(FsBridgeError::NotFound)?;
+        let [first, second] = queue.next(most);
         let size = first.len() + second.len();
         let taken = take(first, second)?;
         if consume {
-            self.move_bytes(id, size, |queue| queue.take(size, KEPT))?;
-            self.get(id)?.account.give_back(Kind::WaitingBytes, size);
+            move_bytes(under_way, number, queue, size, |queue| queue.take(size, KEPT));
+            account.give_back(Kind::WaitingBytes, size);
         }
-        Ok(taken)
+        Ok((taken, *peer))
     }
+}
+
+/// Lets `count` bytes change side in `step`, that does it in one write.
+#[inline(always)]
+fn move_bytes(under_way: &mut Option<UnderWay>, number: u64, queue: &mut Ring, count: usize, step: impl FnOnce(&mut Ring)) {
+    let Some(so_far) = progress::so_far() else { return step(queue) };
+    *under_way = Some(UnderWay { thread: current_number(), number, come: queue.come(), out: queue.out(), so_far });
+    compiler_fence(Ordering::SeqCst);
+    progress::moves();
+    step(queue);
+    progress::has_moved(so_far + count as u64);
 }
 
 /// The current thread, as `exophoenix/calls.rs` asks for it.
@@ -227,13 +225,13 @@ pub fn read<T>(
     consume: bool,
     take: impl FnOnce(&[u8], &[u8]) -> Result<T, FsBridgeError>,
 ) -> Result<T, FsBridgeError> {
-    QUEUES.lock().read(id, most, consume, take)
+    QUEUES.lock().read(id, most, consume, take).map(|(taken, _)| taken)
 }
 
-/// Copies the next bytes to a program.
-pub fn read_to_user(id: &BlobId, to: u64, most: usize, consume: bool) -> Result<usize, FsBridgeError> {
+/// Copies the next bytes to a program. Returns how many, and the other end of the socket, as [`peer`] does.
+pub fn read_to_user(id: &BlobId, to: u64, most: usize, consume: bool) -> Result<(usize, BlobId), FsBridgeError> {
     use crate::syscall::validation::copy_to_user;
-    read(id, most, consume, |first, second| {
+    QUEUES.lock().read(id, most, consume, |first, second| {
         copy_to_user(to as *mut u8, first.as_ptr(), first.len()).map_err(|_| FsBridgeError::Fault)?;
         if !second.is_empty() {
             let to = to.checked_add(first.len() as u64).ok_or(FsBridgeError::Fault)?;
@@ -270,7 +268,7 @@ mod tests {
     const NOBODY: BlobId = BlobId([0; 32]);
 
     fn read_all(queues: &mut Queues, id: &BlobId, most: usize) -> Vec<u8> {
-        queues.read(id, most, true, |a, b| Ok([a, b].concat())).unwrap()
+        queues.read(id, most, true, |a, b| Ok([a, b].concat())).unwrap().0
     }
 
     /// Against a simple model, with messages of every size, that go round the end of the buffer.
@@ -302,7 +300,7 @@ mod tests {
                 }
             } else {
                 let expected: Vec<u8> = model[..size.min(model.len())].to_vec();
-                assert_eq!(queues.read(&id, size, false, |a, b| Ok([a, b].concat())).ok(), Some(expected.clone()));
+                assert_eq!(queues.read(&id, size, false, |a, b| Ok([a, b].concat())).ok(), Some((expected.clone(), NOBODY)));
                 assert_eq!(read_all(&mut queues, &id, size), expected);
                 model.drain(..expected.len());
             }
@@ -339,7 +337,7 @@ mod tests {
         let (mut queues, id) = (Queues::new(), pseudo_blob_id(PSEUDO_SOCKET_TAG, 8));
         queues.connect(&id, NOBODY, Account::default()).unwrap();
         queues.append(&id, b"hello", 100).unwrap();
-        let failed: Result<(), _> = queues.read(&id, 5, true, |_, _| Err(FsBridgeError::Fault));
+        let failed: Result<((), _), _> = queues.read(&id, 5, true, |_, _| Err(FsBridgeError::Fault));
         assert!(matches!(failed, Err(FsBridgeError::Fault)));
         assert_eq!(read_all(&mut queues, &id, 100), b"hello");
     }

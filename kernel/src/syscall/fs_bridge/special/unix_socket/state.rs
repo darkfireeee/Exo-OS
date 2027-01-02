@@ -195,6 +195,20 @@ pub fn socket_is_read_shutdown(blob_id: BlobId) -> bool {
         .unwrap_or(false)
 }
 
+/// What a message has to know of its socket.
+#[derive(Clone, Copy, Default)]
+pub struct Ways {
+    pub is_dgram: bool,
+    pub no_more_out: bool,
+    pub no_more_in: bool,
+}
+
+/// All of it at once. For one that is not there: nothing special.
+pub fn ways_of(blob_id: &BlobId) -> Ways {
+    let sockets = UNIX_SOCKET_META.lock();
+    sockets.get(blob_id).map_or(Ways::default(), |m| Ways { is_dgram: m.sock_type == 2, no_more_out: m.shutdown_wr, no_more_in: m.shutdown_rd || m.peer_shutdown_wr })
+}
+
 #[inline]
 pub fn socket_is_write_shutdown(blob_id: BlobId) -> bool {
     UNIX_SOCKET_META
@@ -334,10 +348,11 @@ pub(super) fn append_socket_payload_locked(blob_id: BlobId, bytes: &[u8]) -> Res
     if blob_id == BlobId([0u8; 32]) {
         return Err(FsBridgeError::NotConnected);
     }
-    if is_socket_closed(blob_id) {
-        return Err(FsBridgeError::BrokenPipe);
+    match byte_queue::append(&blob_id, bytes, SOCKET_MAX_CAPACITY) {
+        // It is closed.
+        Err(FsBridgeError::NotFound) => Err(FsBridgeError::BrokenPipe),
+        written => written.map(|written| written as i64),
     }
-    byte_queue::append(&blob_id, bytes, SOCKET_MAX_CAPACITY).map(|written| written as i64)
 }
 
 #[inline]

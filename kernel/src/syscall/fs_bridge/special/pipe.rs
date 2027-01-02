@@ -38,7 +38,7 @@ pub fn read_pipe_to_user(
     crate::syscall::progress::begin();
     loop {
         let gen = io_wait_gen();
-        let size = byte_queue::read_to_user(&blob_id, buf_ptr, count, true)?;
+        let (size, _) = byte_queue::read_to_user(&blob_id, buf_ptr, count, true)?;
         if size != 0 {
             notify_io_event(Some(blob_id));
             return Ok(size as i64);

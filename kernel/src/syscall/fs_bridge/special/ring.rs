@@ -5,12 +5,13 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::mem::MaybeUninit;
 use core::sync::atomic::{compiler_fence, AtomicU64, Ordering};
 
 #[derive(Default)]
 pub(super) struct Ring {
-    /// As many bytes as a power of two, or none. One word, that a single write changes.
-    room: Option<Box<Vec<u8>>>,
+    /// As many bytes as a power of two, or none. One word, that a single write changes. Only those that wait were ever written.
+    room: Option<Box<Vec<MaybeUninit<u8>>>>,
     /// How many bytes have gone out since the beginning, and how many have come in: where they are is the rest of a division.
     out: AtomicU64,
     come: AtomicU64,
@@ -45,7 +46,8 @@ impl Ring {
         if room.try_reserve_exact(size).is_err() {
             return false;
         }
-        room.resize(size, 0);
+        // SAFETY: as much was reserved, and nothing is said of what is there.
+        unsafe { room.set_len(size) };
         let [first, second] = self.next(usize::MAX);
         let at = self.out();
         put(&mut room, at, first);
@@ -71,7 +73,8 @@ impl Ring {
         let Some(room) = &self.room else { return [&[]; 2] };
         let (start, size) = (place(room, self.out()), most.min(self.len()));
         let in_first = size.min(room.len() - start);
-        [&room[start..start + in_first], &room[..size - in_first]]
+        // SAFETY: all those that wait were written by `put`.
+        [&room[start..start + in_first], &room[..size - in_first]].map(|part| unsafe { &*(core::ptr::from_ref(part) as *const [u8]) })
     }
 
     /// The next `count` bytes leave. An empty ring gives back what is above `kept` bytes.
@@ -85,15 +88,19 @@ impl Ring {
     }
 }
 
-fn place(room: &[u8], at: u64) -> usize {
+fn place(room: &[MaybeUninit<u8>], at: u64) -> usize {
     at as usize & (room.len() - 1)
 }
 
-fn put(room: &mut [u8], at: u64, bytes: &[u8]) {
+fn put(room: &mut [MaybeUninit<u8>], at: u64, bytes: &[u8]) {
     let start = place(room, at);
     let (first, second) = bytes.split_at(bytes.len().min(room.len() - start));
-    room[start..start + first.len()].copy_from_slice(first);
-    room[..second.len()].copy_from_slice(second);
+    let to = &mut room[start..start + first.len()];
+    // SAFETY: as many bytes in both, and the ring is nobody else's.
+    unsafe { core::ptr::copy_nonoverlapping(first.as_ptr(), to.as_mut_ptr().cast(), first.len()) };
+    let to = &mut room[..second.len()];
+    // SAFETY: as above.
+    unsafe { core::ptr::copy_nonoverlapping(second.as_ptr(), to.as_mut_ptr().cast(), second.len()) };
 }
 
 #[cfg(test)]
