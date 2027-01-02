@@ -49,6 +49,7 @@ DEAD = re.compile(r"Faute Ring 0[^\n]*arrêt|Kernel panic - not syncing|système
 NOBODY = "witness: nobody looked"
 # What Exo-OS says before its spare kernel starts.
 REPLACED = "noyau remplacé par sa copie intacte"
+RUNS = "noyau de rechange en marche"
 
 
 class Gdb:
@@ -254,6 +255,12 @@ def numbers(text: str) -> list[int]:
     return [int(number) for number in text.split(",")]
 
 
+def is_dead(text: str, is_replaced: bool) -> bool:
+    """Whether the kernel has said that it stops. While its spare kernel takes its place, the other processors of the former one may
+    still say so: it only counts from what the new one says when it runs."""
+    return bool(DEAD.search(text[text.find(RUNS):] if is_replaced and RUNS in text else "" if is_replaced else text))
+
+
 def judge(system: System) -> dict:
     """Waits for what the programs say, and sums it up."""
     args = system.args
@@ -270,7 +277,7 @@ def judge(system: System) -> dict:
         looks = list(LINE.finditer(text))
         if len(looks) >= 3:
             break
-        if DEAD.search(text):
+        if is_dead(text, is_replaced):
             # What comes next may take a while: the first processor has to be asked, and the copy checked.
             system.wait_for(REPLACED, 15)
             if is_replaced or REPLACED not in system.text():
@@ -293,7 +300,7 @@ def judge(system: System) -> dict:
         result |= {"replaced": True, "back": int(back[1]) if back else None}
     looks = list(LINE.finditer(text))
     # The first one may have been in the middle of its work.
-    if len(looks) < (1 if is_replaced else 2) or DEAD.search(text):
+    if len(looks) < (1 if is_replaced else 2) or is_dead(text, is_replaced):
         return result | {"end": "machine lost"}
     last = looks[-1]
     # Both were zero before the fault (`is_well`).
