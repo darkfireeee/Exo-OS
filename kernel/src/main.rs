@@ -25,6 +25,7 @@ pub unsafe extern "C" fn kernel_main(
     mb2_info: u64,
     rsdp_phys: u64,
 ) -> ! {
+    kernel::boot_seq::begins_once();
     // Before any function that returns: see `draw_guard`.
     kernel::security::stack_protector::draw_guard(kernel::arch::x86_64::boot::high_half::random(mb2_magic, mb2_info));
 

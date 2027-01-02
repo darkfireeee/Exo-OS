@@ -5,6 +5,7 @@
 use crate::arch::x86_64::debug_e9_byte;
 #[cfg(all(target_os = "none", not(kani)))]
 use crate::arch::x86_64::{disable_interrupts, halt_cpu, read_rip};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 /// Layer initialization sequence (called from `kernel_main` in `main.rs`).
 ///
@@ -171,6 +172,17 @@ pub(crate) fn debug_e9_usize(mut n: usize) {
     }
     for i in (0..len).rev() {
         debug_e9_byte(buf[i]);
+    }
+}
+
+/// A wrong address may lead here when the kernel already works. To start again would take its tables away from all processors: it is a
+/// fault as any other one.
+#[inline(always)]
+pub fn begins_once() {
+    #[link_section = ".data.settled"]
+    static HAS_BEGUN: AtomicBool = AtomicBool::new(false);
+    if HAS_BEGUN.swap(true, Ordering::AcqRel) {
+        panic!("the kernel starts a second time");
     }
 }
 
