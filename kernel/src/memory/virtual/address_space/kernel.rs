@@ -178,3 +178,22 @@ impl KernelAddressSpace {
 
 /// Global kernel address space (singleton).
 pub static KERNEL_AS: KernelAddressSpace = KernelAddressSpace::new();
+
+/// Whether the table at `root` has the kernel, and the memory of the machine, where they are: to be asked before a processor takes it.
+#[inline]
+pub fn has_the_kernel(root: u64) -> bool {
+    /// Where an entry leads, and that it is there. What the processors write in it is left aside.
+    const MEANS: u64 = 0x000F_FFFF_FFFF_F001;
+    /// The physmap, and the image of the kernel.
+    const PARTS: [usize; 2] = [256, 511];
+    if cfg!(test) {
+        return true;
+    }
+    let is_table = |root: u64| root & 0xFFF == 0 && root < crate::memory::core::layout::physmap_limit();
+    let entry = |root: u64, at: usize| {
+        let table = crate::memory::core::phys_to_virt(PhysAddr::new(root)).as_u64() as *const u64;
+        // SAFETY: memory of the machine, all of it in the physmap. Whatever is there, it is only looked at.
+        unsafe { table.add(at).read_volatile() & MEANS }
+    };
+    is_table(root) && PARTS.iter().all(|&at| entry(root, at) == entry(KERNEL_AS.pml4_phys().as_u64(), at))
+}

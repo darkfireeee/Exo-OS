@@ -8,7 +8,7 @@ pub mod kernel;
 pub mod tlb;
 pub mod user;
 
-pub use kernel::KERNEL_AS;
+pub use kernel::{has_the_kernel, KERNEL_AS};
 pub use tlb::{
     flush_all,
     note_root, shootdown_user, TlbFlushType};

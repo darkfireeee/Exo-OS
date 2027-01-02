@@ -118,6 +118,8 @@ pub unsafe fn context_switch(prev: &mut ThreadControlBlock, next: &mut ThreadCon
         crate::exophoenix::heritage::say_that_it_is_cut("une attente", 0);
         crate::exophoenix::spare::take_over();
     }
+    // With wrong tables, not even the code that deals with a fault could be read.
+    assert!(next.cr3_phys == 0 || crate::memory::virt::address_space::has_the_kernel(next.cr3_phys), "the next thread has no memory");
     let cpu_idx = percpu::current_cpu_id() as usize;
     UNDER_WAY[cpu_idx].begin(prev, next);
     // It gives its place now: asked for before it fell asleep, it would give it once more as soon as it is back.
