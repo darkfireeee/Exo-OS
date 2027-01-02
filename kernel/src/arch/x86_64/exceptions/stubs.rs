@@ -4,60 +4,68 @@ use core::concat;
 // ── ASM Macros for Interrupt Stubs ───────────────────────────────────────────
 //
 // `.text.entry` is the only code of the kernel that a program has in its own tables: what must run before the change of tables
-// at the entry, and after the one at the exit. It is the same for all handlers, and there once. The rest is in `.text`.
+// at the entry, and after the one at the exit. It is the same for all handlers, and there twice. The rest is in `.text`.
 
-core::arch::global_asm!(
-    ".section .text.entry, \"ax\"",
-    // Called first by each handler: the data (GS) and the tables (CR3) of the kernel from here on. No register changes.
-    // [rsp+ 0] = where to go back
-    // [rsp+ 8] = error_code
-    // [rsp+16] = RIP
-    // [rsp+24] = CS  ← RPL bits [1:0] = ring level
-    // [rsp+32] = RFLAGS
-    // [rsp+40] = RSP
-    // [rsp+48] = SS
-    ".global door_in",
-    ".type door_in, @function",
-    "door_in:",
-    "test qword ptr [rsp + 24], 3", // CS & 3 != 0 ⇒ Ring 3
-    "jz   6f",                      // ZF=1 ⇒ Ring 0 (kernel)
-    "swapgs",
-    "mov  gs:[0x50], rax", // preserve rax during CR3 switch
-    "mov  qword ptr gs:[0x70], {enters}",
-    "mov  rax, gs:[0x40]", // kpti_kernel_cr3
-    "test rax, rax",
-    "jz   3f",
-    "mov  cr3, rax",
-    "3:",
-    "mov  rax, gs:[0x50]",
-    "ret",
-    // From the kernel: it may have been about to come in, or to go back, with the data (GS) or the addresses (CR3)
-    // that are not its own.
-    "6:",
-    "push rax",
-    "push rcx",
-    "push rdx",
-    "mov  ecx, 0xC0000101", // GS base: that of the kernel is in the upper half, that of a program never
-    "rdmsr",
-    "test edx, edx",
-    "js   7f",
-    "swapgs",
-    "7:",
-    "mov  rax, cr3",
-    "cmp  rax, gs:[0x48]", // kpti_user_cr3
-    "jne  8f",
-    "mov  rax, gs:[0x40]", // kpti_kernel_cr3
-    "test rax, rax",
-    "jz   8f",
-    "mov  cr3, rax",
-    "8:",
-    "pop  rdx",
-    "pop  rcx",
-    "pop  rax",
-    "ret",
-    ".section .text",
-    enters = const crate::arch::x86_64::smp::percpu::door::INTERRUPT_ENTERS,
-);
+macro_rules! define_door {
+    ($name:literal) => {
+        core::arch::global_asm!(
+            ".section .text.entry, \"ax\"",
+            // Called first by each handler: the data (GS) and the tables (CR3) of the kernel from here on. No register changes.
+            // [rsp+ 0] = where to go back
+            // [rsp+ 8] = error_code
+            // [rsp+16] = RIP
+            // [rsp+24] = CS  ← RPL bits [1:0] = ring level
+            // [rsp+32] = RFLAGS
+            // [rsp+40] = RSP
+            // [rsp+48] = SS
+            concat!(".global ", $name),
+            concat!(".type ", $name, ", @function"),
+            concat!($name, ":"),
+            "test qword ptr [rsp + 24], 3", // CS & 3 != 0 ⇒ Ring 3
+            "jz   6f",                      // ZF=1 ⇒ Ring 0 (kernel)
+            "swapgs",
+            "mov  gs:[0x50], rax", // preserve rax during CR3 switch
+            "mov  qword ptr gs:[0x70], {enters}",
+            "mov  rax, gs:[0x40]", // kpti_kernel_cr3
+            "test rax, rax",
+            "jz   3f",
+            "mov  cr3, rax",
+            "3:",
+            "mov  rax, gs:[0x50]",
+            "ret",
+            // From the kernel: it may have been about to come in, or to go back, with the data (GS) or the addresses (CR3)
+            // that are not its own.
+            "6:",
+            "push rax",
+            "push rcx",
+            "push rdx",
+            "mov  ecx, 0xC0000101", // GS base: that of the kernel is in the upper half, that of a program never
+            "rdmsr",
+            "test edx, edx",
+            "js   7f",
+            "swapgs",
+            "7:",
+            "mov  rax, cr3",
+            "cmp  rax, gs:[0x48]", // kpti_user_cr3
+            "jne  8f",
+            "mov  rax, gs:[0x40]", // kpti_kernel_cr3
+            "test rax, rax",
+            "jz   8f",
+            "mov  cr3, rax",
+            "8:",
+            "pop  rdx",
+            "pop  rcx",
+            "pop  rax",
+            "ret",
+            ".section .text",
+            enters = const crate::arch::x86_64::smp::percpu::door::INTERRUPT_ENTERS,
+        );
+    };
+}
+define_door!("door_in");
+// One wrong bit in the first one, and each fault brings another one, until there is no stack left. What comes then, on a stack of its
+// own, must not go through the same code: it has it repaired.
+define_door!("last_door_in");
 
 /// Generates the entry of an exception for which the processor pushes an error code. `$work` is the name of its hidden part,
 /// that ends in `exception_go_back` (`landing.rs`).
@@ -66,7 +74,10 @@ macro_rules! define_exception_handler_errcode {
         define_exception_handler_errcode!($name, $rust_handler, enter_with_kernel_lock);
     };
     ($name:ident, $rust_handler:ident, $enter:ident) => {
-        define_exception_handler!($name, $rust_handler, $enter, "");
+        define_exception_handler!($name, $rust_handler, $enter, "", "door_in");
+    };
+    ($name:ident, $rust_handler:ident, $enter:ident, $door:literal) => {
+        define_exception_handler!($name, $rust_handler, $enter, "", $door);
     };
 }
 
@@ -76,19 +87,22 @@ macro_rules! define_exception_handler_no_errcode {
         define_exception_handler_no_errcode!($name, $rust_handler, enter_with_kernel_lock);
     };
     ($name:ident, $rust_handler:ident, $enter:ident) => {
-        define_exception_handler!($name, $rust_handler, $enter, "push 0");
+        define_exception_handler!($name, $rust_handler, $enter, "push 0", "door_in");
+    };
+    ($name:ident, $rust_handler:ident, $enter:ident, $door:literal) => {
+        define_exception_handler!($name, $rust_handler, $enter, "push 0", $door);
     };
 }
 
 macro_rules! define_exception_handler {
-    ($name:ident, $rust_handler:ident, $enter:ident, $error_code:literal) => {
+    ($name:ident, $rust_handler:ident, $enter:ident, $error_code:literal, $door:literal) => {
         core::arch::global_asm!(
             ".section .text.entry, \"ax\"",
             concat!(".global ", stringify!($name)),
             concat!(".type ", stringify!($name), ", @function"),
             concat!(stringify!($name), ":"),
             $error_code,
-            "call door_in",
+            concat!("call ", $door),
             concat!("jmp  work_of_", stringify!($name)),
             ".section .text",
             concat!(".global work_of_", stringify!($name)),
@@ -221,7 +235,7 @@ define_exception_handler_no_errcode!(exc_overflow_handler, do_overflow, enter_af
 define_exception_handler_no_errcode!(exc_bound_range_handler, do_bound_range, enter_after_a_fault);
 define_exception_handler_no_errcode!(exc_invalid_opcode_handler, do_invalid_opcode, enter_after_a_fault);
 define_exception_handler_no_errcode!(exc_device_not_avail_handler, do_device_not_avail, enter_after_a_fault);
-define_exception_handler_errcode!(exc_double_fault_handler, do_double_fault, enter_without_kernel_lock);
+define_exception_handler_errcode!(exc_double_fault_handler, do_double_fault, enter_without_kernel_lock, "last_door_in");
 define_exception_handler_errcode!(exc_invalid_tss_handler, do_invalid_tss, enter_after_a_fault);
 define_exception_handler_errcode!(exc_segment_not_present_handler, do_segment_not_present, enter_after_a_fault);
 define_exception_handler_errcode!(exc_stack_fault_handler, do_stack_fault, enter_after_a_fault);
@@ -230,7 +244,7 @@ define_exception_handler_errcode!(exc_general_protection_handler, do_general_pro
 define_exception_handler_errcode!(exc_page_fault_handler, do_page_fault, enter_without_kernel_lock);
 define_exception_handler_no_errcode!(exc_x87_fp_handler, do_x87_fp, enter_after_a_fault);
 define_exception_handler_errcode!(exc_alignment_check_handler, do_alignment_check, enter_after_a_fault);
-define_exception_handler_no_errcode!(exc_machine_check_handler, do_machine_check, enter_without_kernel_lock);
+define_exception_handler_no_errcode!(exc_machine_check_handler, do_machine_check, enter_without_kernel_lock, "last_door_in");
 define_exception_handler_no_errcode!(exc_simd_fp_handler, do_simd_fp, enter_after_a_fault);
 define_exception_handler_no_errcode!(exc_virtualization_handler, do_virtualization, enter_after_a_fault);
 define_exception_handler_errcode!(exc_ctrl_protection_handler, do_ctrl_protection, enter_after_a_fault);
