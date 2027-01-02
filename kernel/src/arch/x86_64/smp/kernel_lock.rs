@@ -164,8 +164,8 @@ impl Flag {
     }
 }
 
-/// What a processor is about to do at the door, and with which number: a fault may come in the middle ([`settle`]). Then the same
-/// with all its bits the other way round: one that waits for a wrong number would wait for ever.
+/// What a processor is about to do at the door, and with which number: a fault may come in the middle ([`settle`]). Then, for one that
+/// waits, the same with all its bits the other way round: with a wrong number, it would wait for ever.
 struct Step(AtomicU64, AtomicU64);
 
 /// It takes this ticket, to be alone.
@@ -181,12 +181,12 @@ const LETS_OTHERS_IN: u64 = 5 << 32;
 impl Step {
     #[inline(always)]
     fn begin(&self, step: u64, ticket: u32) {
-        self.note(step | u64::from(ticket));
+        self.0.store(step | u64::from(ticket), Ordering::Release);
     }
 
     #[inline(always)]
     fn end(&self) {
-        self.note(0);
+        self.0.store(0, Ordering::Release);
     }
 
     #[inline(always)]
@@ -323,6 +323,7 @@ fn wait_for(counter: &AtomicU32, mut ticket: u32, me: u32) -> u32 {
         assert!(OWNER.load(Ordering::Acquire) != me && !is_sharing(me), "a processor waits for itself");
         let since = tsc::read_tsc();
         let step = if core::ptr::eq(counter, &DOOR.served) { COMES_ALONE } else { COMES_SHARED };
+        step_of(me).note(step | u64::from(ticket));
         while is_to_come(ticket) {
             // The others only know what is noted: it must be what this one waits for.
             ticket = step_of(me).ticket(step, ticket);
@@ -344,6 +345,7 @@ pub struct Together {
 /// Enters the kernel with the other processors that share it. For work that is on the list above.
 ///
 /// Interrupts must be off, and stay so until this is dropped.
+#[inline]
 pub fn share() -> Together {
     let me = percpu::current_cpu_id();
     end_former_step(me);
@@ -604,7 +606,7 @@ mod tests {
         let is_right = |expected: u32| step.0.load(Ordering::Relaxed) == COMES_SHARED | u64::from(expected) && step.0.load(Ordering::Relaxed) == !step.1.load(Ordering::Relaxed);
         for ticket in [0, 7, u32::MAX, 0x8000_0000] {
             for bit in 0..64 {
-                step.begin(COMES_SHARED, ticket);
+                step.note(COMES_SHARED | u64::from(ticket));
                 let own = if bit < 32 { ticket ^ 1 << bit } else { ticket };
                 assert_eq!(step.ticket(COMES_SHARED, own), ticket);
                 for damaged in [&step.0, &step.1] {
@@ -613,12 +615,12 @@ mod tests {
                 }
             }
             // The recovery has ended it, or somebody else has had this place.
-            step.end();
+            step.note(0);
             assert!(step.ticket(COMES_SHARED, ticket) == ticket && is_right(ticket));
         }
         // One whose own number is damaged still comes in, with the right one.
         let door = Door { next: AtomicU32::new(9), served: AtomicU32::new(9), sharing: AtomicU32::new(9) };
-        door.enter_alone(|ticket| step.begin(COMES_ALONE, ticket), |counter, ticket| is_there(counter, step.ticket(COMES_ALONE, ticket ^ 1 << 30)));
+        door.enter_alone(|ticket| step.note(COMES_ALONE | u64::from(ticket)), |counter, ticket| is_there(counter, step.ticket(COMES_ALONE, ticket ^ 1 << 30)));
         door.leave_alone();
         assert_eq!((door.served.load(Ordering::Relaxed), door.sharing.load(Ordering::Relaxed)), (10, 10));
     }
