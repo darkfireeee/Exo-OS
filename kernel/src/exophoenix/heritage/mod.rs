@@ -35,8 +35,6 @@ use crate::scheduler::{core::preempt, sync::held};
 
 pub use again::{go_on, make_programs};
 pub use files::save_on;
-#[cfg(not(test))]
-pub use place::fill_the_reserve;
 pub use record::{pack, unpack};
 
 /// The step under way. 0: nobody leaves.

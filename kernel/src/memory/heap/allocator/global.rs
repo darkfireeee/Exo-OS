@@ -27,7 +27,7 @@ pub struct KernelAllocator;
 unsafe impl GlobalAlloc for KernelAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if last::is_last() {
-            if let Some(place) = last::take(layout) {
+            if let Some(place) = last::take(layout, false) {
                 return place;
             }
         }
@@ -48,7 +48,7 @@ unsafe impl GlobalAlloc for KernelAllocator {
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         if last::is_last() {
-            if let Some(place) = last::take(layout) {
+            if let Some(place) = last::take(layout, true) {
                 return place;
             }
         }
