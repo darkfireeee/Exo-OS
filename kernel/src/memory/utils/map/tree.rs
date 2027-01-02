@@ -105,7 +105,7 @@ impl<K, V> Map<K, V> {
 
 impl<K: Ord + Clone, V> Map<K, V> {
     /// The leaf that has `key`, if there is one, and where it is or would be.
-    #[inline]
+    #[inline(always)]
     pub(super) fn find<Q: Ord + ?Sized>(&self, key: &Q) -> Option<(Link<K>, usize, bool)>
     where
         K: Borrow<Q>,
@@ -160,6 +160,20 @@ impl<K: Ord + Clone, V> Map<K, V> {
         Some(unsafe { &mut *node::<K, V>(leaf).thing(at) })
     }
 
+    /// The value of `key`, that is made if there is none.
+    pub fn get_or_insert_with(&mut self, key: K, make: impl FnOnce() -> V) -> &mut V {
+        let (leaf, at) = match self.find(&key) {
+            Some((leaf, at, true)) => (leaf, at),
+            _ => {
+                self.insert(key.clone(), make());
+                let (leaf, at, _) = self.find(&key).expect("it is there");
+                (leaf, at)
+            }
+        };
+        // SAFETY: a value of the map, that is borrowed by this only.
+        unsafe { &mut *node::<K, V>(leaf).thing(at) }
+    }
+
     pub fn contains_key<Q: Ord + ?Sized>(&self, key: &Q) -> bool
     where
         K: Borrow<Q>,
@@ -177,14 +191,14 @@ impl<K: Ord + Clone, V> Map<K, V> {
             // SAFETY: a leaf of the map. A place that is not in its order is written before the order has it.
             unsafe {
                 let order = leaf.as_ref().order();
-                let [free, _] = order.free();
+                let free = order.len();
                 if is_there {
                     let former = node::<K, V>(leaf).read(at);
-                    Node::write(leaf, free, key, value);
+                    Node::write(leaf, order.place(free), key, value);
                     change(leaf, order.replaced(at, free));
                     (0, Some(former.1))
-                } else if order.len() < MOST {
-                    Node::write(leaf, free, key, value);
+                } else if free < MOST {
+                    Node::write(leaf, order.place(free), key, value);
                     change(leaf, order.with(at, free));
                     (1, None)
                 } else {
@@ -205,7 +219,9 @@ impl<K: Ord + Clone, V> Map<K, V> {
         // SAFETY: caller's contract. What is copied out of a node is only used in the new ones: the former one goes without a drop,
         // after the write that takes it out of the map.
         unsafe {
-            let [mut left, mut right] = halves(leaf, |all| all.insert(at, (key, value)));
+            // What comes at the end is often followed by what comes after it: the first part then stays as full as it is.
+            let is_last = |link: Link<K>, at: usize| at == link.as_ref().len();
+            let [mut left, mut right] = halves(leaf, is_last(leaf, at), |all| all.insert(at, (key, value)));
             loop {
                 let second = right.as_ref().key(0).clone();
                 match path.pop() {
@@ -217,14 +233,14 @@ impl<K: Ord + Clone, V> Map<K, V> {
                     }
                     Some((above, at)) if above.as_ref().len() < MOST => {
                         let order = above.as_ref().order();
-                        let free = order.free();
-                        Inner::write(above, free[0], node::<K, Link<K>>(above).read(at).0, left);
-                        Inner::write(above, free[1], second, right);
-                        change(above, order.replaced(at, free[0]).with(at + 1, free[1]));
+                        let free = order.len();
+                        Inner::write(above, order.place(free), node::<K, Link<K>>(above).read(at).0, left);
+                        Inner::write(above, order.place(free + 1), second, right);
+                        change(above, order.replaced(at, free).with(at + 1, free + 1));
                         break;
                     }
                     Some((above, at)) => {
-                        [left, right] = halves(above, |all: &mut Vec<(K, Link<K>)>| {
+                        [left, right] = halves(above, is_last(above, at + 1), |all: &mut Vec<(K, Link<K>)>| {
                             all[at].1 = left;
                             all.insert(at + 1, (second, right));
                         });
@@ -344,8 +360,8 @@ impl<K: Ord + Clone, V> Map<K, V> {
                     }
                     // Until the write, the nodes that are read here have this key as well: it is dropped after it.
                     let (both, _former) = if left.as_ref().height == 0 { both::<K, V>(left, right, second) } else { both::<K, Link<K>>(left, right, second) };
-                    let [free, _] = order.free();
-                    Inner::write(above, free, key, both);
+                    let free = order.len();
+                    Inner::write(above, order.place(free), key, both);
                     change(above, order.replaced(first, free).without(first + 1));
                     for gone in [left, right] {
                         if gone.as_ref().height == 0 { Node::<K, V>::free(gone) } else { Inner::<K>::free(gone) }
@@ -357,18 +373,18 @@ impl<K: Ord + Clone, V> Map<K, V> {
     }
 }
 
-/// Two new nodes with what `link` has and `with` changes.
+/// Two new nodes with what `link` has and `with` changes: as much in both, or all but the last one in the first.
 ///
 /// # Safety
 /// `link` holds things of type `T`, and goes without a drop.
-unsafe fn halves<K, T>(link: Link<K>, with: impl FnOnce(&mut Vec<(K, T)>)) -> [Link<K>; 2] {
+unsafe fn halves<K, T>(link: Link<K>, is_at_the_end: bool, with: impl FnOnce(&mut Vec<(K, T)>)) -> [Link<K>; 2] {
     // SAFETY: caller's contract.
     let (node, height) = unsafe { (node::<K, T>(link), link.as_ref().height) };
     let mut all = Vec::with_capacity(MOST + 1);
     // SAFETY: as above.
     all.extend((0..node.head().len()).map(|at| unsafe { node.read(at) }));
     with(&mut all);
-    let right = all.split_off(all.len() / 2);
+    let right = all.split_off(if is_at_the_end { all.len() - 1 } else { all.len() / 2 });
     [Node::of(height, all.into_iter()), Node::of(height, right.into_iter())]
 }
 

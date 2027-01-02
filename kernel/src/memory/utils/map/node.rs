@@ -8,19 +8,21 @@ use core::mem::MaybeUninit;
 use core::ptr::NonNull;
 use core::sync::atomic::{compiler_fence, AtomicPtr, AtomicU64, Ordering};
 
-pub(super) const PLACES: usize = 15;
+const PLACES: usize = 15;
 /// A change first writes what is new where nothing is used: in one place for a thing, in two for a node that is cut in two.
 pub(super) const MOST: usize = PLACES - 1;
+/// One more than the places: whatever a damaged number says, it is inside.
+const ROOM: usize = 16;
 
-/// Which places of a node are used, and in which order: how many (4 bits), then the number of each (4 bits). One word, so that one
-/// write goes from a state of the node to the next.
+/// Which places of a node are used, and in which order: how many (4 bits), then the number of each place (4 bits), those that are not
+/// used after the others. One word, so that one write goes from a state of the node to the next.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct Order(u64);
 
 impl Order {
     /// The first `len` places, one after the other.
     pub fn straight(len: usize) -> Self {
-        (0..len).fold(Self(0), |order, i| order.with(i, i))
+        Self(0xEDCB_A987_6543_2100 | len as u64)
     }
 
     #[inline(always)]
@@ -30,32 +32,34 @@ impl Order {
 
     #[inline(always)]
     pub fn place(self, at: usize) -> usize {
-        (self.0 >> (4 + 4 * at) & 15) as usize
+        (self.0 >> (4 * at + 4) & 15) as usize
     }
 
-    /// With `place` before the one that is at `at`.
-    pub fn with(self, at: usize, place: usize) -> Self {
-        let below = 4 + 4 * at;
-        let low = self.0 & ((1 << below) - 1);
-        Self((low | (place as u64) << below | (self.0 >> below << below) << 4) + 1)
+    /// The bits below the number that is at `at`.
+    #[inline(always)]
+    fn below(at: usize) -> u64 {
+        (1 << (4 * at + 4)) - 1
     }
 
+    /// Puts the place that is at `free`, among those that are not used, before the one that is at `at`.
+    pub fn with(self, at: usize, free: usize) -> Self {
+        let (low, high, place) = (Self::below(at), !Self::below(free) << 4, self.place(free) as u64);
+        let moved = self.0 & !low & !high & !(15 << (4 * free + 4));
+        Self((self.0 & (low | high) | moved << 4 | place << (4 * at + 4)) + 1)
+    }
+
+    /// The place that is at `at` becomes the first one that is not used.
     pub fn without(self, at: usize) -> Self {
-        let below = 4 + 4 * at;
-        let low = self.0 & ((1 << below) - 1);
-        Self((low | (self.0 >> below >> 4) << below) - 1)
+        let (last, place) = (self.len() - 1, self.place(at) as u64);
+        let (low, high) = (Self::below(at), !Self::below(last) << 4);
+        let moved = self.0 & !low & !high & !(15 << (4 * at + 4));
+        Self((self.0 & (low | high) | moved >> 4 | place << (4 * last + 4)) - 1)
     }
 
-    pub fn replaced(self, at: usize, place: usize) -> Self {
-        let below = 4 + 4 * at;
-        Self(self.0 & !(15 << below) | (place as u64) << below)
-    }
-
-    /// Two places that are not used. There is only one if [`MOST`] are.
-    pub fn free(self) -> [usize; 2] {
-        let used = (0..self.len()).fold(0u32, |used, at| used | 1 << self.place(at));
-        let first = (!used).trailing_zeros();
-        [first as usize, (!(used | 1 << first)).trailing_zeros() as usize]
+    /// The place that is at `free` takes the place of the one that is at `at`.
+    pub fn replaced(self, at: usize, free: usize) -> Self {
+        let change = (self.place(at) ^ self.place(free)) as u64;
+        Self(self.0 ^ change << (4 * at + 4) ^ change << (4 * free + 4))
     }
 }
 
@@ -65,7 +69,7 @@ pub(super) struct Head<K> {
     /// 0: a leaf, with values. Otherwise the nodes that are below have one less.
     pub height: usize,
     order: AtomicU64,
-    keys: [MaybeUninit<K>; PLACES],
+    keys: [MaybeUninit<K>; ROOM],
 }
 
 pub(super) type Link<K> = NonNull<Head<K>>;
@@ -75,7 +79,7 @@ pub(super) type Link<K> = NonNull<Head<K>>;
 #[repr(C)]
 pub(super) struct Node<K, T> {
     head: Head<K>,
-    things: [MaybeUninit<T>; PLACES],
+    things: [MaybeUninit<T>; ROOM],
 }
 
 impl<K> Head<K> {
@@ -99,17 +103,27 @@ impl<K> Head<K> {
         unsafe { self.keys[self.order().place(at)].assume_init_ref() }
     }
 
-    /// The first one that is not less than `key`, and whether it is the same.
-    #[inline]
+    /// In a leaf: the first one that is not less than `key`, and whether it is the same.
+    #[inline(always)]
     pub fn find<Q: Ord + ?Sized>(&self, key: &Q) -> (usize, bool)
     where
         K: Borrow<Q>,
     {
-        let (mut low, mut high) = (0, self.len());
+        let order = self.order();
+        // SAFETY: asked below for less than their number.
+        let own = |at: usize| unsafe { self.keys[order.place(at)].assume_init_ref() }.borrow();
+        let (mut low, mut high) = (0, order.len());
+        if size_of::<K>() <= 16 {
+            // To compare is as nothing: one answer is enough each time.
+            while low < high {
+                let middle = (low + high) / 2;
+                if own(middle) < key { low = middle + 1 } else { high = middle }
+            }
+            return (low, low < order.len() && own(low) == key);
+        }
         while low < high {
             let middle = (low + high) / 2;
-            // SAFETY: less than their number.
-            match unsafe { self.key(middle) }.borrow().cmp(key) {
+            match own(middle).cmp(key) {
                 Less => low = middle + 1,
                 Equal => return (middle, true),
                 Greater => high = middle,
@@ -118,16 +132,21 @@ impl<K> Head<K> {
         (low, false)
     }
 
-    /// Which of the nodes below may have `key`.
-    #[inline]
+    /// Which of the nodes below may have `key`: the last one whose own key is not more. That of the first one says nothing, and is not
+    /// asked.
+    #[inline(always)]
     pub fn way<Q: Ord + ?Sized>(&self, key: &Q) -> usize
     where
         K: Borrow<Q>,
     {
-        match self.find(key) {
-            (at, true) => at,
-            (at, false) => at.saturating_sub(1),
+        let order = self.order();
+        let (mut low, mut high) = (1, order.len());
+        while low < high {
+            let middle = (low + high) / 2;
+            // SAFETY: less than their number.
+            if unsafe { self.keys[order.place(middle)].assume_init_ref() }.borrow() <= key { low = middle + 1 } else { high = middle }
         }
+        low - 1
     }
 }
 
@@ -193,7 +212,7 @@ impl<K, T> Node<K, T> {
     /// # Safety
     /// `link` is a node of this type, alive, and `place` is not in its order.
     pub unsafe fn write(link: Link<K>, place: usize, key: K, thing: T) {
-        assert!(place < PLACES);
+        debug_assert!(place < PLACES);
         let node = link.cast::<Self>().as_ptr();
         // SAFETY: caller's contract.
         unsafe {
@@ -208,7 +227,8 @@ impl<K, T> Node<K, T> {
         let new = Self::new(height);
         let mut len = 0;
         for (key, thing) in things {
-            // SAFETY: it has just been made. No more than its places: checked there.
+            assert!(len < PLACES);
+            // SAFETY: it has just been made.
             unsafe { Self::write(new, len, key, thing) };
             len += 1;
         }
@@ -241,7 +261,8 @@ pub(super) fn done() {
     step();
 }
 
-/// The root is only cut in two when it is full, and a node that is cut leaves at least 7 in each part: 7^23 > 2^64.
+/// Each level takes at least four times as many things as the one below: a part that stays full is made by 14 of them, and is cut once
+/// for one more; after that, each part gets 7 before it is cut again. 4^23 is more than anybody will ever put in a map.
 const DEEPEST: usize = 24;
 
 /// The way from the root to a leaf.

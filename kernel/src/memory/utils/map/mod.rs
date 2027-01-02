@@ -24,14 +24,6 @@ use core::borrow::Borrow;
 use core::fmt;
 
 impl<K: Ord + Clone, V> Map<K, V> {
-    /// The value of `key`, that is made if there is none.
-    pub fn get_or_insert_with(&mut self, key: K, make: impl FnOnce() -> V) -> &mut V {
-        if !self.contains_key(&key) {
-            self.insert(key.clone(), make());
-        }
-        self.get_mut(&key).expect("it is there")
-    }
-
     pub fn get_or_default(&mut self, key: K) -> &mut V
     where
         V: Default,

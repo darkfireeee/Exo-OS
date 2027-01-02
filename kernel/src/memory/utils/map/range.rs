@@ -28,6 +28,7 @@ impl<K: Ord + Clone> Ends<K> {
     ///
     /// # Safety
     /// The nodes do not change as long as this is used.
+    #[cold]
     unsafe fn next_leaf(&self, key: &K, is_after: bool) -> Option<Link<K>> {
         let (mut link, mut turn) = (self.root, None);
         // SAFETY: caller's contract.
@@ -44,12 +45,15 @@ impl<K: Ord + Clone> Ends<K> {
 
     /// # Safety
     /// As for [`Self::next_leaf`].
+    #[inline(always)]
     unsafe fn next(&mut self) -> Option<Place<K>> {
         // SAFETY: caller's contract.
         unsafe {
-            let len = self.first.0.as_ref().len();
-            if self.first.1 == len && self.first.0 != self.last.0 {
-                self.first = Place(self.next_leaf(self.first.0.as_ref().key(len - 1), true)?, 0);
+            if self.first.0 != self.last.0 {
+                let len = self.first.0.as_ref().len();
+                if self.first.1 == len {
+                    self.first = Place(self.next_leaf(self.first.0.as_ref().key(len - 1), true)?, 0);
+                }
             }
         }
         let here = self.first;
@@ -76,6 +80,7 @@ impl<K: Ord + Clone> Ends<K> {
     }
 
     /// In the same leaf, nothing is left between both. In two leaves, one of them may still have to go to the next one.
+    #[inline(always)]
     fn is_over(&self) -> bool {
         self.first.0 == self.last.0 && self.first.1 >= self.last.1
     }

@@ -167,6 +167,44 @@ fn it_answers_as_the_other_one() {
     assert!(map.range(5..9).next().is_none() && map.range(8..3).next().is_none() && map.range((Excluded(4), Excluded(4))).next().is_none());
 }
 
+/// One word against a list: every place, for every number of things.
+#[test]
+fn an_order_is_a_list_in_a_word() {
+    use super::node::Order;
+    let list = |order: Order| (0..15).map(|at| order.place(at)).collect::<Vec<_>>();
+    let mut state = 7;
+    for round in 0..4000 {
+        let len = round % 15;
+        let mut order = Order::straight(0);
+        for have in 0..len {
+            order = order.with(random(&mut state) as usize % (have + 1), have + random(&mut state) as usize % (15 - have));
+        }
+        let before = list(order);
+        let mut all = before.clone();
+        all.sort();
+        assert!(order.len() == len && all == (0..15).collect::<Vec<_>>(), "{before:?}");
+        for free in len..15 {
+            for at in 0..=len {
+                let (with, mut expected) = (order.with(at, free), before.clone());
+                let place = expected.remove(free);
+                expected.insert(at, place);
+                assert_eq!((with.len(), list(with)), (len + 1, expected));
+            }
+            for at in 0..len {
+                let (replaced, mut expected) = (order.replaced(at, free), before.clone());
+                expected.swap(at, free);
+                assert_eq!((replaced.len(), list(replaced)), (len, expected));
+            }
+        }
+        for at in 0..len {
+            let (without, mut expected) = (order.without(at), before.clone());
+            let place = expected.remove(at);
+            expected.insert(len - 1, place);
+            assert_eq!((without.len(), list(without)), (len - 1, expected));
+        }
+    }
+}
+
 #[test]
 fn a_set_is_a_map() {
     let mut set: Set<(u8, u32)> = [(3, 1), (1, 2), (3, 1), (2, 9)].into_iter().collect();
