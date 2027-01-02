@@ -27,15 +27,22 @@
 
 // ── BSP Boot Stack ───────────────────────────────────────────────────────────
 
-// The BSP boot stack (64 KiB) is defined in main.rs via global_asm! under
+// The BSP boot stack is defined in multiboot2_trampoline.rs via global_asm! under
 // the .boot_stack section (type @nobits, not stored in the image).
 // The `_exo_boot_stack_top` symbol is the top (end address) of the stack;
 // this is the address loaded into RSP by `_start` at the very beginning of boot.
 
 extern "C" {
     /// Top of BSP boot stack (end address + 1 of the .boot_stack section).
-    /// Defined by global_asm! in main.rs.
     static _exo_boot_stack_top: u8;
+    #[cfg(target_os = "none")]
+    static _exo_boot_stack_guard: u8;
+}
+
+/// The page below this stack.
+#[cfg(target_os = "none")]
+pub fn boot_stack_guard() -> u64 {
+    &raw const _exo_boot_stack_guard as u64
 }
 
 /// Returns the top address of the BSP boot stack.
@@ -43,7 +50,7 @@ extern "C" {
 /// Used to initialize RSP0 in the TSS before the first task switch.
 pub fn boot_stack_top() -> u64 {
     // &raw const is stable since Rust 1.82 and does not require unsafe.
-    // _exo_boot_stack_top is defined in main.rs (global_asm!),
+    // _exo_boot_stack_top is defined in multiboot2_trampoline.rs (global_asm!),
     // never null, valid for the entire kernel lifetime.
     &raw const _exo_boot_stack_top as u64
 }

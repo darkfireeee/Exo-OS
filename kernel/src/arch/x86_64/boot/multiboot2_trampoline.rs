@@ -202,6 +202,9 @@ core::arch::global_asm!(
 core::arch::global_asm!(
     ".section .boot_stack, \"aw\", @nobits",
     ".balign 4096",
+    ".global _exo_boot_stack_guard", // `tss::take_guards_away`
+    "_exo_boot_stack_guard:",
+    ".space 4096",
     ".global _exo_boot_stack_bottom",
     "_exo_boot_stack_bottom:",
     ".space 524288",

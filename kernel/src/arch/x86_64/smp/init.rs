@@ -14,6 +14,7 @@
 use super::super::acpi::madt;
 use super::super::apic::ipi;
 use super::super::cpu::tsc;
+use super::super::tss::Guarded;
 use super::percpu;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -56,11 +57,15 @@ const HANDSHAKE_OFFSET: u64 = 0x10; // offset within trampoline
 const AP_STACK_SIZE: usize = 32 * 1024;
 const MAX_BOOT_APS: usize = 16;
 
-#[repr(C, align(16))]
-struct ApBootStack([u8; AP_STACK_SIZE]);
+/// Each of them is then that of the idle thread of its processor.
+static mut AP_BOOT_STACKS: [Guarded<AP_STACK_SIZE>; MAX_BOOT_APS] = [Guarded::EMPTY; MAX_BOOT_APS];
 
-static mut AP_BOOT_STACKS: [ApBootStack; MAX_BOOT_APS] =
-    [const { ApBootStack([0u8; AP_STACK_SIZE]) }; MAX_BOOT_APS];
+/// The page below each of these stacks, for `count` processors: the first one has another stack.
+#[cfg(target_os = "none")]
+pub fn guards(count: usize) -> impl Iterator<Item = u64> {
+    // SAFETY: only their addresses.
+    unsafe { &*&raw const AP_BOOT_STACKS }.iter().take(count).skip(1).map(Guarded::guard)
+}
 
 fn write_trampoline_u32(offset: u64, val: u32) {
     // SAFETY: the page of the trampoline, validated offset
@@ -109,10 +114,8 @@ pub fn smp_boot_aps(madt_info: &madt::MadtInfo, bsp_lapic_id: u32) {
 
 /// INIT → SIPI → SIPI sequence for an AP
 fn boot_ap(cpu_id: u32, dest_apic_id: u8) -> bool {
-    let stack_top = unsafe {
-        let base = core::ptr::addr_of!(AP_BOOT_STACKS[cpu_id as usize].0) as u64;
-        (base + AP_STACK_SIZE as u64) & !0xFu64
-    };
+    // SAFETY: only its address.
+    let stack_top = unsafe { (*&raw const AP_BOOT_STACKS[cpu_id as usize]).top() };
 
     // 1. Prepare handshake & parameters in trampoline page (0x6010..0x6038)
     write_trampoline_u32(HANDSHAKE_OFFSET, 0);

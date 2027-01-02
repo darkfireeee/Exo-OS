@@ -53,6 +53,27 @@ const GUARDED_IST_STACKS_PER_CPU: usize = 3; // ExoPhoenix + #PF + NMI fallback
 /// Slot size: 1 guard page + 1 IST stack.
 const GUARDED_IST_SLOT_SIZE: usize = IST_GUARD_SIZE + IST_STACK_SIZE;
 
+/// A stack of the image of the kernel, and a page below it that [`take_guards_away`] takes out of the tables: what does not fit in the
+/// stack is a fault, and not a change of what was put there by the linker.
+#[repr(C, align(4096))]
+pub struct Guarded<const SIZE: usize> {
+    guard: [u8; IST_GUARD_SIZE],
+    stack: [u8; SIZE],
+}
+
+impl<const SIZE: usize> Guarded<SIZE> {
+    pub const EMPTY: Self = Self { guard: [0; IST_GUARD_SIZE], stack: [0; SIZE] };
+
+    pub fn guard(&self) -> u64 {
+        self.guard.as_ptr() as u64
+    }
+
+    /// Where the stack starts: it grows downwards.
+    pub fn top(&self) -> u64 {
+        self.stack.as_ptr() as u64 + SIZE as u64
+    }
+}
+
 /// Total early pool size for all Kernel B IST stacks.
 const EARLY_IST_POOL_SIZE: usize = MAX_CPUS * GUARDED_IST_STACKS_PER_CPU * GUARDED_IST_SLOT_SIZE;
 
@@ -99,33 +120,29 @@ impl TaskStateSegment {
 
 /// IST stacks for a CPU (statically allocated). Each has its own pages: programs have the last one in their
 /// tables (KPTI), and nothing else may be there.
-#[repr(C, align(4096))]
-#[derive(Clone, Copy)]
+#[repr(C)]
 struct PerCpuStacks {
     /// Double Fault stack
-    df_stack: [u8; IST_STACK_SIZE],
+    df_stack: Guarded<IST_STACK_SIZE>,
     /// Machine Check stack
-    mc_stack: [u8; IST_STACK_SIZE],
+    mc_stack: Guarded<IST_STACK_SIZE>,
     /// Debug stack
-    db_stack: [u8; IST_STACK_SIZE],
+    db_stack: Guarded<IST_STACK_SIZE>,
     /// IST7 stack (reserved)
-    ist7_stack: [u8; IST_STACK_SIZE],
+    ist7_stack: Guarded<IST_STACK_SIZE>,
 }
 
 impl PerCpuStacks {
-    const fn zero() -> Self {
-        Self {
-            df_stack: [0u8; IST_STACK_SIZE],
-            mc_stack: [0u8; IST_STACK_SIZE],
-            db_stack: [0u8; IST_STACK_SIZE],
-            ist7_stack: [0u8; IST_STACK_SIZE],
-        }
+    const EMPTY: Self = Self { df_stack: Guarded::EMPTY, mc_stack: Guarded::EMPTY, db_stack: Guarded::EMPTY, ist7_stack: Guarded::EMPTY };
+
+    fn all(&self) -> [&Guarded<IST_STACK_SIZE>; 4] {
+        [&self.df_stack, &self.mc_stack, &self.db_stack, &self.ist7_stack]
     }
 }
 
 /// Static per-CPU TSS (limit: MAX_CPUS)
 static mut CPU_TSS: [TaskStateSegment; MAX_CPUS] = [TaskStateSegment::zero(); MAX_CPUS];
-static mut CPU_STACKS: [PerCpuStacks; MAX_CPUS] = [PerCpuStacks::zero(); MAX_CPUS];
+static mut CPU_STACKS: [PerCpuStacks; MAX_CPUS] = [PerCpuStacks::EMPTY; MAX_CPUS];
 
 #[repr(C, align(4096))]
 struct EarlyIstPool {
@@ -142,7 +159,7 @@ static TSS_INITIALIZED: AtomicBool = AtomicBool::new(false);
 /// Allocates a guarded IST stack from the early pool (heapless).
 ///
 /// Slot layout: [guard page 4 KiB][stack 16 KiB]
-/// Guard page is reserved and never used as a stack.
+/// [`take_guards_away`] takes the guard page out of the tables.
 fn alloc_guarded_stack(cpu_id: usize, purpose: &'static str) -> u64 {
     let slot = EARLY_IST_NEXT.fetch_add(GUARDED_IST_SLOT_SIZE, Ordering::AcqRel);
     assert!(
@@ -185,16 +202,13 @@ pub fn init_tss_for_cpu(cpu_id: usize, kernel_rsp0: u64) {
     tss.rsp[0] = kernel_rsp0;
 
     // Kernel B (Phase 3.1): 3 critical ISTs allocated from an early pool,
-    // heapless, with logical guard page (dedicated unused slot).
+    // heapless.
     let exophoenix_top = alloc_guarded_stack(cpu_id, "exophoenix");
     let page_fault_top = alloc_guarded_stack(cpu_id, "page_fault");
     let nmi_fallback_top = alloc_guarded_stack(cpu_id, "nmi_fallback");
 
     // IST1–7: top of dedicated stacks (stack grows downwards)
-    let df_top = stacks.df_stack.as_ptr() as u64 + IST_STACK_SIZE as u64;
-    let mc_top = stacks.mc_stack.as_ptr() as u64 + IST_STACK_SIZE as u64;
-    let db_top = stacks.db_stack.as_ptr() as u64 + IST_STACK_SIZE as u64;
-    let ist7_top = stacks.ist7_stack.as_ptr() as u64 + IST_STACK_SIZE as u64;
+    let [df_top, mc_top, db_top, ist7_top] = stacks.all().map(Guarded::top);
 
     tss.ist[IST_EXOPHOENIX_IPI] = exophoenix_top;
     tss.ist[IST_PAGE_FAULT] = page_fault_top;
@@ -208,6 +222,32 @@ pub fn init_tss_for_cpu(cpu_id: usize, kernel_rsp0: u64) {
     tss.iopb_offset = core::mem::size_of::<TaskStateSegment>() as u16;
 
     TSS_INITIALIZED.store(true, Ordering::Release);
+}
+
+/// The page below each stack that is in the image of the kernel, for `count` processors.
+fn guards(count: usize) -> impl Iterator<Item = u64> {
+    // SAFETY: only their addresses.
+    let (own, pool) = unsafe { (&*&raw const CPU_STACKS, &raw const EARLY_IST_POOL.bytes as u64) };
+    let slots = (0..EARLY_IST_NEXT.load(Ordering::Acquire) as u64).step_by(GUARDED_IST_SLOT_SIZE);
+    own[..count].iter().flat_map(PerCpuStacks::all).map(Guarded::guard).chain(slots.map(move |slot| pool + slot))
+}
+
+/// From now on, a stack that is full brings a fault. What comes then has a stack of its own (`#DF`). Without this, a fault that brings
+/// another one wrote over the data of the kernel, from one stack to the next, and nobody saw anything.
+///
+/// To be called once all the stacks are there.
+#[cfg(target_os = "none")]
+pub fn take_guards_away() {
+    use crate::memory::{virt::address_space::KERNEL_AS, VirtAddr};
+    use super::{boot::early_init, smp::init};
+
+    let count = init::smp_cpu_count() as usize;
+    let all = guards(count).chain(init::guards(count)).chain(core::iter::once(early_init::boot_stack_guard()));
+    for guard in all {
+        // SAFETY: a page that nothing uses.
+        let was_there = unsafe { KERNEL_AS.unmap(VirtAddr::new(guard)) };
+        assert!(was_there.is_some(), "the guard of a stack is not where it should be");
+    }
 }
 
 /// Returns a pointer to the TSS of CPU `cpu_id`
