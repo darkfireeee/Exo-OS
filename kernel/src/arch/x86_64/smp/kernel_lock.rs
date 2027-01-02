@@ -195,18 +195,23 @@ impl Step {
         self.1.store(!now, Ordering::Release);
     }
 
-    /// The number of `step`, that is `ticket` for the one that waits: one of the three may be damaged. Both others are then put right.
+    /// What the one that waits is doing, `own` for itself: one of the three may be damaged. Both others are then put right.
     #[inline(always)]
-    fn ticket(&self, step: u64, ticket: u32) -> u32 {
-        let (own, noted, again) = (step | u64::from(ticket), self.0.load(Ordering::Relaxed), !self.1.load(Ordering::Relaxed));
+    fn agreed(&self, own: u64) -> u64 {
+        let (noted, again) = (self.0.load(Ordering::Relaxed), !self.1.load(Ordering::Relaxed));
         if own == noted && own == again {
-            return ticket;
+            return own;
         }
         // Both may also say that somebody has ended this step.
-        let right = if noted == again && noted >> 32 == step >> 32 { noted } else { own };
+        let right = if noted == again && is_waiting(noted) { noted } else { own };
         self.note(right);
-        right as u32
+        right
     }
+}
+
+/// Whether this step is that of one that waits.
+fn is_waiting(step: u64) -> bool {
+    matches!(step & !u64::from(u32::MAX), COMES_ALONE | COMES_SHARED)
 }
 
 fn step_of(cpu: u32) -> &'static Step {
@@ -289,8 +294,7 @@ pub fn is_inside() -> bool {
 
 /// True if `cpu` waits for its turn to enter the kernel.
 pub fn is_at_the_door(cpu: u32) -> bool {
-    let step = step_of(cpu).0.load(Ordering::Acquire) & !u64::from(u32::MAX);
-    matches!(step, COMES_ALONE | COMES_SHARED)
+    is_waiting(step_of(cpu).0.load(Ordering::Acquire))
 }
 
 /// A processor that keeps the others out.
@@ -317,21 +321,27 @@ pub fn silence(since: u64) -> u64 {
 }
 
 /// Waits until `counter` has come to `ticket`, or is past it.
-fn wait_for(counter: &AtomicU32, mut ticket: u32, me: u32) -> u32 {
-    let is_to_come = |ticket: u32| (counter.load(Ordering::Acquire).wrapping_sub(ticket) as i32) < 0;
-    if is_to_come(ticket) {
-        assert!(OWNER.load(Ordering::Acquire) != me && !is_sharing(me), "a processor waits for itself");
-        let since = tsc::read_tsc();
-        let step = if core::ptr::eq(counter, &DOOR.served) { COMES_ALONE } else { COMES_SHARED };
-        step_of(me).note(step | u64::from(ticket));
-        while is_to_come(ticket) {
-            // The others only know what is noted: it must be what this one waits for.
-            ticket = step_of(me).ticket(step, ticket);
-            answer_others(me, since);
-            core::hint::spin_loop();
-        }
+fn wait_for(counter: &AtomicU32, ticket: u32, me: u32) -> u32 {
+    let is_to_come = |counter: &AtomicU32, ticket: u32| (counter.load(Ordering::Acquire).wrapping_sub(ticket) as i32) < 0;
+    if !is_to_come(counter, ticket) {
+        return ticket;
     }
-    ticket
+    assert!(OWNER.load(Ordering::Acquire) != me && !is_sharing(me), "a processor waits for itself");
+    let since = tsc::read_tsc();
+    let mut step = u64::from(ticket) | if core::ptr::eq(counter, &DOOR.served) { COMES_ALONE } else { COMES_SHARED };
+    step_of(me).note(step);
+    loop {
+        // What this loop keeps may be damaged as well: where to look comes from what three places say, and who asks from the processor.
+        // The others only know what is noted: it must be what this one waits for.
+        let me = percpu::current_cpu_id();
+        step = step_of(me).agreed(step);
+        let counter = if step & !u64::from(u32::MAX) == COMES_ALONE { &DOOR.served } else { &DOOR.sharing };
+        if !is_to_come(counter, step as u32) {
+            return step as u32;
+        }
+        answer_others(me, since);
+        core::hint::spin_loop();
+    }
 }
 
 /// The kernel, shared with other processors, until it is dropped.
@@ -519,6 +529,8 @@ pub extern "C" fn kernel_lock_enter() -> bool {
         return false;
     }
     DOOR.enter_alone(|ticket| step_of(me).begin(COMES_ALONE, ticket), |counter, ticket| wait_for(counter, ticket, me));
+    // It may have waited for long.
+    let me = percpu::current_cpu_id();
     OWNER.store(me, Ordering::Release);
     step_of(me).end();
     sign_of_life();
@@ -599,28 +611,29 @@ mod tests {
         ticket
     }
 
-    /// Any bit of any of the three: the number is the same, and all three are right again.
+    /// Any bit of any of the three: what it does and its number are the same, and all three are right again.
     #[test]
     fn a_damaged_ticket_is_found_again() {
         let step = Step(AtomicU64::new(0), AtomicU64::new(!0));
-        let is_right = |expected: u32| step.0.load(Ordering::Relaxed) == COMES_SHARED | u64::from(expected) && step.0.load(Ordering::Relaxed) == !step.1.load(Ordering::Relaxed);
-        for ticket in [0, 7, u32::MAX, 0x8000_0000] {
-            for bit in 0..64 {
-                step.note(COMES_SHARED | u64::from(ticket));
-                let own = if bit < 32 { ticket ^ 1 << bit } else { ticket };
-                assert_eq!(step.ticket(COMES_SHARED, own), ticket);
-                for damaged in [&step.0, &step.1] {
-                    damaged.fetch_xor(1 << bit, Ordering::Relaxed);
-                    assert!(step.ticket(COMES_SHARED, ticket) == ticket && is_right(ticket));
+        let is_right = |expected: u64| step.0.load(Ordering::Relaxed) == expected && step.0.load(Ordering::Relaxed) == !step.1.load(Ordering::Relaxed);
+        for does in [COMES_ALONE, COMES_SHARED] {
+            for own in [0, 7, u32::MAX, 0x8000_0000].map(|ticket| does | u64::from(ticket)) {
+                for bit in 0..64 {
+                    step.note(own);
+                    assert!(step.agreed(own ^ 1 << bit) == own && is_right(own));
+                    for damaged in [&step.0, &step.1] {
+                        damaged.fetch_xor(1 << bit, Ordering::Relaxed);
+                        assert!(step.agreed(own) == own && is_right(own));
+                    }
                 }
+                // The recovery has ended it, or somebody else has had this place.
+                step.note(0);
+                assert!(step.agreed(own) == own && is_right(own));
             }
-            // The recovery has ended it, or somebody else has had this place.
-            step.note(0);
-            assert!(step.ticket(COMES_SHARED, ticket) == ticket && is_right(ticket));
         }
         // One whose own number is damaged still comes in, with the right one.
         let door = Door { next: AtomicU32::new(9), served: AtomicU32::new(9), sharing: AtomicU32::new(9) };
-        door.enter_alone(|ticket| step.note(COMES_ALONE | u64::from(ticket)), |counter, ticket| is_there(counter, step.ticket(COMES_ALONE, ticket ^ 1 << 30)));
+        door.enter_alone(|ticket| step.note(COMES_ALONE | u64::from(ticket)), |counter, ticket| is_there(counter, step.agreed(COMES_ALONE | u64::from(ticket ^ 1 << 30)) as u32));
         door.leave_alone();
         assert_eq!((door.served.load(Ordering::Relaxed), door.sharing.load(Ordering::Relaxed)), (10, 10));
     }
