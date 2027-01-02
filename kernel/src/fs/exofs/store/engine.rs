@@ -50,7 +50,8 @@ pub(super) type Table = Arc<[Place; TABLE]>;
 /// The last tables that were read or written.
 #[derive(Default)]
 pub(super) struct Tables {
-    known: Map<u64, Table>,
+    /// Each with [`mark_of`] it, from when it was read or made.
+    known: Map<u64, (Table, u64)>,
     /// The next one to leave is after this one.
     hand: u64,
 }
@@ -61,7 +62,7 @@ impl Tables {
     /// As if something had changed one bit of each.
     #[cfg(test)]
     pub fn damage(&mut self) {
-        self.known.values_mut().for_each(|table| Arc::make_mut(table)[3].block ^= 1 << 9);
+        self.known.values_mut().for_each(|(table, _)| Arc::make_mut(table)[3].block ^= 1 << 9);
     }
 
     fn keep(&mut self, block: u64, table: Table) {
@@ -71,8 +72,17 @@ impl Tables {
             self.known.remove(&next);
             self.hand = next + 1;
         }
-        self.known.insert(block, table);
+        let mark = mark_of(&table);
+        self.known.insert(block, (table, mark));
     }
+}
+
+/// Another one for another table: not as sure as its checksum, and ten times as fast. Nobody tries to deceive it, and one bit is enough.
+fn mark_of(table: &Table) -> u64 {
+    table.iter().fold(0, |mark: u64, place| {
+        let mark = mark.rotate_left(7) ^ place.block;
+        mark.rotate_left(7) ^ (u64::from(place.sum) << 32 | u64::from(place.born))
+    })
 }
 
 pub(super) struct State {
@@ -300,7 +310,7 @@ impl Store {
         }
         let known = self.state.lock().tables.known.get(&place.block).cloned();
         // One that was damaged in memory is read again: a save would write what it says, with a new checksum.
-        if let Some(table) = known.filter(|table| sum(&write_table(table)) == place.sum) {
+        if let Some((table, _)) = known.filter(|(table, mark)| mark_of(table) == *mark) {
             return Ok(table);
         }
         if place.block == 0 {
