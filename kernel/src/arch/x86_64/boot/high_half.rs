@@ -68,6 +68,8 @@ struct Image {
 
 const PRESENT: u64 = 1;
 const WRITABLE: u64 = 1 << 1;
+/// Written by the processors, when they use the page.
+const ACCESSED: u64 = 1 << 5;
 const GLOBAL: u64 = 1 << 8;
 const NO_EXECUTE: u64 = 1 << 63;
 
@@ -95,13 +97,14 @@ impl Image {
 }
 
 #[cfg(target_os = "none")]
-pub use machine::{bounds, constants, leave_low_addresses, random, rise};
+pub use machine::{bounds, constants, leave_low_addresses, random, rise, take_used};
 
 #[cfg(target_os = "none")]
 mod machine {
     use super::*;
     use crate::arch::x86_64::cpu::msr;
     use crate::memory::core::layout::{set_kernel_slide, KERNEL_LOAD_PHYS_ADDR};
+    use core::sync::atomic::{AtomicU64, Ordering};
 
     #[repr(C, align(4096))]
     struct Table([u64; 512]);
@@ -220,6 +223,26 @@ mod machine {
             *end -= slide;
         }
         move |phys| image.is_constant(phys)
+    }
+
+    /// Which of `count` pages of the code, 64 at most, from the page number `first` on, some processor has used since the last time that
+    /// this was asked: one bit for each. The calling processor forgets where they are, and says so again when it uses them; what the
+    /// others know of them is theirs to forget.
+    pub fn take_used(first: usize, count: usize) -> u64 {
+        let start = &raw const __text_start as u64;
+        let slide = crate::memory::core::layout::kernel_slide();
+        (0..count.min(64)).fold(0, |used, i| {
+            let virt = start + ((first + i) * 4096) as u64;
+            let page = ((virt - slide) / 4096) as usize;
+            // SAFETY: a table of the image, that is there for good. The processors write this bit in the same way.
+            let entry = unsafe { AtomicU64::from_ptr((&raw mut LEVEL_1).cast::<u64>().add(page)) };
+            let is_used = page < IMAGE_TABLES * 512 && entry.load(Ordering::Relaxed) & ACCESSED != 0;
+            if is_used {
+                entry.fetch_and(!ACCESSED, Ordering::Relaxed);
+            }
+            crate::arch::x86_64::invlpg(virt);
+            used | u64::from(is_used) << i
+        })
     }
 
     /// The low half belongs to programs from now on: every processor has started, and the kernel has moved what

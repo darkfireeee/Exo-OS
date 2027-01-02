@@ -207,7 +207,7 @@ impl Gdt {
 
 // ── Static Per-CPU GDTs ──────────────────────────────────────────────────────
 
-#[link_section = ".data.settled"]
+#[link_section = ".data.settled_tables"]
 static mut CPU_GDTS: [Gdt; MAX_CPUS] = [Gdt::new(); MAX_CPUS];
 /// Start and size of the table of a processor.
 pub fn gdt_range(cpu_id: usize) -> (u64, usize) {

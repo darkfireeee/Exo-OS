@@ -17,11 +17,13 @@ struct Section {
     words: AtomicUsize,
 }
 
-/// `.text`, then `.rodata`, and what is settled: `.data.settled`, and where each zone of the memory is.
+/// `.text`, then `.rodata`, and what is settled: `.data.settled`, where each zone of the memory is, and the tables of the processors.
 static SECTIONS: [Section; COUNT] = [const { Section { three: [const { AtomicPtr::new(core::ptr::null_mut()) }; 3], words: AtomicUsize::new(0) } }; COUNT];
-const COUNT: usize = SETTLED + 1 + ZONES;
+const COUNT: usize = TABLES + 1;
 const SETTLED: usize = 2;
 const ZONES: usize = 4;
+/// `.data.settled_tables`. Those before are a few words, that are all compared each time.
+const TABLES: usize = SETTLED + 1 + ZONES;
 
 /// Words that are compared at once by the clock.
 const PAGE: usize = 512;
@@ -32,10 +34,14 @@ pub fn watch_what_is_settled() {
     extern "C" {
         static __settled_start: u8;
         static __settled_end: u8;
+        static __settled_tables_start: u8;
+        static __settled_tables_end: u8;
     }
-    let (start, end) = (&raw const __settled_start, &raw const __settled_end);
+    let part = |start: *const u8, end: *const u8| core::iter::once((start, end as usize - start as usize));
     let zones = crate::memory::physical::allocator::buddy::BUDDY.places_of_zones();
-    let parts = core::iter::once((start, end as usize - start as usize)).chain(zones.map(|zone| (zone.cast(), size_of::<[u64; 2]>())));
+    let parts = part(&raw const __settled_start, &raw const __settled_end)
+        .chain(zones.map(|zone| (zone.cast(), size_of::<[u64; 2]>())))
+        .chain(part(&raw const __settled_tables_start, &raw const __settled_tables_end));
     for (number, (live, size)) in (SETTLED..COUNT).zip(parts) {
         let mut copy: Vec<u64> = Vec::new();
         if copy.try_reserve_exact(size / 8).is_err() {
@@ -122,24 +128,58 @@ pub fn repair() -> Option<usize> {
 pub fn look_at_some_pages() {
     const AT_ONCE: usize = 2;
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let pages = [&SECTIONS[0], &SECTIONS[1]].map(|section| section.words.load(Ordering::Acquire).div_ceil(PAGE));
+    let sections = [0, 1, TABLES];
+    let pages = sections.map(|section| SECTIONS[section].words.load(Ordering::Acquire).div_ceil(PAGE));
     // Both copies in turn.
-    let round = 2 * (pages[0] + pages[1]);
+    let round = 2 * pages.iter().sum::<usize>();
     if round == 0 {
         return;
     }
     #[cfg(target_os = "none")]
-    look_at_a_hot_place();
+    {
+        look_at_a_hot_place();
+        look_at_what_is_used();
+    }
     let mut at = NEXT.fetch_add(AT_ONCE, Ordering::Relaxed) % round;
     let copy = 1 + at / (round / 2);
     // A few words, that everybody uses.
-    if SECTIONS[SETTLED..].iter().any(|section| section.first_difference(copy, 0, section.words.load(Ordering::Acquire)).is_some()) {
+    if SECTIONS[SETTLED..TABLES].iter().any(|section| section.first_difference(copy, 0, section.words.load(Ordering::Acquire)).is_some()) {
         repair_and_tell();
     }
     at %= round / 2;
-    let (section, page) = if at < pages[0] { (&SECTIONS[0], at) } else { (&SECTIONS[1], at - pages[0]) };
-    let end = ((page + AT_ONCE) * PAGE).min(section.words.load(Ordering::Acquire));
-    if section.first_difference(copy, page * PAGE, end).is_some() {
+    for (section, count) in sections.into_iter().zip(pages) {
+        if at < count {
+            let section = &SECTIONS[section];
+            let end = ((at + AT_ONCE) * PAGE).min(section.words.load(Ordering::Acquire));
+            if section.first_difference(copy, at * PAGE, end).is_some() {
+                repair_and_tell();
+            }
+            break;
+        }
+        at -= count;
+    }
+}
+
+/// Compares the pages of code that somebody has used lately, among the next ones: the processors say which ones in their tables. What
+/// nobody uses can wait, but wrong code that all programs go through gives wrong answers until it is found. For the clock of each
+/// processor, that has its own turn: each one only forgets what it knows of these tables itself.
+#[cfg(target_os = "none")]
+fn look_at_what_is_used() {
+    use crate::arch::x86_64::{boot::high_half::take_used, smp::percpu};
+    /// All of the code in some twenty ticks.
+    const AT_ONCE: usize = 32;
+    static NEXT: [AtomicUsize; percpu::MAX_CPUS] = [const { AtomicUsize::new(0) }; percpu::MAX_CPUS];
+    let code = &SECTIONS[0];
+    let words = code.words.load(Ordering::Acquire);
+    let (Some(next), pages) = (NEXT.get(percpu::current_cpu_id() as usize), words.div_ceil(PAGE)) else { return };
+    let at = next.load(Ordering::Relaxed) % (2 * pages).max(1);
+    // Both copies in turn.
+    let (copy, first) = (1 + at / pages.max(1), at % pages.max(1));
+    let count = AT_ONCE.min(pages - first);
+    next.store(at + count, Ordering::Relaxed);
+    let used = take_used(first, count);
+    let is_wrong = |page: &usize| used >> page & 1 != 0 && code.first_difference(copy, (first + page) * PAGE, ((first + page + 1) * PAGE).min(words)).is_some();
+    if (0..AT_ONCE).any(|page| is_wrong(&page)) {
         repair_and_tell();
     }
 }

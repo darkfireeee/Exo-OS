@@ -88,6 +88,11 @@ SECTIONS
         *(.data.settled)
         . = ALIGN(8);
         __settled_end = .;
+        . = ALIGN(8);
+        __settled_tables_start = .;
+        *(.data.settled_tables)
+        . = ALIGN(8);
+        __settled_tables_end = .;
         *(.data .data.*)
     }
     __data_end = .;
