@@ -106,7 +106,8 @@ pub(super) fn choose(call: Option<Call>, in_a_row: u64) -> Next {
     match call {
         _ if in_a_row >= TOO_MANY => Next::End,
         None => Next::GoBack,
-        Some(call) if call.becomes => Next::Become,
+        // What brings the fault back then is in what was prepared for this program: a new kernel would have it from this one.
+        Some(call) if call.becomes => if in_a_row < TOO_MANY - 1 { Next::Become } else { Next::End },
         Some(call) if call.is_over => Next::Result,
         Some(Call { far: Far::Moved(count), .. }) => Next::Give(count),
         Some(Call { far: Far::Done, .. }) => Next::Give(0),
@@ -299,6 +300,10 @@ mod tests {
     #[test]
     fn half_of_a_new_program_never_runs() {
         assert_eq!(choose(stopped(SYS_EXECVE), 1), Next::End);
+        // All of the new one is there: it takes its place. If that fails each time, it is not worth a new kernel.
+        let becomes = Some(Call { number: SYS_EXECVE, becomes: true, ..Call::default() });
+        assert!((1..TOO_MANY - 1).all(|times| choose(becomes, times) == Next::Become));
+        assert_eq!(choose(becomes, TOO_MANY - 1), Next::End);
     }
 
     #[test]

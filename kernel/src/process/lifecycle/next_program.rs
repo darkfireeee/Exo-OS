@@ -67,6 +67,14 @@ pub fn is_under_way(pcb: &ProcessControlBlock) -> bool {
     pcb.flags.load(Ordering::Acquire) & process_flags::HALF_NEW != 0
 }
 
+/// The process ends before it has become the next program, whose data may be damaged: they are left where they are.
+pub fn forget(pcb: &ProcessControlBlock) {
+    if is_under_way(pcb) {
+        core::mem::forget(pcb.next_program.lock().take());
+        pcb.flags.fetch_and(!process_flags::HALF_NEW, Ordering::Release);
+    }
+}
+
 /// The process becomes `next`, that nothing stops any more.
 pub fn begin(thread: &mut ProcessThread, pcb: &ProcessControlBlock, next: Box<NextProgram>) {
     *pcb.next_program.lock() = Some(next);

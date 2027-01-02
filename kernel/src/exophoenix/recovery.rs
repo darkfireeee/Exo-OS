@@ -461,6 +461,7 @@ unsafe extern "C" fn end(_call: *mut SyscallFrame) -> ! {
     make_whole();
     // SAFETY: caller's contract.
     if let Some((own, pcb)) = unsafe { switch::current_thread_raw().as_ref() }.and_then(own_records) {
+        next_program::forget(pcb);
         // SAFETY: as above.
         unsafe { task_kill::end_program(own, pcb) };
     }
