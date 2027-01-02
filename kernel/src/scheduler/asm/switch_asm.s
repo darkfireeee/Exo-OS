@@ -77,76 +77,6 @@ context_switch_asm:
 
 
 // ═══════════════════════════════════════════════════════════════════════════════
-// SWITCH TO A NEW THREAD — First start (never switched before)
-// ═══════════════════════════════════════════════════════════════════════════════
-//
-// Used when creating a thread. The new thread's kernel stack
-// is prepared with the address of `thread_entry_trampoline` as the return address.
-//
-// Signature:
-//   switch_to_new_thread(
-//     old_kernel_rsp: *mut u64,   // rdi — NULL if bootstrap
-//     new_kernel_rsp: u64,        // rsi
-//     new_cr3:        u64,        // rdx
-//   )
-//
-// ═══════════════════════════════════════════════════════════════════════════════
-
-.section .text
-.global switch_to_new_thread
-.type switch_to_new_thread, @function
-
-switch_to_new_thread:
-    // Save prev only if old_kernel_rsp != NULL
-    testq   %rdi, %rdi
-    jz      .L_no_save
-
-    // FIX-SWITCH-ASM-01: save ONLY the 6 callee-saved registers,
-    // WITHOUT the 16 bytes MXCSR+FCW (V7-C-02: managed by XSAVE/XRSTOR).
-    // Identical layout to context_switch_asm -> compatible restoration.
-    pushq   %r15
-    pushq   %r14
-    pushq   %r13
-    pushq   %r12
-    pushq   %rbp
-    pushq   %rbx
-    // Total: 6 × 8 = 48B on stack (+ implicit rip = 56B)
-    movq    %rsp, (%rdi)
-
-.L_no_save:
-    // Switch CR3 if necessary
-    testq   %rdx, %rdx
-    jz      .L_new_no_cr3
-    movq    %rdx, %cr3
-
-.L_new_no_cr3:
-    // Load the new stack pointer
-    movq    %rsi, %rsp
-
-    // For a brand new thread, the "stack" was prepared by the Rust thread
-    // creation code with the following layout (WITHOUT the MXCSR+FCW area):
-    //   [kernel_rsp+ 0] = initial rbx (0)
-    //   [kernel_rsp+ 8] = initial rbp (0)
-    //   [kernel_rsp+16] = initial r12 (0)
-    //   [kernel_rsp+24] = initial r13 (0)
-    //   [kernel_rsp+32] = initial r14 (0)
-    //   [kernel_rsp+40] = initial r15 (0)
-    //   [kernel_rsp+48] = return address -> thread_entry_trampoline
-    //
-    // Pop the 6 registers (48 bytes), then ret jumps to thread_entry_trampoline.
-    popq    %rbx
-    popq    %rbp
-    popq    %r12
-    popq    %r13
-    popq    %r14
-    popq    %r15
-    // The 16 bytes MXCSR+FCW are not on the initial stack -> skip
-    ret
-
-.size switch_to_new_thread, . - switch_to_new_thread
-
-
-// ═══════════════════════════════════════════════════════════════════════════════
 // KTHREAD TRAMPOLINE — First start of a kthread (Exo-OS)
 // ═══════════════════════════════════════════════════════════════════════════════
 //
@@ -179,11 +109,11 @@ kthread_trampoline:
 // FORK CHILD TRAMPOLINE — First start of a child process (fork)
 // ═══════════════════════════════════════════════════════════════════════════════
 //
-// Called by switch_to_new_thread during the FIRST scheduling of a process
+// Called by context_switch_asm during the FIRST scheduling of a process
 // created via do_fork(). The child's kernel stack was prepared by do_fork():
 //
-//   [kernel_rsp + 0..48)   = 6 callee-saved registers = 0 (switch_to_new_thread format)
-//   [kernel_rsp + 48]      = fork_child_trampoline  <- switch_to_new_thread return address
+//   [kernel_rsp + 0..48)   = 6 callee-saved registers = 0 (context_switch_asm format)
+//   [kernel_rsp + 48]      = fork_child_trampoline  <- context_switch_asm return address
 //   [kernel_rsp + 56..104) = userspace caller-saved regs (rdi,rsi,rdx,r10,r8,r9)
 //   [kernel_rsp + 104]     = child_rip  <- RSP points here after the 6 pops below
 //   [kernel_rsp + 112]     = GDT_USER_CS64 (CS ring3)

@@ -319,8 +319,8 @@ pub fn create_kthread(params: &KthreadParams) -> Result<Tid, CreateError> {
     unsafe {
         (*thread_ptr).sched_tcb.priority = params.priority;
 
-        // Frame expected by switch_to_new_thread during FIRST switch to this kthread.
-        // switch_to_new_thread restores in this order (WITHOUT MXCSR/FCW):
+        // Frame expected by context_switch_asm during FIRST switch to this kthread.
+        // context_switch_asm restores in this order (WITHOUT MXCSR/FCW):
         //   popq %rbx           → rbx     [rsp+ 0]
         //   popq %rbp           → rbp     [rsp+ 8]
         //   popq %r12           → r12     [rsp+16]  ← entry_fn
@@ -331,14 +331,10 @@ pub fn create_kthread(params: &KthreadParams) -> Result<Tid, CreateError> {
         //
         // kthread_trampoline does: mov r13, rdi ; jmp *r12
         // (arg → rdi, then jumps to entry_fn(arg))
-        //
-        // NOTE: context_switch_asm uses a 72-byte frame WITH MXCSR+FCW.
-        //       switch_to_new_thread uses a 56-byte frame WITHOUT MXCSR+FCW.
-        //       create_kthread() must use the switch_to_new_thread format (first activation).
         // Kept above all the rest: see `start_of`.
         let stack_top = (*thread_ptr).kernel_stack.top_addr() - START_SIZE;
         (stack_top as *mut [u64; 2]).write([params.entry as usize as u64, params.arg as u64]);
-        const FRAME: u64 = 7 * 8; // 56 bytes — switch_to_new_thread format
+        const FRAME: u64 = 7 * 8; // 56 bytes
         let kernel_rsp = stack_top - FRAME;
         let frame = kernel_rsp as *mut u64;
         *frame.add(0) = 0; // rbx
