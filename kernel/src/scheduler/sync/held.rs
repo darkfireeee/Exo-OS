@@ -168,13 +168,16 @@ unsafe fn mend_list(start: u64, room: usize, end: u64) -> Option<u64> {
     Some(first)
 }
 
+/// What a lock that is taken at the start of the machine holds, before there are lists. Far from 0: one bit that changes must not take
+/// for ever a lock that nobody has.
+const NO_LIST: u64 = 0x5AC3_96A5_C35A_6996;
+
 /// Writes down a lock that this thread is about to take. Returns what the lock has to hold once it is taken, never 0.
 #[inline(always)]
 pub fn want(lock: *const (), give_back: GiveBack) -> u64 {
     let end = percpu::held_end();
     if end == 0 {
-        // The start of the machine.
-        return 1;
+        return NO_LIST;
     }
     // SAFETY: the list of this thread, that an interrupt leaves as it was.
     unsafe { percpu::set_held_end(push(end, lock, give_back)) };
@@ -243,8 +246,6 @@ unsafe fn strike_older(last: *mut Entry, lock: *const ()) -> u64 {
 /// not move: a lock is written down before it is taken, and struck out after it was given back.
 #[cold]
 pub fn is_held(lock: *const (), entry: u64) -> bool {
-    /// What a lock of the start of the machine holds, before there are lists.
-    const NO_LIST: u64 = 1;
     entry == NO_LIST || is_an_entry(entry) && {
         // SAFETY: there is memory there, and any value is an address.
         unsafe { (&raw const (*(entry as *const Entry)).lock).read_volatile() == lock }
@@ -408,6 +409,15 @@ mod tests {
         }
     }
 
+    /// A free lock holds 0. Any one bit of it changes: nobody has it all the same.
+    #[test]
+    fn one_bit_does_not_take_a_lock() {
+        let lock = AtomicU64::new(0);
+        // The others are no address of the kernel: there is none in the tests.
+        assert!((0..12).all(|bit| !is_held((&raw const lock).cast(), 1 << bit)));
+        assert!(NO_LIST.count_ones() > 20 && is_held((&raw const lock).cast(), NO_LIST));
+    }
+
     #[test]
     fn only_an_entry_of_the_list_is_its_end() {
         let start = 0xFFFF_C000_0010_0040;
@@ -513,7 +523,7 @@ mod tests {
         let lock = |at: usize| at as *const ();
         assert!(is_held(lock(0x1000), entry));
         // It was taken before there were lists.
-        assert!(is_held(lock(0x1000), 1));
+        assert!(is_held(lock(0x1000), NO_LIST));
         // Another lock, a number that was damaged, and one that was given back after a fault.
         assert!(!is_held(lock(0x2000), entry) && !is_held(lock(0x1000), entry + 8) && !is_held(lock(0x1000), 16));
         // SAFETY: the entry of this list.
